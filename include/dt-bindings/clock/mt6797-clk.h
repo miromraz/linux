@@ -268,6 +268,9 @@
 #define CLK_MJC_FAKE_ENGINE			5
 #define CLK_MJC_LARB4_ASIF			6
 
+/* MFG_SYS */
+#define CLK_MFG_BG3D				1
+
 /* VDEC_SYS */
 #define	CLK_VDEC_CKEN_ENG			1
 #define	CLK_VDEC_ACTIVE				2
