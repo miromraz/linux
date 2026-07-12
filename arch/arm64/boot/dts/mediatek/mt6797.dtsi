@@ -655,6 +655,16 @@
 		status = "disabled";
 	};
 
+	disp_pwm: pwm@1100f000 {
+		compatible = "mediatek,mt6797-disp-pwm";
+		reg = <0 0x1100f000 0 0x1000>;
+		#pwm-cells = <2>;
+		clocks = <&infrasys CLK_INFRA_DISP_PWM>;
+		clock-names = "main";
+		power-domains = <&spm MT6797_POWER_DOMAIN_MM>;
+		status = "disabled";
+	};
+
 	i2c7: i2c@11010000 {
 		compatible = "mediatek,mt6797-i2c",
 			     "mediatek,mt6577-i2c";
