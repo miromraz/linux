@@ -15,6 +15,7 @@
 #include <linux/mfd/mt6323/core.h>
 #include <linux/mfd/mt6328/core.h>
 #include <linux/mfd/mt6331/core.h>
+#include <linux/mfd/mt6351/core.h>
 #include <linux/mfd/mt6357/core.h>
 #include <linux/mfd/mt6358/core.h>
 #include <linux/mfd/mt6359/core.h>
@@ -22,6 +23,7 @@
 #include <linux/mfd/mt6323/registers.h>
 #include <linux/mfd/mt6328/registers.h>
 #include <linux/mfd/mt6331/registers.h>
+#include <linux/mfd/mt6351/registers.h>
 #include <linux/mfd/mt6357/registers.h>
 #include <linux/mfd/mt6358/registers.h>
 #include <linux/mfd/mt6359/registers.h>
@@ -35,6 +37,9 @@
 
 #define MT6331_RTC_BASE		0x4000
 #define MT6331_RTC_SIZE		0x40
+
+#define MT6351_RTC_BASE		0x4000
+#define MT6351_RTC_SIZE		0x40
 
 #define MT6358_RTC_BASE		0x0588
 #define MT6358_RTC_SIZE		0x3c
@@ -58,6 +63,11 @@ static const struct resource mt6357_rtc_resources[] = {
 static const struct resource mt6331_rtc_resources[] = {
 	DEFINE_RES_MEM(MT6331_RTC_BASE, MT6331_RTC_SIZE),
 	DEFINE_RES_IRQ(MT6331_IRQ_STATUS_RTC),
+};
+
+static const struct resource mt6351_rtc_resources[] = {
+	DEFINE_RES_MEM(MT6351_RTC_BASE, MT6351_RTC_SIZE),
+	DEFINE_RES_IRQ(MT6351_IRQ_RTC),
 };
 
 static const struct resource mt6358_rtc_resources[] = {
@@ -114,6 +124,18 @@ static const struct resource mt6331_keys_resources[] = {
 	DEFINE_RES_IRQ_NAMED(MT6331_IRQ_STATUS_HOMEKEY, "homekey"),
 };
 
+static const struct resource mt6351_accdet_resources[] = {
+	DEFINE_RES_IRQ_NAMED(MT6351_IRQ_ACCDET, "accdet_irq"),
+	DEFINE_RES_IRQ_NAMED(MT6351_IRQ_ACCDET_EINT, "accdet_eint"),
+};
+
+static const struct resource mt6351_keys_resources[] = {
+	DEFINE_RES_IRQ_NAMED(MT6351_IRQ_PWRKEY, "powerkey"),
+	DEFINE_RES_IRQ_NAMED(MT6351_IRQ_HOMEKEY, "homekey"),
+	DEFINE_RES_IRQ_NAMED(MT6351_IRQ_PWRKEY_R, "powerkey_r"),
+	DEFINE_RES_IRQ_NAMED(MT6351_IRQ_HOMEKEY_R, "homekey_r"),
+};
+
 static const struct resource mt6397_keys_resources[] = {
 	DEFINE_RES_IRQ_NAMED(MT6397_IRQ_PWRKEY, "powerkey"),
 	DEFINE_RES_IRQ_NAMED(MT6397_IRQ_HOMEKEY, "homekey"),
@@ -152,6 +174,19 @@ static const struct mfd_cell mt6331_mt6332_devs[] = {
 	MFD_CELL_OF("mt6331-regulator", NULL, NULL, 0, 0, "mediatek,mt6331-regulator"),
 	MFD_CELL_OF("mt6332-regulator", NULL, NULL, 0, 0, "mediatek,mt6332-regulator"),
 	MFD_CELL_OF("mt6331-keys", mt6331_keys_resources, NULL, 0, 0, "mediatek,mt6331-keys"),
+};
+
+static const struct mfd_cell mt6351_devs[] = {
+	MFD_CELL_OF("mt6359-auxadc", NULL, NULL, 0, 0, "mediatek,mt6351-auxadc"),
+	MFD_CELL_OF("mt6351-regulator", NULL, NULL, 0, 0, "mediatek,mt6351-regulator"),
+	MFD_CELL_OF("mt6351-rtc", mt6351_rtc_resources, NULL, 0, 0, "mediatek,mt6351-rtc"),
+	MFD_CELL_OF("mt6351-sound", NULL, NULL, 0, 0, "mediatek,mt6351-sound"),
+	MFD_CELL_OF("mt6351-keys", mt6351_keys_resources, NULL, 0, 0, "mediatek,mt6351-keys"),
+	MFD_CELL_OF("mt6351-led", NULL, NULL, 0, 0, "mediatek,mt6351-led"),
+	MFD_CELL_OF("mt6351-accdet", mt6351_accdet_resources, NULL, 0, 0,
+		    "mediatek,mt6351-accdet"),
+	MFD_CELL_OF("mt6351-efuse", NULL, NULL, 0, 0, "mediatek,mt6351-efuse"),
+	MFD_CELL_OF("mt6351-fuel-gauge", NULL, NULL, 0, 0, "mediatek,mt6351-fuel-gauge"),
 };
 
 static const struct mfd_cell mt6358_devs[] = {
@@ -219,6 +254,14 @@ static const struct chip_data mt6331_mt6332_core = {
 	.cid_shift = 8,
 	.cells = mt6331_mt6332_devs,
 	.cell_size = ARRAY_SIZE(mt6331_mt6332_devs),
+	.irq_init = mt6397_irq_init,
+};
+
+static const struct chip_data mt6351_core = {
+	.cid_addr = MT6351_SWCID,
+	.cid_shift = 8,
+	.cells = mt6351_devs,
+	.cell_size = ARRAY_SIZE(mt6351_devs),
 	.irq_init = mt6397_irq_init,
 };
 
@@ -308,6 +351,9 @@ static const struct of_device_id mt6397_of_match[] = {
 	}, {
 		.compatible = "mediatek,mt6331",
 		.data = &mt6331_mt6332_core,
+	}, {
+		.compatible = "mediatek,mt6351",
+		.data = &mt6351_core,
 	}, {
 		.compatible = "mediatek,mt6357",
 		.data = &mt6357_core,
