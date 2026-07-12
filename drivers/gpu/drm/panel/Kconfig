@@ -761,6 +761,18 @@ config DRM_PANEL_NOVATEK_NT36536
 	  display panels, such as the one found in the LENOVO Legion Y700
 	  Gen4.
 
+config DRM_PANEL_NOVATEK_NT36672
+	tristate "Novatek NT36672 DSI panel"
+	depends on GPIOLIB
+	depends on OF
+	depends on DRM_MIPI_DSI
+	depends on BACKLIGHT_CLASS_DEVICE
+	help
+	  Say Y here if you want to enable support for the 1080x2160 video
+	  mode DSI panel of the Planet Computers Gemini PDA. It is built
+	  around the Novatek NT36672 display controller, which also contains
+	  the touch controller.
+
 config DRM_PANEL_NOVATEK_NT36672A
 	tristate "Novatek NT36672A DSI panel"
 	depends on GPIOLIB
