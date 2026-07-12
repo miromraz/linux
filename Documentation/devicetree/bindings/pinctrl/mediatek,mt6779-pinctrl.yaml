@@ -205,8 +205,8 @@ allOf:
     then:
       properties:
         reg:
-          minItems: 5
-          maxItems: 5
+          minItems: 6
+          maxItems: 6
 
         reg-names:
           items:
@@ -215,14 +215,7 @@ allOf:
             - const: iocfgb
             - const: iocfgr
             - const: iocfgt
-
-      patternProperties:
-        '-pins$':
-          patternProperties:
-            '^pins':
-              properties:
-                drive-strength:
-                  enum: [2, 4, 8, 12, 16]
+            - const: eint
 
   - if:
       properties:
@@ -236,12 +229,17 @@ allOf:
         - "#interrupt-cells"
 
 patternProperties:
+  "-hog(-[0-9]+)?$":
+    type: object
+    required:
+      - gpio-hog
+
   '-pins$':
     type: object
     additionalProperties: false
 
     patternProperties:
-      '^pins':
+      '(^pins|-(pin|pins)$)':
         type: object
         description:
           A pinctrl node should contain at least one subnode representing the
