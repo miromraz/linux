@@ -30,6 +30,8 @@
 		i2c7 = &i2c7;
 		i2c8 = &i2c8;
 		i2c9 = &i2c9;
+		ovl-2l0 = &ovl0_2l;
+		ovl-2l1 = &ovl1_2l;
 	};
 
 	psci {
@@ -767,6 +769,115 @@
 		#clock-cells = <1>;
 		#reset-cells = <1>;
 		mediatek,gce-client-reg = <&gce SUBSYS_1400XXXX 0 0x1000>;
+	};
+
+	ovl0: ovl@1400b000 {
+		compatible = "mediatek,mt6797-disp-ovl",
+			     "mediatek,mt8167-disp-ovl";
+		reg = <0 0x1400b000 0 0x1000>;
+		interrupts = <GIC_SPI 213 IRQ_TYPE_LEVEL_LOW>;
+		power-domains = <&spm MT6797_POWER_DOMAIN_MM>;
+		clocks = <&mmsys CLK_MM_DISP_OVL0>;
+		iommus = <&m4u M4U_PORT_DISP_OVL0>;
+		resets = <&mmsys MT6797_MMSYS_SW0_RST_B_DISP_OVL0>;
+		mediatek,gce-client-reg = <&gce SUBSYS_1400XXXX 0xb000 0x1000>;
+	};
+
+	ovl0_2l: ovl@1400d000 {
+		compatible = "mediatek,mt6797-disp-ovl-2l";
+		reg = <0 0x1400d000 0 0x1000>;
+		interrupts = <GIC_SPI 215 IRQ_TYPE_LEVEL_LOW>;
+		power-domains = <&spm MT6797_POWER_DOMAIN_MM>;
+		clocks = <&mmsys CLK_MM_DISP_OVL0_2L>;
+		iommus = <&m4u M4U_PORT_DISP_2L_OVL0_LARB5>;
+		resets = <&mmsys MT6797_MMSYS_SW0_RST_B_DISP_OVL0_2L>;
+		mediatek,gce-client-reg = <&gce SUBSYS_1400XXXX 0xd000 0x1000>;
+	};
+
+	ovl1_2l: ovl@1400e000 {
+		compatible = "mediatek,mt6797-disp-ovl-2l";
+		reg = <0 0x1400e000 0 0x1000>;
+		interrupts = <GIC_SPI 216 IRQ_TYPE_LEVEL_LOW>;
+		power-domains = <&spm MT6797_POWER_DOMAIN_MM>;
+		clocks = <&mmsys CLK_MM_DISP_OVL1_2L>;
+		iommus = <&m4u M4U_PORT_DISP_2L_OVL1>;
+		resets = <&mmsys MT6797_MMSYS_SW0_RST_B_DISP_OVL1_2L>;
+		mediatek,gce-client-reg = <&gce SUBSYS_1400XXXX 0xe000 0x1000>;
+	};
+
+	rdma0: rdma@1400f000 {
+		compatible = "mediatek,mt6797-disp-rdma", "mediatek,mt8173-disp-rdma";
+		reg = <0 0x1400f000 0 0x1000>;
+		interrupts = <GIC_SPI 217 IRQ_TYPE_LEVEL_LOW>;
+		power-domains = <&spm MT6797_POWER_DOMAIN_MM>;
+		clocks = <&mmsys CLK_MM_DISP_RDMA0>;
+		iommus = <&m4u M4U_PORT_DISP_RDMA0>;
+		resets = <&mmsys MT6797_MMSYS_SW0_RST_B_DISP_RDMA0>;
+		mediatek,gce-client-reg = <&gce SUBSYS_1400XXXX 0xf000 0x1000>;
+	};
+
+	color0: color@14013000 {
+		compatible = "mediatek,mt6797-disp-color",
+			     "mediatek,mt8173-disp-color";
+		reg = <0 0x14013000 0 0x1000>;
+		interrupts = <GIC_SPI 221 IRQ_TYPE_LEVEL_LOW>;
+		power-domains = <&spm MT6797_POWER_DOMAIN_MM>;
+		clocks = <&mmsys CLK_MM_DISP_COLOR>;
+		mediatek,gce-client-reg = <&gce SUBSYS_1401XXXX 0x3000 0x1000>;
+	};
+
+	ccorr0: ccorr@14014000 {
+		compatible = "mediatek,mt6797-disp-ccorr";
+		reg = <0 0x14014000 0 0x1000>;
+		interrupts = <GIC_SPI 222 IRQ_TYPE_LEVEL_LOW>;
+		power-domains = <&spm MT6797_POWER_DOMAIN_MM>;
+		clocks = <&mmsys CLK_MM_DISP_CCORR>;
+		mediatek,gce-client-reg = <&gce SUBSYS_1401XXXX 0x4000 0x1000>;
+	};
+
+	aal0: aal@14015000 {
+		compatible = "mediatek,mt6797-disp-aal";
+		reg = <0 0x14015000 0 0x1000>;
+		interrupts = <GIC_SPI 223 IRQ_TYPE_LEVEL_LOW>;
+		power-domains = <&spm MT6797_POWER_DOMAIN_MM>;
+		clocks = <&mmsys CLK_MM_DISP_AAL>;
+		mediatek,gce-client-reg = <&gce SUBSYS_1401XXXX 0x5000 0x1000>;
+	};
+
+	gamma0: gamma@14016000 {
+		compatible = "mediatek,mt6797-disp-gamma";
+		reg = <0 0x14016000 0 0x1000>;
+		interrupts = <GIC_SPI 224 IRQ_TYPE_LEVEL_LOW>;
+		power-domains = <&spm MT6797_POWER_DOMAIN_MM>;
+		clocks = <&mmsys CLK_MM_DISP_GAMMA>;
+		mediatek,gce-client-reg = <&gce SUBSYS_1401XXXX 0x6000 0x1000>;
+	};
+
+	od0: od@14017000 {
+		compatible = "mediatek,mt6797-disp-od";
+		reg = <0 0x14017000 0 0x1000>;
+		interrupts = <GIC_SPI 225 IRQ_TYPE_LEVEL_LOW>;
+		power-domains = <&spm MT6797_POWER_DOMAIN_MM>;
+		clocks = <&mmsys CLK_MM_DISP_OD>;
+		mediatek,gce-client-reg = <&gce SUBSYS_1401XXXX 0x7000 0x1000>;
+	};
+
+	dither0: dither@14018000 {
+		compatible = "mediatek,mt6797-disp-dither";
+		reg = <0 0x14018000 0 0x1000>;
+		interrupts = <GIC_SPI 226 IRQ_TYPE_LEVEL_LOW>;
+		power-domains = <&spm MT6797_POWER_DOMAIN_MM>;
+		clocks = <&mmsys CLK_MM_DISP_DITHER>;
+		mediatek,gce-client-reg = <&gce SUBSYS_1401XXXX 0x8000 0x1000>;
+	};
+
+	ufoe: ufoe@14019000 {
+		compatible = "mediatek,mt6797-disp-ufoe";
+		reg = <0 0x14019000 0 0x1000>;
+		interrupts = <GIC_SPI 227 IRQ_TYPE_LEVEL_LOW>;
+		power-domains = <&spm MT6797_POWER_DOMAIN_MM>;
+		clocks = <&mmsys CLK_MM_DISP_UFOE>;
+		mediatek,gce-client-reg = <&gce SUBSYS_1401XXXX 0x9000 0x1000>;
 	};
 
 	mutex: mutex@1401f000 {
