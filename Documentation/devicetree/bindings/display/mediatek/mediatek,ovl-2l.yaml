@@ -22,6 +22,7 @@ properties:
   compatible:
     oneOf:
       - enum:
+          - mediatek,mt6797-disp-ovl-2l
           - mediatek,mt8183-disp-ovl-2l
           - mediatek,mt8192-disp-ovl-2l
       - items:
@@ -39,6 +40,11 @@ properties:
     description: A phandle and PM domain specifier as defined by bindings of
       the power controller specified by phandle. See
       Documentation/devicetree/bindings/power/power-domain.yaml for details.
+
+  resets:
+    description: The engine reset line (an MMSYS software reset), pulsed at
+      bind time to clear the state left behind by the bootloader.
+    maxItems: 1
 
   clocks:
     items:
