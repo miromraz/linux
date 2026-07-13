@@ -585,6 +585,55 @@
 
 	};
 
+	mfgsys: syscon@13000000 {
+		compatible = "mediatek,mt6797-mfgsys", "syscon";
+		reg = <0 0x13000000 0 0x1000>;
+		#clock-cells = <1>;
+		power-domains = <&scpsys MT6797_POWER_DOMAIN_MFG>;
+		status = "disabled";
+	};
+
+	gpu: gpu@13040000 {
+		compatible = "mediatek,mt6797-mali", "arm,mali-t880";
+		reg = <0 0x13040000 0 0x4000>;
+		interrupts = <GIC_SPI 264 IRQ_TYPE_LEVEL_LOW>,
+			     <GIC_SPI 263 IRQ_TYPE_LEVEL_LOW>,
+			     <GIC_SPI 262 IRQ_TYPE_LEVEL_LOW>;
+		interrupt-names = "job", "mmu", "gpu";
+		clocks = <&mfgsys CLK_MFG_BG3D>;
+		clock-names = "core";
+		assigned-clocks = <&topckgen CLK_TOP_MUX_MFG>;
+		assigned-clock-parents = <&topckgen CLK_TOP_MFGPLL_CK>;
+		power-domains = <&scpsys MT6797_POWER_DOMAIN_MFG_CORE0>,
+				 <&scpsys MT6797_POWER_DOMAIN_MFG_CORE1>,
+				 <&scpsys MT6797_POWER_DOMAIN_MFG_CORE2>,
+				 <&scpsys MT6797_POWER_DOMAIN_MFG_CORE3>;
+		power-domain-names = "core0", "core1", "core2", "core3";
+		mediatek,infracfg = <&infrasys>;
+		/*
+		 * The GPU has no dedicated speed-bin efuse field. The vendor
+		 * 3.18 mt_gpufreq driver selects the GPU OPP table from
+		 * FUNC_CODE_1 (efuse word 22[3:0],
+		 * mt_gpufreq_get_dvfs_table_type()), the same raw index the CPU
+		 * speed bin uses, so reuse that cell. panfrost converts the
+		 * index to a BIT() mask (the speedbin_is_index compatible flag).
+		 */
+		nvmem-cells = <&cpu_speed_bin>;
+		nvmem-cell-names = "speed-bin";
+		#cooling-cells = <2>;
+		/*
+		 * Active dynamic-power coefficient (uW/MHz/V^2) for the IPA
+		 * (power_allocator) governor's Energy Model, which panfrost
+		 * registers for the GPU via devfreq_cooling_em_register().
+		 * Back-calculated from the vendor 3.18 mt_gpufreq active-power
+		 * model (mt_gpufreq_power_calculation(), GPU_ACT_REF_POWER
+		 * 1169 mW at GPU_ACT_REF_FREQ 800 MHz / GPU_ACT_REF_VOLT 1.0 V):
+		 * C = 1169000 uW / (800 MHz * 1.0^2 V^2) = 1461.
+		 */
+		dynamic-power-coefficient = <1461>;
+		status = "disabled";
+	};
+
 	watchdog: watchdog@10007000 {
 		compatible = "mediatek,mt6797-wdt", "mediatek,mt6589-wdt";
 		reg = <0 0x10007000 0 0x100>;
