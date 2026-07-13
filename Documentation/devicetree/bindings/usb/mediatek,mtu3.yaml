@@ -23,6 +23,7 @@ properties:
       - enum:
           - mediatek,mt2712-mtu3
           - mediatek,mt6595-mtu3
+          - mediatek,mt6797-mtu3
           - mediatek,mt8173-mtu3
           - mediatek,mt8183-mtu3
           - mediatek,mt8186-mtu3
@@ -55,6 +56,7 @@ properties:
       - description: optional, wakeup interrupt used to support runtime PM
 
   interrupt-names:
+    minItems: 1
     items:
       - const: device
       - const: wakeup
