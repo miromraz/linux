@@ -527,6 +527,24 @@
 		#iommu-cells = <1>;
 	};
 
+	efuse: efuse@10206000 {
+		compatible = "mediatek,mt6797-efuse",
+			     "mediatek,efuse";
+		reg = <0 0x10206000 0 0x1000>;
+		#address-cells = <1>;
+		#size-cells = <1>;
+
+		thermal_calibration: calib@180 {
+			reg = <0x180 0xc>;
+		};
+
+		/* FUNC_CODE_1, devinfo word 22[3:0], selects the CPU speed bin. */
+		cpu_speed_bin: speed-bin@71c {
+			reg = <0x71c 0x1>;
+			bits = <0 4>;
+		};
+	};
+
 	rng: rng@1020f000 {
 		compatible = "mediatek,mt6797-rng",
 			     "mediatek,mt7623-rng";
@@ -553,6 +571,16 @@
 		#clock-cells = <0>;
 		#phy-cells = <0>;
 
+		status = "disabled";
+	};
+
+	auxadc: adc@11001000 {
+		compatible = "mediatek,mt6797-auxadc",
+			     "mediatek,mt8173-auxadc";
+		reg = <0 0x11001000 0 0x1000>;
+		clocks = <&infrasys CLK_INFRA_AUXADC>;
+		clock-names = "main";
+		#io-channel-cells = <1>;
 		status = "disabled";
 	};
 
@@ -658,6 +686,20 @@
 		#address-cells = <1>;
 		#size-cells = <0>;
 		status = "disabled";
+	};
+
+	thermal: thermal@1100b000 {
+		compatible = "mediatek,mt6797-thermal";
+		reg = <0 0x1100b000 0 0x1000>;
+		interrupts = <GIC_SPI 78 IRQ_TYPE_LEVEL_LOW>;
+		clocks = <&infrasys CLK_INFRA_THERM>,
+			 <&infrasys CLK_INFRA_AUXADC>;
+		clock-names = "therm", "auxadc";
+		mediatek,auxadc = <&auxadc>;
+		mediatek,apmixedsys = <&apmixedsys>;
+		#thermal-sensor-cells = <0>;
+		nvmem-cells = <&thermal_calibration>;
+		nvmem-cell-names = "calibration-data";
 	};
 
 	i2c9: i2c@1100d000 {
