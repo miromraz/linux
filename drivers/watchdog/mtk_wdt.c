@@ -94,6 +94,8 @@ struct mtk_wdt_data {
 	const u8 *toprgu_sw_rst_tb;
 	const int toprgu_sw_rst_num;
 	const bool has_swsysrst_en;
+	/* 0 for the default */
+	const unsigned int restart_priority;
 };
 
 static const struct mtk_wdt_data mt2712_data = {
@@ -155,6 +157,12 @@ static const u8 mt6797_toprgu_sw_rst_tb[] = {
 static const struct mtk_wdt_data mt6797_data = {
 	.toprgu_sw_rst_tb = mt6797_toprgu_sw_rst_tb,
 	.toprgu_sw_rst_num = ARRAY_SIZE(mt6797_toprgu_sw_rst_tb),
+	/*
+	 * The PSCI restart handler has priority 129, but SYSTEM_RESET does not
+	 * reset the MT6797: MediaTek's kernel leaves the call out on this SoC
+	 * and restarts through the watchdog. Always go first.
+	 */
+	.restart_priority = 255,
 };
 
 static const struct mtk_wdt_data mt7629_data = {
@@ -599,6 +607,10 @@ static int mtk_wdt_probe(struct platform_device *pdev)
 
 	wdt_data = of_device_get_match_data(dev);
 	if (wdt_data) {
+		if (wdt_data->restart_priority)
+			watchdog_set_restart_priority(&mtk_wdt->wdt_dev,
+						      wdt_data->restart_priority);
+
 		mtk_wdt->toprgu_sw_rst_num = wdt_data->toprgu_sw_rst_num;
 		mtk_wdt->toprgu_sw_rst_tb = wdt_data->toprgu_sw_rst_tb;
 		mtk_wdt->has_swsysrst_en = wdt_data->has_swsysrst_en;
