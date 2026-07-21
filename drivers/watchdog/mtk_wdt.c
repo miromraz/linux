@@ -90,6 +90,8 @@ struct mtk_wdt_data {
 	const u8 *toprgu_sw_rst_tb;
 	const int toprgu_sw_rst_num;
 	const bool has_swsysrst_en;
+	/* 0 for the default */
+	const unsigned int restart_priority;
 };
 
 static const struct mtk_wdt_data mt2712_data = {
@@ -106,6 +108,15 @@ static const struct mtk_wdt_data mt6735_data = {
 
 static const struct mtk_wdt_data mt6795_data = {
 	.toprgu_sw_rst_num = MT6795_TOPRGU_SW_RST_NUM,
+};
+
+static const struct mtk_wdt_data mt6797_data = {
+	/*
+	 * The PSCI restart handler has priority 129, but SYSTEM_RESET does not
+	 * reset the MT6797: MediaTek's kernel leaves the call out on this SoC
+	 * and restarts through the watchdog. Always go first.
+	 */
+	.restart_priority = 255,
 };
 
 static const struct mtk_wdt_data mt7986_data = {
@@ -542,6 +553,10 @@ static int mtk_wdt_probe(struct platform_device *pdev)
 
 	wdt_data = of_device_get_match_data(dev);
 	if (wdt_data) {
+		if (wdt_data->restart_priority)
+			watchdog_set_restart_priority(&mtk_wdt->wdt_dev,
+						      wdt_data->restart_priority);
+
 		mtk_wdt->toprgu_sw_rst_num = wdt_data->toprgu_sw_rst_num;
 		mtk_wdt->toprgu_sw_rst_tb = wdt_data->toprgu_sw_rst_tb;
 		mtk_wdt->has_swsysrst_en = wdt_data->has_swsysrst_en;
@@ -597,6 +612,7 @@ static const struct of_device_id mtk_wdt_dt_ids[] = {
 	{ .compatible = "mediatek,mt6589-wdt", .data = &mt6589_data },
 	{ .compatible = "mediatek,mt6735-wdt", .data = &mt6735_data },
 	{ .compatible = "mediatek,mt6795-wdt", .data = &mt6795_data },
+	{ .compatible = "mediatek,mt6797-wdt", .data = &mt6797_data },
 	{ .compatible = "mediatek,mt7986-wdt", .data = &mt7986_data },
 	{ .compatible = "mediatek,mt7988-wdt", .data = &mt7988_data },
 	{ .compatible = "mediatek,mt8167-wdt", .data = &mt8167_data },
