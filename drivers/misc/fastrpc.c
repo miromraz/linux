@@ -1419,7 +1419,16 @@ static inline int fastrpc_wait_for_response(struct fastrpc_invoke_ctx *ctx,
 		if (!wait_for_completion_timeout(&ctx->work, 10 * HZ))
 			err = -ETIMEDOUT;
 	} else {
-		err = wait_for_completion_interruptible(&ctx->work);
+		/*
+		 * Freeze in place rather than abort. A reverse RPC listener
+		 * thread parks here for as long as the DSP takes to hand it
+		 * work, so it is still blocked when the freezer runs on
+		 * suspend. Without TASK_FREEZABLE the freezer's fake signal
+		 * breaks the wait with -ERESTARTSYS and the invocation has to
+		 * be parked and resumed across the suspend.
+		 */
+		err = wait_for_completion_state(&ctx->work,
+						TASK_INTERRUPTIBLE | TASK_FREEZABLE);
 	}
 
 	return err;
