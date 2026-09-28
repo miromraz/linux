@@ -478,6 +478,8 @@ enum venus_inst_modes {
  * @enc_ts_us:	encoder rate control clock, last input timestamp in us
  * @enc_out_ts:	client timestamps of the encoder input buffers, by index
  * @enc_out_fw:	encoder input buffers that carry a clock timestamp
+ * @eos_va:	kernel cookie of the buffer used to signal decoder EOS
+ * @eos_da:	device address of the buffer used to signal decoder EOS
  */
 struct venus_inst {
 	struct list_head list;
@@ -549,6 +551,8 @@ struct venus_inst {
 	bool drain_active;
 	enum venus_inst_modes flags;
 	struct ida dpb_ids;
+	void *eos_va;
+	dma_addr_t eos_da;
 	u64 enc_frames;
 	u64 enc_ts_us;
 	u64 enc_out_ts[VIDEO_MAX_FRAME];
