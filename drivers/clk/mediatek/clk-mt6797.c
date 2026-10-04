@@ -6,6 +6,7 @@
 
 #include <linux/of.h>
 #include <linux/platform_device.h>
+#include <linux/slab.h>
 
 #include "clk-gate.h"
 #include "clk-mtk.h"
@@ -399,6 +400,30 @@ static const struct mtk_mux top_mtk_muxes[] = {
 				   CLK_SET_RATE_PARENT | CLK_SET_RATE_NO_REPARENT),
 };
 
+/*
+ * Register a clk mux notifier for the MFG mux.
+ *
+ * The GPU runs off MFGPLL through the mfg_sel mux, so reprogramming MFGPLL
+ * on a GPU OPP change would glitch the clock feeding the running GPU. Before
+ * the rate change the mux is transparently switched to the 26 MHz crystal
+ * (mfg_parents[0]), and switched back afterwards. This matches the vendor
+ * gpufreq driver, which parks the mux on its clk_sub_parent (clk26m) while
+ * modifying MFGPLL_CON1.
+ */
+static int clk_mt6797_reg_mfg_mux_notifier(struct device *dev, struct clk *clk)
+{
+	struct mtk_mux_nb *mfg_mux_nb;
+
+	mfg_mux_nb = devm_kzalloc(dev, sizeof(*mfg_mux_nb), GFP_KERNEL);
+	if (!mfg_mux_nb)
+		return -ENOMEM;
+
+	mfg_mux_nb->ops = &mtk_mux_gate_clr_set_upd_ops;
+	mfg_mux_nb->bypass_index = 0; /* Bypass to 26M crystal */
+
+	return devm_mtk_clk_mux_notifier_register(dev, clk, mfg_mux_nb);
+}
+
 static const struct mtk_clk_desc topckgen_desc = {
 	.clks = top_clks,
 	.num_clks = ARRAY_SIZE(top_clks),
@@ -409,6 +434,8 @@ static const struct mtk_clk_desc topckgen_desc = {
 	.mux_clks = top_mtk_muxes,
 	.num_mux_clks = ARRAY_SIZE(top_mtk_muxes),
 	.clk_lock = &mt6797_clk_lock,
+	.clk_notifier_func = clk_mt6797_reg_mfg_mux_notifier,
+	.mfg_clk_idx = CLK_TOP_MUX_MFG,
 };
 
 static const struct mtk_gate_regs infra0_cg_regs = {
