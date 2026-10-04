@@ -82,6 +82,8 @@ struct mt6323_led {
  * @isink_max_regs:	Number of ISINK[0..x] registers
  * @isink_en_ctrl:	Offset to ISINK_EN_CTRL register
  * @iwled_en_ctrl:	Offset to IWLED_EN_CTRL register
+ * @isink_mode_ctrl:	Offset to the ISINK mode-select register, or 0 when
+ *			the PMIC needs no explicit mode programming
  * @ck_32k_pdn_shift:	Bit of the common 32K gate in top_ckpdn[0]
  * @isink_ck_pdn_shift:	Bit of the channel-0 ISINK gate in top_ckpdn[2]
  *			(channel i uses isink_ck_pdn_shift + i)
@@ -101,6 +103,7 @@ struct mt6323_regs {
 	u8 isink_max_regs;
 	u16 isink_en_ctrl;
 	u16 iwled_en_ctrl;
+	u16 isink_mode_ctrl;
 	u8 ck_32k_pdn_shift;
 	u8 isink_ck_pdn_shift;
 	u8 isink_ck_sel_shift;
@@ -270,6 +273,19 @@ static int mt6323_led_hw_on(struct led_classdev *cdev,
 		return ret;
 
 	usleep_range(100, 300);
+
+	/*
+	 * PMICs with a dedicated ISINK mode register (e.g. MT6351) must be
+	 * put into PWM dimming mode, which is how this driver drives the
+	 * current sink. The 2-bit field for channel i sits at bits
+	 * [15 - 2 * i : 14 - 2 * i] and PWM mode is value 0.
+	 */
+	if (regs->isink_mode_ctrl) {
+		ret = regmap_update_bits(regmap, regs->isink_mode_ctrl,
+					 0x3 << (14 - 2 * led->id), 0);
+		if (ret < 0)
+			return ret;
+	}
 
 	ret = regmap_update_bits(regmap, regs->isink_en_ctrl,
 				 ISINK_CH_EN_MASK(led->id),
@@ -718,6 +734,31 @@ static const struct mt6323_regs mt6332_registers = {
 	.isink_sfstr_in_con = true,
 };
 
+static const struct mt6323_regs mt6351_registers = {
+	/*
+	 * MT6351 gates the common 32K clock and both ISINK clocks in the
+	 * single TOP_CKPDN_CON0 register (bits 3, 4 and 5) and selects the
+	 * ISINK clock source in TOP_CKSEL_CON0 (bits 2 and 3), so the same
+	 * address is used for the 32K and ISINK power-down slots. The duty,
+	 * period and current step live in ISINKx_CON1/CON0, reached with the
+	 * common 0x8-per-channel stride.
+	 */
+	.top_ckpdn = (const u16[]){ 0x23a, 0x23a, 0x23a },
+	.num_top_ckpdn = 3,
+	.top_ckcon = (const u16[]){ 0x25e, 0x25e },
+	.num_top_ckcon = 2,
+	.isink_con = (const u16[]){ 0x812, 0x810, 0x812 },
+	.num_isink_con = 3,
+	.isink_max_regs = 2, /* ISINK[0..1] */
+	.isink_en_ctrl = 0x836,
+	.isink_mode_ctrl = 0x838,
+	.ck_32k_pdn_shift = 3,
+	.isink_ck_pdn_shift = 4,
+	.isink_ck_sel_shift = 2,
+	.isink_dim_duty_shift = 7,
+	.isink_sfstr_in_con = false,
+};
+
 static const struct mt6323_hwspec mt6323_spec = {
 	.max_period = 10000,
 	.max_leds = 4,
@@ -730,6 +771,20 @@ static const struct mt6323_hwspec mt6332_spec = {
 	.max_leds = 0,
 	.max_wleds = 1,
 	.max_brightness = 1024,
+};
+
+static const struct mt6323_hwspec mt6351_spec = {
+	/*
+	 * MT6351 drives the red/green indicator LEDs from ISINK0/ISINK1. The
+	 * duty, period and current-step fields have the same widths as the
+	 * MT6323 ISINK, so the MT6323 timing parameters apply. The vendor
+	 * ISINKx_CON0 FSEL field tops out at 1999, so the period (written as
+	 * FSEL = period - 1) must not exceed 2000.
+	 */
+	.max_period = 2000,
+	.max_leds = 2,
+	.max_brightness = 6,
+	.unit_duty = 3125,
 };
 
 static const struct mt6323_data mt6323_pdata = {
@@ -747,10 +802,16 @@ static const struct mt6323_data mt6332_pdata = {
 	.spec = &mt6332_spec,
 };
 
+static const struct mt6323_data mt6351_pdata = {
+	.regs = &mt6351_registers,
+	.spec = &mt6351_spec,
+};
+
 static const struct of_device_id mt6323_led_dt_match[] = {
 	{ .compatible = "mediatek,mt6323-led", .data = &mt6323_pdata},
 	{ .compatible = "mediatek,mt6331-led", .data = &mt6331_pdata },
 	{ .compatible = "mediatek,mt6332-led", .data = &mt6332_pdata },
+	{ .compatible = "mediatek,mt6351-led", .data = &mt6351_pdata },
 	{},
 };
 MODULE_DEVICE_TABLE(of, mt6323_led_dt_match);
