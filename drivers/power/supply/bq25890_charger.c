@@ -31,6 +31,14 @@
 #define PUMP_EXPRESS_MAX_TRIES		6
 #define PUMP_EXPRESS_VBUS_MARGIN_uV	1000000
 
+/*
+ * Status polling on boards that do not wire the INT line. The charger works on
+ * its own, so this only delays reporting; a supplier that reports a change has
+ * the status read as soon as the charger has detected its input.
+ */
+#define BQ25890_POLL_INTERVAL		(10 * HZ)
+#define BQ25890_INPUT_DETECT_DELAY	HZ
+
 enum bq25890_chip_version {
 	BQ25890,
 	BQ25892,
@@ -118,6 +126,7 @@ struct bq25890_device {
 	struct notifier_block usb_nb;
 	struct work_struct usb_work;
 	struct delayed_work pump_express_work;
+	struct delayed_work status_work;
 	unsigned long usb_event;
 
 	struct regmap *rmap;
@@ -816,6 +825,10 @@ static void bq25890_charger_external_power_changed(struct power_supply *psy)
 		mutex_lock(&bq->lock);
 		bq25890_charger_set_iinlim_from_vbus_stat(bq);
 		mutex_unlock(&bq->lock);
+		if (bq->client->irq <= 0)
+			mod_delayed_work(system_freezable_power_efficient_wq,
+					 &bq->status_work,
+					 BQ25890_INPUT_DETECT_DELAY);
 		return;
 	}
 
@@ -1037,6 +1050,30 @@ static irqreturn_t bq25890_irq_handler_thread(int irq, void *private)
 	mutex_unlock(&bq->lock);
 
 	return ret;
+}
+
+/*
+ * Boards that do not wire the charger's INT line rely on this work to pick up
+ * state changes (cable plug/unplug, charge done, faults) by periodically
+ * running the same handler the interrupt would.
+ */
+static void bq25890_status_work(struct work_struct *work)
+{
+	struct bq25890_device *bq =
+		container_of(work, struct bq25890_device, status_work.work);
+
+	bq25890_irq_handler_thread(0, bq);
+
+	queue_delayed_work(system_freezable_power_efficient_wq,
+			   &bq->status_work, BQ25890_POLL_INTERVAL);
+}
+
+static void bq25890_stop_polling(void *data)
+{
+	struct bq25890_device *bq = data;
+
+	/* The power supply is still registered and may try to queue the work. */
+	disable_delayed_work_sync(&bq->status_work);
 }
 
 static int bq25890_chip_reset(struct bq25890_device *bq)
@@ -1504,10 +1541,12 @@ static int bq25890_irq_probe(struct bq25890_device *bq)
 {
 	struct gpio_desc *irq;
 
-	irq = devm_gpiod_get(bq->dev, BQ25890_IRQ_PIN, GPIOD_IN);
+	irq = devm_gpiod_get_optional(bq->dev, BQ25890_IRQ_PIN, GPIOD_IN);
 	if (IS_ERR(irq))
 		return dev_err_probe(bq->dev, PTR_ERR(irq),
 				     "Could not probe irq pin.\n");
+	if (!irq)
+		return 0; /* no INT line wired, caller falls back to polling */
 
 	return gpiod_to_irq(irq);
 }
@@ -1651,6 +1690,7 @@ static int bq25890_probe(struct i2c_client *client)
 
 	mutex_init(&bq->lock);
 	INIT_DELAYED_WORK(&bq->pump_express_work, bq25890_pump_express_work);
+	INIT_DEFERRABLE_WORK(&bq->status_work, bq25890_status_work);
 
 	bq->rmap = devm_regmap_init_i2c(client, &bq25890_regmap_config);
 	if (IS_ERR(bq->rmap))
@@ -1683,10 +1723,8 @@ static int bq25890_probe(struct i2c_client *client)
 	if (client->irq <= 0)
 		client->irq = bq25890_irq_probe(bq);
 
-	if (client->irq < 0) {
-		dev_err(dev, "No irq resource found.\n");
+	if (client->irq < 0)
 		return client->irq;
-	}
 
 	/* OTG reporting */
 	bq->usb_phy = devm_usb_get_phy(dev, USB_PHY_TYPE_USB2);
@@ -1707,12 +1745,6 @@ static int bq25890_probe(struct i2c_client *client)
 	if (ret < 0)
 		return dev_err_probe(dev, ret, "registering power supply\n");
 
-	ret = devm_request_threaded_irq(dev, client->irq, NULL,
-					bq25890_irq_handler_thread,
-					IRQF_TRIGGER_FALLING | IRQF_ONESHOT,
-					BQ25890_IRQ_PIN, bq);
-	if (ret)
-		return ret;
 	/*
 	 * Match the input current limit to a source already present at probe.
 	 * This needs the registered power_supply: a supplier linked through
@@ -1723,6 +1755,25 @@ static int bq25890_probe(struct i2c_client *client)
 		mutex_lock(&bq->lock);
 		bq25890_charger_set_iinlim_from_vbus_stat(bq);
 		mutex_unlock(&bq->lock);
+	}
+
+	if (client->irq > 0) {
+		ret = devm_request_threaded_irq(dev, client->irq, NULL,
+						bq25890_irq_handler_thread,
+						IRQF_TRIGGER_FALLING | IRQF_ONESHOT,
+						BQ25890_IRQ_PIN, bq);
+		if (ret)
+			return ret;
+	} else {
+		/* No INT line: poll the status registers periodically. */
+		dev_info(dev, "No irq resource found, polling charger status\n");
+
+		ret = devm_add_action_or_reset(dev, bq25890_stop_polling, bq);
+		if (ret)
+			return ret;
+
+		queue_delayed_work(system_freezable_power_efficient_wq,
+				   &bq->status_work, BQ25890_POLL_INTERVAL);
 	}
 
 	if (!IS_ERR_OR_NULL(bq->usb_phy)) {
