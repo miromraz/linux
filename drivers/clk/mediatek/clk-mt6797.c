@@ -11,7 +11,6 @@
 #include "clk-gate.h"
 #include "clk-mtk.h"
 #include "clk-mux.h"
-#include "clk-pll.h"
 #include "reset.h"
 
 #include <dt-bindings/clock/mt6797-clk.h>
@@ -607,71 +606,6 @@ static const struct mtk_clk_desc infracfg_desc = {
 	.rst_desc = &infra_rst_desc,
 };
 
-#define MT6797_PLL_FMAX		(3000UL * MHZ)
-
-#define CON0_MT6797_RST_BAR	BIT(24)
-
-#define PLL_B(_id, _name, _reg, _pwr_reg, _en_mask, _flags, _pcwbits,	\
-			_pd_reg, _pd_shift, _tuner_reg, _pcw_reg,	\
-			_pcw_shift, _div_table) {			\
-	.id = _id,						\
-	.name = _name,						\
-	.reg = _reg,						\
-	.pwr_reg = _pwr_reg,					\
-	.en_mask = _en_mask,					\
-	.flags = _flags,					\
-	.rst_bar_mask = CON0_MT6797_RST_BAR,			\
-	.fmax = MT6797_PLL_FMAX,				\
-	.pcwbits = _pcwbits,					\
-	.pd_reg = _pd_reg,					\
-	.pd_shift = _pd_shift,					\
-	.tuner_reg = _tuner_reg,				\
-	.pcw_reg = _pcw_reg,					\
-	.pcw_shift = _pcw_shift,				\
-	.div_table = _div_table,				\
-}
-
-#define PLL(_id, _name, _reg, _pwr_reg, _en_mask, _flags, _pcwbits,	\
-			_pd_reg, _pd_shift, _tuner_reg, _pcw_reg,	\
-			_pcw_shift)					\
-		PLL_B(_id, _name, _reg, _pwr_reg, _en_mask, _flags, _pcwbits, \
-			_pd_reg, _pd_shift, _tuner_reg, _pcw_reg, _pcw_shift, \
-			NULL)
-
-static const struct mtk_pll_data plls[] = {
-	PLL(CLK_APMIXED_MAINPLL, "mainpll", 0x0220, 0x022C, 0xF0000100, PLL_AO,
-	    21, 0x220, 4, 0x0, 0x224, 0),
-	PLL(CLK_APMIXED_UNIVPLL, "univpll", 0x0230, 0x023C, 0xFE000010, 0, 7,
-	    0x230, 4, 0x0, 0x234, 14),
-	PLL(CLK_APMIXED_MFGPLL, "mfgpll", 0x0240, 0x024C, 0x00000100, 0, 21,
-	    0x244, 24, 0x0, 0x244, 0),
-	PLL(CLK_APMIXED_MSDCPLL, "msdcpll", 0x0250, 0x025C, 0x00000120, 0, 21,
-	    0x250, 4, 0x0, 0x254, 0),
-	PLL(CLK_APMIXED_IMGPLL, "imgpll", 0x0260, 0x026C, 0x00000120, 0, 21,
-	    0x260, 4, 0x0, 0x264, 0),
-	PLL(CLK_APMIXED_TVDPLL, "tvdpll", 0x0270, 0x027C, 0xC0000120, 0, 21,
-	    0x270, 4, 0x0, 0x274, 0),
-	PLL(CLK_APMIXED_CODECPLL, "codecpll", 0x0290, 0x029C, 0x00000120, 0, 21,
-	    0x290, 4, 0x0, 0x294, 0),
-	PLL(CLK_APMIXED_VDECPLL, "vdecpll", 0x02E4, 0x02F0, 0x00000120, 0, 21,
-	    0x2E4, 4, 0x0, 0x2E8, 0),
-	PLL(CLK_APMIXED_APLL1, "apll1", 0x02A0, 0x02B0, 0x00000130, 0, 31,
-	    0x2A0, 4, 0x2A8, 0x2A4, 0),
-	PLL(CLK_APMIXED_APLL2, "apll2", 0x02B4, 0x02C4, 0x00000130, 0, 31,
-	    0x2B4, 4, 0x2BC, 0x2B8, 0),
-};
-
-static const struct mtk_gate apmixed_clks[] = {
-	GATE_DUMMY(CLK_DUMMY, "apmixed_dummy"),
-};
-
-static const struct mtk_clk_desc apmixedsys_desc = {
-	.clks = apmixed_clks,
-	.num_clks = ARRAY_SIZE(apmixed_clks),
-	.plls = plls,
-	.num_plls = ARRAY_SIZE(plls),
-};
-
 static const struct of_device_id of_match_clk_mt6797[] = {
 	{
 		.compatible = "mediatek,mt6797-topckgen",
@@ -679,9 +613,6 @@ static const struct of_device_id of_match_clk_mt6797[] = {
 	}, {
 		.compatible = "mediatek,mt6797-infracfg",
 		.data = &infracfg_desc,
-	}, {
-		.compatible = "mediatek,mt6797-apmixedsys",
-		.data = &apmixedsys_desc,
 	}, {
 		/* sentinel */
 	}
