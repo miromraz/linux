@@ -576,6 +576,9 @@ static int mtk_infrasys_init(struct platform_device *pdev)
 		infra_clk_data = mtk_alloc_clk_data(CLK_INFRA_NR);
 		if (!infra_clk_data)
 			return -ENOMEM;
+		mtk_clk_register_factors(infra_fixed_divs,
+					 ARRAY_SIZE(infra_fixed_divs),
+					 infra_clk_data);
 	} else {
 		for (i = 0; i < CLK_INFRA_NR; i++) {
 			if (infra_clk_data->hws[i] == ERR_PTR(-EPROBE_DEFER))
@@ -585,8 +588,6 @@ static int mtk_infrasys_init(struct platform_device *pdev)
 
 	mtk_clk_register_gates(&pdev->dev, node, infra_clks,
 			       ARRAY_SIZE(infra_clks), infra_clk_data);
-	mtk_clk_register_factors(infra_fixed_divs, ARRAY_SIZE(infra_fixed_divs),
-				 infra_clk_data);
 
 	return of_clk_add_hw_provider(node, of_clk_hw_onecell_get,
 				      infra_clk_data);
