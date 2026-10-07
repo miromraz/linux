@@ -42,6 +42,23 @@
 #define OVL_CONST_BLEND					BIT(28)
 #define DISP_REG_OVL_RDMA_CTRL(n)		(0x00c0 + 0x20 * (n))
 #define DISP_REG_OVL_RDMA_GMC(n)		(0x00c8 + 0x20 * (n))
+#define OVL_RDMA_GMC_ULTRA_TH(n)			((n) << 0)
+#define OVL_RDMA_GMC_PREULTRA_TH(n)			((n) << 8)
+#define DISP_REG_OVL_RDMA_FIFO_CTRL(n)		(0x00d0 + 0x20 * (n))
+#define OVL_RDMA_FIFO_SIZE(n)				((n) << 16)
+#define DISP_REG_OVL_RDMA_GREQ_NUM		0x01f8
+#define OVL_RDMA_GREQ_LAYER(layer, n)			((n) << (4 * (layer)))
+#define OVL_RDMA_GREQ_OSTD(n)				((n) << 16)
+#define OVL_RDMA_GREQ_DIS_CNT(n)			((n) << 24)
+#define OVL_RDMA_GREQ_GRP_BRK_STOP			BIT(28)
+#define OVL_RDMA_GREQ_IOBUF_FLUSH_PREULTRA		BIT(30)
+#define DISP_REG_OVL_RDMA_GREQ_URG_NUM		0x01fc
+#define DISP_REG_OVL_RDMA_ULTRA_SRC		0x020c
+#define OVL_RDMA_PREULTRA_RDMA_SRC(n)			((n) << 6)
+#define OVL_RDMA_ULTRA_RDMA_SRC(n)			((n) << 14)
+#define DISP_REG_OVL_RDMA_BUF_LOW(n)		(0x0210 + 0x04 * (n))
+#define DISP_REG_OVL_FUNC_DCM0			0x02a0
+#define DISP_REG_OVL_FUNC_DCM1			0x02a4
 #define DISP_REG_OVL_ADDR_MT2701		0x0040
 #define DISP_REG_OVL_CLRFMT_EXT			0x02d0
 #define OVL_CON_CLRFMT_BIT_DEPTH_MASK(n)		(GENMASK(1, 0) << (4 * (n)))
@@ -146,6 +163,7 @@ struct mtk_disp_ovl_data {
 	unsigned int layer_nr;
 	bool fmt_rgb565_is_0;
 	bool smi_id_en;
+	bool rdma_bw_setup;
 	bool supports_afbc;
 	const u32 blend_modes;
 	const u32 *formats;
@@ -258,6 +276,37 @@ void mtk_ovl_clk_disable(struct device *dev)
 	clk_disable_unprepare(ovl->clk);
 }
 
+/*
+ * Bandwidth setup of the layer RDMAs. The outstanding request limit is too low
+ * after reset for a 1080x2160 video mode panel and the first frame underruns.
+ * Field names and values are those of ovl_golden_setting() for a real-time
+ * path in the MT6797 vendor kernel, there is no other documentation.
+ */
+static void mtk_ovl_rdma_bw_setup(struct mtk_disp_ovl *ovl)
+{
+	unsigned int greq = 0;
+	unsigned int i;
+
+	for (i = 0; i < ovl->data->layer_nr; i++)
+		greq |= OVL_RDMA_GREQ_LAYER(i, 11);
+
+	writel_relaxed(greq | OVL_RDMA_GREQ_OSTD(0xff) |
+		       OVL_RDMA_GREQ_DIS_CNT(1) | OVL_RDMA_GREQ_GRP_BRK_STOP |
+		       OVL_RDMA_GREQ_IOBUF_FLUSH_PREULTRA,
+		       ovl->regs + DISP_REG_OVL_RDMA_GREQ_NUM);
+	writel_relaxed(greq, ovl->regs + DISP_REG_OVL_RDMA_GREQ_URG_NUM);
+	writel_relaxed(OVL_RDMA_PREULTRA_RDMA_SRC(1) | OVL_RDMA_ULTRA_RDMA_SRC(2),
+		       ovl->regs + DISP_REG_OVL_RDMA_ULTRA_SRC);
+	writel_relaxed(0x0, ovl->regs + DISP_REG_OVL_FUNC_DCM0);
+	writel_relaxed(0x0, ovl->regs + DISP_REG_OVL_FUNC_DCM1);
+
+	for (i = 0; i < ovl->data->layer_nr; i++) {
+		writel_relaxed(OVL_RDMA_FIFO_SIZE(288),
+			       ovl->regs + DISP_REG_OVL_RDMA_FIFO_CTRL(i));
+		writel_relaxed(0x0, ovl->regs + DISP_REG_OVL_RDMA_BUF_LOW(i));
+	}
+}
+
 void mtk_ovl_start(struct device *dev)
 {
 	struct mtk_disp_ovl *ovl = dev_get_drvdata(dev);
@@ -269,6 +318,8 @@ void mtk_ovl_start(struct device *dev)
 		reg = reg | OVL_LAYER_SMI_ID_EN;
 		writel_relaxed(reg, ovl->regs + DISP_REG_OVL_DATAPATH_CON);
 	}
+	if (ovl->data->rdma_bw_setup)
+		mtk_ovl_rdma_bw_setup(ovl);
 	writel_relaxed(0x1, ovl->regs + DISP_REG_OVL_EN);
 }
 
@@ -376,15 +427,20 @@ void mtk_ovl_layer_on(struct device *dev, unsigned int idx,
 
 	mtk_ddp_write(cmdq_pkt, 0x1, &ovl->cmdq_reg, ovl->regs,
 		      DISP_REG_OVL_RDMA_CTRL(idx));
-	gmc_thrshd_l = GMC_THRESHOLD_LOW >>
-		      (GMC_THRESHOLD_BITS - ovl->data->gmc_bits);
-	gmc_thrshd_h = GMC_THRESHOLD_HIGH >>
-		      (GMC_THRESHOLD_BITS - ovl->data->gmc_bits);
-	if (ovl->data->gmc_bits == 10)
-		gmc_value = gmc_thrshd_h | gmc_thrshd_h << 16;
-	else
-		gmc_value = gmc_thrshd_l | gmc_thrshd_l << 8 |
-			    gmc_thrshd_h << 16 | gmc_thrshd_h << 24;
+	if (ovl->data->rdma_bw_setup) {
+		gmc_value = OVL_RDMA_GMC_ULTRA_TH(0xff) |
+			    OVL_RDMA_GMC_PREULTRA_TH(0xff);
+	} else {
+		gmc_thrshd_l = GMC_THRESHOLD_LOW >>
+			      (GMC_THRESHOLD_BITS - ovl->data->gmc_bits);
+		gmc_thrshd_h = GMC_THRESHOLD_HIGH >>
+			      (GMC_THRESHOLD_BITS - ovl->data->gmc_bits);
+		if (ovl->data->gmc_bits == 10)
+			gmc_value = gmc_thrshd_h | gmc_thrshd_h << 16;
+		else
+			gmc_value = gmc_thrshd_l | gmc_thrshd_l << 8 |
+				    gmc_thrshd_h << 16 | gmc_thrshd_h << 24;
+	}
 	mtk_ddp_write(cmdq_pkt, gmc_value,
 		      &ovl->cmdq_reg, ovl->regs, DISP_REG_OVL_RDMA_GMC(idx));
 	mtk_ddp_write_mask(cmdq_pkt, BIT(idx), &ovl->cmdq_reg, ovl->regs,
@@ -789,6 +845,7 @@ static const struct mtk_disp_ovl_data mt6797_ovl_driver_data = {
 	.layer_nr = 4,
 	.fmt_rgb565_is_0 = true,
 	.smi_id_en = true,
+	.rdma_bw_setup = true,
 	.blend_modes = BIT(DRM_MODE_BLEND_PREMULTI) |
 		       BIT(DRM_MODE_BLEND_COVERAGE) |
 		       BIT(DRM_MODE_BLEND_PIXEL_NONE),
@@ -802,6 +859,7 @@ static const struct mtk_disp_ovl_data mt6797_ovl_2l_driver_data = {
 	.layer_nr = 2,
 	.fmt_rgb565_is_0 = true,
 	.smi_id_en = true,
+	.rdma_bw_setup = true,
 	.blend_modes = BIT(DRM_MODE_BLEND_PREMULTI) |
 		       BIT(DRM_MODE_BLEND_COVERAGE) |
 		       BIT(DRM_MODE_BLEND_PIXEL_NONE),
