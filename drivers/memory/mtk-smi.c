@@ -45,12 +45,16 @@
 #define SLP_PROT_EN                     BIT(0)
 #define SLP_PROT_RDY                    BIT(16)
 
+#define SMI_LARB_CON_SET		0x14
 #define SMI_LARB_CMD_THRT_CON		0x24
 #define SMI_LARB_THRT_RD_NU_LMT_MSK	GENMASK(7, 4)
 #define SMI_LARB_THRT_RD_NU_LMT		(5 << 4)
 
 #define SMI_LARB_SW_FLAG		0x40
 #define SMI_LARB_SW_FLAG_1		0x1
+
+#define SMI_LARB_OSTDL_SOFT_EN		0x64
+#define SMI_LARB_WRR_PORTx(id)		(0x100 + (((id) & 0x1f) << 2))
 
 #define SMI_LARB_OSTDL_PORT		0x200
 #define SMI_LARB_OSTDL_PORTx(id)	(SMI_LARB_OSTDL_PORT + (((id) & 0x1f) << 2))
@@ -247,6 +251,56 @@ static int mtk_smi_larb_config_port_mt8167(struct device *dev)
 
 	writel(*larb->mmu, larb->base + MT8167_SMI_LARB_MMU_EN);
 	return 0;
+}
+
+/*
+ * Display larb setup of the MT6797. The values are those the vendor kernel
+ * writes at every larb power-on (smi_configuration.c), without a description
+ * of the SMI_LARB_CON and SMI_LARB_CMD_THRT_CON fields. The vendor values for
+ * the other larbs allow one outstanding request per port and are not used.
+ */
+#define MT6797_SMI_LARB_CON_INIT	0x7f0
+#define MT6797_SMI_LARB_CMD_THRT_INIT	0x370246
+
+/* Weighted round robin, 0: keep the reset value */
+static const u8 mtk_smi_larb_mt6797_wrr[][SMI_LARB_PORT_NR_MAX] = {
+	[0] = {0xb, 0xb, 0xb, 0, 0x5, 0, 0x2},
+	[5] = {0xb, 0xb, 0xb, 0, 0, 0, 0xb},
+};
+
+/* Outstanding requests, 0: no such port */
+static const u8 mtk_smi_larb_mt6797_ostd[][SMI_LARB_PORT_NR_MAX] = {
+	[0] = {0x1f, 0x1f, 0x1f, 0xa, 0x1, 0x1, 0x1, 0x1},
+	[5] = {0x1f, 0x1f, 0x1f, 0x1, 0x6, 0x6, 0x1f, 0x7, 0x8, 0x1},
+};
+
+static int mtk_smi_larb_config_port_mt6797(struct device *dev)
+{
+	struct mtk_smi_larb *larb = dev_get_drvdata(dev);
+	const u8 *wrr, *ostd;
+	int i;
+
+	if (larb->larbid == 0 || larb->larbid == 5) {
+		wrr = mtk_smi_larb_mt6797_wrr[larb->larbid];
+		ostd = mtk_smi_larb_mt6797_ostd[larb->larbid];
+
+		writel_relaxed(MT6797_SMI_LARB_CON_INIT,
+			       larb->base + SMI_LARB_CON_SET);
+		writel_relaxed(MT6797_SMI_LARB_CMD_THRT_INIT,
+			       larb->base + SMI_LARB_CMD_THRT_CON);
+
+		for (i = 0; i < SMI_LARB_PORT_NR_MAX; i++)
+			if (wrr[i])
+				writel_relaxed(wrr[i], larb->base + SMI_LARB_WRR_PORTx(i));
+
+		/* The per-port limits only take effect after this */
+		writel_relaxed(0xffffffff, larb->base + SMI_LARB_OSTDL_SOFT_EN);
+
+		for (i = 0; i < SMI_LARB_PORT_NR_MAX && ostd[i]; i++)
+			writel_relaxed(ostd[i], larb->base + SMI_LARB_OSTDL_PORTx(i));
+	}
+
+	return mtk_smi_larb_config_port_mt8167(dev);
 }
 
 static int mtk_smi_larb_config_port_mt8173(struct device *dev)
@@ -556,6 +610,10 @@ static const struct mtk_smi_larb_gen mtk_smi_larb_mt6779 = {
 		/* DUMMY | IPU0 | IPU1 | CCU | MDLA */
 };
 
+static const struct mtk_smi_larb_gen mtk_smi_larb_mt6797 = {
+	.config_port = mtk_smi_larb_config_port_mt6797,
+};
+
 static const struct mtk_smi_larb_gen mtk_smi_larb_mt6893 = {
 	.config_port                = mtk_smi_larb_config_port_gen2_general,
 	.flags_general	            = MTK_SMI_FLAG_THRT_UPDATE | MTK_SMI_FLAG_SW_FLAG,
@@ -616,6 +674,7 @@ static const struct of_device_id mtk_smi_larb_of_ids[] = {
 	{.compatible = "mediatek,mt2712-smi-larb", .data = &mtk_smi_larb_mt2712},
 	{.compatible = "mediatek,mt6779-smi-larb", .data = &mtk_smi_larb_mt6779},
 	{.compatible = "mediatek,mt6795-smi-larb", .data = &mtk_smi_larb_mt8173},
+	{.compatible = "mediatek,mt6797-smi-larb", .data = &mtk_smi_larb_mt6797},
 	{.compatible = "mediatek,mt6893-smi-larb", .data = &mtk_smi_larb_mt6893},
 	{.compatible = "mediatek,mt8167-smi-larb", .data = &mtk_smi_larb_mt8167},
 	{.compatible = "mediatek,mt8173-smi-larb", .data = &mtk_smi_larb_mt8173},
