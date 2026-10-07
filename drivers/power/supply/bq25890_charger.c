@@ -128,6 +128,7 @@ struct bq25890_device {
 	bool force_hiz;
 	u32 pump_express_vbus_max;
 	u32 iinlim_percentage;
+	u8 iinlim;	/* BQ25896: IINLIM register value last written */
 	enum bq25890_chip_version chip_version;
 	struct bq25890_init_data init_data;
 	struct bq25890_state state;
@@ -755,7 +756,12 @@ static int bq25890_power_supply_set_property(struct power_supply *psy,
 		return bq25890_field_write(bq, F_VREG, lval);
 	case POWER_SUPPLY_PROP_INPUT_CURRENT_LIMIT:
 		lval = bq25890_find_idx(val->intval, TBL_IINLIM);
-		return bq25890_field_write(bq, F_IINLIM, lval);
+		mutex_lock(&bq->lock);
+		ret = bq25890_field_write(bq, F_IINLIM, lval);
+		if (!ret)
+			bq->iinlim = lval;
+		mutex_unlock(&bq->lock);
+		return ret;
 	case POWER_SUPPLY_PROP_ONLINE:
 		ret = bq25890_field_write(bq, F_EN_HIZ, !val->intval);
 		if (!ret)
@@ -793,13 +799,27 @@ static int bq25890_charger_get_scaled_iinlim_regval(struct bq25890_device *bq,
 	return bq25890_find_idx(iinlim_ua, TBL_IINLIM);
 }
 
-/* On the BQ25892 try to get charger-type info from our supplier */
+static void bq25890_charger_set_iinlim_from_vbus_stat(struct bq25890_device *bq);
+
+/* Re-evaluate the input current limit when a supplier's advertisement changes */
 static void bq25890_charger_external_power_changed(struct power_supply *psy)
 {
 	struct bq25890_device *bq = power_supply_get_drvdata(psy);
 	union power_supply_propval val;
 	int input_current_limit, ret;
 
+	/*
+	 * The BQ25896 takes its limit from the PSEL pin and, when the source is
+	 * a USB-C connector, from the Type-C current the supplier advertises.
+	 */
+	if (bq->chip_version == BQ25896) {
+		mutex_lock(&bq->lock);
+		bq25890_charger_set_iinlim_from_vbus_stat(bq);
+		mutex_unlock(&bq->lock);
+		return;
+	}
+
+	/* On the BQ25892 try to get charger-type info from our supplier */
 	if (bq->chip_version != BQ25892)
 		return;
 
@@ -829,6 +849,84 @@ static void bq25890_charger_external_power_changed(struct power_supply *psy)
 
 	bq25890_field_write(bq, F_IINLIM, input_current_limit);
 	power_supply_changed(psy);
+}
+
+/*
+ * The BQ25896 has no D+/D- and no CC pins, so it cannot see the Type-C current
+ * a USB-C source advertises through its Rp resistor. A Type-C port controller
+ * wired as our supplier (DT "power-supplies") reports that current as
+ * POWER_SUPPLY_PROP_CURRENT_MAX; return it, or 0 when no such source is known.
+ */
+static int bq25896_typec_input_current_ua(struct bq25890_device *bq)
+{
+	union power_supply_propval val;
+
+	if (!bq->charger)
+		return 0;
+
+	if (power_supply_get_property_from_supplier(bq->charger,
+						    POWER_SUPPLY_PROP_CURRENT_MAX,
+						    &val))
+		return 0;
+
+	return val.intval;
+}
+
+/*
+ * The BQ25896 sets REG00 IINLIM itself from the PSEL pin at every VBUS
+ * insertion (datasheet 9.2.3.3): PSEL high -> 500 mA, PSEL low -> 3.25 A.
+ * Re-apply that limit from the reported VBUS_STAT. With linux,skip-reset the
+ * driver inherits the bootloader's IINLIM, so this resyncs a stale value; on a
+ * normal plug event it just rewrites what the chip already programmed.
+ *
+ * On boards where PSEL is strapped high the chip reports USB SDP for every
+ * source, so raise the limit to the current a USB-C source advertises via its
+ * Rp resistor when that is higher. The advertisement is an upper bound set by
+ * the source, so the limit never exceeds it; with no Type-C information the
+ * chip's own 500 mA SDP value stands.
+ */
+static void bq25890_charger_set_iinlim_from_vbus_stat(struct bq25890_device *bq)
+{
+	int iinlim_ua, typec_ua;
+	u8 lval;
+
+	switch (bq->state.vbus_status) {
+	case BQ25896_VBUS_ADAPTER:
+		iinlim_ua = 3250000;
+		break;
+	case BQ25896_VBUS_USB_SDP:
+	default:
+		iinlim_ua = 500000;
+		break;
+	}
+
+	typec_ua = bq25896_typec_input_current_ua(bq);
+	if (typec_ua > iinlim_ua)
+		iinlim_ua = typec_ua;
+
+	lval = bq25890_charger_get_scaled_iinlim_regval(bq, iinlim_ua);
+	if (!bq25890_field_write(bq, F_IINLIM, lval))
+		bq->iinlim = lval;
+}
+
+/*
+ * The BQ25896 rewrites IINLIM from PSEL whenever it (re-)detects the input.
+ * When that happens on a source that stays plugged in, or the transition falls
+ * between two polls or into a system suspend (resume refreshes the cached
+ * state), VBUS_STAT reads the same as before and the Type-C raise is lost.
+ * Detect it by comparing IINLIM against the value the driver last wrote.
+ */
+static bool bq25896_iinlim_overwritten(struct bq25890_device *bq,
+				       const struct bq25890_state *state)
+{
+	int ret;
+
+	if (bq->chip_version != BQ25896 || !state->online)
+		return false;
+
+	ret = bq25890_field_read(bq, F_IINLIM);
+
+	return ret >= 0 && ret != bq->iinlim;
 }
 
 static int bq25890_get_chip_state(struct bq25890_device *bq,
@@ -872,14 +970,19 @@ static irqreturn_t __bq25890_handle_irq(struct bq25890_device *bq)
 {
 	bool adc_conv_rate, new_adc_conv_rate;
 	struct bq25890_state new_state;
+	bool vbus_changed, iinlim_overwritten;
 	int ret;
 
 	ret = bq25890_get_chip_state(bq, &new_state);
 	if (ret < 0)
 		return IRQ_NONE;
 
-	if (!memcmp(&bq->state, &new_state, sizeof(new_state)))
+	iinlim_overwritten = bq25896_iinlim_overwritten(bq, &new_state);
+
+	if (!memcmp(&bq->state, &new_state, sizeof(new_state)) && !iinlim_overwritten)
 		return IRQ_NONE;
+
+	vbus_changed = new_state.vbus_status != bq->state.vbus_status;
 
 	/*
 	 * Restore HiZ bit in case it was set by user. The chip does not retain
@@ -903,6 +1006,18 @@ static irqreturn_t __bq25890_handle_irq(struct bq25890_device *bq)
 	}
 
 	bq->state = new_state;
+
+	/*
+	 * A changed VBUS_STAT or an IINLIM the chip overwrote means the source
+	 * was (un)plugged or re-detected; reprogram the input current limit
+	 * from the BQ25896's own detection and the Type-C advertisement.
+	 */
+	if (bq->chip_version == BQ25896 && (vbus_changed || iinlim_overwritten)) {
+		if (iinlim_overwritten)
+			dev_dbg(bq->dev, "IINLIM overwritten by the chip, reprogramming\n");
+		bq25890_charger_set_iinlim_from_vbus_stat(bq);
+	}
+
 	power_supply_changed(bq->charger);
 
 	return IRQ_HANDLED;
@@ -1598,6 +1713,17 @@ static int bq25890_probe(struct i2c_client *client)
 					BQ25890_IRQ_PIN, bq);
 	if (ret)
 		return ret;
+	/*
+	 * Match the input current limit to a source already present at probe.
+	 * This needs the registered power_supply: a supplier linked through
+	 * "power-supplies" registers first, so a Type-C current it reported
+	 * before now never reached external_power_changed().
+	 */
+	if (bq->chip_version == BQ25896) {
+		mutex_lock(&bq->lock);
+		bq25890_charger_set_iinlim_from_vbus_stat(bq);
+		mutex_unlock(&bq->lock);
+	}
 
 	if (!IS_ERR_OR_NULL(bq->usb_phy)) {
 		INIT_WORK(&bq->usb_work, bq25890_usb_work);
