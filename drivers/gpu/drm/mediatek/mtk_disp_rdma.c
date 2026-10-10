@@ -11,6 +11,7 @@
 #include <linux/of.h>
 #include <linux/platform_device.h>
 #include <linux/pm_runtime.h>
+#include <linux/reset.h>
 #include <linux/soc/mediatek/mtk-cmdq.h>
 
 #include "mtk_crtc.h"
@@ -309,8 +310,26 @@ void mtk_rdma_layer_config(struct device *dev, unsigned int idx,
 static int mtk_disp_rdma_bind(struct device *dev, struct device *master,
 			      void *data)
 {
-	return 0;
+	struct mtk_disp_rdma *rdma = dev_get_drvdata(dev);
+	int ret;
 
+	/* A synchronous engine reset only takes effect while the clock runs. */
+	ret = pm_runtime_resume_and_get(dev);
+	if (ret < 0)
+		return ret;
+
+	ret = clk_prepare_enable(rdma->clk);
+	if (ret)
+		goto out_put;
+
+	/* Clear any state the bootloader left behind (its frame setup). */
+	ret = device_reset_optional(dev);
+
+	clk_disable_unprepare(rdma->clk);
+out_put:
+	pm_runtime_put(dev);
+
+	return ret;
 }
 
 static void mtk_disp_rdma_unbind(struct device *dev, struct device *master,
