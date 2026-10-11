@@ -102,6 +102,7 @@ struct bq25890_state {
 	u8 boost_fault;
 	u8 bat_fault;
 	u8 ntc_fault;
+	u8 vbus_status;
 };
 
 struct bq25890_device {
@@ -446,6 +447,37 @@ enum bq25890_ntc_fault {
 	NTC_FAULT_HOT = 6,
 };
 
+/*
+ * REG0B VBUS_STAT on the BQ25896. Unlike the BQ25890/BQ25895, which run USB
+ * D+/D- BC1.2 detection and report an eight-value type, the BQ25896 has no
+ * D+/D- connection: it samples the PSEL pin at VBUS insertion (high = USB
+ * host, low = adapter) and reports only these codes (datasheet SLUSC76,
+ * Table 17).
+ */
+enum bq25896_vbus_status {
+	BQ25896_VBUS_NO_INPUT	= 0,
+	BQ25896_VBUS_USB_SDP	= 1,	/* PSEL high: USB host, IINLIM 500 mA */
+	BQ25896_VBUS_ADAPTER	= 2,	/* PSEL low: adapter, IINLIM 3.25 A */
+	BQ25896_VBUS_OTG	= 7,
+};
+
+/*
+ * Map the BQ25896 PSEL-based VBUS_STAT to the power-supply USB type it reports.
+ * PSEL low (adapter) is a dedicated charging port, which is DCP in the
+ * power_supply vocabulary; the BQ25896 cannot tell a CDP from an SDP.
+ */
+static int bq25896_usb_type(u8 vbus_status)
+{
+	switch (vbus_status) {
+	case BQ25896_VBUS_USB_SDP:
+		return POWER_SUPPLY_USB_TYPE_SDP;
+	case BQ25896_VBUS_ADAPTER:
+		return POWER_SUPPLY_USB_TYPE_DCP;
+	default:
+		return POWER_SUPPLY_USB_TYPE_UNKNOWN;
+	}
+}
+
 static bool bq25890_is_adc_property(enum power_supply_property psp)
 {
 	switch (psp) {
@@ -542,6 +574,19 @@ static int bq25890_power_supply_get_property(struct power_supply *psy,
 
 	case POWER_SUPPLY_PROP_ONLINE:
 		val->intval = state.online && !state.hiz;
+		break;
+
+	case POWER_SUPPLY_PROP_USB_TYPE:
+		/*
+		 * Only the PSEL-based BQ25896 is decoded here. The BQ25890 and
+		 * BQ25895 report an eight-value BC1.2 type whose VBUS_STAT
+		 * encoding differs, and the BQ25892 takes the type from an
+		 * external supplier; those are left UNKNOWN for now.
+		 */
+		if (bq->chip_version == BQ25896)
+			val->intval = bq25896_usb_type(state.vbus_status);
+		else
+			val->intval = POWER_SUPPLY_USB_TYPE_UNKNOWN;
 		break;
 
 	case POWER_SUPPLY_PROP_HEALTH:
@@ -802,7 +847,8 @@ static int bq25890_get_chip_state(struct bq25890_device *bq,
 		{F_BOOST_FAULT, &state->boost_fault},
 		{F_BAT_FAULT,	&state->bat_fault},
 		{F_CHG_FAULT,	&state->chrg_fault},
-		{F_NTC_FAULT,	&state->ntc_fault}
+		{F_NTC_FAULT,	&state->ntc_fault},
+		{F_VBUS_STAT,	&state->vbus_status}
 	};
 
 	for (i = 0; i < ARRAY_SIZE(state_fields); i++) {
@@ -813,11 +859,11 @@ static int bq25890_get_chip_state(struct bq25890_device *bq,
 		*state_fields[i].data = ret;
 	}
 
-	dev_dbg(bq->dev, "S:CHG/PG/HIZ/VSYS=%d/%d/%d/%d, F:CHG/BOOST/BAT/NTC=%d/%d/%d/%d\n",
+	dev_dbg(bq->dev, "S:CHG/PG/HIZ/VSYS=%d/%d/%d/%d, F:CHG/BOOST/BAT/NTC=%d/%d/%d/%d, VBUS=%d\n",
 		state->chrg_status, state->online,
 		state->hiz, state->vsys_status,
 		state->chrg_fault, state->boost_fault,
-		state->bat_fault, state->ntc_fault);
+		state->bat_fault, state->ntc_fault, state->vbus_status);
 
 	return 0;
 }
@@ -1000,6 +1046,7 @@ static const enum power_supply_property bq25890_power_supply_props[] = {
 	POWER_SUPPLY_PROP_STATUS,
 	POWER_SUPPLY_PROP_CHARGE_TYPE,
 	POWER_SUPPLY_PROP_ONLINE,
+	POWER_SUPPLY_PROP_USB_TYPE,
 	POWER_SUPPLY_PROP_HEALTH,
 	POWER_SUPPLY_PROP_CONSTANT_CHARGE_CURRENT,
 	POWER_SUPPLY_PROP_CONSTANT_CHARGE_CURRENT_MAX,
@@ -1019,6 +1066,9 @@ static char *bq25890_charger_supplied_to[] = {
 
 static const struct power_supply_desc bq25890_power_supply_desc = {
 	.type = POWER_SUPPLY_TYPE_USB,
+	.usb_types = BIT(POWER_SUPPLY_USB_TYPE_SDP) |
+		     BIT(POWER_SUPPLY_USB_TYPE_DCP) |
+		     BIT(POWER_SUPPLY_USB_TYPE_UNKNOWN),
 	.properties = bq25890_power_supply_props,
 	.num_properties = ARRAY_SIZE(bq25890_power_supply_props),
 	.get_property = bq25890_power_supply_get_property,
