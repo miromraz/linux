@@ -68,6 +68,9 @@ properties:
     description:
       MT6397 Real Time Clock.
 
+    allOf:
+      - $ref: /schemas/power/reset/reboot-mode.yaml#
+
     properties:
       compatible:
         oneOf:
@@ -99,6 +102,12 @@ properties:
           offers them as a battery-backed nvmem provider. MediaTek's
           documentation names them RTC_NEW_SPARE0 to RTC_NEW_SPARE3 and gives
           the first to a fuel gauge.
+
+    patternProperties:
+      # The boot loader reads the mode from spare bits in the RTC PDN1
+      # register, so each magic must fit the recovery and fast-boot bits.
+      "^mode-.*$":
+        maxItems: 1
 
     required:
       - compatible
