@@ -70,6 +70,7 @@
 			compatible = "arm,cortex-a53";
 			enable-method = "psci";
 			reg = <0x000>;
+			mem-supply = <&cpu_sram>;
 			/*
 			 * The Cortex-A53 clusters have 32 KiB 2-way L1
 			 * instruction and 32 KiB 4-way L1 data caches with
@@ -84,6 +85,12 @@
 			d-cache-sets = <128>;
 			next-level-cache = <&l2_0>;
 			capacity-dmips-mhz = <578>;
+			clocks = <&mcumixed CLK_MCU_ARMPLLDIV_LL>, <&clk26m>;
+			clock-names = "cpu", "intermediate";
+			operating-points-v2 = <&cluster0_opp>;
+			nvmem-cells = <&cpu_speed_bin>;
+			nvmem-cell-names = "speed_grade";
+			#cooling-cells = <2>;
 		};
 
 		cpu1: cpu@1 {
@@ -91,6 +98,7 @@
 			compatible = "arm,cortex-a53";
 			enable-method = "psci";
 			reg = <0x001>;
+			mem-supply = <&cpu_sram>;
 			i-cache-size = <32768>;
 			i-cache-line-size = <64>;
 			i-cache-sets = <256>;
@@ -99,6 +107,12 @@
 			d-cache-sets = <128>;
 			next-level-cache = <&l2_0>;
 			capacity-dmips-mhz = <578>;
+			clocks = <&mcumixed CLK_MCU_ARMPLLDIV_LL>, <&clk26m>;
+			clock-names = "cpu", "intermediate";
+			operating-points-v2 = <&cluster0_opp>;
+			nvmem-cells = <&cpu_speed_bin>;
+			nvmem-cell-names = "speed_grade";
+			#cooling-cells = <2>;
 		};
 
 		cpu2: cpu@2 {
@@ -106,6 +120,7 @@
 			compatible = "arm,cortex-a53";
 			enable-method = "psci";
 			reg = <0x002>;
+			mem-supply = <&cpu_sram>;
 			i-cache-size = <32768>;
 			i-cache-line-size = <64>;
 			i-cache-sets = <256>;
@@ -114,6 +129,12 @@
 			d-cache-sets = <128>;
 			next-level-cache = <&l2_0>;
 			capacity-dmips-mhz = <578>;
+			clocks = <&mcumixed CLK_MCU_ARMPLLDIV_LL>, <&clk26m>;
+			clock-names = "cpu", "intermediate";
+			operating-points-v2 = <&cluster0_opp>;
+			nvmem-cells = <&cpu_speed_bin>;
+			nvmem-cell-names = "speed_grade";
+			#cooling-cells = <2>;
 		};
 
 		cpu3: cpu@3 {
@@ -121,6 +142,7 @@
 			compatible = "arm,cortex-a53";
 			enable-method = "psci";
 			reg = <0x003>;
+			mem-supply = <&cpu_sram>;
 			i-cache-size = <32768>;
 			i-cache-line-size = <64>;
 			i-cache-sets = <256>;
@@ -129,6 +151,12 @@
 			d-cache-sets = <128>;
 			next-level-cache = <&l2_0>;
 			capacity-dmips-mhz = <578>;
+			clocks = <&mcumixed CLK_MCU_ARMPLLDIV_LL>, <&clk26m>;
+			clock-names = "cpu", "intermediate";
+			operating-points-v2 = <&cluster0_opp>;
+			nvmem-cells = <&cpu_speed_bin>;
+			nvmem-cell-names = "speed_grade";
+			#cooling-cells = <2>;
 		};
 
 		cpu4: cpu@100 {
@@ -136,6 +164,7 @@
 			compatible = "arm,cortex-a53";
 			enable-method = "psci";
 			reg = <0x100>;
+			mem-supply = <&cpu_sram>;
 			i-cache-size = <32768>;
 			i-cache-line-size = <64>;
 			i-cache-sets = <256>;
@@ -144,6 +173,12 @@
 			d-cache-sets = <128>;
 			next-level-cache = <&l2_1>;
 			capacity-dmips-mhz = <578>;
+			clocks = <&mcumixed CLK_MCU_ARMPLLDIV_L>, <&clk26m>;
+			clock-names = "cpu", "intermediate";
+			operating-points-v2 = <&cluster1_opp>;
+			nvmem-cells = <&cpu_speed_bin>;
+			nvmem-cell-names = "speed_grade";
+			#cooling-cells = <2>;
 		};
 
 		cpu5: cpu@101 {
@@ -151,6 +186,7 @@
 			compatible = "arm,cortex-a53";
 			enable-method = "psci";
 			reg = <0x101>;
+			mem-supply = <&cpu_sram>;
 			i-cache-size = <32768>;
 			i-cache-line-size = <64>;
 			i-cache-sets = <256>;
@@ -159,6 +195,12 @@
 			d-cache-sets = <128>;
 			next-level-cache = <&l2_1>;
 			capacity-dmips-mhz = <578>;
+			clocks = <&mcumixed CLK_MCU_ARMPLLDIV_L>, <&clk26m>;
+			clock-names = "cpu", "intermediate";
+			operating-points-v2 = <&cluster1_opp>;
+			nvmem-cells = <&cpu_speed_bin>;
+			nvmem-cell-names = "speed_grade";
+			#cooling-cells = <2>;
 		};
 
 		cpu6: cpu@102 {
@@ -166,6 +208,7 @@
 			compatible = "arm,cortex-a53";
 			enable-method = "psci";
 			reg = <0x102>;
+			mem-supply = <&cpu_sram>;
 			i-cache-size = <32768>;
 			i-cache-line-size = <64>;
 			i-cache-sets = <256>;
@@ -174,6 +217,12 @@
 			d-cache-sets = <128>;
 			next-level-cache = <&l2_1>;
 			capacity-dmips-mhz = <578>;
+			clocks = <&mcumixed CLK_MCU_ARMPLLDIV_L>, <&clk26m>;
+			clock-names = "cpu", "intermediate";
+			operating-points-v2 = <&cluster1_opp>;
+			nvmem-cells = <&cpu_speed_bin>;
+			nvmem-cell-names = "speed_grade";
+			#cooling-cells = <2>;
 		};
 
 		cpu7: cpu@103 {
@@ -181,6 +230,7 @@
 			compatible = "arm,cortex-a53";
 			enable-method = "psci";
 			reg = <0x103>;
+			mem-supply = <&cpu_sram>;
 			i-cache-size = <32768>;
 			i-cache-line-size = <64>;
 			i-cache-sets = <256>;
@@ -189,6 +239,12 @@
 			d-cache-sets = <128>;
 			next-level-cache = <&l2_1>;
 			capacity-dmips-mhz = <578>;
+			clocks = <&mcumixed CLK_MCU_ARMPLLDIV_L>, <&clk26m>;
+			clock-names = "cpu", "intermediate";
+			operating-points-v2 = <&cluster1_opp>;
+			nvmem-cells = <&cpu_speed_bin>;
+			nvmem-cell-names = "speed_grade";
+			#cooling-cells = <2>;
 		};
 
 		cpu8: cpu@200 {
@@ -260,6 +316,381 @@
 		clock-output-names = "clk26m";
 	};
 
+	/*
+	 * The CPU OPPs are those of the vendor kernel (mt_cpufreq.c). The speed
+	 * bin comes from the efuse cell "speed_grade" (FUNC_CODE_1), and
+	 * opp-supported-hw groups the codes by bin:
+	 *   FY  (0, 3 and all others) = 0x7f29
+	 *   SB  (1, 4, 6)             = 0x0052
+	 *   M   (2, 7)                = 0x0084
+	 *   L   (0xf)                 = 0x8000
+	 * The LL cluster has one table for FY, M and L (mask 0xffad).
+	 *
+	 * Vsram should be 100 mV above Vproc. It is limited to 1.20 V, which
+	 * narrows that above 1.10 V, down to nothing at the 1.20 V of the top
+	 * OPPs, as in the vendor kernel.
+	 * OPPs that need the clock divider by 4 are left out, because the clock
+	 * driver does not support it. The number at the end of some node names
+	 * only makes them unique.
+	 */
+	cluster0_opp: opp-table-cluster0 {
+		compatible = "operating-points-v2";
+		opp-shared;
+
+		/*
+		 * FY / M / L bins (shared little-cluster table). The entries
+		 * above the fixed-LDO 1.09 V level need the CPU SRAM LDO
+		 * (mem-supply) for Vsram tracking.
+		 */
+		opp-1391000000 {
+			opp-hz = /bits/ 64 <1391000000>;
+			opp-microvolt = <1200000>;
+			opp-supported-hw = <0xffad>;
+		};
+		opp-1339000000 {
+			opp-hz = /bits/ 64 <1339000000>;
+			opp-microvolt = <1180000>;
+			opp-supported-hw = <0xffad>;
+		};
+		opp-1287000000 {
+			opp-hz = /bits/ 64 <1287000000>;
+			opp-microvolt = <1150000>;
+			opp-supported-hw = <0xffad>;
+		};
+		opp-1222000000 {
+			opp-hz = /bits/ 64 <1222000000>;
+			opp-microvolt = <1130000>;
+			opp-supported-hw = <0xffad>;
+		};
+		opp-1118000000 {
+			opp-hz = /bits/ 64 <1118000000>;
+			opp-microvolt = <1090000>;
+			opp-supported-hw = <0xffad>;
+		};
+		opp-1092000000 {
+			opp-hz = /bits/ 64 <1092000000>;
+			opp-microvolt = <1070000>;
+			opp-supported-hw = <0xffad>;
+		};
+		opp-949000000 {
+			opp-hz = /bits/ 64 <949000000>;
+			opp-microvolt = <1020000>;
+			opp-supported-hw = <0xffad>;
+		};
+		opp-897000000 {
+			opp-hz = /bits/ 64 <897000000>;
+			opp-microvolt = <1000000>;
+			opp-supported-hw = <0xffad>;
+		};
+		opp-806000000 {
+			opp-hz = /bits/ 64 <806000000>;
+			opp-microvolt = <970000>;
+			opp-supported-hw = <0xffad>;
+		};
+		opp-715000000 {
+			opp-hz = /bits/ 64 <715000000>;
+			opp-microvolt = <940000>;
+			opp-supported-hw = <0xffad>;
+		};
+		opp-624000000 {
+			opp-hz = /bits/ 64 <624000000>;
+			opp-microvolt = <900000>;
+			opp-supported-hw = <0xffad>;
+		};
+		opp-559000000 {
+			opp-hz = /bits/ 64 <559000000>;
+			opp-microvolt = <880000>;
+			opp-supported-hw = <0xffad>;
+		};
+
+		/* SB bin */
+		opp-1547000000-1 {
+			opp-hz = /bits/ 64 <1547000000>;
+			opp-microvolt = <1200000>;
+			opp-supported-hw = <0x0052>;
+		};
+		opp-1495000000-1 {
+			opp-hz = /bits/ 64 <1495000000>;
+			opp-microvolt = <1190000>;
+			opp-supported-hw = <0x0052>;
+		};
+		opp-1443000000-1 {
+			opp-hz = /bits/ 64 <1443000000>;
+			opp-microvolt = <1170000>;
+			opp-supported-hw = <0x0052>;
+		};
+		opp-1391000000-1 {
+			opp-hz = /bits/ 64 <1391000000>;
+			opp-microvolt = <1150000>;
+			opp-supported-hw = <0x0052>;
+		};
+		opp-1339000000-1 {
+			opp-hz = /bits/ 64 <1339000000>;
+			opp-microvolt = <1140000>;
+			opp-supported-hw = <0x0052>;
+		};
+		opp-1274000000-1 {
+			opp-hz = /bits/ 64 <1274000000>;
+			opp-microvolt = <1130000>;
+			opp-supported-hw = <0x0052>;
+		};
+		opp-1222000000-1 {
+			opp-hz = /bits/ 64 <1222000000>;
+			opp-microvolt = <1100000>;
+			opp-supported-hw = <0x0052>;
+		};
+		opp-1118000000-1 {
+			opp-hz = /bits/ 64 <1118000000>;
+			opp-microvolt = <1070000>;
+			opp-supported-hw = <0x0052>;
+		};
+		opp-1014000000-1 {
+			opp-hz = /bits/ 64 <1014000000>;
+			opp-microvolt = <1040000>;
+			opp-supported-hw = <0x0052>;
+		};
+		opp-897000000-1 {
+			opp-hz = /bits/ 64 <897000000>;
+			opp-microvolt = <1000000>;
+			opp-supported-hw = <0x0052>;
+		};
+		opp-806000000-1 {
+			opp-hz = /bits/ 64 <806000000>;
+			opp-microvolt = <970000>;
+			opp-supported-hw = <0x0052>;
+		};
+		opp-715000000-1 {
+			opp-hz = /bits/ 64 <715000000>;
+			opp-microvolt = <940000>;
+			opp-supported-hw = <0x0052>;
+		};
+		opp-624000000-1 {
+			opp-hz = /bits/ 64 <624000000>;
+			opp-microvolt = <900000>;
+			opp-supported-hw = <0x0052>;
+		};
+	};
+
+	cluster1_opp: opp-table-cluster1 {
+		compatible = "operating-points-v2";
+		opp-shared;
+
+		/*
+		 * FY / M bins (shared big-cluster table). As for the little
+		 * cluster, the entries above the fixed-LDO 1.09 V level need the
+		 * CPU SRAM LDO for Vsram tracking.
+		 */
+		opp-1846000000 {
+			opp-hz = /bits/ 64 <1846000000>;
+			opp-microvolt = <1200000>;
+			opp-supported-hw = <0x7fad>;
+		};
+		opp-1781000000 {
+			opp-hz = /bits/ 64 <1781000000>;
+			opp-microvolt = <1180000>;
+			opp-supported-hw = <0x7fad>;
+		};
+		opp-1703000000 {
+			opp-hz = /bits/ 64 <1703000000>;
+			opp-microvolt = <1150000>;
+			opp-supported-hw = <0x7fad>;
+		};
+		opp-1625000000 {
+			opp-hz = /bits/ 64 <1625000000>;
+			opp-microvolt = <1130000>;
+			opp-supported-hw = <0x7fad>;
+		};
+		opp-1495000000 {
+			opp-hz = /bits/ 64 <1495000000>;
+			opp-microvolt = <1090000>;
+			opp-supported-hw = <0x7fad>;
+		};
+		opp-1417000000 {
+			opp-hz = /bits/ 64 <1417000000>;
+			opp-microvolt = <1070000>;
+			opp-supported-hw = <0x7fad>;
+		};
+		opp-1274000000 {
+			opp-hz = /bits/ 64 <1274000000>;
+			opp-microvolt = <1020000>;
+			opp-supported-hw = <0x7fad>;
+		};
+		opp-1209000000 {
+			opp-hz = /bits/ 64 <1209000000>;
+			opp-microvolt = <1000000>;
+			opp-supported-hw = <0x7fad>;
+		};
+		opp-1092000000 {
+			opp-hz = /bits/ 64 <1092000000>;
+			opp-microvolt = <970000>;
+			opp-supported-hw = <0x7fad>;
+		};
+		opp-949000000 {
+			opp-hz = /bits/ 64 <949000000>;
+			opp-microvolt = <940000>;
+			opp-supported-hw = <0x7fad>;
+		};
+		opp-832000000 {
+			opp-hz = /bits/ 64 <832000000>;
+			opp-microvolt = <900000>;
+			opp-supported-hw = <0x7fad>;
+		};
+		opp-741000000 {
+			opp-hz = /bits/ 64 <741000000>;
+			opp-microvolt = <880000>;
+			opp-supported-hw = <0x7fad>;
+		};
+		opp-650000000 {
+			opp-hz = /bits/ 64 <650000000>;
+			opp-microvolt = <850000>;
+			opp-supported-hw = <0x7fad>;
+		};
+		opp-559000000 {
+			opp-hz = /bits/ 64 <559000000>;
+			opp-microvolt = <830000>;
+			opp-supported-hw = <0x7fad>;
+		};
+
+		/* SB bin */
+		opp-2002000000-1 {
+			opp-hz = /bits/ 64 <2002000000>;
+			opp-microvolt = <1200000>;
+			opp-supported-hw = <0x0052>;
+		};
+		opp-1950000000-1 {
+			opp-hz = /bits/ 64 <1950000000>;
+			opp-microvolt = <1190000>;
+			opp-supported-hw = <0x0052>;
+		};
+		opp-1885000000-1 {
+			opp-hz = /bits/ 64 <1885000000>;
+			opp-microvolt = <1170000>;
+			opp-supported-hw = <0x0052>;
+		};
+		opp-1820000000-1 {
+			opp-hz = /bits/ 64 <1820000000>;
+			opp-microvolt = <1150000>;
+			opp-supported-hw = <0x0052>;
+		};
+		opp-1755000000-1 {
+			opp-hz = /bits/ 64 <1755000000>;
+			opp-microvolt = <1140000>;
+			opp-supported-hw = <0x0052>;
+		};
+		opp-1703000000-1 {
+			opp-hz = /bits/ 64 <1703000000>;
+			opp-microvolt = <1130000>;
+			opp-supported-hw = <0x0052>;
+		};
+		opp-1625000000-1 {
+			opp-hz = /bits/ 64 <1625000000>;
+			opp-microvolt = <1100000>;
+			opp-supported-hw = <0x0052>;
+		};
+		opp-1495000000-1 {
+			opp-hz = /bits/ 64 <1495000000>;
+			opp-microvolt = <1070000>;
+			opp-supported-hw = <0x0052>;
+		};
+		opp-1352000000-1 {
+			opp-hz = /bits/ 64 <1352000000>;
+			opp-microvolt = <1040000>;
+			opp-supported-hw = <0x0052>;
+		};
+		opp-1209000000-1 {
+			opp-hz = /bits/ 64 <1209000000>;
+			opp-microvolt = <1000000>;
+			opp-supported-hw = <0x0052>;
+		};
+		opp-1092000000-1 {
+			opp-hz = /bits/ 64 <1092000000>;
+			opp-microvolt = <970000>;
+			opp-supported-hw = <0x0052>;
+		};
+		opp-962000000-1 {
+			opp-hz = /bits/ 64 <962000000>;
+			opp-microvolt = <940000>;
+			opp-supported-hw = <0x0052>;
+		};
+		opp-832000000-1 {
+			opp-hz = /bits/ 64 <832000000>;
+			opp-microvolt = <900000>;
+			opp-supported-hw = <0x0052>;
+		};
+		opp-650000000-1 {
+			opp-hz = /bits/ 64 <650000000>;
+			opp-microvolt = <850000>;
+			opp-supported-hw = <0x0052>;
+		};
+
+		/*
+		 * L bin: the entries up to 1274 MHz are all pinned at 1.09 V,
+		 * above the vendor VPROC1_L value for the lower ones, so that
+		 * the rail also covers the CCI. The entries above 1274 MHz take
+		 * the vendor voltages.
+		 */
+		opp-1599000000-2 {
+			opp-hz = /bits/ 64 <1599000000>;
+			opp-microvolt = <1200000>;
+			opp-supported-hw = <0x8000>;
+		};
+		opp-1534000000-2 {
+			opp-hz = /bits/ 64 <1534000000>;
+			opp-microvolt = <1180000>;
+			opp-supported-hw = <0x8000>;
+		};
+		opp-1456000000-2 {
+			opp-hz = /bits/ 64 <1456000000>;
+			opp-microvolt = <1150000>;
+			opp-supported-hw = <0x8000>;
+		};
+		opp-1378000000-2 {
+			opp-hz = /bits/ 64 <1378000000>;
+			opp-microvolt = <1130000>;
+			opp-supported-hw = <0x8000>;
+		};
+		opp-1274000000-2 {
+			opp-hz = /bits/ 64 <1274000000>;
+			opp-microvolt = <1090000>;
+			opp-supported-hw = <0x8000>;
+		};
+		opp-1209000000-2 {
+			opp-hz = /bits/ 64 <1209000000>;
+			opp-microvolt = <1090000>;
+			opp-supported-hw = <0x8000>;
+		};
+		opp-1092000000-2 {
+			opp-hz = /bits/ 64 <1092000000>;
+			opp-microvolt = <1090000>;
+			opp-supported-hw = <0x8000>;
+		};
+		opp-936000000-2 {
+			opp-hz = /bits/ 64 <936000000>;
+			opp-microvolt = <1090000>;
+			opp-supported-hw = <0x8000>;
+		};
+		opp-845000000-2 {
+			opp-hz = /bits/ 64 <845000000>;
+			opp-microvolt = <1090000>;
+			opp-supported-hw = <0x8000>;
+		};
+		opp-754000000-2 {
+			opp-hz = /bits/ 64 <754000000>;
+			opp-microvolt = <1090000>;
+			opp-supported-hw = <0x8000>;
+		};
+		opp-689000000-2 {
+			opp-hz = /bits/ 64 <689000000>;
+			opp-microvolt = <1090000>;
+			opp-supported-hw = <0x8000>;
+		};
+		opp-611000000-2 {
+			opp-hz = /bits/ 64 <611000000>;
+			opp-microvolt = <1090000>;
+			opp-supported-hw = <0x8000>;
+		};
+	};
+
 	pmu {
 		compatible = "arm,armv8-pmuv3";
 		interrupt-parent = <&gic>;
@@ -282,10 +713,27 @@
 	};
 
 	infrasys: syscon@10001000 {
-		compatible = "mediatek,mt6797-infracfg", "syscon";
+		compatible = "mediatek,mt6797-infracfg", "syscon", "simple-mfd";
 		reg = <0 0x10001000 0 0x1000>;
 		#clock-cells = <1>;
 		#reset-cells = <1>;
+
+		/*
+		 * LDO for the SRAM of the Cortex-A53 clusters and the CCI. The
+		 * CPU and CCI frequency drivers keep it above Vproc. Its
+		 * registers are in the infracfg block.
+		 */
+		cpu_sram: regulator-cpu-sram {
+			compatible = "mediatek,mt6797-cpu-sram";
+			regulator-name = "vsram-cpu";
+			/*
+			 * At least 100 mV above the lowest Vproc, in steps of
+			 * 25 mV.
+			 */
+			regulator-min-microvolt = <1150000>;
+			regulator-max-microvolt = <1200000>;
+			regulator-always-on;
+		};
 	};
 
 	pio: pinctrl@10005000 {
