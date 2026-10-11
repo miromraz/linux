@@ -417,7 +417,10 @@ static int mtk_cpu_dvfs_info_init(struct mtk_cpu_dvfs_info *info, int cpu)
 		goto out_free_mux_clock;
 	}
 
-	info->proc_reg = regulator_get_optional(cpu_dev, "proc");
+	/* "cpu"/"mem" are the current supply names; "proc"/"sram" the old ones. */
+	info->proc_reg = regulator_get_optional(cpu_dev, "cpu");
+	if (PTR_ERR(info->proc_reg) == -ENODEV)
+		info->proc_reg = regulator_get_optional(cpu_dev, "proc");
 	if (IS_ERR(info->proc_reg)) {
 		ret = PTR_ERR(info->proc_reg);
 		dev_err_probe(cpu_dev, ret,
@@ -432,7 +435,9 @@ static int mtk_cpu_dvfs_info_init(struct mtk_cpu_dvfs_info *info, int cpu)
 	}
 
 	/* Both presence and absence of sram regulator are valid cases. */
-	info->sram_reg = regulator_get_optional(cpu_dev, "sram");
+	info->sram_reg = regulator_get_optional(cpu_dev, "mem");
+	if (PTR_ERR(info->sram_reg) == -ENODEV)
+		info->sram_reg = regulator_get_optional(cpu_dev, "sram");
 	if (IS_ERR(info->sram_reg)) {
 		ret = PTR_ERR(info->sram_reg);
 		if (ret == -EPROBE_DEFER) {
