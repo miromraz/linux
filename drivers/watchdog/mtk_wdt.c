@@ -91,6 +91,7 @@ struct mtk_wdt_data {
 	const u8 *toprgu_sw_rst_tb;
 	const int toprgu_sw_rst_num;
 	const bool has_swsysrst_en;
+	const bool no_pretimeout;
 };
 
 static const struct mtk_wdt_data mt2712_data = {
@@ -111,6 +112,7 @@ static const struct mtk_wdt_data mt6795_data = {
 
 static const struct mtk_wdt_data mt6797_data = {
 	.toprgu_sw_rst_num = MT6797_TOPRGU_SW_RST_NUM,
+	.no_pretimeout = true,
 };
 
 static const struct mtk_wdt_data mt7986_data = {
@@ -511,7 +513,13 @@ static int mtk_wdt_probe(struct platform_device *pdev)
 	if (IS_ERR(mtk_wdt->wdt_base))
 		return PTR_ERR(mtk_wdt->wdt_base);
 
-	irq = platform_get_irq_optional(pdev, 0);
+	wdt_data = of_device_get_match_data(dev);
+	/* On MT6797 secure firmware takes the bark as an FIQ and halts CPUs. */
+	if (wdt_data && wdt_data->no_pretimeout)
+		irq = -ENXIO;
+	else
+		irq = platform_get_irq_optional(pdev, 0);
+
 	if (irq > 0) {
 		err = devm_request_irq(&pdev->dev, irq, mtk_wdt_isr, IRQF_NO_AUTOEN,
 				       "wdt_bark", &mtk_wdt->wdt_dev);
@@ -545,7 +553,6 @@ static int mtk_wdt_probe(struct platform_device *pdev)
 	mtk_wdt->reset_by_toprgu =
 		of_property_read_bool(dev->of_node, "mediatek,reset-by-toprgu");
 
-	wdt_data = of_device_get_match_data(dev);
 	if (wdt_data) {
 		mtk_wdt->toprgu_sw_rst_num = wdt_data->toprgu_sw_rst_num;
 		mtk_wdt->toprgu_sw_rst_tb = wdt_data->toprgu_sw_rst_tb;
