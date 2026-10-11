@@ -400,6 +400,18 @@ config COMMON_CLK_MT6797_VENCSYS
 	help
 	  This driver supports MediaTek MT6797 vencsys clocks.
 
+config COMMON_CLK_MT6797_MCU
+	tristate "Clock driver for MediaTek MT6797 MCUMIXED"
+	depends on COMMON_CLK_MT6797
+	default COMMON_CLK_MT6797
+	help
+	  This driver supports the MediaTek MT6797 MCUMIXED block, which
+	  contains the PLLs of the two Cortex-A53 clusters and of the CCI, and
+	  the muxes that select the clock source of these and of the
+	  Cortex-A72 cluster. The driver also sets the Cortex-A72 PLL, through
+	  secure firmware calls. These clocks are required for frequency
+	  scaling of all CPUs and of the CCI.
+
 config COMMON_CLK_MT7622
 	tristate "Clock driver for MediaTek MT7622"
 	depends on ARCH_MEDIATEK || COMPILE_TEST
