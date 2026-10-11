@@ -85,6 +85,7 @@ struct mtk_wdt_dev {
 	struct reset_controller_dev rcdev;
 	bool disable_wdt_extrst;
 	bool reset_by_toprgu;
+	bool use_auto_restart;
 	bool has_swsysrst_en;
 	const u8 *toprgu_sw_rst_tb;
 	int toprgu_sw_rst_num;
@@ -94,6 +95,13 @@ struct mtk_wdt_data {
 	const u8 *toprgu_sw_rst_tb;
 	const int toprgu_sw_rst_num;
 	const bool has_swsysrst_en;
+	/*
+	 * Set MODE bit 4 while the watchdog runs and on restart. MediaTek's
+	 * boot loader calls the bit reserved in the hardware and uses it as a
+	 * flag: when it is clear after a watchdog reset, the boot loader wants
+	 * the power key held before it boots.
+	 */
+	const bool use_auto_restart;
 	/* 0 for the default */
 	const unsigned int restart_priority;
 };
@@ -157,6 +165,7 @@ static const u8 mt6797_toprgu_sw_rst_tb[] = {
 static const struct mtk_wdt_data mt6797_data = {
 	.toprgu_sw_rst_tb = mt6797_toprgu_sw_rst_tb,
 	.toprgu_sw_rst_num = ARRAY_SIZE(mt6797_toprgu_sw_rst_tb),
+	.use_auto_restart = true,
 	/*
 	 * The PSCI restart handler has priority 129, but SYSTEM_RESET does not
 	 * reset the MT6797: MediaTek's kernel leaves the call out on this SoC
@@ -344,7 +353,14 @@ static int mtk_wdt_restart(struct watchdog_device *wdt_dev,
 	/* Enable reset in order to issue a system reset instead of an IRQ */
 	reg = readl(wdt_base + WDT_MODE);
 	reg &= ~WDT_MODE_IRQ_EN;
+	if (mtk_wdt->use_auto_restart) {
+		/* Reset the PMIC too and bypass the power key on restart. */
+		reg &= ~(WDT_MODE_EN | WDT_MODE_DUAL_EN);
+		reg |= WDT_MODE_AUTO_START | WDT_MODE_EXRST_EN;
+	}
 	writel(reg | WDT_MODE_KEY, wdt_base + WDT_MODE);
+	if (mtk_wdt->use_auto_restart)
+		udelay(100);
 
 	while (1) {
 		writel(WDT_SWRST_KEY, wdt_base + WDT_SWRST);
@@ -431,6 +447,8 @@ static int mtk_wdt_start(struct watchdog_device *wdt_dev)
 		reg &= ~WDT_MODE_EXRST_EN;
 	if (mtk_wdt->reset_by_toprgu)
 		reg |= WDT_MODE_CNT_SEL;
+	if (mtk_wdt->use_auto_restart)
+		reg |= WDT_MODE_AUTO_START;
 	reg |= (WDT_MODE_EN | WDT_MODE_KEY);
 	iowrite32(reg, wdt_base + WDT_MODE);
 	spin_unlock_irqrestore(&mtk_wdt->lock, flags);
@@ -607,6 +625,7 @@ static int mtk_wdt_probe(struct platform_device *pdev)
 
 	wdt_data = of_device_get_match_data(dev);
 	if (wdt_data) {
+		mtk_wdt->use_auto_restart = wdt_data->use_auto_restart;
 		if (wdt_data->restart_priority)
 			watchdog_set_restart_priority(&mtk_wdt->wdt_dev,
 						      wdt_data->restart_priority);
