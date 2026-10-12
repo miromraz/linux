@@ -119,6 +119,26 @@ static int mtk_ccifreq_set_voltage(struct mtk_ccifreq_drv *drv, int new_voltage)
 		}
 	} while (voltage != new_voltage || vsram != new_vsram);
 
+	/*
+	 * A Vproc floor on the proc regulator can hold the real Vproc above the
+	 * requested value; the loop tracks the requested Vproc, so re-read both
+	 * rails and raise Vsram if it ended up below the real Vproc plus the
+	 * minimum shift. This only ever raises Vsram (a no-op where Vproc is not
+	 * floored).
+	 */
+	pre_voltage = regulator_get_voltage(drv->proc_reg);
+	pre_vsram = regulator_get_voltage(drv->sram_reg);
+	if (pre_voltage > 0 && pre_vsram > 0) {
+		vsram = clamp(pre_voltage + soc_data->min_volt_shift,
+			      soc_data->sram_min_volt, soc_data->sram_max_volt);
+		if (vsram > pre_vsram) {
+			ret = regulator_set_voltage(drv->sram_reg, vsram,
+						    soc_data->sram_max_volt);
+			if (ret)
+				return ret;
+		}
+	}
+
 	return 0;
 }
 
