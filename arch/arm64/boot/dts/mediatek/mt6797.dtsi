@@ -616,6 +616,105 @@
 		};
 	};
 
+	/*
+	 * The CCI runs from the 26 MHz oscillator while its PLL relocks, as the
+	 * clock driver does not support the MAINPLL input the vendor kernel
+	 * uses. A board that has the proc-supply enables the node.
+	 */
+	cci: cci {
+		compatible = "mediatek,mt6797-cci";
+		clocks = <&mcumixed CLK_MCU_ARMPLLDIV_CCI>,
+			 <&clk26m>;
+		clock-names = "cci", "intermediate";
+		operating-points-v2 = <&cci_opp>;
+		sram-supply = <&cpu_sram>;
+		nvmem-cells = <&cpu_speed_bin>;
+		nvmem-cell-names = "speed_grade";
+		status = "disabled";
+	};
+
+	/*
+	 * CCI OPPs from the vendor kernel (mt_cpufreq.c), with the speed bins
+	 * of the CPU tables. The CCI is on the supplies of the Cortex-A53
+	 * clusters. OPPs below 500 MHz need a clock divider by 4 and are left
+	 * out.
+	 */
+	cci_opp: opp-table-cci {
+		compatible = "operating-points-v2";
+		opp-shared;
+
+		/* FY / M bins (shared CCI table) */
+		opp-754000000 {
+			opp-hz = /bits/ 64 <754000000>;
+			opp-microvolt = <1090000>;
+			opp-supported-hw = <0x7fad>;
+		};
+		opp-715000000 {
+			opp-hz = /bits/ 64 <715000000>;
+			opp-microvolt = <1070000>;
+			opp-supported-hw = <0x7fad>;
+		};
+		opp-637000000 {
+			opp-hz = /bits/ 64 <637000000>;
+			opp-microvolt = <1020000>;
+			opp-supported-hw = <0x7fad>;
+		};
+		opp-611000000 {
+			opp-hz = /bits/ 64 <611000000>;
+			opp-microvolt = <1000000>;
+			opp-supported-hw = <0x7fad>;
+		};
+		opp-533000000 {
+			opp-hz = /bits/ 64 <533000000>;
+			opp-microvolt = <970000>;
+			opp-supported-hw = <0x7fad>;
+		};
+
+		/* SB bin */
+		opp-754000000-1 {
+			opp-hz = /bits/ 64 <754000000>;
+			opp-microvolt = <1070000>;
+			opp-supported-hw = <0x0052>;
+		};
+		opp-676000000-1 {
+			opp-hz = /bits/ 64 <676000000>;
+			opp-microvolt = <1040000>;
+			opp-supported-hw = <0x0052>;
+		};
+		opp-611000000-1 {
+			opp-hz = /bits/ 64 <611000000>;
+			opp-microvolt = <1000000>;
+			opp-supported-hw = <0x0052>;
+		};
+		opp-533000000-1 {
+			opp-hz = /bits/ 64 <533000000>;
+			opp-microvolt = <970000>;
+			opp-supported-hw = <0x0052>;
+		};
+
+		/* L bin (CCI_L on the VPROC1_L column) */
+		opp-637000000-2 {
+			opp-hz = /bits/ 64 <637000000>;
+			opp-microvolt = <1090000>;
+			opp-supported-hw = <0x8000>;
+		};
+		opp-611000000-2 {
+			opp-hz = /bits/ 64 <611000000>;
+			opp-microvolt = <1070000>;
+			opp-supported-hw = <0x8000>;
+		};
+		opp-546000000-2 {
+			opp-hz = /bits/ 64 <546000000>;
+			opp-microvolt = <1020000>;
+			opp-supported-hw = <0x8000>;
+		};
+		opp-520000000-2 {
+			opp-hz = /bits/ 64 <520000000>;
+			opp-microvolt = <1000000>;
+			opp-supported-hw = <0x8000>;
+		};
+	};
+
 	pmu {
 		compatible = "arm,armv8-pmuv3";
 		interrupt-parent = <&gic>;
