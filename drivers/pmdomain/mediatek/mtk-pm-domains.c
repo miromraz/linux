@@ -997,7 +997,7 @@ generic_pm_domain *scpsys_add_one_domain(struct scpsys *scpsys, struct device_no
 		else
 			domain_is_on = scpsys_domain_is_on(pd);
 
-		if (domain_is_on)
+		if (domain_is_on && !MTK_SCPD_CAPS(pd, MTK_SCPD_OFF_AT_BOOT))
 			dev_warn(scpsys->dev,
 				 "%pOF: A default off power domain has been ON\n", node);
 	} else if (MTK_SCPD_CAPS(pd, MTK_SCPD_ALWAYS_ON)) {
@@ -1444,6 +1444,35 @@ static int scpsys_probe(struct platform_device *pdev)
 	if (ret) {
 		dev_dbg(dev, "no power domains present\n");
 		return ret;
+	}
+
+	/*
+	 * A warm reset can leave MT6797 CONN running when its rails are
+	 * about to be disabled. Wait until all dependencies are available,
+	 * but stop it before taking any power-on references.
+	 */
+	for (unsigned int i = 0; i < num_added_pds; i++) {
+		struct scpsys_domain *pd;
+
+		pd = to_scpsys_domain(scpsys->domains[added_pds_idx[i]]);
+		if (!MTK_SCPD_CAPS(pd, MTK_SCPD_OFF_AT_BOOT))
+			continue;
+
+		/* No clock or regulator references were taken for these domains. */
+		if (!pd->data || !MTK_SCPD_CAPS(pd, MTK_SCPD_KEEP_DEFAULT_OFF) ||
+		    pd->num_clks || pd->num_subsys_clks || pd->supply) {
+			ret = -EINVAL;
+			goto err_cleanup_domains;
+		}
+
+		if (scpsys_domain_is_on(pd)) {
+			ret = scpsys_power_off_internal(pd);
+			if (ret) {
+				dev_err(dev, "%s: failed to power off at boot: %d\n",
+					pd->genpd.name, ret);
+				goto err_cleanup_domains;
+			}
+		}
 	}
 
 	/*
