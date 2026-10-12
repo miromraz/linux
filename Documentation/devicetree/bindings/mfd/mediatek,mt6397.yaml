@@ -137,6 +137,11 @@ properties:
     $ref: /schemas/iio/adc/mediatek,mt6359-auxadc.yaml#
     unevaluatedProperties: false
 
+  fuel-gauge:
+    type: object
+    $ref: /schemas/power/supply/mediatek,mt6351-fuel-gauge.yaml#
+    unevaluatedProperties: false
+
   audio-codec:
     type: object
     description:
@@ -354,6 +359,17 @@ allOf:
             Supply for LDOs vsram_proc1, vsram_proc2, vsram_others, vsram_md
         vs2-ldo2-supply:
           description: Supply for LDOs va09, va12, vcn13, vrf12
+
+  # Only MT6351 has a dedicated fuel gauge.
+  - if:
+      not:
+        properties:
+          compatible:
+            contains:
+              const: mediatek,mt6351
+    then:
+      properties:
+        fuel-gauge: false
 
 examples:
   - |
