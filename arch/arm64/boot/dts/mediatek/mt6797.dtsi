@@ -625,6 +625,117 @@
 		};
 	};
 
+	/*
+	 * The "intermediate" clock the CCI parks on while its PLL relocks is
+	 * the 26 MHz oscillator (the only alternate parent the CCI ARMPLLDIV
+	 * mux exposes). The vendor instead parks on mainpll (mt_cpufreq.c
+	 * adjust_armpll_dds, TOP_CKMUXSEL_MAINPLL), but that path needs the
+	 * TOPCKGEN alternate-clock select (CLK_MISC_CFG_0[5:4]) which the
+	 * MCUMIXED clock driver does not model, so clk26m is used as for the
+	 * Cortex-A53 clusters. The node is disabled here and enabled by the
+	 * board that provides proc-supply.
+	 */
+	cci: cci {
+		compatible = "mediatek,mt6797-cci";
+		clocks = <&mcumixed CLK_MCU_ARMPLLDIV_CCI>,
+			 <&clk26m>;
+		clock-names = "cci", "intermediate";
+		operating-points-v2 = <&cci_opp>;
+		sram-supply = <&cpu_sram>;
+		nvmem-cells = <&cpu_speed_bin>;
+		nvmem-cell-names = "speed_grade";
+		status = "disabled";
+	};
+
+	/*
+	 * CCI OPPs from the vendor per-bin tables (mt_cpufreq.c, CCI_FY/CCI_M
+	 * and CCI_SB columns). The CCI shares the DA9214 buck A rail with the
+	 * two Cortex-A53 clusters; making it a devfreq consumer lets it hold
+	 * that rail at the voltage its own frequency needs, instead of the
+	 * board pinning a fixed floor. Vsram here is the CPU SRAM LDO (cpu_sram,
+	 * tracked 1.15-1.20 V), not the fixed B SRAM LDO; entries take the vendor
+	 * CCI-table voltages (up to 1.09 V) and stop
+	 * near 500 MHz, below which the CCI PLL would need a /4 post divider the
+	 * MCUMIXED clock driver does not model. opp-supported-hw groups the
+	 * efuse func codes per bin, as in the cluster tables (FY/M, SB and the
+	 * L bin from the vendor CCI_FY/CCI_M, CCI_SB and CCI_L columns).
+	 */
+	cci_opp: opp-table-cci {
+		compatible = "operating-points-v2";
+		opp-shared;
+
+		/* FY / M bins (shared CCI table) */
+		opp-754000000 {
+			opp-hz = /bits/ 64 <754000000>;
+			opp-microvolt = <1090000>;
+			opp-supported-hw = <0x7fad>;
+		};
+		opp-715000000 {
+			opp-hz = /bits/ 64 <715000000>;
+			opp-microvolt = <1070000>;
+			opp-supported-hw = <0x7fad>;
+		};
+		opp-637000000 {
+			opp-hz = /bits/ 64 <637000000>;
+			opp-microvolt = <1020000>;
+			opp-supported-hw = <0x7fad>;
+		};
+		opp-611000000 {
+			opp-hz = /bits/ 64 <611000000>;
+			opp-microvolt = <1000000>;
+			opp-supported-hw = <0x7fad>;
+		};
+		opp-533000000 {
+			opp-hz = /bits/ 64 <533000000>;
+			opp-microvolt = <970000>;
+			opp-supported-hw = <0x7fad>;
+		};
+
+		/* SB bin */
+		opp-754000000-1 {
+			opp-hz = /bits/ 64 <754000000>;
+			opp-microvolt = <1070000>;
+			opp-supported-hw = <0x0052>;
+		};
+		opp-676000000-1 {
+			opp-hz = /bits/ 64 <676000000>;
+			opp-microvolt = <1040000>;
+			opp-supported-hw = <0x0052>;
+		};
+		opp-611000000-1 {
+			opp-hz = /bits/ 64 <611000000>;
+			opp-microvolt = <1000000>;
+			opp-supported-hw = <0x0052>;
+		};
+		opp-533000000-1 {
+			opp-hz = /bits/ 64 <533000000>;
+			opp-microvolt = <970000>;
+			opp-supported-hw = <0x0052>;
+		};
+
+		/* L bin (CCI_L on the VPROC1_L column) */
+		opp-637000000-2 {
+			opp-hz = /bits/ 64 <637000000>;
+			opp-microvolt = <1090000>;
+			opp-supported-hw = <0x8000>;
+		};
+		opp-611000000-2 {
+			opp-hz = /bits/ 64 <611000000>;
+			opp-microvolt = <1070000>;
+			opp-supported-hw = <0x8000>;
+		};
+		opp-546000000-2 {
+			opp-hz = /bits/ 64 <546000000>;
+			opp-microvolt = <1020000>;
+			opp-supported-hw = <0x8000>;
+		};
+		opp-520000000-2 {
+			opp-hz = /bits/ 64 <520000000>;
+			opp-microvolt = <1000000>;
+			opp-supported-hw = <0x8000>;
+		};
+	};
+
 	u3phy: t-phy@11290000 {
 		compatible = "mediatek,mt6797-tphy", "mediatek,generic-tphy-v1";
 		reg = <0 0x11290000 0 0x800>;
