@@ -18,6 +18,7 @@
 #include <linux/regmap.h>
 #include <linux/regulator/consumer.h>
 #include <linux/slab.h>
+#include <linux/suspend.h>
 
 #include <linux/pinctrl/pinconf-generic.h>
 #include <linux/pinctrl/pinconf.h>
@@ -62,6 +63,9 @@
 struct aw9523_irq {
 	struct mutex lock;
 	u16 cached_gpio;
+	u16 runtime_mask;
+	u16 wake_mask;
+	bool suspended;
 };
 
 /*
@@ -74,6 +78,7 @@ struct aw9523_irq {
  * @pctl: pinctrl handle for current device
  * @gpio: structure holding gpiochip params
  * @irq: Interrupt controller structure
+ * @parent_irq: SoC interrupt the expander INT pin is wired to
  */
 struct aw9523 {
 	struct device *dev;
@@ -84,6 +89,7 @@ struct aw9523 {
 	struct pinctrl_dev *pctl;
 	struct gpio_chip gpio;
 	struct aw9523_irq *irq;
+	int parent_irq;
 };
 
 static const struct pinctrl_pin_desc aw9523_pins[] = {
@@ -425,10 +431,8 @@ static void aw9523_irq_mask(struct irq_data *d)
 {
 	struct aw9523 *awi = gpiochip_get_data(irq_data_get_irq_chip_data(d));
 	irq_hw_number_t hwirq = irqd_to_hwirq(d);
-	unsigned int n = hwirq % AW9523_PINS_PER_PORT;
 
-	regmap_update_bits(awi->regmap, AW9523_REG_INTR_DIS(hwirq),
-			   BIT(n), BIT(n));
+	awi->irq->runtime_mask &= ~BIT(hwirq);
 	gpiochip_disable_irq(&awi->gpio, hwirq);
 }
 
@@ -443,11 +447,9 @@ static void aw9523_irq_unmask(struct irq_data *d)
 {
 	struct aw9523 *awi = gpiochip_get_data(irq_data_get_irq_chip_data(d));
 	irq_hw_number_t hwirq = irqd_to_hwirq(d);
-	unsigned int n = hwirq % AW9523_PINS_PER_PORT;
 
 	gpiochip_enable_irq(&awi->gpio, hwirq);
-	regmap_update_bits(awi->regmap, AW9523_REG_INTR_DIS(hwirq),
-			   BIT(n), 0);
+	awi->irq->runtime_mask |= BIT(hwirq);
 }
 
 static irqreturn_t aw9523_irq_thread_func(int irq, void *dev_id)
@@ -455,6 +457,7 @@ static irqreturn_t aw9523_irq_thread_func(int irq, void *dev_id)
 	struct aw9523 *awi = (struct aw9523 *)dev_id;
 	unsigned long n, val = 0;
 	unsigned long changed_gpio;
+	bool wake;
 	unsigned int tmp, port_pin, i, ret;
 
 	mutex_lock(&awi->i2c_lock);
@@ -464,7 +467,10 @@ static irqreturn_t aw9523_irq_thread_func(int irq, void *dev_id)
 				  AW9523_REG_IN_STATE(port_pin),
 				  &tmp);
 		if (ret) {
+			wake = awi->irq->suspended && awi->irq->wake_mask;
 			mutex_unlock(&awi->i2c_lock);
+			if (wake)
+				pm_system_wakeup();
 			return IRQ_NONE;
 		}
 		val |= (u8)tmp << (i * 8);
@@ -472,8 +478,21 @@ static irqreturn_t aw9523_irq_thread_func(int irq, void *dev_id)
 
 	/* Handle GPIO input release interrupt as well */
 	changed_gpio = awi->irq->cached_gpio ^ val;
+	/*
+	 * During suspend only wake pins are enabled. A GPIO read can already
+	 * have acknowledged a change, so do not require a second edge then.
+	 */
+	wake = (changed_gpio & awi->irq->wake_mask) ||
+	       (awi->irq->suspended && awi->irq->wake_mask);
+	changed_gpio &= awi->irq->runtime_mask;
+	if (awi->irq->suspended)
+		changed_gpio = 0;
 	awi->irq->cached_gpio = val;
 	mutex_unlock(&awi->i2c_lock);
+
+	/* Cover wake events before suspend_device_irqs() arms the parent. */
+	if (wake)
+		pm_system_wakeup();
 
 	/*
 	 * To avoid up to four *slow* i2c reads from any driver hooked
@@ -491,37 +510,74 @@ static irqreturn_t aw9523_irq_thread_func(int irq, void *dev_id)
 	return IRQ_HANDLED;
 }
 
-/*
- * aw9523_irq_bus_lock - Grab lock for interrupt operation
- * @d: irq data
- */
+/* Both mutexes must be held; never called under a descriptor raw lock. */
+static int aw9523_irq_sync_masks(struct aw9523 *awi)
+{
+	u16 enabled = awi->irq->wake_mask;
+	int i, ret;
+
+	if (!awi->irq->suspended)
+		enabled |= awi->irq->runtime_mask;
+
+	for (i = 0; i < AW9523_NUM_PORTS; i++) {
+		/* Force the write: a previous failed write may have updated cache. */
+		ret = regmap_write(awi->regmap,
+				   AW9523_REG_INTR_DIS(i * AW9523_PINS_PER_PORT),
+				   (~enabled >> (i * 8)) & U8_MAX);
+		if (ret)
+			return ret;
+	}
+	return 0;
+}
+
 static void aw9523_irq_bus_lock(struct irq_data *d)
 {
 	struct aw9523 *awi = gpiochip_get_data(irq_data_get_irq_chip_data(d));
 
 	mutex_lock(&awi->irq->lock);
 	mutex_lock(&awi->i2c_lock);
-	regcache_cache_only(awi->regmap, true);
 }
 
 /*
- * aw9523_irq_bus_sync_unlock - Synchronize state and unlock
- * @d: irq data
- *
- * Writes the interrupt mask bits (found in the bit map) to the
- * hardware, then unlocks the bus.
+ * IRQ callbacks only change software masks. All bus I/O is deferred until
+ * the descriptor raw lock has been released.
  */
 static void aw9523_irq_bus_sync_unlock(struct irq_data *d)
 {
 	struct aw9523 *awi = gpiochip_get_data(irq_data_get_irq_chip_data(d));
 	int ret;
 
-	regcache_cache_only(awi->regmap, false);
-	ret = regcache_sync(awi->regmap);
+	ret = aw9523_irq_sync_masks(awi);
 	if (ret)
 		dev_err_ratelimited(awi->dev, "Failed to sync IRQ masks: %d\n", ret);
 	mutex_unlock(&awi->i2c_lock);
 	mutex_unlock(&awi->irq->lock);
+}
+
+/*
+ * aw9523_irq_set_wake - Forward wakeup enablement to the parent interrupt
+ * @d: irq data
+ * @on: enable (non-zero) or disable wakeup
+ *
+ * The expander multiplexes all pin interrupts onto a single parent (SoC) line,
+ * so wakeup has to be armed on that parent. The IRQ core refcounts the parent
+ * wake state, hence several wake-enabled expander pins arm and disarm the
+ * parent exactly once.
+ */
+static int aw9523_irq_set_wake(struct irq_data *d, unsigned int on)
+{
+	struct aw9523 *awi = gpiochip_get_data(irq_data_get_irq_chip_data(d));
+	int ret;
+
+	ret = irq_set_irq_wake(awi->parent_irq, on);
+	if (ret)
+		return ret;
+
+	if (on)
+		awi->irq->wake_mask |= BIT(irqd_to_hwirq(d));
+	else
+		awi->irq->wake_mask &= ~BIT(irqd_to_hwirq(d));
+	return 0;
 }
 
 static int aw9523_gpio_get_direction(struct gpio_chip *chip,
@@ -804,6 +860,7 @@ static const struct irq_chip aw9523_irq_chip = {
 	.irq_bus_lock = aw9523_irq_bus_lock,
 	.irq_bus_sync_unlock = aw9523_irq_bus_sync_unlock,
 	.irq_set_type = aw9523_gpio_irq_type,
+	.irq_set_wake = aw9523_irq_set_wake,
 	.flags = IRQCHIP_IMMUTABLE,
         GPIOCHIP_IRQ_RESOURCE_HELPERS,
 };
@@ -821,6 +878,8 @@ static int aw9523_init_irq(struct aw9523 *awi, int irq)
 		return -ENOMEM;
 
 	mutex_init(&awi->irq->lock);
+
+	awi->parent_irq = irq;
 
 	girq = &awi->gpio.irq;
 	gpio_irq_chip_set_chip(girq, &aw9523_irq_chip);
@@ -951,6 +1010,24 @@ static int aw9523_hw_init(struct aw9523 *awi)
 	return regmap_reinit_cache(awi->regmap, &aw9523_regmap);
 }
 
+static void aw9523_release_wake(void *data)
+{
+	struct aw9523 *awi = data;
+	int pin, ret;
+
+	guard(mutex)(&awi->irq->lock);
+	guard(mutex)(&awi->i2c_lock);
+	for (pin = 0; pin < awi->gpio.ngpio; pin++) {
+		if (!(awi->irq->wake_mask & BIT(pin)))
+			continue;
+		ret = irq_set_irq_wake(awi->parent_irq, 0);
+		if (ret)
+			dev_err(awi->dev, "Failed to release wake reference: %d\n", ret);
+		else
+			awi->irq->wake_mask &= ~BIT(pin);
+	}
+}
+
 static void aw9523_reset_action(void *data)
 {
 	struct aw9523 *awi = data;
@@ -1045,10 +1122,50 @@ static int aw9523_probe(struct i2c_client *client)
 						dev_name(dev), awi);
 		if (ret)
 			return ret;
+
+		ret = devm_add_action_or_reset(dev, aw9523_release_wake, awi);
+		if (ret)
+			return ret;
 	}
 
 	return 0;
 }
+
+static int aw9523_suspend(struct device *dev)
+{
+	struct aw9523 *awi = dev_get_drvdata(dev);
+	int ret, restore;
+
+	if (!awi->irq)
+		return 0;
+
+	guard(mutex)(&awi->irq->lock);
+	guard(mutex)(&awi->i2c_lock);
+	awi->irq->suspended = true;
+	ret = aw9523_irq_sync_masks(awi);
+	if (ret) {
+		awi->irq->suspended = false;
+		restore = aw9523_irq_sync_masks(awi);
+		if (restore)
+			dev_err(dev, "Failed to restore IRQ masks: %d\n", restore);
+	}
+	return ret;
+}
+
+static int aw9523_resume(struct device *dev)
+{
+	struct aw9523 *awi = dev_get_drvdata(dev);
+
+	if (!awi->irq)
+		return 0;
+
+	guard(mutex)(&awi->irq->lock);
+	guard(mutex)(&awi->i2c_lock);
+	awi->irq->suspended = false;
+	return aw9523_irq_sync_masks(awi);
+}
+
+static DEFINE_SIMPLE_DEV_PM_OPS(aw9523_pm_ops, aw9523_suspend, aw9523_resume);
 
 static const struct i2c_device_id aw9523_i2c_id_table[] = {
 	{ .name = "aw9523_i2c" },
@@ -1066,6 +1183,7 @@ static struct i2c_driver aw9523_driver = {
 	.driver = {
 		.name = "aw9523-pinctrl",
 		.of_match_table = of_aw9523_i2c_match,
+		.pm = pm_sleep_ptr(&aw9523_pm_ops),
 	},
 	.probe = aw9523_probe,
 	.id_table = aw9523_i2c_id_table,
