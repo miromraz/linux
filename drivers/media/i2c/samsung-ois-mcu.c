@@ -25,6 +25,7 @@
 #include <linux/device.h>
 #include <linux/gpio/consumer.h>
 #include <linux/i2c.h>
+#include <linux/limits.h>
 #include <linux/mod_devicetable.h>
 #include <linux/module.h>
 #include <linux/nvmem-consumer.h>
@@ -94,15 +95,19 @@ static int ois_write(struct ois_mcu *ois, u16 reg, const u8 *data, size_t len)
 		.len = 2 + len,
 		.buf = buf,
 	};
+	int ret;
 
-	if (WARN_ON(len > sizeof(buf) - 2))
+	if (WARN_ON(!len || len > sizeof(buf) - 2))
 		return -EINVAL;
 
 	buf[0] = reg >> 8;
 	buf[1] = reg & 0xff;
 	memcpy(buf + 2, data, len);
 
-	return i2c_transfer(ois->client->adapter, &msg, 1) == 1 ? 0 : -EIO;
+	ret = i2c_transfer(ois->client->adapter, &msg, 1);
+	if (ret < 0)
+		return ret;
+	return ret == 1 ? 0 : -EIO;
 }
 
 static int ois_write8(struct ois_mcu *ois, u16 reg, u8 val)
@@ -117,8 +122,15 @@ static int ois_read(struct ois_mcu *ois, u16 reg, u8 *data, size_t len)
 		{ .addr = ois->client->addr, .flags = 0, .len = 2, .buf = addr },
 		{ .addr = ois->client->addr, .flags = I2C_M_RD, .len = len, .buf = data },
 	};
+	int ret;
 
-	return i2c_transfer(ois->client->adapter, msgs, 2) == 2 ? 0 : -EIO;
+	if (WARN_ON(!len || len > U16_MAX))
+		return -EINVAL;
+
+	ret = i2c_transfer(ois->client->adapter, msgs, 2);
+	if (ret < 0)
+		return ret;
+	return ret == 2 ? 0 : -EIO;
 }
 
 /* Poll status until idle (0x01 or 0x13), matching cam_ois_init()'s 20-try
@@ -126,12 +138,14 @@ static int ois_read(struct ois_mcu *ois, u16 reg, u8 *data, size_t len)
  */
 static int ois_wait_idle(struct ois_mcu *ois, int tries)
 {
-	int i;
+	int i, ret;
 	u8 status;
 
 	for (i = 0; i < tries; i++) {
-		if (!ois_read(ois, OIS_REG_STATUS, &status, 1) &&
-		    (status == OIS_STATUS_IDLE_A || status == OIS_STATUS_IDLE_B))
+		ret = ois_read(ois, OIS_REG_STATUS, &status, 1);
+		if (ret)
+			return ret;
+		if (status == OIS_STATUS_IDLE_A || status == OIS_STATUS_IDLE_B)
 			return 0;
 		usleep_range(5000, 5050);
 	}
@@ -173,6 +187,26 @@ static void ois_power_off(struct ois_mcu *ois)
 	regulator_disable(ois->vdd);
 }
 
+/* A present cell must contain the complete field, never a partial value. */
+static int ois_read_cell(struct nvmem_cell *cell, u8 *data, size_t expected_len)
+{
+	size_t len;
+	u8 *value;
+	int ret = 0;
+
+	value = nvmem_cell_read(cell, &len);
+	if (IS_ERR(value))
+		return PTR_ERR(value);
+
+	if (len != expected_len)
+		ret = -EINVAL;
+	else
+		memcpy(data, value, len);
+	kfree(value);
+
+	return ret;
+}
+
 /* Ports cam_ois_init() + the init settings + OIS-centering steps that happen
  * on every real camera open.
  */
@@ -180,7 +214,6 @@ static int ois_android_init(struct ois_mcu *ois)
 {
 	u8 cal_mark = 0;
 	u8 xygg[EEPROM_OIS_XYGG_LEN];
-	size_t len;
 	s16 xgzero, ygzero;
 	long raw_x = 0, raw_y = 0; /* EFS gyro cal: not wired up yet, see below */
 	int ret;
@@ -193,26 +226,28 @@ static int ois_android_init(struct ois_mcu *ois)
 	 * reports valid OIS cal data.
 	 */
 	if (ois->cal_mark_cell) {
-		u8 *v = nvmem_cell_read(ois->cal_mark_cell, &len);
-
-		if (!IS_ERR(v)) {
-			cal_mark = v[0];
-			kfree(v);
-		}
+		ret = ois_read_cell(ois->cal_mark_cell, &cal_mark, sizeof(cal_mark));
+		if (ret)
+			return ret;
 	}
 	if (cal_mark == 0xBB && ois->xygg_cell) {
-		u8 *v = nvmem_cell_read(ois->xygg_cell, &len);
-
-		if (!IS_ERR(v)) {
-			memcpy(xygg, v, min_t(size_t, len, sizeof(xygg)));
-			kfree(v);
-			ois_write(ois, OIS_REG_XYGG, xygg, sizeof(xygg));
-		}
+		ret = ois_read_cell(ois->xygg_cell, xygg, sizeof(xygg));
+		if (ret)
+			return ret;
+		ret = ois_write(ois, OIS_REG_XYGG, xygg, sizeof(xygg));
+		if (ret)
+			return ret;
 	}
 
-	ois_write(ois, OIS_REG_GYRO_ORIENT, ois_gyro_orient, sizeof(ois_gyro_orient));
-	ois_write(ois, OIS_REG_TELE_POLE, ois_tele_pole, sizeof(ois_tele_pole));
-	ois_wait_idle(ois, 5);
+	ret = ois_write(ois, OIS_REG_GYRO_ORIENT, ois_gyro_orient, sizeof(ois_gyro_orient));
+	if (ret)
+		return ret;
+	ret = ois_write(ois, OIS_REG_TELE_POLE, ois_tele_pole, sizeof(ois_tele_pole));
+	if (ret)
+		return ret;
+	ret = ois_wait_idle(ois, 5);
+	if (ret)
+		return ret;
 
 	/*
 	 * raw_x/raw_y come from the vendor EFS FactoryApp gyro calibration,
@@ -225,27 +260,43 @@ static int ois_android_init(struct ois_mcu *ois)
 	{
 		u8 g[4] = { xgzero & 0xff, (xgzero >> 8) & 0xff,
 			    ygzero & 0xff, (ygzero >> 8) & 0xff };
-		ois_write(ois, OIS_REG_GYRO_OFFSET, g, sizeof(g));
+		ret = ois_write(ois, OIS_REG_GYRO_OFFSET, g, sizeof(g));
+		if (ret)
+			return ret;
 	}
-	ois_wait_idle(ois, 10);
+	ret = ois_wait_idle(ois, 10);
+	if (ret)
+		return ret;
 
-	ois_write8(ois, OIS_REG_AF_INIT_X, 0x80);
-	ois_write8(ois, OIS_REG_AF_INIT_Y, 0x80);
-	ois_write8(ois, OIS_REG_SHIFT_EN, 0x01);
+	ret = ois_write8(ois, OIS_REG_AF_INIT_X, 0x80);
+	if (ret)
+		return ret;
+	ret = ois_write8(ois, OIS_REG_AF_INIT_Y, 0x80);
+	if (ret)
+		return ret;
+	ret = ois_write8(ois, OIS_REG_SHIFT_EN, 0x01);
+	if (ret)
+		return ret;
 
 	{
 		u8 fade[2] = { 1000 & 0xff, (1000 >> 8) & 0xff };
 
-		ois_write(ois, OIS_REG_GGFADEUP, fade, sizeof(fade));
-		ois_write(ois, OIS_REG_GGFADEDOWN, fade, sizeof(fade));
+		ret = ois_write(ois, OIS_REG_GGFADEUP, fade, sizeof(fade));
+		if (ret)
+			return ret;
+		ret = ois_write(ois, OIS_REG_GGFADEDOWN, fade, sizeof(fade));
+		if (ret)
+			return ret;
 	}
 
-	ois_write(ois, OIS_REG_ANGLE_COMP_1, ois_angle_comp, sizeof(ois_angle_comp));
-	ois_write(ois, OIS_REG_ANGLE_COMP_2, ois_angle_comp, sizeof(ois_angle_comp));
+	ret = ois_write(ois, OIS_REG_ANGLE_COMP_1, ois_angle_comp, sizeof(ois_angle_comp));
+	if (ret)
+		return ret;
+	ret = ois_write(ois, OIS_REG_ANGLE_COMP_2, ois_angle_comp, sizeof(ois_angle_comp));
+	if (ret)
+		return ret;
 
-	ois_write8(ois, OIS_REG_MODULE_SEL, 0x01); /* select wide module */
-
-	return 0;
+	return ois_write8(ois, OIS_REG_MODULE_SEL, 0x01); /* select wide module */
 }
 
 static int ois_set_mode(struct ois_mcu *ois, u8 mode)
@@ -282,16 +333,29 @@ static int ois_runtime_resume(struct device *dev)
 
 	return 0;
 err:
+	/*
+	 * Reset also stops a servo enabled before a later init failure.
+	 * Do not issue more I2C transfers on a possibly broken bus.
+	 */
 	ois_power_off(ois);
+	dev_err(dev, "initialising OIS failed: %d\n", ret);
 	return ret;
 }
 
 static int ois_runtime_suspend(struct device *dev)
 {
 	struct ois_mcu *ois = dev_get_drvdata(dev);
+	int ret;
 
-	ois_write8(ois, OIS_REG_CTRL, 0x00); /* servo off */
-	usleep_range(20000, 21000);
+	ret = ois_write8(ois, OIS_REG_CTRL, 0x00); /* servo off */
+	if (ret)
+		dev_warn(dev, "stopping OIS servo failed: %d\n", ret);
+	else
+		usleep_range(20000, 21000);
+	/*
+	 * Reset stops the MCU even if the servo-off command failed. Once
+	 * powered off, report success so runtime PM records it as suspended.
+	 */
 	ois_power_off(ois);
 	return 0;
 }
@@ -329,6 +393,22 @@ static int ois_link_sensor(struct ois_mcu *ois)
 	return 0;
 }
 
+/* Only an absent optional cell is harmless; preserve provider errors. */
+static struct nvmem_cell *ois_get_optional_cell(struct device *dev, const char *name)
+{
+	struct nvmem_cell *cell;
+
+	/* Calibration is optional when the NVMEM subsystem is disabled. */
+	if (!IS_ENABLED(CONFIG_NVMEM))
+		return NULL;
+
+	cell = devm_nvmem_cell_get(dev, name);
+	if (IS_ERR(cell) && PTR_ERR(cell) == -ENOENT)
+		return NULL;
+
+	return cell;
+}
+
 static int ois_probe(struct i2c_client *client)
 {
 	struct device *dev = &client->dev;
@@ -359,12 +439,14 @@ static int ois_probe(struct i2c_client *client)
 	/* Optional: wide-cal data from the module EEPROM. Absent until the
 	 * EEPROM node exposes these nvmem cells; the servo runs without it.
 	 */
-	ois->cal_mark_cell = devm_nvmem_cell_get(dev, "cal-mark");
+	ois->cal_mark_cell = ois_get_optional_cell(dev, "cal-mark");
 	if (IS_ERR(ois->cal_mark_cell))
-		ois->cal_mark_cell = NULL;
-	ois->xygg_cell = devm_nvmem_cell_get(dev, "xygg");
+		return dev_err_probe(dev, PTR_ERR(ois->cal_mark_cell),
+				     "getting cal-mark cell\n");
+	ois->xygg_cell = ois_get_optional_cell(dev, "xygg");
 	if (IS_ERR(ois->xygg_cell))
-		ois->xygg_cell = NULL;
+		return dev_err_probe(dev, PTR_ERR(ois->xygg_cell),
+				     "getting xygg cell\n");
 
 	ret = ois_link_sensor(ois);
 	if (ret)
@@ -381,6 +463,9 @@ static void ois_remove(struct i2c_client *client)
 	struct ois_mcu *ois = i2c_get_clientdata(client);
 
 	pm_runtime_disable(&client->dev);
+	if (IS_ENABLED(CONFIG_PM) && !pm_runtime_status_suspended(&client->dev))
+		ois_runtime_suspend(&client->dev);
+	pm_runtime_set_suspended(&client->dev);
 	if (ois->sensor_link)
 		device_link_del(ois->sensor_link);
 }
