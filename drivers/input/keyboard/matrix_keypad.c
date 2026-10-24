@@ -30,6 +30,7 @@ struct matrix_keypad {
 	/* key debounce interval in milli-second */
 	unsigned int debounce_ms;
 	bool drive_inactive_cols;
+	bool confirm_scan;
 
 	struct gpio_desc *row_gpios[MATRIX_MAX_ROWS];
 	unsigned int num_row_gpios;
@@ -116,39 +117,38 @@ static uint32_t read_row_state(struct matrix_keypad *keypad)
 	return row_state;
 }
 
-/*
- * This gets the keys from keyboard and reports it to input subsystem
- */
-static void matrix_keypad_scan(struct work_struct *work)
+/* Read the whole matrix into state[] (one word per column) without reporting. */
+static void matrix_keypad_read_state(struct matrix_keypad *keypad,
+				     u32 *state)
 {
-	struct matrix_keypad *keypad =
-		container_of(work, struct matrix_keypad, work.work);
-	struct input_dev *input_dev = keypad->input_dev;
-	const unsigned short *keycodes = input_dev->keycode;
-	uint32_t new_state[MATRIX_MAX_COLS];
-	int row, col, code;
-	u32 init_row_state, new_row_state;
-
-	/* read initial row state to detect changes between scan */
-	init_row_state = read_row_state(keypad);
+	int col;
 
 	/* de-activate all columns for scanning */
 	activate_all_cols(keypad, false);
 
-	memset(new_state, 0, sizeof(new_state));
+	memset(state, 0, sizeof(u32) * MATRIX_MAX_COLS);
 
 	/* assert each column and read the row status out */
 	for (col = 0; col < keypad->num_col_gpios; col++) {
 
 		activate_col(keypad, col, true);
 
-		new_state[col] = read_row_state(keypad);
+		state[col] = read_row_state(keypad);
 
 		activate_col(keypad, col, false);
 	}
+}
+
+/* Report the difference between new_state[] and the last reported state. */
+static void matrix_keypad_report_state(struct matrix_keypad *keypad,
+				       const u32 *new_state)
+{
+	struct input_dev *input_dev = keypad->input_dev;
+	const unsigned short *keycodes = input_dev->keycode;
+	int row, col, code;
 
 	for (col = 0; col < keypad->num_col_gpios; col++) {
-		uint32_t bits_changed;
+		u32 bits_changed;
 
 		bits_changed = keypad->last_key_state[col] ^ new_state[col];
 		if (bits_changed == 0)
@@ -167,10 +167,60 @@ static void matrix_keypad_scan(struct work_struct *work)
 	}
 	input_sync(input_dev);
 
-	memcpy(keypad->last_key_state, new_state, sizeof(new_state));
+	memcpy(keypad->last_key_state, new_state,
+	       sizeof(u32) * MATRIX_MAX_COLS);
+}
 
+/*
+ * The interrupt path scans once per edge, so a key that a scan of a bouncing
+ * matrix reports by mistake stays reported until the next edge. Where that
+ * happens, only trust a scan that a second one confirms.
+ */
+static bool matrix_keypad_settled(struct matrix_keypad *keypad,
+				  const u32 *state)
+{
+	u32 confirm[MATRIX_MAX_COLS];
+
+	if (!keypad->confirm_scan)
+		return true;
+
+	matrix_keypad_read_state(keypad, confirm);
+
+	return !memcmp(state, confirm, sizeof(confirm));
+}
+
+/*
+ * This gets the keys from keyboard and reports it to input subsystem
+ */
+static void matrix_keypad_scan(struct work_struct *work)
+{
+	struct matrix_keypad *keypad =
+		container_of(work, struct matrix_keypad, work.work);
+	u32 state[MATRIX_MAX_COLS];
+	u32 init_row_state, new_row_state;
+
+	/* read initial row state to detect changes between scan */
+	init_row_state = read_row_state(keypad);
+
+	matrix_keypad_read_state(keypad, state);
+	if (!matrix_keypad_settled(keypad, state)) {
+		/* Rescan later, without reporting or enabling the row IRQs. */
+		activate_all_cols(keypad, true);
+		scoped_guard(mutex, &keypad->lock) {
+			if (likely(!keypad->stopped)) {
+				schedule_delayed_work(&keypad->work,
+					msecs_to_jiffies(keypad->debounce_ms));
+				return;
+			}
+		}
+		/* Balance the disabled rows before stop disables them again. */
+		goto out_enable_irqs;
+	}
+
+	matrix_keypad_report_state(keypad, state);
 	activate_all_cols(keypad, true);
 
+out_enable_irqs:
 	/* Enable IRQs again */
 	scoped_guard(mutex, &keypad->lock) {
 		keypad->scan_pending = false;
@@ -481,6 +531,8 @@ static int matrix_keypad_probe(struct platform_device *pdev)
 
 	keypad->drive_inactive_cols =
 		device_property_read_bool(&pdev->dev, "drive-inactive-cols");
+	keypad->confirm_scan =
+		device_property_read_bool(&pdev->dev, "confirm-scan");
 	device_property_read_u32(&pdev->dev, "debounce-delay-ms",
 				 &keypad->debounce_ms);
 	device_property_read_u32(&pdev->dev, "col-scan-delay-us",
