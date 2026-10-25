@@ -13,12 +13,14 @@
 #include <linux/mfd/mt6397/core.h>
 #include <linux/module.h>
 #include <linux/mutex.h>
+#include <linux/nvmem-provider.h>
 #include <linux/of.h>
 #include <linux/platform_device.h>
 #include <linux/reboot-mode.h>
 #include <linux/regmap.h>
 #include <linux/rtc.h>
 #include <linux/string.h>
+#include <linux/unaligned.h>
 #include <linux/mfd/mt6397/rtc.h>
 
 static int mtk_rtc_write_trigger(struct mt6397_rtc *rtc)
@@ -440,6 +442,79 @@ static int mtk_rtc_reboot_mode_register(struct mt6397_rtc *rtc,
 }
 #endif
 
+/*
+ * RTC_SPAR1 as a two-byte nvmem device, for boards whose boot loader counts
+ * the boots there that did not reach the operating system.
+ */
+static int mtk_rtc_bootcount_read(void *priv, unsigned int offset,
+				  void *val, size_t bytes)
+{
+	struct mt6397_rtc *rtc = priv;
+	u32 v;
+	int ret;
+
+	if (offset || bytes != sizeof(u16))
+		return -EINVAL;
+
+	mutex_lock(&rtc->lock);
+	ret = regmap_read(rtc->regmap, rtc->addr_base + RTC_SPAR1, &v);
+	mutex_unlock(&rtc->lock);
+	if (ret)
+		return ret;
+
+	put_unaligned_le16(v, val);
+	return 0;
+}
+
+static int mtk_rtc_bootcount_write(void *priv, unsigned int offset,
+				   void *val, size_t bytes)
+{
+	struct mt6397_rtc *rtc = priv;
+	int ret;
+
+	if (offset || bytes != sizeof(u16))
+		return -EINVAL;
+
+	/* Share the RTC lock with time/alarm commits touching the same block. */
+	mutex_lock(&rtc->lock);
+	ret = regmap_write(rtc->regmap, rtc->addr_base + RTC_SPAR1,
+			   get_unaligned_le16(val));
+	/*
+	 * A bare regmap_write only stages the value; like the time and alarm
+	 * setters it must be latched into the always-on RTC with a write
+	 * trigger, otherwise the register keeps its previous contents and the
+	 * bootcount clear silently no-ops (U-Boot then never sees the reset).
+	 */
+	if (!ret)
+		ret = mtk_rtc_write_trigger(rtc);
+	mutex_unlock(&rtc->lock);
+
+	return ret;
+}
+
+static int mtk_rtc_bootcount_register(struct mt6397_rtc *rtc)
+{
+	struct nvmem_device *nvmem;
+	struct nvmem_config cfg = {
+		.dev		= &rtc->rtc_dev->dev,
+		.owner		= THIS_MODULE,
+		.name		= "mt6397-rtc-bootcount",
+		.id		= NVMEM_DEVID_NONE,
+		.type		= NVMEM_TYPE_BATTERY_BACKED,
+		.size		= 2,
+		.word_size	= 2,
+		.stride		= 2,
+		.root_only	= true,
+		.reg_read	= mtk_rtc_bootcount_read,
+		.reg_write	= mtk_rtc_bootcount_write,
+		.priv		= rtc,
+	};
+
+	/* Keep the RTC firmware node reserved for the alarm spare bytes. */
+	nvmem = devm_nvmem_register(rtc->rtc_dev->dev.parent, &cfg);
+	return PTR_ERR_OR_ZERO(nvmem);
+}
+
 static int mtk_rtc_probe(struct platform_device *pdev)
 {
 	struct resource *res;
@@ -506,6 +581,12 @@ static int mtk_rtc_probe(struct platform_device *pdev)
 	ret = mtk_rtc_reboot_mode_register(rtc, &pdev->dev);
 	if (ret)
 		dev_warn(&pdev->dev, "failed to register reboot mode: %d\n", ret);
+
+	if (of_property_read_bool(pdev->dev.of_node, "mediatek,bootcount")) {
+		ret = mtk_rtc_bootcount_register(rtc);
+		if (ret)
+			dev_warn(&pdev->dev, "failed to register bootcount: %d\n", ret);
+	}
 
 	nvmem_cfg.priv = rtc;
 
