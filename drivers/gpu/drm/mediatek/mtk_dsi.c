@@ -1030,7 +1030,22 @@ static int mtk_dsi_bind(struct device *dev, struct device *master, void *data)
 	if (ret)
 		return ret;
 
-	return device_reset_optional(dev);
+	/*
+	 * A synchronous reset only reaches the DSI block while its engine
+	 * clock runs, and with DRM_MEDIATEK built as a module the bind runs
+	 * after clk_disable_unused() has gated it. Enable the engine clock
+	 * around the reset. The DSI block has no runtime PM of its own; its
+	 * power domain is resident as mtk_dsi_poweron() already assumes.
+	 */
+	ret = clk_prepare_enable(dsi->engine_clk);
+	if (ret)
+		return ret;
+
+	ret = device_reset_optional(dev);
+
+	clk_disable_unprepare(dsi->engine_clk);
+
+	return ret;
 }
 
 static void mtk_dsi_unbind(struct device *dev, struct device *master,
