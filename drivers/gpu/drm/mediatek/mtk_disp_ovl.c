@@ -690,6 +690,25 @@ static int mtk_disp_ovl_probe(struct platform_device *pdev)
 	priv->data = of_device_get_match_data(dev);
 	platform_set_drvdata(pdev, priv);
 
+	/*
+	 * DRM_MEDIATEK is a module, so this runs after clk_disable_unused()
+	 * has gated the engine clock. The bootloader keeps OVL0 running to
+	 * show its logo and can leave a frame-completion interrupt latched;
+	 * requesting the IRQ would then immediately run the handler, which
+	 * acknowledges it by writing DISP_REG_OVL_INTSTA on the now unclocked
+	 * engine. Mask and clear the interrupt registers with the clock
+	 * enabled first, as mtk_disp_rdma_probe() does. The MM power domain is
+	 * resident at probe, so the clock is the only reference needed.
+	 */
+	ret = clk_prepare_enable(priv->clk);
+	if (ret)
+		return dev_err_probe(dev, ret, "failed to enable ovl clk\n");
+
+	writel(0x0, priv->regs + DISP_REG_OVL_INTEN);
+	writel(0x0, priv->regs + DISP_REG_OVL_INTSTA);
+
+	clk_disable_unprepare(priv->clk);
+
 	ret = devm_request_irq(dev, irq, mtk_disp_ovl_irq_handler,
 			       IRQF_TRIGGER_NONE, dev_name(dev), priv);
 	if (ret < 0)
