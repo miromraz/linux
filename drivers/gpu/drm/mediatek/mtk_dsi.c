@@ -1315,6 +1315,23 @@ static int mtk_dsi_probe(struct platform_device *pdev)
 
 	platform_set_drvdata(pdev, dsi);
 
+	/*
+	 * DRM_MEDIATEK is a module, so this runs after clk_disable_unused()
+	 * has gated the engine clock. If the bootloader left a DSI interrupt
+	 * pending, requesting the IRQ would run mtk_dsi_irq() against an
+	 * unclocked engine. Mask and clear the interrupt registers with the
+	 * engine clock enabled first; the MM power domain is resident at
+	 * probe, so the clock is the only reference needed.
+	 */
+	ret = clk_prepare_enable(dsi->engine_clk);
+	if (ret)
+		return dev_err_probe(dev, ret, "Failed to enable engine clock\n");
+
+	writel(0, dsi->regs + DSI_INTEN);
+	writel(0, dsi->regs + DSI_INTSTA);
+
+	clk_disable_unprepare(dsi->engine_clk);
+
 	ret = devm_request_irq(&pdev->dev, irq_num, mtk_dsi_irq,
 			       IRQF_TRIGGER_NONE, dev_name(&pdev->dev), dsi);
 	if (ret)
