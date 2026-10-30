@@ -409,9 +409,21 @@ static int mtk_disp_rdma_probe(struct platform_device *pdev)
 	if (ret && (ret != -EINVAL))
 		return dev_err_probe(dev, ret, "Failed to get rdma fifo size\n");
 
+	/*
+	 * DRM_MEDIATEK is a module, so this runs after clk_disable_unused()
+	 * has gated the engine clock. Enable it while disabling and clearing
+	 * the interrupt registers, so the writes are not issued to an
+	 * unclocked engine. The MM power domain is resident at probe.
+	 */
+	ret = clk_prepare_enable(priv->clk);
+	if (ret)
+		return dev_err_probe(dev, ret, "failed to enable rdma clk\n");
+
 	/* Disable and clear pending interrupts */
 	writel(0x0, priv->regs + DISP_REG_RDMA_INT_ENABLE);
 	writel(0x0, priv->regs + DISP_REG_RDMA_INT_STATUS);
+
+	clk_disable_unprepare(priv->clk);
 
 	ret = devm_request_irq(dev, irq, mtk_disp_rdma_irq_handler,
 			       IRQF_TRIGGER_NONE, dev_name(dev), priv);
