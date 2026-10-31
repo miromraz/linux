@@ -130,6 +130,9 @@
 		(P2C_FORCE_VBUSVALID | P2C_FORCE_AVALID | P2C_FORCE_BVALID | \
 		 P2C_FORCE_SESSEND)
 
+#define U3P_U2PHYDMON1		0x074
+#define P2C_USB20_LINE_STATE		GENMASK(23, 22)
+
 #define U3P_U2PHYBC12C		0x080
 #define P2C_RG_CHGDT_EN		BIT(0)
 
@@ -364,6 +367,7 @@ struct mtk_phy_instance {
 	int discth;
 	int pre_emphasis;
 	bool bc12_en;
+	bool chg_det;
 	bool type_force_mode;
 };
 
@@ -963,12 +967,69 @@ static void u2_phy_instance_power_on(struct mtk_tphy *tphy,
 	dev_dbg(tphy->dev, "%s(%d)\n", __func__, index);
 }
 
+/*
+ * BC1.2 charger-type detection by a companion PMIC, whose D+/D- sources and
+ * comparators reach the port through the BC1.1 switch. The switch is only
+ * written under the PHY mutex: here, in init, and when power off or exit take
+ * the lines back from a detector, which then fails its exit.
+ */
+static int u2_phy_instance_chg_det_enter(struct phy *phy,
+					 struct mtk_phy_instance *instance)
+{
+	void __iomem *com = instance->u2_banks.com;
+	u32 line_state;
+
+	/* Clocks and supplies are only up once the controller powered the port */
+	if (!phy->power_count)
+		return -EAGAIN;
+
+	if (instance->chg_det)
+		return -EBUSY;
+
+	/*
+	 * Exactly one line high (J or K): the gadget pull-up is on and a host
+	 * sees it. Taking the lines would break the enumeration.
+	 */
+	line_state = FIELD_GET(P2C_USB20_LINE_STATE,
+			       readl(com + U3P_U2PHYDMON1));
+	if (line_state == 1 || line_state == 2)
+		return -EBUSY;
+
+	mtk_phy_set_bits(com + U3P_USBPHYACR6, PA6_RG_U2_BC11_SW_EN);
+	instance->chg_det = true;
+
+	return 0;
+}
+
+static void u2_phy_instance_chg_det_release(struct mtk_phy_instance *instance)
+{
+	if (!instance->chg_det)
+		return;
+
+	mtk_phy_clear_bits(instance->u2_banks.com + U3P_USBPHYACR6,
+			   PA6_RG_U2_BC11_SW_EN);
+	instance->chg_det = false;
+}
+
+static int u2_phy_instance_chg_det_exit(struct mtk_phy_instance *instance)
+{
+	/* Taken back by power off or exit: the detection is not valid */
+	if (!instance->chg_det)
+		return -ESTALE;
+
+	u2_phy_instance_chg_det_release(instance);
+
+	return 0;
+}
+
 static void u2_phy_instance_power_off(struct mtk_tphy *tphy,
 	struct mtk_phy_instance *instance)
 {
 	struct u2phy_banks *u2_banks = &instance->u2_banks;
 	void __iomem *com = u2_banks->com;
 	u32 index = instance->index;
+
+	u2_phy_instance_chg_det_release(instance);
 
 	/* OTG Disable */
 	mtk_phy_clear_bits(com + U3P_USBPHYACR6, PA6_RG_U2_OTG_VBUSCMP_EN);
@@ -995,6 +1056,8 @@ static void u2_phy_instance_exit(struct mtk_tphy *tphy,
 	struct u2phy_banks *u2_banks = &instance->u2_banks;
 	void __iomem *com = u2_banks->com;
 	u32 index = instance->index;
+
+	u2_phy_instance_chg_det_release(instance);
 
 	if (tphy->pdata->avoid_rx_sen_degradation && index) {
 		mtk_phy_clear_bits(com + U3D_U2PHYDCR0, P2C_RG_SIF_U2PLL_FORCE_ON);
@@ -1530,6 +1593,23 @@ static int mtk_phy_set_mode(struct phy *phy, enum phy_mode mode, int submode)
 	return 0;
 }
 
+static int mtk_phy_notify_state(struct phy *phy, union phy_notify state)
+{
+	struct mtk_phy_instance *instance = phy_get_drvdata(phy);
+
+	if (instance->type != PHY_TYPE_USB2)
+		return -EOPNOTSUPP;
+
+	switch (state.usb_state) {
+	case PHY_USB_CHG_DET_ENTER:
+		return u2_phy_instance_chg_det_enter(phy, instance);
+	case PHY_USB_CHG_DET_EXIT:
+		return u2_phy_instance_chg_det_exit(instance);
+	default:
+		return -EINVAL;
+	}
+}
+
 static struct phy *mtk_phy_xlate(struct device *dev,
 					const struct of_phandle_args *args)
 {
@@ -1595,6 +1675,7 @@ static const struct phy_ops mtk_tphy_ops = {
 	.power_on	= mtk_phy_power_on,
 	.power_off	= mtk_phy_power_off,
 	.set_mode	= mtk_phy_set_mode,
+	.notify_phystate = mtk_phy_notify_state,
 	.owner		= THIS_MODULE,
 };
 
