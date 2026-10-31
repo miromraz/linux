@@ -17159,6 +17159,7 @@ L:	linux-pm@vger.kernel.org
 L:	linux-mediatek@lists.infradead.org (moderated for non-subscribers)
 S:	Maintained
 F:	Documentation/devicetree/bindings/power/supply/mediatek,mt6351-charger-detector.yaml
+F:	drivers/power/supply/mt6351_charger_detect*.c
 
 MEDIATEK MT6351 LOW BATTERY DRIVER
 M:	miromraz <mraz.miro@seznam.cz>

@@ -272,6 +272,39 @@ config BATTERY_MT6351
 	  This driver can also be built as a module. If so, the module will
 	  be called mt6351_fuel_gauge.
 
+config CHARGER_MT6351_DETECT
+	tristate "MediaTek MT6351 PMIC BC1.2 charger-type detection"
+	depends on MFD_MT6397
+	depends on GENERIC_PHY
+	help
+	  Say Y here to enable USB Battery Charging 1.2 charger-type detection
+	  with the MediaTek MT6351 PMIC. When VBUS appears, the detector
+	  classifies the USB port as a standard downstream port (SDP), a
+	  charging downstream port (CDP) or a dedicated charging port (DCP)
+	  and reports the input current the port may supply to the charger.
+
+	  Detection borrows D+/D- from the USB PHY and only runs on a fresh
+	  VBUS attach, or at probe if VBUS is already present, once the USB
+	  controller has powered the PHY. It is skipped, and the port reported
+	  as SDP, while a host sees a connected USB gadget.
+
+	  This driver can also be built as a module. If so, the module will
+	  be called mt6351_charger_detect.
+
+config CHARGER_MT6351_DETECT_KUNIT_TEST
+	bool "KUnit tests for MT6351 BC1.2 charger-type detection" if !KUNIT_ALL_TESTS
+	depends on KUNIT=y && CHARGER_MT6351_DETECT
+	default KUNIT_ALL_TESTS
+	help
+	  Exercise the BC1.2 decision tree of the MT6351 charger-type detector
+	  with simulated comparator results: SDP, CDP and DCP ports, chargers
+	  without data contact, and comparator read errors, which must fall
+	  back to SDP. Also checks the input current reported for each type,
+	  the guard that stops detection while VBUS keeps bouncing, and the
+	  bounded wait for the USB controller to power the PHY.
+
+	  If unsure, say N.
+
 config BATTERY_INTEL_DC_TI
 	tristate "Intel Bay / Cherry Trail Dollar Cove TI battery driver"
 	depends on INTEL_SOC_PMIC_CHTDC_TI && INTEL_DC_TI_ADC && IIO && ACPI
