@@ -866,9 +866,10 @@ static void bq25890_charger_external_power_changed(struct power_supply *psy)
 
 /*
  * The BQ25896 has no D+/D- and no CC pins, so it cannot see the Type-C current
- * a USB-C source advertises through its Rp resistor. A Type-C port controller
- * wired as our supplier (DT "power-supplies") reports that current as
- * POWER_SUPPLY_PROP_CURRENT_MAX; return it, or 0 when no such source is known.
+ * a USB-C source advertises through its Rp resistor, nor detect a BC1.2 charger.
+ * Suppliers wired through DT "power-supplies", a Type-C port controller and a
+ * BC1.2 detector, report such a current as POWER_SUPPLY_PROP_CURRENT_MAX. Return
+ * the largest one, or 0 when no such source is known.
  */
 static int bq25896_typec_input_current_ua(struct bq25890_device *bq)
 {
@@ -877,9 +878,9 @@ static int bq25896_typec_input_current_ua(struct bq25890_device *bq)
 	if (!bq->charger)
 		return 0;
 
-	if (power_supply_get_property_from_supplier(bq->charger,
-						    POWER_SUPPLY_PROP_CURRENT_MAX,
-						    &val))
+	if (power_supply_get_max_property_from_suppliers(bq->charger,
+							 POWER_SUPPLY_PROP_CURRENT_MAX,
+							 &val))
 		return 0;
 
 	return val.intval;
