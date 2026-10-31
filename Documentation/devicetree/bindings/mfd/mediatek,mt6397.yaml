@@ -155,6 +155,11 @@ properties:
     $ref: /schemas/power/supply/mediatek,mt6351-fuel-gauge.yaml#
     unevaluatedProperties: false
 
+  charger-detector:
+    type: object
+    $ref: /schemas/power/supply/mediatek,mt6351-charger-detector.yaml#
+    unevaluatedProperties: false
+
   voltage-monitor:
     type: object
     $ref: /schemas/hwmon/mediatek,mt6351-lbat.yaml#
@@ -483,6 +488,7 @@ allOf:
       properties:
         accdet: false
         fuel-gauge: false
+        charger-detector: false
         rtc:
           properties:
             mediatek,bootcount: false
