@@ -687,6 +687,19 @@ DEFINE_SHOW_ATTRIBUTE(phy_type);
 /* these files will be removed when phy is released by phy core */
 static void phy_debugfs_init(struct mtk_phy_instance *inst)
 {
+	struct dentry *dentry;
+
+	/*
+	 * A port may have several consumers, such as a dual-role controller
+	 * and its xHCI host, and is translated for each of them. Create the
+	 * files only once.
+	 */
+	dentry = debugfs_lookup("type", inst->phy->debugfs);
+	if (dentry) {
+		dput(dentry);
+		return;
+	}
+
 	debugfs_create_file("type", 0444, inst->phy->debugfs, inst, &phy_type_fops);
 
 	switch (inst->type) {
