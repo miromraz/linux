@@ -60,8 +60,23 @@ enum phy_ufs_state {
 	PHY_UFS_HIBERN8_EXIT,
 };
 
+/*
+ * USB Battery Charging (BC1.2) detection by a charger detector outside the
+ * USB2 PHY, such as a PMIC, that senses the port through the PHY D+/D- lines:
+ * PHY_USB_CHG_DET_ENTER hands D+/D- to the detector, PHY_USB_CHG_DET_EXIT
+ * gives them back to the USB transceiver. The PHY may refuse to enter, for
+ * instance while the USB controller has not powered it or a host sees the
+ * gadget connected, and fails the exit if it took the lines back meanwhile,
+ * which invalidates the detection.
+ */
+enum phy_usb_state {
+	PHY_USB_CHG_DET_ENTER,
+	PHY_USB_CHG_DET_EXIT,
+};
+
 union phy_notify {
 	enum phy_ufs_state ufs_state;
+	enum phy_usb_state usb_state;
 };
 
 /**
