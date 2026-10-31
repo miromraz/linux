@@ -133,6 +133,10 @@ static const struct resource mt6351_accdet_resources[] = {
 	DEFINE_RES_IRQ_NAMED(MT6351_IRQ_ACCDET_EINT, "accdet_eint"),
 };
 
+static const struct resource mt6351_chrdet_resources[] = {
+	DEFINE_RES_IRQ_NAMED(MT6351_IRQ_CHRDET, "chrdet"),
+};
+
 static const struct resource mt6351_lbat_resources[] = {
 	DEFINE_RES_IRQ_NAMED(MT6351_IRQ_BAT_L, "bat-low"),
 	DEFINE_RES_IRQ_NAMED(MT6351_IRQ_BAT_H, "bat-high"),
@@ -279,6 +283,11 @@ static const struct mfd_cell mt6351_devs[] = {
 	}, {
 		.name = "mt6351-fuel-gauge",
 		.of_compatible = "mediatek,mt6351-fuel-gauge",
+	}, {
+		.name = "mt6351-charger-detector",
+		.num_resources = ARRAY_SIZE(mt6351_chrdet_resources),
+		.resources = mt6351_chrdet_resources,
+		.of_compatible = "mediatek,mt6351-charger-detector",
 	}, {
 		.name = "mt6351-lbat",
 		.num_resources = ARRAY_SIZE(mt6351_lbat_resources),
