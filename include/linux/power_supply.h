@@ -906,6 +906,9 @@ extern int power_supply_am_i_supplied(struct power_supply *psy);
 int power_supply_get_property_from_supplier(struct power_supply *psy,
 					    enum power_supply_property psp,
 					    union power_supply_propval *val);
+int power_supply_get_max_property_from_suppliers(struct power_supply *psy,
+						 enum power_supply_property psp,
+						 union power_supply_propval *val);
 
 static inline bool
 power_supply_supports_maintenance_charging(struct power_supply_battery_info *info)

@@ -451,6 +451,66 @@ int power_supply_get_property_from_supplier(struct power_supply *psy,
 }
 EXPORT_SYMBOL_GPL(power_supply_get_property_from_supplier);
 
+struct psy_get_max_supplier_prop_data {
+	struct power_supply *psy;
+	enum power_supply_property psp;
+	int max;
+	bool found;
+};
+
+static int __power_supply_get_supplier_max_property(struct power_supply *epsy,
+						    void *_data)
+{
+	struct psy_get_max_supplier_prop_data *data = _data;
+	union power_supply_propval val;
+
+	if (__power_supply_is_supplied_by(epsy, data->psy) &&
+	    !power_supply_get_property(epsy, data->psp, &val)) {
+		if (!data->found || val.intval > data->max)
+			data->max = val.intval;
+		data->found = true;
+	}
+
+	return 0; /* Always visit every supplier */
+}
+
+/**
+ * power_supply_get_max_property_from_suppliers() - Largest value of a supplier property
+ * @psy: Power supply whose suppliers are queried
+ * @psp: Integer property to read from each supplier
+ * @val: Filled with the largest value read on success
+ *
+ * Like power_supply_get_property_from_supplier(), but for a supply fed by
+ * several suppliers that advertise the same property, such as a charger whose
+ * input current budget is reported both by a Type-C port controller (Rp
+ * current) and by a BC1.2 charger-type detector. Every supplier is queried and
+ * suppliers that fail to report @psp are skipped.
+ *
+ * Context: Process context, may sleep.
+ * Return: 0 on success, -ENODEV if no supplier reports @psp, or another
+ * negative error code.
+ */
+int power_supply_get_max_property_from_suppliers(struct power_supply *psy,
+						 enum power_supply_property psp,
+						 union power_supply_propval *val)
+{
+	struct psy_get_max_supplier_prop_data data = {
+		.psy = psy,
+		.psp = psp,
+	};
+	int ret;
+
+	ret = power_supply_for_each_psy(&data, __power_supply_get_supplier_max_property);
+	if (ret < 0)
+		return ret;
+	if (!data.found)
+		return -ENODEV;
+
+	val->intval = data.max;
+	return 0;
+}
+EXPORT_SYMBOL_GPL(power_supply_get_max_property_from_suppliers);
+
 static int power_supply_match_device_by_name(struct device *dev, const void *data)
 {
 	const char *name = data;
