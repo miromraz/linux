@@ -1077,9 +1077,14 @@ static int btcvsd_loopback_set(struct snd_kcontrol *kcontrol,
 	if (ucontrol->value.integer.value[0]) {
 		mtk_btcvsd_snd_set_state(bt, bt->tx, BT_SCO_STATE_LOOPBACK);
 		mtk_btcvsd_snd_set_state(bt, bt->rx, BT_SCO_STATE_LOOPBACK);
-	} else {
-		mtk_btcvsd_snd_set_state(bt, bt->tx, BT_SCO_STATE_RUNNING);
-		mtk_btcvsd_snd_set_state(bt, bt->rx, BT_SCO_STATE_RUNNING);
+	} else if (bt->tx->state == BT_SCO_STATE_LOOPBACK) {
+		/* A running state with no stream would leave the IRQ on. */
+		mtk_btcvsd_snd_set_state(bt, bt->tx, bt->tx->substream ?
+					 BT_SCO_STATE_RUNNING :
+					 BT_SCO_STATE_IDLE);
+		mtk_btcvsd_snd_set_state(bt, bt->rx, bt->rx->substream ?
+					 BT_SCO_STATE_RUNNING :
+					 BT_SCO_STATE_IDLE);
 	}
 	return 0;
 }
