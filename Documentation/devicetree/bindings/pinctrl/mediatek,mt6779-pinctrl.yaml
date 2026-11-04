@@ -112,6 +112,11 @@ allOf:
         - "#interrupt-cells"
 
 patternProperties:
+  "-hog(-[0-9]+)?$":
+    type: object
+    required:
+      - gpio-hog
+
   '(-[0-9]+|-pins)$':
     type: object
     additionalProperties: false
