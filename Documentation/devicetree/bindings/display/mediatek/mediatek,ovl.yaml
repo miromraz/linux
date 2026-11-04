@@ -65,6 +65,11 @@ properties:
       the power controller specified by phandle. See
       Documentation/devicetree/bindings/power/power-domain.yaml for details.
 
+  resets:
+    description: The engine reset line (an MMSYS software reset), pulsed at
+      bind time to clear the state left behind by the bootloader.
+    maxItems: 1
+
   clocks:
     items:
       - description: OVL Clock
