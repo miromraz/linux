@@ -7,7 +7,8 @@
 
 #include <linux/mfd/syscon.h>
 #include <linux/module.h>
-#include <linux/of_address.h>
+#include <linux/of.h>
+#include <linux/platform_device.h>
 #include <linux/sched/clock.h>
 
 #include <sound/soc.h>
@@ -1259,6 +1260,11 @@ static const struct snd_soc_component_driver mtk_btcvsd_snd_platform = {
 	.copy		= mtk_pcm_btcvsd_copy,
 };
 
+static void mtk_btcvsd_snd_close_gate(void *data)
+{
+	mtk_btcvsd_snd_irq_disable(data);
+}
+
 static int mtk_btcvsd_snd_probe(struct platform_device *pdev)
 {
 	int ret;
@@ -1292,42 +1298,26 @@ static int mtk_btcvsd_snd_probe(struct platform_device *pdev)
 	mtk_btcvsd_snd_tx_init(btcvsd);
 	mtk_btcvsd_snd_rx_init(btcvsd);
 
-	/* irq */
 	irq_id = platform_get_irq(pdev, 0);
-	if (irq_id <= 0)
-		return irq_id < 0 ? irq_id : -ENXIO;
-
-	ret = devm_request_irq(dev, irq_id, mtk_btcvsd_snd_irq_handler,
-			       IRQF_TRIGGER_LOW, "BTCVSD_ISR_Handle",
-			       (void *)btcvsd);
-	if (ret) {
-		dev_err(dev, "could not request_irq for BTCVSD_ISR_Handle\n");
-		return ret;
-	}
-
+	if (irq_id < 0)
+		return irq_id;
 	btcvsd->irq_id = irq_id;
 
 	/* iomap */
-	btcvsd->bt_pkv_base = of_iomap(dev->of_node, 0);
-	if (!btcvsd->bt_pkv_base) {
-		dev_err(dev, "iomap bt_pkv_base fail\n");
-		return -EIO;
-	}
+	btcvsd->bt_pkv_base = devm_platform_ioremap_resource(pdev, 0);
+	if (IS_ERR(btcvsd->bt_pkv_base))
+		return PTR_ERR(btcvsd->bt_pkv_base);
 
-	btcvsd->bt_sram_bank2_base = of_iomap(dev->of_node, 1);
-	if (!btcvsd->bt_sram_bank2_base) {
-		dev_err(dev, "iomap bt_sram_bank2_base fail\n");
-		ret = -EIO;
-		goto unmap_pkv_err;
-	}
+	btcvsd->bt_sram_bank2_base = devm_platform_ioremap_resource(pdev, 1);
+	if (IS_ERR(btcvsd->bt_sram_bank2_base))
+		return PTR_ERR(btcvsd->bt_sram_bank2_base);
 
 	btcvsd->infra = syscon_regmap_lookup_by_phandle(dev->of_node,
 							"mediatek,infracfg");
 	if (IS_ERR(btcvsd->infra)) {
 		dev_err(dev, "cannot find infra controller: %ld\n",
 			PTR_ERR(btcvsd->infra));
-		ret = PTR_ERR(btcvsd->infra);
-		goto unmap_bank2_err;
+		return PTR_ERR(btcvsd->infra);
 	}
 
 	/* get offset */
@@ -1336,7 +1326,7 @@ static int mtk_btcvsd_snd_probe(struct platform_device *pdev)
 					 ARRAY_SIZE(offset));
 	if (ret) {
 		dev_warn(dev, "%s(), get offset fail, ret %d\n", __func__, ret);
-		goto unmap_bank2_err;
+		return ret;
 	}
 	btcvsd->infra_misc_offset = offset[0];
 	btcvsd->conn_bt_cvsd_mask = offset[1];
@@ -1351,30 +1341,23 @@ static int mtk_btcvsd_snd_probe(struct platform_device *pdev)
 	btcvsd->bt_reg_ctl = btcvsd->bt_pkv_base +
 			     btcvsd->cvsd_packet_indicator;
 
-	/* init state */
-	mtk_btcvsd_snd_set_state(btcvsd, btcvsd->tx, BT_SCO_STATE_IDLE);
-	mtk_btcvsd_snd_set_state(btcvsd, btcvsd->rx, BT_SCO_STATE_IDLE);
+	/* Both streams are idle: gate closed, interrupt off until one opens. */
+	mtk_btcvsd_snd_irq_disable(btcvsd);
+	btcvsd->irq_disabled = 1;
 
-	ret = devm_snd_soc_register_component(dev, &mtk_btcvsd_snd_platform,
-					      NULL, 0);
+	ret = devm_request_irq(dev, irq_id, mtk_btcvsd_snd_irq_handler,
+			       IRQF_TRIGGER_LOW | IRQF_NO_AUTOEN,
+			       "BTCVSD_ISR_Handle", btcvsd);
 	if (ret)
-		goto unmap_bank2_err;
+		return dev_err_probe(dev, ret, "could not request the IRQ\n");
 
-	return 0;
+	/* Runs before the interrupt is freed and the windows are unmapped. */
+	ret = devm_add_action_or_reset(dev, mtk_btcvsd_snd_close_gate, btcvsd);
+	if (ret)
+		return ret;
 
-unmap_bank2_err:
-	iounmap(btcvsd->bt_sram_bank2_base);
-unmap_pkv_err:
-	iounmap(btcvsd->bt_pkv_base);
-	return ret;
-}
-
-static void mtk_btcvsd_snd_remove(struct platform_device *pdev)
-{
-	struct mtk_btcvsd_snd *btcvsd = dev_get_drvdata(&pdev->dev);
-
-	iounmap(btcvsd->bt_pkv_base);
-	iounmap(btcvsd->bt_sram_bank2_base);
+	return devm_snd_soc_register_component(dev, &mtk_btcvsd_snd_platform,
+					       NULL, 0);
 }
 
 static const struct of_device_id mtk_btcvsd_snd_dt_match[] = {
@@ -1389,7 +1372,6 @@ static struct platform_driver mtk_btcvsd_snd_driver = {
 		.of_match_table = mtk_btcvsd_snd_dt_match,
 	},
 	.probe = mtk_btcvsd_snd_probe,
-	.remove = mtk_btcvsd_snd_remove,
 };
 
 module_platform_driver(mtk_btcvsd_snd_driver);
