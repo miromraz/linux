@@ -717,6 +717,31 @@ static void mtk_dsi_lane_ready(struct mtk_dsi *dsi)
 	}
 }
 
+/*
+ * Register access needs both the engine and the digital (interface) clock;
+ * mtk_dsi_poweron() enables the same pair before it touches the block.
+ */
+static int mtk_dsi_regs_clk_enable(struct mtk_dsi *dsi)
+{
+	int ret;
+
+	ret = clk_prepare_enable(dsi->engine_clk);
+	if (ret)
+		return ret;
+
+	ret = clk_prepare_enable(dsi->digital_clk);
+	if (ret)
+		clk_disable_unprepare(dsi->engine_clk);
+
+	return ret;
+}
+
+static void mtk_dsi_regs_clk_disable(struct mtk_dsi *dsi)
+{
+	clk_disable_unprepare(dsi->digital_clk);
+	clk_disable_unprepare(dsi->engine_clk);
+}
+
 static int mtk_dsi_poweron(struct mtk_dsi *dsi)
 {
 	struct device *dev = dsi->host.dev;
@@ -1033,17 +1058,17 @@ static int mtk_dsi_bind(struct device *dev, struct device *master, void *data)
 	/*
 	 * A synchronous reset only reaches the DSI block while its engine
 	 * clock runs, and with DRM_MEDIATEK built as a module the bind runs
-	 * after clk_disable_unused() has gated it. Enable the engine clock
-	 * around the reset. The DSI block has no runtime PM of its own; its
+	 * after clk_disable_unused() has gated it. Enable the engine and
+	 * digital clocks around the reset. The DSI block has no runtime PM of its own; its
 	 * power domain is resident as mtk_dsi_poweron() already assumes.
 	 */
-	ret = clk_prepare_enable(dsi->engine_clk);
+	ret = mtk_dsi_regs_clk_enable(dsi);
 	if (ret)
 		return ret;
 
 	ret = device_reset_optional(dev);
 
-	clk_disable_unprepare(dsi->engine_clk);
+	mtk_dsi_regs_clk_disable(dsi);
 
 	return ret;
 }
@@ -1335,17 +1360,17 @@ static int mtk_dsi_probe(struct platform_device *pdev)
 	 * has gated the engine clock. If the bootloader left a DSI interrupt
 	 * pending, requesting the IRQ would run mtk_dsi_irq() against an
 	 * unclocked engine. Mask and clear the interrupt registers with the
-	 * engine clock enabled first; the MM power domain is resident at
-	 * probe, so the clock is the only reference needed.
+	 * engine and digital clocks enabled first; the MM power domain is
+	 * resident at probe, so the clocks are the only references needed.
 	 */
-	ret = clk_prepare_enable(dsi->engine_clk);
+	ret = mtk_dsi_regs_clk_enable(dsi);
 	if (ret)
-		return dev_err_probe(dev, ret, "Failed to enable engine clock\n");
+		return dev_err_probe(dev, ret, "Failed to enable DSI clocks\n");
 
 	writel(0, dsi->regs + DSI_INTEN);
 	writel(0, dsi->regs + DSI_INTSTA);
 
-	clk_disable_unprepare(dsi->engine_clk);
+	mtk_dsi_regs_clk_disable(dsi);
 
 	ret = devm_request_irq(&pdev->dev, irq_num, mtk_dsi_irq,
 			       IRQF_TRIGGER_NONE, dev_name(&pdev->dev), dsi);
