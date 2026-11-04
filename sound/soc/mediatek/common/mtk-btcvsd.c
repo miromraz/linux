@@ -675,10 +675,10 @@ static int wait_for_bt_irq(struct mtk_btcvsd_snd *bt,
 		t2 = t2 - t1; /* in ns (10^9) */
 
 		if (t2 > timeout_limit) {
-			dev_warn(bt->dev, "%s(), stream %d, timeout %llu, limit %llu, ret %d, flag %d\n",
-				 __func__, bt_stream->stream,
-				 t2, timeout_limit, ret,
-				 bt_stream->wait_flag);
+			dev_dbg(bt->dev, "%s(), stream %d, timeout %llu, limit %llu, ret %d, flag %d\n",
+				__func__, bt_stream->stream,
+				t2, timeout_limit, ret,
+				bt_stream->wait_flag);
 		}
 
 		if (ret < 0) {
@@ -695,11 +695,14 @@ static int wait_for_bt_irq(struct mtk_btcvsd_snd *bt,
 		} else if (ret == 0) {
 			/* conidtion is false after timeout */
 			max_timeout_trial--;
-			dev_warn(bt->dev, "%s(), stream %d, error, timeout, condition is false, trial left %d\n",
-				 __func__,
-				 bt_stream->stream, max_timeout_trial);
+			dev_dbg(bt->dev, "%s(), stream %d, timeout, condition is false, trial left %d\n",
+				__func__,
+				bt_stream->stream, max_timeout_trial);
 
 			if (max_timeout_trial <= 0) {
+				dev_warn_ratelimited(bt->dev, "%s(), stream %d, no interrupt\n",
+						     __func__,
+						     bt_stream->stream);
 				bt_stream->timeout = 1;
 				return -ETIME;
 			}
