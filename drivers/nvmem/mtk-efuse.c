@@ -14,6 +14,7 @@
 
 struct mtk_efuse_pdata {
 	bool uses_post_processing;
+	bool no_socinfo;
 };
 
 struct mtk_efuse_priv {
@@ -92,6 +93,10 @@ static int mtk_efuse_probe(struct platform_device *pdev)
 	if (IS_ERR(nvmem))
 		return PTR_ERR(nvmem);
 
+	/* mtk-socinfo has no efuse identity cells for this SoC. */
+	if (pdata->no_socinfo)
+		return 0;
+
 	socinfo = platform_device_register_data(&pdev->dev, "mtk-socinfo",
 						PLATFORM_DEVID_AUTO, NULL, 0);
 	if (IS_ERR(socinfo))
@@ -109,7 +114,12 @@ static const struct mtk_efuse_pdata mtk_efuse_pdata = {
 	.uses_post_processing = false,
 };
 
+static const struct mtk_efuse_pdata mtk_mt6797_efuse_pdata = {
+	.no_socinfo = true,
+};
+
 static const struct of_device_id mtk_efuse_of_match[] = {
+	{ .compatible = "mediatek,mt6797-efuse", .data = &mtk_mt6797_efuse_pdata },
 	{ .compatible = "mediatek,mt8173-efuse", .data = &mtk_efuse_pdata },
 	{ .compatible = "mediatek,mt8186-efuse", .data = &mtk_mt8186_efuse_pdata },
 	{ .compatible = "mediatek,efuse", .data = &mtk_efuse_pdata },
