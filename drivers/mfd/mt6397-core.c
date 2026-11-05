@@ -70,10 +70,6 @@ static const struct resource mt6351_rtc_resources[] = {
 	DEFINE_RES_IRQ(MT6351_IRQ_RTC),
 };
 
-static const struct resource mt6351_pwrc_resources[] = {
-	DEFINE_RES_MEM(MT6351_RTC_BASE, MT6351_RTC_SIZE),
-};
-
 static const struct resource mt6358_rtc_resources[] = {
 	DEFINE_RES_MEM(MT6358_RTC_BASE, MT6358_RTC_SIZE),
 	DEFINE_RES_IRQ(MT6358_IRQ_RTC),
@@ -241,11 +237,6 @@ static const struct mfd_cell mt6351_devs[] = {
 		.num_resources = ARRAY_SIZE(mt6351_rtc_resources),
 		.resources = mt6351_rtc_resources,
 		.of_compatible = "mediatek,mt6351-rtc",
-	}, {
-		.name = "mt6323-pwrc",
-		.num_resources = ARRAY_SIZE(mt6351_pwrc_resources),
-		.resources = mt6351_pwrc_resources,
-		.of_compatible = "mediatek,mt6351-pwrc",
 	}, {
 		.name = "mt6351-sound",
 		.of_compatible = "mediatek,mt6351-sound",
