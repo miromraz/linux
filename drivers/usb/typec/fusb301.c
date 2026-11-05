@@ -211,6 +211,10 @@ static int fusb301_psy_get_property(struct power_supply *psy,
 	case POWER_SUPPLY_PROP_CURRENT_MAX:
 		val->intval = fusb->sink_current_ua;
 		break;
+	case POWER_SUPPLY_PROP_USB_TYPE:
+		/* A Type-C current advertisement only; the FUSB301 has no PD. */
+		val->intval = POWER_SUPPLY_USB_TYPE_C;
+		break;
 	default:
 		return -EINVAL;
 	}
@@ -221,6 +225,7 @@ static int fusb301_psy_get_property(struct power_supply *psy,
 static const enum power_supply_property fusb301_psy_props[] = {
 	POWER_SUPPLY_PROP_ONLINE,
 	POWER_SUPPLY_PROP_CURRENT_MAX,
+	POWER_SUPPLY_PROP_USB_TYPE,
 };
 
 static int fusb301_set_port_type(struct typec_port *port,
@@ -493,6 +498,7 @@ static int fusb301_probe(struct i2c_client *client)
 		goto err_unregister_port;
 	}
 	fusb->psy_desc.type = POWER_SUPPLY_TYPE_USB;
+	fusb->psy_desc.usb_types = BIT(POWER_SUPPLY_USB_TYPE_C);
 	fusb->psy_desc.properties = fusb301_psy_props;
 	fusb->psy_desc.num_properties = ARRAY_SIZE(fusb301_psy_props);
 	fusb->psy_desc.get_property = fusb301_psy_get_property;
