@@ -40,7 +40,9 @@ properties:
     description:
       A list of the connections between audio components. Each entry is a
       pair of strings, the first being the connection's sink, the second
-      being the connection's source.
+      being the connection's source. Besides the codec and auxiliary device
+      pins, the card provides the board endpoints "Speaker" and
+      "Headphones", which userspace can enable independently.
 
 required:
   - compatible
