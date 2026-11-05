@@ -897,6 +897,8 @@ static const struct of_device_id mt6797_afe_pcm_dt_match[] = {
 MODULE_DEVICE_TABLE(of, mt6797_afe_pcm_dt_match);
 
 static const struct dev_pm_ops mt6797_afe_pm_ops = {
+	SYSTEM_SLEEP_PM_OPS(pm_runtime_force_suspend,
+			    pm_runtime_force_resume)
 	RUNTIME_PM_OPS(mt6797_afe_runtime_suspend,
 		       mt6797_afe_runtime_resume, NULL)
 };
