@@ -364,14 +364,14 @@
 			reg = <0>;
 			color = <LED_COLOR_ID_RED>;
 			function = LED_FUNCTION_INDICATOR;
-			linux,default-trigger = "bq25890-charger-0-charging";
+			linux,default-trigger = "mt6351-fuel-gauge-charging";
 		};
 
 		led@1 {
 			reg = <1>;
 			color = <LED_COLOR_ID_GREEN>;
 			function = LED_FUNCTION_INDICATOR;
-			linux,default-trigger = "bq25890-charger-0-full";
+			linux,default-trigger = "mt6351-fuel-gauge-full";
 		};
 	};
 };
