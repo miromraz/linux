@@ -127,6 +127,8 @@ struct mmc35240_data {
 	/* OTP compensation */
 	int axis_coef[3];
 	int axis_scale[3];
+
+	struct iio_mount_matrix orientation;
 };
 
 static const struct {
@@ -139,6 +141,20 @@ static const struct {
 
 static IIO_CONST_ATTR_SAMP_FREQ_AVAIL("1.5 13 25 50");
 
+static const struct iio_mount_matrix *
+mmc35240_get_mount_matrix(const struct iio_dev *indio_dev,
+			  const struct iio_chan_spec *chan)
+{
+	struct mmc35240_data *data = iio_priv(indio_dev);
+
+	return &data->orientation;
+}
+
+static const struct iio_chan_spec_ext_info mmc35240_ext_info[] = {
+	IIO_MOUNT_MATRIX(IIO_SHARED_BY_DIR, mmc35240_get_mount_matrix),
+	{ }
+};
+
 #define MMC35240_CHANNEL(_axis) { \
 	.type = IIO_MAGN, \
 	.modified = 1, \
@@ -147,6 +163,7 @@ static IIO_CONST_ATTR_SAMP_FREQ_AVAIL("1.5 13 25 50");
 	.info_mask_separate = BIT(IIO_CHAN_INFO_RAW), \
 	.info_mask_shared_by_type = BIT(IIO_CHAN_INFO_SAMP_FREQ) | \
 			BIT(IIO_CHAN_INFO_SCALE), \
+	.ext_info = mmc35240_ext_info, \
 }
 
 static const struct iio_chan_spec mmc35240_channels[] = {
@@ -502,6 +519,10 @@ static int mmc35240_probe(struct i2c_client *client)
 	data->res = MMC35240_16_BITS_SLOW;
 
 	mutex_init(&data->mutex);
+
+	ret = iio_read_mount_matrix(&client->dev, &data->orientation);
+	if (ret)
+		return ret;
 
 	indio_dev->info = &mmc35240_info;
 	indio_dev->name = MMC35240_DRV_NAME;
