@@ -383,6 +383,8 @@ static const struct snd_soc_dapm_route mt6797_memif_routes[] = {
 
 static const struct snd_soc_component_driver mt6797_afe_pcm_dai_component = {
 	.name = "mt6797-afe-pcm-dai",
+	/* The PCM platform component on the same device owns the plain name. */
+	.debugfs_prefix = "dai",
 };
 
 static const struct mtk_base_memif_data memif_data[MT6797_MEMIF_NUM] = {
