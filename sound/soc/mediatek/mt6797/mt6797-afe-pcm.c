@@ -649,6 +649,47 @@ static bool mt6797_is_volatile_reg(struct device *dev, unsigned int reg)
 	}
 }
 
+/*
+ * The audio power domain is switched off in system sleep, which resets the
+ * AFE. mt6797_afe_runtime_resume() rewrites the static setup only; the memif
+ * buffers and formats, the interconnect and the ADDA/PCM interface setup are
+ * written in hw_params or by DAPM, and neither runs again for a stream that
+ * stays open across the sleep. Restore AUDIO_TOP_CON0 (block clock gates)
+ * first and AFE_DAC_CON0 (AFE and memif enables) last.
+ */
+static const unsigned int mt6797_afe_backup_list[] = {
+	AUDIO_TOP_CON0,
+	AFE_DAC_CON1,
+	AFE_CONN0, AFE_CONN1, AFE_CONN2, AFE_CONN3, AFE_CONN4, AFE_CONN5,
+	AFE_CONN6, AFE_CONN7, AFE_CONN8, AFE_CONN9, AFE_CONN10, AFE_CONN11,
+	AFE_CONN12, AFE_CONN13, AFE_CONN14, AFE_CONN15, AFE_CONN16, AFE_CONN17,
+	AFE_CONN18, AFE_CONN19, AFE_CONN20, AFE_CONN21, AFE_CONN22, AFE_CONN23,
+	AFE_CONN24, AFE_CONN25, AFE_CONN26, AFE_CONN27, AFE_CONN28, AFE_CONN29,
+	AFE_DL1_BASE, AFE_DL1_END,
+	AFE_DL2_BASE, AFE_DL2_END,
+	AFE_DL3_BASE, AFE_DL3_END,
+	AFE_AWB_BASE, AFE_AWB_END,
+	AFE_VUL_BASE, AFE_VUL_END,
+	AFE_VUL_D2_BASE, AFE_VUL_D2_END,
+	AFE_DAI_BASE, AFE_DAI_END,
+	AFE_MOD_DAI_BASE, AFE_MOD_DAI_END,
+	AFE_MEMIF_MSB,
+	AFE_MEMIF_HD_MODE,
+	AFE_MEMIF_HDALIGN,
+	AFE_ADDA_DL_SRC2_CON0,
+	AFE_ADDA_DL_SRC2_CON1,
+	AFE_ADDA_UL_SRC_CON0,
+	AFE_ADDA_TOP_CON0,
+	AFE_ADDA_UL_DL_CON0,
+	AFE_ADDA_NEWIF_CFG0,
+	AFE_ADDA_NEWIF_CFG2,
+	AFE_ADDA_PREDIS_CON0,
+	AFE_ADDA_PREDIS_CON1,
+	PCM_INTF_CON1,
+	PCM2_INTF_CON,
+	AFE_DAC_CON0,
+};
+
 static const struct regmap_config mt6797_afe_regmap_config = {
 	.reg_bits = 32,
 	.reg_stride = 4,
@@ -907,6 +948,13 @@ static int mt6797_afe_pcm_dev_probe(struct platform_device *pdev)
 	afe->runtime_resume = mt6797_afe_runtime_resume;
 	afe->runtime_suspend = mt6797_afe_runtime_suspend;
 
+	afe->reg_back_up_list = mt6797_afe_backup_list;
+	afe->reg_back_up_list_num = ARRAY_SIZE(mt6797_afe_backup_list);
+	afe->reg_back_up = devm_kcalloc(dev, afe->reg_back_up_list_num,
+					sizeof(*afe->reg_back_up), GFP_KERNEL);
+	if (!afe->reg_back_up)
+		return -ENOMEM;
+
 	platform_set_drvdata(pdev, afe);
 
 	pm_runtime_enable(dev);
@@ -953,7 +1001,59 @@ static const struct of_device_id mt6797_afe_pcm_dt_match[] = {
 };
 MODULE_DEVICE_TABLE(of, mt6797_afe_pcm_dt_match);
 
+static int mt6797_afe_suspend(struct device *dev)
+{
+	struct mtk_base_afe *afe = dev_get_drvdata(dev);
+	int i, ret;
+
+	if (!pm_runtime_status_suspended(dev)) {
+		for (i = 0; i < afe->reg_back_up_list_num; i++) {
+			ret = regmap_read(afe->regmap, afe->reg_back_up_list[i],
+					  &afe->reg_back_up[i]);
+			if (ret) {
+				dev_err(dev, "failed to read AFE register %#x: %d\n",
+					afe->reg_back_up_list[i], ret);
+				return ret;
+			}
+		}
+		afe->suspended = true;
+	}
+
+	ret = pm_runtime_force_suspend(dev);
+	if (ret)
+		afe->suspended = false;
+
+	return ret;
+}
+
+static int mt6797_afe_resume(struct device *dev)
+{
+	struct mtk_base_afe *afe = dev_get_drvdata(dev);
+	int i, ret;
+
+	ret = pm_runtime_force_resume(dev);
+	if (!ret && afe->suspended && !pm_runtime_status_suspended(dev)) {
+		for (i = 0; i < afe->reg_back_up_list_num; i++) {
+			ret = regmap_write(afe->regmap, afe->reg_back_up_list[i],
+					   afe->reg_back_up[i]);
+			if (ret) {
+				dev_err(dev, "failed to restore AFE register %#x: %d\n",
+					afe->reg_back_up_list[i], ret);
+				break;
+			}
+		}
+	}
+	afe->suspended = false;
+
+	return ret;
+}
+
+/*
+ * Late/early phase: the card's own suspend (snd_soc_pm_ops) stops the
+ * memifs through the PCM trigger first and resumes them after this.
+ */
 static const struct dev_pm_ops mt6797_afe_pm_ops = {
+	LATE_SYSTEM_SLEEP_PM_OPS(mt6797_afe_suspend, mt6797_afe_resume)
 	RUNTIME_PM_OPS(mt6797_afe_runtime_suspend,
 		       mt6797_afe_runtime_resume, NULL)
 };
