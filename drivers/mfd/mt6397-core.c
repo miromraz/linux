@@ -70,6 +70,10 @@ static const struct resource mt6351_rtc_resources[] = {
 	DEFINE_RES_IRQ(MT6351_IRQ_RTC),
 };
 
+static const struct resource mt6351_pwrc_resources[] = {
+	DEFINE_RES_MEM(MT6351_RTC_BASE, MT6351_RTC_SIZE),
+};
+
 static const struct resource mt6358_rtc_resources[] = {
 	DEFINE_RES_MEM(MT6358_RTC_BASE, MT6358_RTC_SIZE),
 	DEFINE_RES_IRQ(MT6358_IRQ_RTC),
@@ -180,6 +184,7 @@ static const struct mfd_cell mt6351_devs[] = {
 	MFD_CELL_OF("mt6359-auxadc", NULL, NULL, 0, 0, "mediatek,mt6351-auxadc"),
 	MFD_CELL_OF("mt6351-regulator", NULL, NULL, 0, 0, "mediatek,mt6351-regulator"),
 	MFD_CELL_OF("mt6351-rtc", mt6351_rtc_resources, NULL, 0, 0, "mediatek,mt6351-rtc"),
+	MFD_CELL_OF("mt6323-pwrc", mt6351_pwrc_resources, NULL, 0, 0, "mediatek,mt6351-pwrc"),
 	MFD_CELL_OF("mt6351-sound", NULL, NULL, 0, 0, "mediatek,mt6351-sound"),
 	MFD_CELL_OF("mt6351-keys", mt6351_keys_resources, NULL, 0, 0, "mediatek,mt6351-keys"),
 	MFD_CELL_OF("mt6351-led", NULL, NULL, 0, 0, "mediatek,mt6351-led"),
