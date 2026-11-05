@@ -16,6 +16,8 @@
 #include <linux/rtc.h>
 
 #define RTC_BBPU               0x0000
+#define RTC_BBPU_PWREN         BIT(0)
+#define RTC_BBPU_AUTO          BIT(3)
 #define RTC_BBPU_CBUSY         BIT(6)
 #define RTC_BBPU_KEY            (0x43 << 8)
 
@@ -49,6 +51,8 @@
 #define RTC_OFFSET_COUNT       7
 
 #define RTC_AL_SEC             0x0018
+#define RTC_AL_SEC_AUTO_PDN_SEL BIT(6)
+#define RTC_AL_SEC_2SEC_EN     BIT(8)
 
 #define RTC_AL_SEC_MASK        0x003f
 #define RTC_AL_MIN_MASK        0x003f
