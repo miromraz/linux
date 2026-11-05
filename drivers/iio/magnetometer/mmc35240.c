@@ -438,7 +438,7 @@ static bool mmc35240_is_readable_reg(struct device *dev, unsigned int reg)
 	case MMC35240_REG_ZOUT_L:
 	case MMC35240_REG_ZOUT_H:
 	case MMC35240_REG_STATUS:
-	case MMC35240_REG_ID:
+	case MMC35240_OTP_START_ADDR ... MMC35240_REG_ID:
 		return true;
 	default:
 		return false;
