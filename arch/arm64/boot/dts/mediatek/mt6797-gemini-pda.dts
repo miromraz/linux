@@ -1484,6 +1484,10 @@
 		mediatek,accdet = <&accdet>;
 		aux-devs = <&speaker_amp1>, <&speaker_amp2>;
 		audio-routing = "Speaker Amp 1 IN", "Headphone L",
-				"Speaker Amp 2 IN", "Headphone R";
+				"Speaker Amp 2 IN", "Headphone R",
+				"Speaker", "Speaker Amp 1 OUT",
+				"Speaker", "Speaker Amp 2 OUT",
+				"Headphones", "Headphone L",
+				"Headphones", "Headphone R";
 	};
 };
