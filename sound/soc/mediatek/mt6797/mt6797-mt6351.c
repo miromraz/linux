@@ -205,11 +205,35 @@ static struct snd_soc_dai_link mt6797_mt6351_dai_links[] = {
 	},
 };
 
+/*
+ * Board endpoints. Loudspeaker amplifiers listening on the codec headphone
+ * outputs are routed to "Speaker" by the board audio-routing, the outputs
+ * themselves to "Headphones", and the codec inputs to the microphones, so
+ * userspace can switch them independently.
+ */
+static const struct snd_soc_dapm_widget mt6797_mt6351_widgets[] = {
+	SND_SOC_DAPM_SPK("Speaker", NULL),
+	SND_SOC_DAPM_HP("Headphones", NULL),
+	SND_SOC_DAPM_MIC("Main Mic", NULL),
+	SND_SOC_DAPM_MIC("Back Mic", NULL),
+};
+
+static const struct snd_kcontrol_new mt6797_mt6351_controls[] = {
+	SOC_DAPM_PIN_SWITCH("Speaker"),
+	SOC_DAPM_PIN_SWITCH("Headphones"),
+	SOC_DAPM_PIN_SWITCH("Main Mic"),
+	SOC_DAPM_PIN_SWITCH("Back Mic"),
+};
+
 static struct snd_soc_card mt6797_mt6351_card = {
 	.name = "mt6797-mt6351",
 	.owner = THIS_MODULE,
 	.dai_link = mt6797_mt6351_dai_links,
 	.num_links = ARRAY_SIZE(mt6797_mt6351_dai_links),
+	.dapm_widgets = mt6797_mt6351_widgets,
+	.num_dapm_widgets = ARRAY_SIZE(mt6797_mt6351_widgets),
+	.controls = mt6797_mt6351_controls,
+	.num_controls = ARRAY_SIZE(mt6797_mt6351_controls),
 };
 
 static void mt6797_mt6351_put_node(void *np)
