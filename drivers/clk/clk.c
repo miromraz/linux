@@ -2650,6 +2650,16 @@ int clk_set_rate(struct clk *clk, unsigned long rate)
 	if (!clk)
 		return 0;
 
+	/*
+	 * Resume the provider before taking prepare_lock: its runtime PM may
+	 * power a genpd whose provider prepares clocks under the genpd lock,
+	 * so resuming or suspending it with prepare_lock held can deadlock.
+	 * clk_core_set_rate_nolock() then only counts up an active device.
+	 */
+	ret = clk_pm_runtime_get(clk->core);
+	if (ret)
+		return ret;
+
 	/* prevent racing with updates to the clock topology */
 	clk_prepare_lock();
 
@@ -2662,6 +2672,8 @@ int clk_set_rate(struct clk *clk, unsigned long rate)
 		clk_core_rate_protect(clk->core);
 
 	clk_prepare_unlock();
+
+	clk_pm_runtime_put(clk->core);
 
 	return ret;
 }
@@ -2693,6 +2705,10 @@ int clk_set_rate_exclusive(struct clk *clk, unsigned long rate)
 	if (!clk)
 		return 0;
 
+	ret = clk_pm_runtime_get(clk->core);
+	if (ret)
+		return ret;
+
 	/* prevent racing with updates to the clock topology */
 	clk_prepare_lock();
 
@@ -2709,6 +2725,8 @@ int clk_set_rate_exclusive(struct clk *clk, unsigned long rate)
 	}
 
 	clk_prepare_unlock();
+
+	clk_pm_runtime_put(clk->core);
 
 	return ret;
 }
@@ -2798,11 +2816,17 @@ int clk_set_rate_range(struct clk *clk, unsigned long min, unsigned long max)
 	if (!clk)
 		return 0;
 
+	ret = clk_pm_runtime_get(clk->core);
+	if (ret)
+		return ret;
+
 	clk_prepare_lock();
 
 	ret = clk_set_rate_range_nolock(clk, min, max);
 
 	clk_prepare_unlock();
+
+	clk_pm_runtime_put(clk->core);
 
 	return ret;
 }
