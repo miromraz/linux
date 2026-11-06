@@ -1120,6 +1120,15 @@ static const struct mtk_dpi_factor dpi_factor_mt8183[] = {
 	{ 27000, 8 }, { 167000, 4 }, { U32_MAX, 2 }
 };
 
+/*
+ * MT6797 feeds the DPI pixel clock from TVDPLL / 4 (dpi0_sel = tvdpll_d4)
+ * and drives a 12-bit DDR bus, so TVDPLL runs at 8x the pixel clock, as
+ * in the vendor ddp_dpi_ConfigPclk() for 480p, 720p and 1080p.
+ */
+static const struct mtk_dpi_factor dpi_factor_mt6797[] = {
+	{ U32_MAX, 8 }
+};
+
 static const struct mtk_dpi_factor dpi_factor_mt8195_dp_intf[] = {
 	{ 70000 - 1, 4 }, { 200000 - 1, 2 }, { U32_MAX, 1 }
 };
@@ -1143,12 +1152,12 @@ static const struct mtk_dpi_conf mt8173_conf = {
 };
 
 static const struct mtk_dpi_conf mt6797_conf = {
-	/* Same clock-to-PLL factors as MT8173; the TVDPLL mux is not modelled. */
-	.dpi_factor = dpi_factor_mt8173,
-	.num_dpi_factor = ARRAY_SIZE(dpi_factor_mt8173),
+	.dpi_factor = dpi_factor_mt6797,
+	.num_dpi_factor = ARRAY_SIZE(dpi_factor_mt6797),
 	.max_clock_khz = 300000,
-	.output_fmts = mt8173_output_fmts,
-	.num_output_fmts = ARRAY_SIZE(mt8173_output_fmts),
+	/* Only DPI_D0..D11 reach the pads: a dual-edge 12-bit bus. */
+	.output_fmts = mt8183_output_fmts,
+	.num_output_fmts = ARRAY_SIZE(mt8183_output_fmts),
 	.pixels_per_iter = 1,
 	.is_ck_de_pol = true,
 	.swap_input_support = true,
