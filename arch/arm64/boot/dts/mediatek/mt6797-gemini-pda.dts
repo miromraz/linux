@@ -460,6 +460,69 @@
 				"AIN0", "Main Mic",
 				"AIN2", "Back Mic";
 	};
+
+	/*
+	 * SiI9022 1.2 V core supply, enabled by GPIO247 (vendor
+	 * sil9022_1v2_en). The vendor driver releases reset right after
+	 * enabling it; allow 20 ms for the rail to settle first, and keep it
+	 * off for 20 ms before a re-enable so the chip sees a full power
+	 * cycle.
+	 *
+	 * TODO: the vendor kernel powers the SiI9022 only while the HDMI
+	 * accessory is plugged; sii902x keeps this supply on from probe.
+	 */
+	hdmi_1v2: regulator-hdmi-1v2 {
+		compatible = "regulator-fixed";
+		regulator-name = "hdmi-1v2";
+		regulator-min-microvolt = <1200000>;
+		regulator-max-microvolt = <1200000>;
+		gpio = <&pio 247 GPIO_ACTIVE_HIGH>;
+		enable-active-high;
+		startup-delay-us = <20000>;
+		off-on-delay-us = <20000>;
+	};
+
+	/*
+	 * The HDMI connector is on the accessory plugged into the right USB-C
+	 * receptacle, not on the phone.
+	 */
+	hdmi-connector {
+		compatible = "hdmi-connector";
+		label = "hdmi";
+		type = "a";
+
+		port {
+			hdmi_connector_in: endpoint {
+				remote-endpoint = <&sii9022_out>;
+			};
+		};
+	};
+
+	/*
+	 * Lane switch between the SiI9022 output and the right USB-C
+	 * receptacle: sw_en (GPIO70, active low) and sw_sel (GPIO71, high for
+	 * CC2). GPIO89 (vendor sil9022_hpd_int) is high while the HDMI
+	 * accessory is plugged.
+	 *
+	 * TODO: in HDMI mode the vendor keeps the SW7226 VBUS switch (GPIO72)
+	 * off; here the FUSB301A sources VBUS to the accessory like to any
+	 * sink.
+	 */
+	hdmi-switch {
+		compatible = "planet,gemini-hdmi-switch";
+		pinctrl-names = "default";
+		pinctrl-0 = <&hdmi_detect_pins>;
+		enable-gpios = <&pio 70 GPIO_ACTIVE_LOW>;
+		select-gpios = <&pio 71 GPIO_ACTIVE_HIGH>;
+		detect-gpios = <&pio 89 GPIO_ACTIVE_HIGH>;
+		orientation-switch;
+
+		port {
+			hdmi_switch_in: endpoint {
+				remote-endpoint = <&usb_c_ss>;
+			};
+		};
+	};
 };
 
 &afe {
@@ -584,6 +647,19 @@
 	status = "okay";
 };
 
+&dpi0 {
+	pinctrl-names = "default", "sleep";
+	pinctrl-0 = <&dpi_pins>;
+	pinctrl-1 = <&dpi_idle_pins>;
+	status = "okay";
+};
+
+&dpi0_out {
+	dpi0_out_ep: endpoint {
+		remote-endpoint = <&sii9022_in>;
+	};
+};
+
 &dsi0 {
 	#address-cells = <1>;
 	#size-cells = <0>;
@@ -654,6 +730,25 @@
 			typec-power-opmode = "default";
 			pd-disable;
 			vbus-supply = <&usb_p1_vbus>;
+
+			ports {
+				#address-cells = <1>;
+				#size-cells = <0>;
+
+				/* USB 2.0 lines go straight to USB11. */
+				port@0 {
+					reg = <0>;
+				};
+
+				/* High-speed pins: HDMI lane switch. */
+				port@1 {
+					reg = <1>;
+
+					usb_c_ss: endpoint {
+						remote-endpoint = <&hdmi_switch_in>;
+					};
+				};
+			};
 		};
 	};
 
@@ -1005,6 +1100,42 @@
 			reg = <19>;
 			color = <LED_COLOR_ID_BLUE>;
 			function = LED_FUNCTION_POWER;
+		};
+	};
+
+	/*
+	 * The INT output (vendor EINT_HDMI_HPD) is on GPIO62/EINT1, active
+	 * low; the transmitter's own hot-plug input reports the sink.
+	 * IOVCC is not switched by the vendor kernel and is not described.
+	 */
+	hdmi-bridge@39 {
+		compatible = "sil,sii9022";
+		reg = <0x39>;
+		interrupt-parent = <&pio>;
+		interrupts = <1 IRQ_TYPE_LEVEL_LOW>;
+		reset-gpios = <&pio 57 GPIO_ACTIVE_LOW>;
+		cvcc12-supply = <&hdmi_1v2>;
+
+		ports {
+			#address-cells = <1>;
+			#size-cells = <0>;
+
+			port@0 {
+				reg = <0>;
+
+				sii9022_in: endpoint {
+					remote-endpoint = <&dpi0_out_ep>;
+					bus-width = <12>;
+				};
+			};
+
+			port@1 {
+				reg = <1>;
+
+				sii9022_out: endpoint {
+					remote-endpoint = <&hdmi_connector_in>;
+				};
+			};
 		};
 	};
 };
@@ -1398,25 +1529,57 @@
 };
 
 &pio {
-	/*
-	 * Static data-path routing for the right USB-C port (ON Semi
-	 * FUSB301A switch). The vendor Type-C idle/attach state drives
-	 * sw_en (GPIO70) high and sw_sel (GPIO71) low to route the USB1
-	 * data lanes; the USB (non-HDMI) attach path leaves them there
-	 * (usb_typec.c:99-100, fusb300_gpio_init()).
-	 */
-	usb11-sw-en-hog {
-		gpio-hog;
-		gpios = <70 GPIO_ACTIVE_HIGH>;
-		output-high;
-		line-name = "fusb301a_sw_en";
+	dpi_pins: dpi-pins {
+		pins-dpi {
+			pinmux = <MT6797_GPIO39__FUNC_DPI_D0>,
+				 <MT6797_GPIO40__FUNC_DPI_D1>,
+				 <MT6797_GPIO41__FUNC_DPI_D2>,
+				 <MT6797_GPIO42__FUNC_DPI_D3>,
+				 <MT6797_GPIO43__FUNC_DPI_D4>,
+				 <MT6797_GPIO44__FUNC_DPI_D5>,
+				 <MT6797_GPIO45__FUNC_DPI_D6>,
+				 <MT6797_GPIO46__FUNC_DPI_D7>,
+				 <MT6797_GPIO47__FUNC_DPI_D8>,
+				 <MT6797_GPIO48__FUNC_DPI_D9>,
+				 <MT6797_GPIO49__FUNC_DPI_D10>,
+				 <MT6797_GPIO50__FUNC_DPI_D11>,
+				 <MT6797_GPIO51__FUNC_DPI_DE>,
+				 <MT6797_GPIO52__FUNC_DPI_CK>,
+				 <MT6797_GPIO53__FUNC_DPI_HSYNC>,
+				 <MT6797_GPIO54__FUNC_DPI_VSYNC>;
+		};
 	};
 
-	usb11-sw-sel-hog {
-		gpio-hog;
-		gpios = <71 GPIO_ACTIVE_HIGH>;
-		output-low;
-		line-name = "fusb301a_sw_sel";
+	/* Vendor sil9022_dpi_gpio: DPI pads parked as GPIO outputs, low. */
+	dpi_idle_pins: dpi-idle-pins {
+		pins-idle {
+			pinmux = <MT6797_GPIO39__FUNC_GPIO39>,
+				 <MT6797_GPIO40__FUNC_GPIO40>,
+				 <MT6797_GPIO41__FUNC_GPIO41>,
+				 <MT6797_GPIO42__FUNC_GPIO42>,
+				 <MT6797_GPIO43__FUNC_GPIO43>,
+				 <MT6797_GPIO44__FUNC_GPIO44>,
+				 <MT6797_GPIO45__FUNC_GPIO45>,
+				 <MT6797_GPIO46__FUNC_GPIO46>,
+				 <MT6797_GPIO47__FUNC_GPIO47>,
+				 <MT6797_GPIO48__FUNC_GPIO48>,
+				 <MT6797_GPIO49__FUNC_GPIO49>,
+				 <MT6797_GPIO50__FUNC_GPIO50>,
+				 <MT6797_GPIO51__FUNC_GPIO51>,
+				 <MT6797_GPIO52__FUNC_GPIO52>,
+				 <MT6797_GPIO53__FUNC_GPIO53>,
+				 <MT6797_GPIO54__FUNC_GPIO54>;
+			output-low;
+		};
+	};
+
+	/* Vendor aeon_pins_sil9022_hpd_int_gpio: input with pull-down. */
+	hdmi_detect_pins: hdmi-detect-pins {
+		pins-detect {
+			pinmux = <MT6797_GPIO89__FUNC_GPIO89>;
+			input-enable;
+			bias-pull-down;
+		};
 	};
 
 	uart0_gemini_pins: uart0-gemini-pins {
