@@ -371,6 +371,7 @@ static const struct mtk_ddp_comp_funcs ddp_ovl = {
 	.layer_nr = mtk_ovl_layer_nr,
 	.layer_check = mtk_ovl_layer_check,
 	.layer_config = mtk_ovl_layer_config,
+	.layer_park = mtk_ovl_layer_park,
 	.bgclr_in_on = mtk_ovl_bgclr_in_on,
 	.bgclr_in_off = mtk_ovl_bgclr_in_off,
 	.get_blend_modes = mtk_ovl_get_blend_modes,

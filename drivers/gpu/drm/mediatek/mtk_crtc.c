@@ -117,8 +117,10 @@ static void mtk_drm_finish_page_flip(struct mtk_crtc *mtk_crtc)
 		return;
 #endif
 
+	/* A parked plane shows its new framebuffer only from the next frame. */
 	spin_lock_irqsave(&mtk_crtc->config_lock, flags);
-	if (!mtk_crtc->config_updating && mtk_crtc->pending_needs_vblank) {
+	if (!mtk_crtc->config_updating && !mtk_crtc->pending_planes &&
+	    mtk_crtc->pending_needs_vblank) {
 		mtk_crtc_finish_page_flip(mtk_crtc);
 		mtk_crtc->pending_needs_vblank = false;
 	}
@@ -520,7 +522,14 @@ static void mtk_crtc_ddp_config(struct drm_crtc *crtc,
 {
 	struct mtk_crtc *mtk_crtc = to_mtk_crtc(crtc);
 	struct mtk_crtc_state *state = to_mtk_crtc_state(mtk_crtc->base.state);
+	struct mtk_drm_private *priv = crtc->dev->dev_private;
 	struct mtk_ddp_comp *comp = mtk_crtc->ddp_comp[0];
+	/*
+	 * Without CMDQ or shadow registers this runs from the frame-done IRQ
+	 * and may write the layer registers after the next frame has started.
+	 */
+	bool unlatched = !cmdq_handle && !priv->data->shadow_register;
+	bool parked = false, async_parked = false;
 	unsigned int i;
 	unsigned int local_layer;
 
@@ -551,6 +560,13 @@ static void mtk_crtc_ddp_config(struct drm_crtc *crtc,
 
 			comp = mtk_ddp_comp_for_plane(crtc, plane, &local_layer);
 
+			/* Change the fetch geometry only with the layer off. */
+			if (comp && unlatched &&
+			    mtk_ddp_comp_layer_park(comp, local_layer, plane_state)) {
+				parked = true;
+				continue;
+			}
+
 			if (comp)
 				mtk_ddp_comp_layer_config(comp, local_layer,
 							  plane_state,
@@ -559,7 +575,7 @@ static void mtk_crtc_ddp_config(struct drm_crtc *crtc,
 				plane_state->pending.config = false;
 		}
 
-		if (!cmdq_handle)
+		if (!cmdq_handle && !parked)
 			mtk_crtc->pending_planes = false;
 	}
 
@@ -575,6 +591,13 @@ static void mtk_crtc_ddp_config(struct drm_crtc *crtc,
 
 			comp = mtk_ddp_comp_for_plane(crtc, plane, &local_layer);
 
+			/* Change the fetch geometry only with the layer off. */
+			if (comp && unlatched &&
+			    mtk_ddp_comp_layer_park(comp, local_layer, plane_state)) {
+				async_parked = true;
+				continue;
+			}
+
 			if (comp)
 				mtk_ddp_comp_layer_config(comp, local_layer,
 							  plane_state,
@@ -583,7 +606,7 @@ static void mtk_crtc_ddp_config(struct drm_crtc *crtc,
 				plane_state->pending.async_config = false;
 		}
 
-		if (!cmdq_handle)
+		if (!cmdq_handle && !async_parked)
 			mtk_crtc->pending_async_planes = false;
 	}
 }

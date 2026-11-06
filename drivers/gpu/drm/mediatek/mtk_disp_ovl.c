@@ -539,6 +539,70 @@ static void mtk_ovl_afbc_layer_config(struct mtk_disp_ovl *ovl,
 	}
 }
 
+static unsigned int mtk_ovl_flip_con(unsigned int rotation)
+{
+	unsigned int con = 0;
+
+	/*
+	 * Treat rotate 180 as flip x + flip y, and XOR the original rotation value
+	 * to flip x + flip y to support both in the same time.
+	 */
+	if (rotation & DRM_MODE_ROTATE_180)
+		rotation ^= DRM_MODE_REFLECT_X | DRM_MODE_REFLECT_Y;
+
+	if (rotation & DRM_MODE_REFLECT_Y)
+		con |= OVL_CON_VIRT_FLIP;
+
+	if (rotation & DRM_MODE_REFLECT_X)
+		con |= OVL_CON_HORZ_FLIP;
+
+	return con;
+}
+
+/**
+ * mtk_ovl_layer_park() - switch a layer off before changing its fetch geometry
+ * @dev: OVL device
+ * @idx: layer index
+ * @state: new plane state of the layer
+ *
+ * Without shadow registers the layer registers take effect while a frame is
+ * being fetched. When the CPU programs the layer from the frame-done IRQ and
+ * that IRQ is served after the next frame has started, the frame continues
+ * from the address it started with but uses the new pitch, size or direction,
+ * and can read past the end of the old buffer.
+ *
+ * If the layer is enabled and @state changes its pitch, size, colour format
+ * or flip direction, switch the layer off and leave all other registers
+ * untouched. The caller must apply @state with mtk_ovl_layer_config() at the
+ * next frame, when it is programmed from the disabled state.
+ *
+ * Return: true if the layer was switched off and @state is still to be applied.
+ */
+bool mtk_ovl_layer_park(struct device *dev, unsigned int idx,
+			struct mtk_plane_state *state)
+{
+	struct mtk_disp_ovl *ovl = dev_get_drvdata(dev);
+	struct mtk_plane_pending_state *pending = &state->pending;
+	unsigned int con, pitch, src_size;
+
+	if (!pending->enable ||
+	    !(readl(ovl->regs + DISP_REG_OVL_SRC_CON) & BIT(idx)))
+		return false;
+
+	con = mtk_ovl_fmt_convert(ovl, state) | mtk_ovl_flip_con(pending->rotation);
+	pitch = pending->pitch & GENMASK(15, 0);
+	src_size = (pending->height << 16) | pending->width;
+
+	if ((readl(ovl->regs + DISP_REG_OVL_CON(idx)) &
+	     ~(OVL_CON_AEN | OVL_CON_ALPHA)) == con &&
+	    (readl(ovl->regs + DISP_REG_OVL_PITCH(idx)) & GENMASK(15, 0)) == pitch &&
+	    readl(ovl->regs + DISP_REG_OVL_SRC_SIZE(idx)) == src_size)
+		return false;
+
+	mtk_ovl_layer_off(dev, idx, NULL);
+	return true;
+}
+
 void mtk_ovl_layer_config(struct device *dev, unsigned int idx,
 			  struct mtk_plane_state *state,
 			  struct cmdq_pkt *cmdq_pkt)
@@ -548,7 +612,6 @@ void mtk_ovl_layer_config(struct device *dev, unsigned int idx,
 	unsigned int addr = pending->addr;
 	unsigned int pitch_lsb = pending->pitch & GENMASK(15, 0);
 	unsigned int fmt = pending->format;
-	unsigned int rotation = pending->rotation;
 	unsigned int offset = (pending->y << 16) | pending->x;
 	unsigned int src_size = (pending->height << 16) | pending->width;
 	unsigned int blend_mode = state->base.pixel_blend_mode;
@@ -581,22 +644,13 @@ void mtk_ovl_layer_config(struct device *dev, unsigned int idx,
 			ignore_pixel_alpha = OVL_CONST_BLEND;
 	}
 
-	/*
-	 * Treat rotate 180 as flip x + flip y, and XOR the original rotation value
-	 * to flip x + flip y to support both in the same time.
-	 */
-	if (rotation & DRM_MODE_ROTATE_180)
-		rotation ^= DRM_MODE_REFLECT_X | DRM_MODE_REFLECT_Y;
+	con |= mtk_ovl_flip_con(pending->rotation);
 
-	if (rotation & DRM_MODE_REFLECT_Y) {
-		con |= OVL_CON_VIRT_FLIP;
+	if (con & OVL_CON_VIRT_FLIP)
 		addr += (pending->height - 1) * pending->pitch;
-	}
 
-	if (rotation & DRM_MODE_REFLECT_X) {
-		con |= OVL_CON_HORZ_FLIP;
+	if (con & OVL_CON_HORZ_FLIP)
 		addr += pending->pitch - 1;
-	}
 
 	if (ovl->data->supports_afbc)
 		mtk_ovl_set_afbc(ovl, cmdq_pkt, idx,
