@@ -295,6 +295,7 @@ enum bq25890_table_ids {
 	/* lookup tables */
 	TBL_TREG,
 	TBL_BOOSTI,
+	TBL_BOOSTI_BQ25896,
 	TBL_TSPCT,
 };
 
@@ -309,6 +310,11 @@ static const u32 bq25890_boosti_tbl[] = {
 };
 
 #define BQ25890_BOOSTI_TBL_SIZE		ARRAY_SIZE(bq25890_boosti_tbl)
+
+/* BQ25896 REG0A BOOST_LIM; code 7 is reserved. */
+static const u32 bq25896_boosti_tbl[] = {
+	500000, 750000, 1200000, 1400000, 1650000, 1875000, 2150000
+};
 
 /* NTC 10K temperature lookup table in tenths of a degree */
 static const u32 bq25890_tspct_tbl[] = {
@@ -362,6 +368,8 @@ static const union {
 	/* lookup tables */
 	[TBL_TREG] =	{ .lt = {bq25890_treg_tbl, BQ25890_TREG_TBL_SIZE} },
 	[TBL_BOOSTI] =	{ .lt = {bq25890_boosti_tbl, BQ25890_BOOSTI_TBL_SIZE} },
+	[TBL_BOOSTI_BQ25896] = { .lt = {bq25896_boosti_tbl,
+				      ARRAY_SIZE(bq25896_boosti_tbl)} },
 	[TBL_TSPCT] =	{ .lt = {bq25890_tspct_tbl, BQ25890_TSPCT_TBL_SIZE} }
 };
 
@@ -1545,7 +1553,9 @@ static int bq25890_fw_read_u32_props(struct bq25890_device *bq)
 		{"ti,precharge-current", false, TBL_ITERM, &init->iprechg},
 		{"ti,minimum-sys-voltage", false, TBL_SYSVMIN, &init->sysvmin},
 		{"ti,boost-voltage", false, TBL_BOOSTV, &init->boostv},
-		{"ti,boost-max-current", false, TBL_BOOSTI, &init->boosti},
+		{"ti,boost-max-current", false,
+		 bq->chip_version == BQ25896 ? TBL_BOOSTI_BQ25896 : TBL_BOOSTI,
+		 &init->boosti},
 
 		/* optional properties */
 		{"ti,thermal-regulation-threshold", true, TBL_TREG, &init->treg},
