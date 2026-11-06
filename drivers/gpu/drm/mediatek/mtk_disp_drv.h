@@ -90,6 +90,8 @@ void mtk_ovl_layer_config(struct device *dev, unsigned int idx,
 			  struct mtk_plane_state *state,
 			  struct cmdq_pkt *cmdq_pkt);
 unsigned int mtk_ovl_layer_nr(struct device *dev);
+bool mtk_ovl_layer_park(struct device *dev, unsigned int idx,
+			struct mtk_plane_state *state);
 void mtk_ovl_layer_on(struct device *dev, unsigned int idx,
 		      struct cmdq_pkt *cmdq_pkt);
 void mtk_ovl_layer_off(struct device *dev, unsigned int idx,
