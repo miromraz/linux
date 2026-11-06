@@ -161,6 +161,14 @@ static const unsigned int mt6797_mtk_ddp_main[] = {
 	DDP_COMPONENT_DSI0,
 };
 
+/* Vendor DDP_SCENARIO_SUB_DISP: the DSC block is passed through in bypass. */
+static const unsigned int mt6797_mtk_ddp_ext[] = {
+	DDP_COMPONENT_OVL1,
+	DDP_COMPONENT_RDMA1,
+	DDP_COMPONENT_DSC0,
+	DDP_COMPONENT_DPI0,
+};
+
 static const unsigned int mt8173_mtk_ddp_main[] = {
 	DDP_COMPONENT_OVL0,
 	DDP_COMPONENT_COLOR0,
@@ -307,6 +315,8 @@ static const struct mtk_mmsys_driver_data mt8167_mmsys_driver_data = {
 static const struct mtk_mmsys_driver_data mt6797_mmsys_driver_data = {
 	.main_path = mt6797_mtk_ddp_main,
 	.main_len = ARRAY_SIZE(mt6797_mtk_ddp_main),
+	.ext_path = mt6797_mtk_ddp_ext,
+	.ext_len = ARRAY_SIZE(mt6797_mtk_ddp_ext),
 	.mmsys_dev_num = 1,
 };
 
