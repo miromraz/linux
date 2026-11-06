@@ -529,7 +529,8 @@ static void mtk_crtc_ddp_config(struct drm_crtc *crtc,
 	 * and may write the layer registers after the next frame has started.
 	 */
 	bool unlatched = !cmdq_handle && !priv->data->shadow_register;
-	bool parked = false, async_parked = false;
+	unsigned int parked = 0;
+	bool async_parked = false;
 	unsigned int i;
 	unsigned int local_layer;
 
@@ -563,7 +564,7 @@ static void mtk_crtc_ddp_config(struct drm_crtc *crtc,
 			/* Change the fetch geometry only with the layer off. */
 			if (comp && unlatched &&
 			    mtk_ddp_comp_layer_park(comp, local_layer, plane_state)) {
-				parked = true;
+				parked |= BIT(i);
 				continue;
 			}
 
@@ -588,6 +589,12 @@ static void mtk_crtc_ddp_config(struct drm_crtc *crtc,
 
 			if (!plane_state->pending.async_config)
 				continue;
+
+			/* Parked above: the next frame applies this state. */
+			if (parked & BIT(i)) {
+				async_parked = true;
+				continue;
+			}
 
 			comp = mtk_ddp_comp_for_plane(crtc, plane, &local_layer);
 
