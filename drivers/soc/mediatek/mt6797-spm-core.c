@@ -254,6 +254,70 @@ release_mem:
 	return ret;
 }
 
+/*
+ * System suspend entry: NOT IMPLEMENTED and not wired to suspend_set_ops().
+ *
+ * The vendor kernel enters suspend-to-RAM from platform_suspend_ops.enter
+ * (spm_v2/mt_sleep.c:294, registered at :482) through spm_go_to_sleep()
+ * (spm_v2/mt_spm_sleep.c:805), or spm_go_to_sleep_dpidle() (:373) when 26 MHz
+ * must stay on. With the secondary CPUs already offline it does, in order:
+ *
+ *  1. Pick pcm_suspend.bin for a CPU in cluster 0, pcm_suspend_by_mp1.bin
+ *     otherwise (mt_spm_sleep.c:843), and set the PCM timer to
+ *     seconds * 32768 (:863, 32 kHz clock).
+ *  2. Let TOPRGU accept SPM reset requests and notify the watchdog
+ *     (:868-870).
+ *  3. PMIC preparation (spm_suspend_pre_process(), :482-580): VCORE low-IQ and
+ *     sleep voltage commands in the PMIC wrapper SUSPEND phase table, wrapper
+ *     phase switch, clock buffer AFC DAC, BSI/PMIC clock power-down when
+ *     MD1/C2K/CONN are off.
+ *  4. Under the SPM lock with IRQs off: mask every GIC interrupt except SPM
+ *     IRQ0, keep edge-triggered ones visible to SYS_CIRQ, clone the GIC into
+ *     SYS_CIRQ and enable it (:884-895), set the SYSCLK settle time (:897,
+ *     :605-618) and ask the UART to sleep (:902).
+ *  5. __spm_reset_and_init_pcm(), __spm_kick_im_to_fetch(),
+ *     __spm_init_pcm_register() (r0/r7 from POWER_ON_VAL0/1) and
+ *     __spm_init_event_vector() (:906-912, mt_spm_internal.c:305-497). The IM
+ *     load part of this is mt6797_spm_load_verify() above.
+ *  6. __spm_set_power_control() (mt_spm_internal.c:623) from suspend_ctrl
+ *     (mt_spm_sleep.c:356): SPM_AP_STANDBY_CON WFI/idle masks, SPM_SRC_REQ
+ *     and source masks, per-CPU WFI enables for MP0/MP1/MP2.
+ *  7. __spm_set_wakeup_event() (mt_spm_internal.c:778): PCM_TIMER_VAL,
+ *     PCM_CON1.PCM_TIMER_EN, SPM_WAKEUP_EVENT_MASK = ~WAKE_SRC_FOR_SUSPEND
+ *     (mt_spm_sleep.c:166; R12 bits in include/spm_v2/pcm_def_mt6797.h:188,
+ *     PCM_TIMER bit 0, EINT bit 6, SYS_CIRQ bit 22) and SPM_IRQ_MASK.
+ *  8. __spm_kick_pcm_to_run() (mt_spm_internal.c:837, via
+ *     mt_spm_sleep.c:621): SPM_SW_FLAG = pcm_flags (defaults
+ *     spm_v2/mt_sleep.c:95), SPM_SW_RSV_0, PCM_PWR_IO_EN r0/r7, pulse
+ *     PCM_KICK.
+ *  9. spm_trigger_wfi_for_sleep() (mt_spm_sleep.c:636): with CPU power-down
+ *     in pcm_flags, mt_cpu_dormant(CPU_SHUTDOWN_MODE)
+ *     (cpuidle_v1/mt_cpuidle.c:862) saves the CPU context and calls
+ *     cpu_suspend(2) (:886). The vendor arm64 PSCI glue
+ *     (arch/arm64/kernel/psci.c:914) maps that to PSCI CPU_SUSPEND with the
+ *     second idle state, cluster-sleep-0, power_state 0x1010000
+ *     (arch/arm64/boot/dts/mt6797.dtsi:260-262), entry point cpu_resume. The
+ *     closed ATF powers the CPU and cluster down; the already running PCM
+ *     program sees the WFI/standby signals and sequences the rest of the
+ *     system. Without CPU power-down the CPU sets ACINACTM in the MP0/1/2
+ *     AXI_CONFIG registers and executes plain WFI.
+ * 10. On wake: __spm_get_wakeup_status() (mt_spm_internal.c:864),
+ *     __spm_clean_after_wakeup() (:893), UART wake, SYS_CIRQ flush and
+ *     disable, GIC mask restore, PMIC wrapper NORMAL phase
+ *     (mt_spm_sleep.c:946-974), watchdog restore (:976-984).
+ * 11. Re-kick the VCORE DVFS program if it was running (:991-1013); not
+ *     applicable while no VCORE DVFS program is loaded.
+ *
+ * An earlier one-CPU idle test of plain PSCI CPU_SUSPEND 0x1010000, without
+ * any PCM program, ended in a watchdog reset. Whether the closed ATF relies on
+ * the kicked PCM program of step 8 is not known. The SoC DT describes PSCI
+ * 0.2, and PSCI SYSTEM_SUSPEND support has not been probed.
+ */
+static int __maybe_unused mt6797_spm_suspend_enter(struct mt6797_spm *spm)
+{
+	return -EOPNOTSUPP;
+}
+
 static int mt6797_spm_probe(struct platform_device *pdev)
 {
 	struct device *dev = &pdev->dev;
