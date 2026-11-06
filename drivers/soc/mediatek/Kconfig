@@ -45,6 +45,17 @@ config MTK_INFRACFG
 	  INFRACFG controller contains various infrastructure registers not
 	  directly associated to any device.
 
+config MTK_MT6797_SPM
+	tristate "MediaTek MT6797 System Power Manager"
+	depends on ARCH_MEDIATEK || COMPILE_TEST
+	depends on OF
+	select MFD_SYSCON
+	select FW_LOADER
+	help
+	  Say M here to build the driver for the System Power Manager (SPM)
+	  of the MediaTek MT6797. It loads and validates the SPM PCM
+	  firmware. It does not implement any low-power state yet.
+
 config MTK_PMIC_WRAP
 	tristate "MediaTek PMIC Wrapper Support"
 	depends on RESET_CONTROLLER
