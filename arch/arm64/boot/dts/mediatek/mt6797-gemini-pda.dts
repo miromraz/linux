@@ -520,16 +520,15 @@
 	pinctrl-1 = <&mmc0_pins_default>;
 	bus-width = <8>;
 	/*
-	 * HS DDR at 52 MHz, 1.8 V I/O (vqmmc is the fixed 1.8 V VIO18 rail).
-	 * DDR52 needs no read tuning - the mmc core selects it via
-	 * mmc_select_hs_ddr(), which never calls ->execute_tuning() - so this
-	 * mode sidesteps the HS200 192 MHz multi-block-read CRC/retune problem.
-	 * mtk-sd drives the MSDC_CFG CKMOD DDR mode (mode 0x2) for DDR52 on the
-	 * mt6797 12-bit clk-div layout, so this is the mainline-proper fallback.
+	 * HS200 at 192 MHz, 1.8 V I/O (vqmmc is the fixed 1.8 V VIO18 rail).
+	 * MT6797 has no RX enhance, so multi-block reads need the internal
+	 * data latch delayed by 2 hclk cycles; with the default 0 every
+	 * multi-block read fails CRC once the FIFO fills and the clock stops.
 	 */
-	max-frequency = <52000000>;
+	max-frequency = <200000000>;
 	cap-mmc-highspeed;
-	mmc-ddr-1_8v;
+	mmc-hs200-1_8v;
+	mediatek,latch-ck = <2>;
 	vmmc-supply = <&mt6351_vemc_reg>;
 	vqmmc-supply = <&mt6351_vio18_reg>;
 	non-removable;
