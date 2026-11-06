@@ -253,6 +253,9 @@ static void sii902x_reset(struct sii902x *sii902x)
 	usleep_range(150, 200);
 
 	gpiod_set_value_cansleep(sii902x->reset_gpio, 0);
+
+	/* Let the chip come out of reset before the first I2C access. */
+	msleep(20);
 }
 
 static enum drm_connector_status sii902x_detect(struct sii902x *sii902x)
@@ -1092,6 +1095,9 @@ static int sii902x_init(struct sii902x *sii902x)
 	ret = regmap_write(sii902x->regmap, SII902X_REG_TPI_RQB, 0x0);
 	if (ret)
 		return ret;
+
+	/* Give the chip time to switch to TPI mode before reading its ID. */
+	msleep(50);
 
 	ret = regmap_bulk_read(sii902x->regmap, SII902X_REG_CHIPID(0),
 			       &chipid, 4);
