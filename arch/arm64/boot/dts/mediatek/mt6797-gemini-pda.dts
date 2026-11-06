@@ -521,9 +521,9 @@
 	bus-width = <8>;
 	/*
 	 * HS200 at 192 MHz, 1.8 V I/O (vqmmc is the fixed 1.8 V VIO18 rail).
-	 * MT6797 has no RX enhance, so multi-block reads need the internal
-	 * data latch delayed by 2 hclk cycles; with the default 0 every
-	 * multi-block read fails CRC once the FIFO fills and the clock stops.
+	 * MT6797 has no RX enhance, so multi-block reads need an internal
+	 * data latch delay: with the default 0 every multi-block read fails
+	 * CRC once the FIFO fills and the clock stops; 2 and 4 both work.
 	 */
 	max-frequency = <200000000>;
 	cap-mmc-highspeed;
