@@ -62,6 +62,7 @@
 
 struct mtk_ddp_comp_data {
 	bool no_od_dither;
+	bool dsc_bypass_only;
 };
 
 struct mtk_ddp_comp_dev {
@@ -73,6 +74,14 @@ struct mtk_ddp_comp_dev {
 
 static const struct mtk_ddp_comp_data mt6797_od_data = {
 	.no_od_dither = true,
+};
+
+/*
+ * The MT6797 DSC passes video through with only DSC_BYPASS set; the vendor
+ * driver never starts the engine in that mode, and bit 2 is not DUAL_INOUT.
+ */
+static const struct mtk_ddp_comp_data mt6797_dsc_data = {
+	.dsc_bypass_only = true,
 };
 
 void mtk_ddp_write(struct cmdq_pkt *cmdq_pkt, unsigned int value,
@@ -205,6 +214,8 @@ static void mtk_dsc_config(struct device *dev, unsigned int w,
 	/* dsc bypass mode */
 	mtk_ddp_write_mask(cmdq_pkt, DSC_BYPASS, &priv->cmdq_reg, priv->regs,
 			   DISP_REG_DSC_CON, DSC_BYPASS);
+	if (priv->data && priv->data->dsc_bypass_only)
+		return;
 	mtk_ddp_write_mask(cmdq_pkt, DSC_UFOE_SEL, &priv->cmdq_reg, priv->regs,
 			   DISP_REG_DSC_CON, DSC_UFOE_SEL);
 	mtk_ddp_write_mask(cmdq_pkt, DSC_DUAL_INOUT, &priv->cmdq_reg, priv->regs,
@@ -214,6 +225,9 @@ static void mtk_dsc_config(struct device *dev, unsigned int w,
 static void mtk_dsc_start(struct device *dev)
 {
 	struct mtk_ddp_comp_dev *priv = dev_get_drvdata(dev);
+
+	if (priv->data && priv->data->dsc_bypass_only)
+		return;
 
 	/* write with mask to reserve the value set in mtk_dsc_config */
 	mtk_ddp_write_mask(NULL, DSC_EN, &priv->cmdq_reg, priv->regs, DISP_REG_DSC_CON, DSC_EN);
@@ -436,6 +450,7 @@ static const struct mtk_ddp_comp_funcs ddp_ovl_adaptor = {
 };
 
 static const struct of_device_id mtk_ddp_comp_data_ids[] = {
+	{ .compatible = "mediatek,mt6797-disp-dsc", .data = &mt6797_dsc_data },
 	{ .compatible = "mediatek,mt6797-disp-od", .data = &mt6797_od_data },
 	{ /* sentinel */ }
 };
