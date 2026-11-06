@@ -335,7 +335,9 @@ static void mtk_vcodec_dec_get_chip_name(struct mtk_vcodec_dec_dev *vdec_dev)
 {
 	struct device *dev = &vdec_dev->plat_dev->dev;
 
-	if (of_device_is_compatible(dev->of_node, "mediatek,mt8173-vcodec-dec"))
+	if (of_device_is_compatible(dev->of_node, "mediatek,mt6797-vcodec-dec"))
+		vdec_dev->chip_name = MTK_VDEC_MT6797;
+	else if (of_device_is_compatible(dev->of_node, "mediatek,mt8173-vcodec-dec"))
 		vdec_dev->chip_name = MTK_VDEC_MT8173;
 	else if (of_device_is_compatible(dev->of_node, "mediatek,mt8183-vcodec-dec"))
 		vdec_dev->chip_name = MTK_VDEC_MT8183;
@@ -539,6 +541,10 @@ err_dec_pm:
 }
 
 static const struct of_device_id mtk_vcodec_match[] = {
+	{
+		.compatible = "mediatek,mt6797-vcodec-dec",
+		.data = &mtk_vdec_6797_pdata,
+	},
 	{
 		.compatible = "mediatek,mt8173-vcodec-dec",
 		.data = &mtk_vdec_8173_pdata,
