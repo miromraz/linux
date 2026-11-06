@@ -12,6 +12,16 @@ config TYPEC_MUX_FSA4480
 	  common USB Type-C connector.
 	  If compiled as a module, the module will be named fsa4480.
 
+config TYPEC_MUX_GEMINI_HDMI
+	tristate "Planet Gemini PDA USB-C HDMI lane switch driver"
+	depends on GPIOLIB
+	depends on ARCH_MEDIATEK || COMPILE_TEST
+	help
+	  Say Y or M if your system is a Planet Computers Gemini PDA and you
+	  want HDMI output on its USB-C port. The driver routes the HDMI
+	  transmitter to the connector when the HDMI accessory is detected
+	  and flips the lanes to match the cable orientation.
+
 config TYPEC_MUX_GPIO_SBU
 	tristate "Generic GPIO based SBU mux for USB Type-C applications"
 	help
