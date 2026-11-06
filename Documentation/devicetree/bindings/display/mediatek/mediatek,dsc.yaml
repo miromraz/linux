@@ -21,6 +21,7 @@ properties:
   compatible:
     oneOf:
       - enum:
+          - mediatek,mt6797-disp-dsc
           - mediatek,mt8195-disp-dsc
       - items:
           - const: mediatek,mt8188-disp-dsc
