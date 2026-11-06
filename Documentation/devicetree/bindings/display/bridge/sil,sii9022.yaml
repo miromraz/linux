@@ -93,8 +93,10 @@ properties:
             properties:
               bus-width:
                 description:
-                  Endpoint bus width.
-                enum: [ 16, 18, 24 ]
+                  Endpoint bus width. 12 selects the half-pixel input mode,
+                  where each 24-bit RGB pixel is latched in two 12-bit halves
+                  on both edges of the input clock.
+                enum: [ 12, 16, 18, 24 ]
                 default: 24
 
       port@1:
