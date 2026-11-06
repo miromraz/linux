@@ -1030,6 +1030,11 @@ static int mtk_dpi_bind(struct device *dev, struct device *master, void *data)
 	int ret;
 
 	dpi->mmsys_dev = priv->mmsys_dev;
+
+	/* No bridge: bind without an encoder, its CRTC stays unusable. */
+	if (!dpi->next_bridge)
+		return 0;
+
 	ret = drm_encoder_init(drm_dev, &dpi->encoder, &mtk_dpi_encoder_funcs,
 			       DRM_MODE_ENCODER_TMDS, NULL);
 	if (ret) {
@@ -1066,7 +1071,8 @@ static void mtk_dpi_unbind(struct device *dev, struct device *master,
 {
 	struct mtk_dpi *dpi = dev_get_drvdata(dev);
 
-	drm_encoder_cleanup(&dpi->encoder);
+	if (dpi->next_bridge)
+		drm_encoder_cleanup(&dpi->encoder);
 }
 
 static const struct component_ops mtk_dpi_component_ops = {
@@ -1340,9 +1346,24 @@ static int mtk_dpi_probe(struct platform_device *pdev)
 		/* Old devicetree has only one endpoint */
 		dpi->next_bridge = devm_drm_of_get_bridge(dpi->dev, dpi->dev->of_node, 0, 0);
 	}
-	if (IS_ERR(dpi->next_bridge))
-		return dev_err_probe(dpi->dev, PTR_ERR(dpi->next_bridge),
-				     "Failed to get bridge\n");
+	if (IS_ERR(dpi->next_bridge)) {
+		ret = PTR_ERR(dpi->next_bridge);
+		/*
+		 * The DPI is a component of the display master, which binds
+		 * only once every component has registered. Keep waiting for
+		 * the external bridge as usual, but once deferred probing has
+		 * timed out (the bridge failed or has no driver), register
+		 * without it so the other display paths still come up.
+		 */
+		if (ret == -EPROBE_DEFER)
+			ret = driver_deferred_probe_check_state(dev);
+		if (ret == -EPROBE_DEFER)
+			return dev_err_probe(dev, ret, "Failed to get bridge\n");
+
+		dev_warn(dev, "no output bridge (%pe), DPI output disabled\n",
+			 ERR_PTR(ret));
+		dpi->next_bridge = NULL;
+	}
 
 	platform_set_drvdata(pdev, dpi);
 
