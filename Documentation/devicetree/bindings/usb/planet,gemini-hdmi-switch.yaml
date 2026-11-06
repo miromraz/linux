@@ -1,0 +1,71 @@
+# SPDX-License-Identifier: (GPL-2.0-only OR BSD-2-Clause)
+%YAML 1.2
+---
+$id: http://devicetree.org/schemas/usb/planet,gemini-hdmi-switch.yaml#
+$schema: http://devicetree.org/meta-schemas/core.yaml#
+
+title: Planet Computers Gemini PDA USB-C HDMI lane switch
+
+maintainers:
+  - Miroslav Mraz <miroslav.mraz@techmania.cz>
+
+description:
+  The Gemini PDA carries the output of its on-board HDMI transmitter on the
+  high-speed pins of one USB-C receptacle, through a GPIO-controlled analog
+  switch. The HDMI accessory is not a DisplayPort alternate mode partner;
+  it is recognised by a detect line that is high while it is plugged. When
+  a partner attaches with the detect line high, the switch is enabled and
+  its select line follows the cable orientation; otherwise it stays
+  disabled.
+
+allOf:
+  - $ref: usb-switch.yaml#
+  - $ref: usb-switch-ports.yaml#
+
+properties:
+  compatible:
+    const: planet,gemini-hdmi-switch
+
+  enable-gpios:
+    maxItems: 1
+    description: Asserted to connect the HDMI transmitter to the connector.
+
+  select-gpios:
+    maxItems: 1
+    description: Asserted for the reverse (CC2) cable orientation.
+
+  detect-gpios:
+    maxItems: 1
+    description: HDMI accessory detect input, asserted while it is plugged.
+
+  orientation-switch: true
+
+  port: true
+
+required:
+  - compatible
+  - enable-gpios
+  - select-gpios
+  - detect-gpios
+  - orientation-switch
+  - port
+
+unevaluatedProperties: false
+
+examples:
+  - |
+    #include <dt-bindings/gpio/gpio.h>
+
+    hdmi-switch {
+        compatible = "planet,gemini-hdmi-switch";
+        enable-gpios = <&pio 70 GPIO_ACTIVE_LOW>;
+        select-gpios = <&pio 71 GPIO_ACTIVE_HIGH>;
+        detect-gpios = <&pio 89 GPIO_ACTIVE_HIGH>;
+        orientation-switch;
+
+        port {
+            hdmi_switch_in: endpoint {
+                remote-endpoint = <&usb_c_ss>;
+            };
+        };
+    };
