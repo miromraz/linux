@@ -16,6 +16,7 @@ description: |+
 properties:
   compatible:
     enum:
+      - mediatek,mt6797-vcodec-dec
       - mediatek,mt8173-vcodec-dec
       - mediatek,mt8183-vcodec-dec
 
@@ -88,6 +89,25 @@ required:
   - mediatek,vdecsys
 
 allOf:
+  - if:
+      properties:
+        compatible:
+          contains:
+            enum:
+              - mediatek,mt6797-vcodec-dec
+
+    then:
+      properties:
+        clocks:
+          maxItems: 1
+
+        clock-names:
+          items:
+            - const: vdec
+
+        mediatek,vpu: false
+        mediatek,scp: false
+
   - if:
       properties:
         compatible:
