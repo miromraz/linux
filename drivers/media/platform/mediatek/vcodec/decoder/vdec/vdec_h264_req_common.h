@@ -7,6 +7,7 @@
 #ifndef _VDEC_H264_REQ_COMMON_H_
 #define _VDEC_H264_REQ_COMMON_H_
 
+#include <linux/bitops.h>
 #include <linux/module.h>
 #include <linux/slab.h>
 #include <media/v4l2-h264.h>
@@ -276,5 +277,41 @@ int mtk_vdec_h264_find_start_code(unsigned char *data, unsigned int data_sz);
  * Return: returns mv buffer size.
  */
 unsigned int mtk_vdec_h264_get_mv_buf_size(unsigned int width, unsigned int height);
+
+/* Up to 16 references and the current picture. */
+#define MTK_VDEC_HAL_SLOTS 17
+
+/**
+ * mtk_vdec_hal_map_slots - map live CAPTURE buffers to hardware picture slots
+ * @slot: hardware slot + 1 for every VB2 buffer index, zero when unmapped
+ * @bufs: mask containing the current picture and every DPB reference
+ *
+ * Slots stay with a buffer while it remains in the set. New buffers use their
+ * own index when possible and the lowest free slot otherwise.
+ *
+ * Return: 0 on success or -EINVAL when more than 17 slots are required.
+ */
+static inline int mtk_vdec_hal_map_slots(u8 *slot, u64 bufs)
+{
+	unsigned int i, s;
+	u32 used = 0;
+
+	for (i = 0; i < VB2_MAX_FRAME; i++) {
+		if (!(bufs & BIT_ULL(i)))
+			slot[i] = 0;
+		else if (slot[i])
+			used |= BIT(slot[i] - 1);
+	}
+	for (i = 0; i < VB2_MAX_FRAME; i++) {
+		if (!(bufs & BIT_ULL(i)) || slot[i])
+			continue;
+		s = i < MTK_VDEC_HAL_SLOTS && !(used & BIT(i)) ? i : ffz(used);
+		if (s >= MTK_VDEC_HAL_SLOTS)
+			return -EINVAL;
+		used |= BIT(s);
+		slot[i] = s + 1;
+	}
+	return 0;
+}
 
 #endif
