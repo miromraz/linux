@@ -16,14 +16,16 @@ description: |+
 properties:
   compatible:
     enum:
+      - mediatek,mt6797-vcodec-dec
       - mediatek,mt8173-vcodec-dec
       - mediatek,mt8183-vcodec-dec
 
   reg:
     minItems: 11
-    maxItems: 11
+    maxItems: 12
 
   reg-names:
+    minItems: 11
     items:
       - const: misc
       - const: ld
@@ -36,6 +38,7 @@ properties:
       - const: hwq
       - const: hwb
       - const: hwg
+      - const: hevc
 
   interrupts:
     maxItems: 1
@@ -93,6 +96,31 @@ allOf:
         compatible:
           contains:
             enum:
+              - mediatek,mt6797-vcodec-dec
+
+    then:
+      properties:
+        reg:
+          minItems: 12
+
+        reg-names:
+          minItems: 12
+
+        clocks:
+          maxItems: 1
+
+        clock-names:
+          items:
+            - const: vdec
+
+        mediatek,vpu: false
+        mediatek,scp: false
+
+  - if:
+      properties:
+        compatible:
+          contains:
+            enum:
               - mediatek,mt8183-vcodec-dec
 
     then:
@@ -100,6 +128,12 @@ allOf:
         - mediatek,scp
 
       properties:
+        reg:
+          maxItems: 11
+
+        reg-names:
+          maxItems: 11
+
         clocks:
           minItems: 1
           maxItems: 1
@@ -120,6 +154,12 @@ allOf:
         - mediatek,vpu
 
       properties:
+        reg:
+          maxItems: 11
+
+        reg-names:
+          maxItems: 11
+
         clocks:
           minItems: 8
           maxItems: 8
