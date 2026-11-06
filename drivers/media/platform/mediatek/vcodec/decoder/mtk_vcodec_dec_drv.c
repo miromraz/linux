@@ -62,15 +62,18 @@ static irqreturn_t mtk_vcodec_dec_irq_handler(int irq, void *priv)
 	ctx = mtk_vcodec_get_curr_ctx(dev, MTK_VDEC_CORE);
 
 	if (!mtk_vcodec_is_hw_active(dev)) {
-		mtk_v4l2_vdec_err(ctx, "DEC ISR, VDEC active is not 0x0");
+		dev_err_ratelimited(&dev->plat_dev->dev, "DEC ISR, VDEC active is not 0x0");
 		return IRQ_HANDLED;
 	}
 
 	dec_done_status = readl(vdec_misc_addr);
-	ctx->irq_status = dec_done_status;
 	if ((dec_done_status & MTK_VDEC_IRQ_STATUS_DEC_SUCCESS) !=
-		MTK_VDEC_IRQ_STATUS_DEC_SUCCESS)
+		MTK_VDEC_IRQ_STATUS_DEC_SUCCESS) {
+		if (!ctx)
+			return IRQ_NONE;
+		ctx->irq_status = dec_done_status;
 		return IRQ_HANDLED;
+	}
 
 	/* clear interrupt */
 	writel((readl(vdec_misc_addr) | VDEC_IRQ_CFG),
@@ -78,6 +81,15 @@ static irqreturn_t mtk_vcodec_dec_irq_handler(int irq, void *priv)
 	writel((readl(vdec_misc_addr) & ~VDEC_IRQ_CLR),
 		dev->reg_base[VDEC_MISC] + VDEC_IRQ_CFG_REG);
 
+	/* A decode that timed out or was never started has nobody to wake. */
+	if (!ctx) {
+		dev_warn_ratelimited(&dev->plat_dev->dev,
+				     "decode-done IRQ without a context, status 0x%x\n",
+				     dec_done_status);
+		return IRQ_HANDLED;
+	}
+
+	ctx->irq_status = dec_done_status;
 	wake_up_dec_ctx(ctx, MTK_INST_IRQ_RECEIVED, 0);
 
 	mtk_v4l2_vdec_dbg(3, ctx, "wake up ctx %d, dec_done_status=%x", ctx->id, dec_done_status);
