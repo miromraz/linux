@@ -11,9 +11,9 @@ maintainers:
 
 description:
   The MT6351 PMIC integrates a hardware fuel-gauge ADC (FGADC) that measures
-  the battery current through an external sense resistor. Together with the
-  battery voltage read from the PMIC AUXADC it provides battery state-of-charge
-  reporting. The fuel gauge is a sub-function of the PMIC and is described as a
+  the battery current through an external sense resistor and integrates it in a
+  coulomb counter. Together with the battery voltage read from the PMIC AUXADC
+  it provides battery charge and state-of-charge reporting. The fuel gauge is a sub-function of the PMIC and is described as a
   child of the PMIC node.
 
 allOf:
@@ -39,9 +39,10 @@ properties:
 
   monitored-battery:
     description:
-      phandle to a simple-battery node providing the ocv-capacity-table,
-      internal resistance and constant-charge voltage used to convert the
-      current and voltage readings into a state of charge.
+      phandle to a simple-battery node providing the design capacity, the
+      ocv-capacity-table and the internal resistance. The open-circuit voltage
+      estimated from the voltage and current readings places the coulomb
+      counter on the ocv-capacity-table.
 
   power-supplies: true
 
