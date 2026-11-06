@@ -223,6 +223,7 @@ static int s5kgw1p_s_stream(struct v4l2_subdev *sd, int enable)
 {
 	struct s5kgw1p *s = to_s5kgw1p(sd);
 	struct i2c_client *c = v4l2_get_subdevdata(sd);
+	unsigned int i;
 	int ret = 0;
 
 	mutex_lock(&s->lock);
@@ -233,10 +234,32 @@ static int s5kgw1p_s_stream(struct v4l2_subdev *sd, int enable)
 		ret = pm_runtime_resume_and_get(&c->dev);
 		if (ret < 0)
 			goto out;
-		ret = s5kgw1p_start(s);
-		if (ret) {
-			pm_runtime_put(&c->dev);
-			goto out;
+		/*
+		 * The first I2C access after reset is released can NAK (CCI
+		 * queue timeout, -110), as in probe. start() begins with a
+		 * software reset, so retry it after power-cycling the sensor
+		 * through runtime PM (power_off, 5-6 ms, power_on), which keeps
+		 * the PM status and usage count consistent on every path.
+		 */
+		for (i = 0; ; i++) {
+			ret = s5kgw1p_start(s);
+			if (!ret)
+				break;
+			if (i >= S5KGW1P_ID_RETRIES) {
+				dev_err(&c->dev, "stream start failed: %d\n", ret);
+				pm_runtime_put(&c->dev);
+				goto out;
+			}
+			dev_dbg(&c->dev, "stream start failed (%d), retrying\n",
+				ret);
+			pm_runtime_put_sync_suspend(&c->dev);
+			usleep_range(5000, 6000);
+			ret = pm_runtime_resume_and_get(&c->dev);
+			if (ret < 0) {
+				dev_err(&c->dev, "stream start power-on failed: %d\n",
+					ret);
+				goto out;
+			}
 		}
 	} else {
 		cci_write(s->regmap, S5KGW1P_REG_MODE_SELECT, 0, NULL);
