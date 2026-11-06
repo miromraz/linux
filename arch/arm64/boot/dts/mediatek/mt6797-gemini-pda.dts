@@ -153,11 +153,14 @@
 		/* Matches the BQ25896 ti,battery-regulation-voltage. */
 		constant-charge-voltage-max-microvolt = <4416000>;
 		/*
-		 * Seed value for the fuel gauge; refined at runtime from load
-		 * steps. Vendor 25 C pack resistance r_profile_t2[] is
-		 * ~90-190 mOhm (mt_battery_meter_table.h).
+		 * Resistance between the cell and the ISENSE voltage, as in the
+		 * vendor OCV compensation (battery_meter.c,
+		 * fgauge_compensate_battery_voltage_recursion()): the median of
+		 * the 25 C pack resistance r_profile_t2[] (109 mOhm, range
+		 * 89-189 mOhm, mt_battery_meter_table.h) plus R_FG_VALUE
+		 * (10 mOhm) plus FG_METER_RESISTANCE (75 mOhm, mt_battery_meter.h).
 		 */
-		factory-internal-resistance-micro-ohms = <110000>;
+		factory-internal-resistance-micro-ohms = <194000>;
 		ocv-capacity-celsius = <25>;
 		ocv-capacity-table-0 =
 			<4357000 100>, <4301000 95>, <4248000 91>, <4196000 86>,
