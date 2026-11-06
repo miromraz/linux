@@ -1157,10 +1157,6 @@ static int bq25890_hw_init(struct bq25890_device *bq)
 		return ret;
 	}
 
-	/* Match the input current limit to a source already present at probe */
-	if (bq->chip_version == BQ25896)
-		bq25890_charger_set_iinlim_from_vbus_stat(bq);
-
 	/* Configure ADC for continuous conversions when charging */
 	ret = bq25890_field_write(bq, F_CONV_RATE, bq->state.online && !bq->state.hiz);
 	if (ret < 0) {
@@ -1708,6 +1704,18 @@ static int bq25890_probe(struct i2c_client *client)
 	ret = bq25890_power_supply_init(bq);
 	if (ret < 0)
 		return dev_err_probe(dev, ret, "registering power supply\n");
+
+	/*
+	 * Match the input current limit to a source already present at probe.
+	 * This needs the registered power_supply: a supplier linked through
+	 * "power-supplies" registers first, so a Type-C current it reported
+	 * before now never reached external_power_changed().
+	 */
+	if (bq->chip_version == BQ25896) {
+		mutex_lock(&bq->lock);
+		bq25890_charger_set_iinlim_from_vbus_stat(bq);
+		mutex_unlock(&bq->lock);
+	}
 
 	if (client->irq > 0) {
 		ret = devm_request_threaded_irq(dev, client->irq, NULL,
