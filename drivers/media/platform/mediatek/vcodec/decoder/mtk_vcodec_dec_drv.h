@@ -23,6 +23,7 @@
 
 enum mtk_vcodec_dec_chip_name {
 	MTK_VDEC_INVAL = 0,
+	MTK_VDEC_MT6797 = 6797,
 	MTK_VDEC_MT8173 = 8173,
 	MTK_VDEC_MT8183 = 8183,
 	MTK_VDEC_MT8186 = 8186,
