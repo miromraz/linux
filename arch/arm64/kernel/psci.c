@@ -54,6 +54,22 @@ static const struct psci_cpu_off_broken_soc psci_cpu_off_broken_socs[] __initcon
 
 static cpumask_t psci_cpu_off_broken_mask __ro_after_init;
 
+/*
+ * "psci_allow_broken_cpu_off" on the command line (experimental, off by
+ * default) makes the flagged CPUs hotpluggable again, for a platform whose
+ * power sequencer supplies what its firmware expects around CPU_OFF (see
+ * psci_set_cpu_kill_prepare()). Until such a sequencer registers, CPU_OFF of
+ * the flagged CPUs is still refused.
+ */
+static bool psci_allow_broken_cpu_off __ro_after_init;
+
+static int __init psci_allow_broken_cpu_off_setup(char *s)
+{
+	psci_allow_broken_cpu_off = true;
+	return 0;
+}
+early_param("psci_allow_broken_cpu_off", psci_allow_broken_cpu_off_setup);
+
 static void __init psci_init_cpu_off_broken(void)
 {
 	const struct psci_cpu_off_broken_soc *soc;
@@ -81,6 +97,9 @@ static void __init psci_init_cpu_off_broken(void)
 
 	if (!cpumask_empty(&psci_cpu_off_broken_mask))
 		pr_info("firmware cannot CPU_OFF CPUs %*pbl; keeping them non-removable\n",
+			cpumask_pr_args(&psci_cpu_off_broken_mask));
+	if (psci_allow_broken_cpu_off && !cpumask_empty(&psci_cpu_off_broken_mask))
+		pr_warn("psci_allow_broken_cpu_off: CPUs %*pbl become removable once a platform sequencer registers\n",
 			cpumask_pr_args(&psci_cpu_off_broken_mask));
 }
 
@@ -127,14 +146,33 @@ static int cpu_psci_cpu_boot(unsigned int cpu)
 }
 
 #ifdef CONFIG_HOTPLUG_CPU
+static int (*psci_cpu_kill_prepare)(unsigned int cpu);
+
+/*
+ * Register the step a platform's firmware needs on the control CPU before
+ * AFFINITY_INFO completes CPU_OFF of a flagged CPU. Only allowed with
+ * psci_allow_broken_cpu_off; from then on the flagged CPUs may be CPU_OFF'd.
+ */
+int psci_set_cpu_kill_prepare(int (*fn)(unsigned int cpu))
+{
+	if (!psci_allow_broken_cpu_off || cpumask_empty(&psci_cpu_off_broken_mask))
+		return -EPERM;
+
+	WRITE_ONCE(psci_cpu_kill_prepare, fn);
+	return 0;
+}
+
 static bool psci_cpu_off_broken(unsigned int cpu)
 {
-	return cpumask_test_cpu(cpu, &psci_cpu_off_broken_mask);
+	return cpumask_test_cpu(cpu, &psci_cpu_off_broken_mask) &&
+	       !READ_ONCE(psci_cpu_kill_prepare);
 }
 
 static bool cpu_psci_cpu_can_disable(unsigned int cpu)
 {
-	return !psci_tos_resident_on(cpu) && !psci_cpu_off_broken(cpu);
+	/* With the opt-in, cpu_disable() still refuses until a sequencer registers */
+	return !psci_tos_resident_on(cpu) &&
+	       (psci_allow_broken_cpu_off || !psci_cpu_off_broken(cpu));
 }
 
 static int cpu_psci_cpu_disable(unsigned int cpu)
@@ -179,11 +217,21 @@ static void cpu_psci_cpu_die(unsigned int cpu)
 
 static int cpu_psci_cpu_kill(unsigned int cpu)
 {
+	int (*prepare)(unsigned int cpu) = READ_ONCE(psci_cpu_kill_prepare);
 	int err;
 	unsigned long start, end;
 
 	if (!psci_ops.affinity_info)
 		return 0;
+
+	if (prepare && cpumask_test_cpu(cpu, &psci_cpu_off_broken_mask)) {
+		err = prepare(cpu);
+		if (err) {
+			pr_warn("CPU%d not ready for AFFINITY_INFO (%d); CPU_OFF left incomplete\n",
+				cpu, err);
+			return err;
+		}
+	}
 	/*
 	 * cpu_kill could race with cpu_die and we can
 	 * potentially end up declaring this cpu undead
