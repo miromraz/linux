@@ -10,7 +10,7 @@
  * registers and trigger one hardware run per slice.
  *
  * Supported so far: frame pictures with I, P and B slices, 8-bit 4:2:0,
- * no scaling matrices, MM21 output.
+ * MM21 output.
  *
  * The driver programs the initial reference lists (8.2.4.2) and the
  * hardware applies ref_pic_list_modification() and parses
@@ -26,6 +26,7 @@
 #include <linux/mm.h>
 #include <linux/module.h>
 #include <linux/slab.h>
+#include <linux/unaligned.h>
 #include <media/v4l2-h264.h>
 #include <media/v4l2-mem2mem.h>
 #include <media/videobuf2-dma-contig.h>
@@ -68,6 +69,8 @@
 #define VLD_BUSY			0xf4
 #define VLD_SRST			0x108
 #define VLD_BS_END			0x110
+#define VLD_SCALING_ADDR		0x260
+#define VLD_SCALING_DATA		0x264
 
 /* VDEC_TOP: VLD_TOP */
 #define TOP_28_WORKBUF			0x28
@@ -589,11 +592,32 @@ static void hal_set_b_ref(struct vdec_h264_hal_inst *inst, int i,
 	hal_write(inst, VDEC_AV, MV_COL_BUF(2 * i + 1), (r1->mv >> 4) + (direct_8x8 ? 2 : 4));
 }
 
+/*
+ * H264_HAL_WriteScalingList: lists 0-5 (4x4) are at 16 * i in the scaling
+ * list SRAM, list 6 (8x8 intra Y) at 0x60 and 7 (8x8 inter Y) at 0xa0. A
+ * word holds four coefficients in raster order, the first one in bits
+ * 31:24 (Set_ScalingList stores the parsed lists in raster order, like the
+ * V4L2 control).
+ */
+static void hal_write_scaling_list(struct vdec_h264_hal_inst *inst, unsigned int i,
+				   const u8 *list, unsigned int len)
+{
+	u32 addr = i < 6 ? 16 * i : 0x60 + 0x40 * (i - 6);
+	unsigned int j;
+
+	for (j = 0; j < len; j += 4) {
+		hal_write(inst, VDEC_LD, VLD_SCALING_ADDR, addr + j + 0x200);
+		hal_write(inst, VDEC_LD, VLD_SCALING_DATA, get_unaligned_be32(list + j));
+		hal_write(inst, VDEC_LD, VLD_SCALING_ADDR, addr + j + 0x100);
+	}
+}
+
 /* Vdec_Drv_setDecPicInfo: reference lists, POC, SPS, PPS and slice registers */
 static void hal_set_pic_info(struct vdec_h264_hal_inst *inst,
 			     const struct v4l2_ctrl_h264_sps *sps,
 			     const struct v4l2_ctrl_h264_pps *pps,
 			     const struct v4l2_ctrl_h264_decode_params *dec,
+			     const struct v4l2_ctrl_h264_scaling_matrix *scaling,
 			     const struct vdec_h264_hal_slice *sh)
 {
 	bool direct_8x8 = sps->flags & V4L2_H264_SPS_FLAG_DIRECT_8X8_INFERENCE;
@@ -638,6 +662,19 @@ static void hal_set_pic_info(struct vdec_h264_hal_inst *inst,
 	for (i = 0; i < inst->num_refs; i++)
 		hal_set_b_ref(inst, i, &inst->b0_list[i], &inst->b1_list[i], direct_8x8);
 
+	/*
+	 * The control holds the lists that apply after the fall-back rules,
+	 * so all eight are written and flagged as present (AVC_VLD 0x94 bits
+	 * 10-17), which the vendor HAL does for lists that come from the
+	 * bitstream.
+	 */
+	if (scaling) {
+		for (i = 0; i < 6; i++)
+			hal_write_scaling_list(inst, i, scaling->scaling_list_4x4[i], 16);
+		for (i = 0; i < 2; i++)
+			hal_write_scaling_list(inst, 6 + i, scaling->scaling_list_8x8[i], 64);
+	}
+
 	hal_write(inst, VDEC_AD, AVC_SPS,
 		  (sps->chroma_format_idc & 3) |
 		  (sps->log2_max_frame_num_minus4 & 0xf) << 2 |
@@ -665,10 +702,10 @@ static void hal_set_pic_info(struct vdec_h264_hal_inst *inst,
 		  !!(pps->flags & V4L2_H264_PPS_FLAG_CONSTRAINED_INTRA_PRED) << 17 |
 		  !!(pps->flags & V4L2_H264_PPS_FLAG_TRANSFORM_8X8_MODE) << 18 |
 		  (pps->second_chroma_qp_index_offset & 0x1f) << 19);
-	/* Bits 10..18 select scaling lists, which are not supported yet. */
 	hal_write(inst, VDEC_AD, AVC_PPS2,
 		  pps->num_ref_idx_l0_default_active_minus1 |
-		  pps->num_ref_idx_l1_default_active_minus1 << 5);
+		  pps->num_ref_idx_l1_default_active_minus1 << 5 |
+		  (scaling ? GENMASK(18, 10) : 0));
 
 	/* H264_HAL_SetSHDRAVLD1 */
 	val = hal_read(inst, VDEC_AD, AVC_SLICE0);
@@ -977,6 +1014,7 @@ static int vdec_h264_hal_decode_slice(struct vdec_h264_hal_inst *inst,
 				      const struct v4l2_ctrl_h264_sps *sps,
 				      const struct v4l2_ctrl_h264_pps *pps,
 				      const struct v4l2_ctrl_h264_decode_params *dec,
+				      const struct v4l2_ctrl_h264_scaling_matrix *scaling,
 				      const u8 *nal, size_t len)
 {
 	struct mtk_vcodec_dec_ctx *ctx = inst->ctx;
@@ -1003,7 +1041,7 @@ static int vdec_h264_hal_decode_slice(struct vdec_h264_hal_inst *inst,
 	    sh.idr != !!(dec->flags & V4L2_H264_DECODE_PARAM_FLAG_IDR_PIC))
 		mtk_vdec_err(ctx, "hardware slice parse disagrees with decode params");
 
-	hal_set_pic_info(inst, sps, pps, dec, &sh);
+	hal_set_pic_info(inst, sps, pps, dec, scaling, &sh);
 	err = hal_parse_ref_lists(inst, pps, &sh);
 	if (!err)
 		err = hal_parse_slice_tail(inst, pps, &sh);
@@ -1041,6 +1079,7 @@ static int vdec_h264_hal_decode(void *h_vdec, struct mtk_vcodec_mem *bs,
 {
 	struct vdec_h264_hal_inst *inst = h_vdec;
 	struct mtk_vcodec_dec_ctx *ctx = inst->ctx;
+	const struct v4l2_ctrl_h264_scaling_matrix *scaling = NULL;
 	const struct v4l2_ctrl_h264_decode_params *dec;
 	const struct v4l2_ctrl_h264_sps *sps;
 	const struct v4l2_ctrl_h264_pps *pps;
@@ -1065,11 +1104,15 @@ static int vdec_h264_hal_decode(void *h_vdec, struct mtk_vcodec_mem *bs,
 	if (sps->chroma_format_idc != 1 || sps->bit_depth_luma_minus8 ||
 	    sps->bit_depth_chroma_minus8 ||
 	    (sps->flags & V4L2_H264_SPS_FLAG_MB_ADAPTIVE_FRAME_FIELD) ||
-	    (pps->flags & V4L2_H264_PPS_FLAG_SCALING_MATRIX_PRESENT) ||
 	    pps->num_slice_groups_minus1) {
 		mtk_vdec_err(ctx, "unsupported stream: sps flags 0x%x pps flags 0x%x",
 			     sps->flags, pps->flags);
 		return -EINVAL;
+	}
+	if (pps->flags & V4L2_H264_PPS_FLAG_SCALING_MATRIX_PRESENT) {
+		scaling = mtk_vdec_h264_get_ctrl_ptr(ctx, V4L2_CID_STATELESS_H264_SCALING_MATRIX);
+		if (IS_ERR(scaling))
+			return PTR_ERR(scaling);
 	}
 	if ((sps->pic_width_in_mbs_minus1 + 1) * 16 > ctx->picinfo.buf_w ||
 	    (sps->pic_height_in_map_units_minus1 + 1) * 16 *
@@ -1119,7 +1162,8 @@ static int vdec_h264_hal_decode(void *h_vdec, struct mtk_vcodec_mem *bs,
 		     NAL_TYPE(buf[pos + 3]) != NAL_IDR_SLICE))
 			continue;
 
-		err = vdec_h264_hal_decode_slice(inst, sps, pps, dec, buf + pos, next - pos);
+		err = vdec_h264_hal_decode_slice(inst, sps, pps, dec, scaling,
+						 buf + pos, next - pos);
 		if (err)
 			return err;
 		slices++;
