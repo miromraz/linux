@@ -9,8 +9,13 @@
  * shifter parse the slice header, program SPS/PPS/slice/picture
  * registers and trigger one hardware run per slice.
  *
- * Supported so far: frame pictures with I slices, 8-bit 4:2:0, no scaling
- * matrices, MM21 output.
+ * Supported so far: frame pictures with I, P and B slices, 8-bit 4:2:0,
+ * no scaling matrices, MM21 output.
+ *
+ * The driver programs the initial reference lists (8.2.4.2) and the
+ * hardware applies ref_pic_list_modification() and parses
+ * pred_weight_table() itself (H264_HAL_Reording, H264_HAL_PredWeightTable),
+ * as it does for the vendor HAL.
  *
  * The hardware takes one luma address per reference picture and finds its
  * chroma at the fixed offset of MC 0x55c, so a picture is a single buffer
@@ -21,6 +26,7 @@
 #include <linux/mm.h>
 #include <linux/module.h>
 #include <linux/slab.h>
+#include <media/v4l2-h264.h>
 #include <media/v4l2-mem2mem.h>
 #include <media/videobuf2-dma-contig.h>
 
@@ -40,8 +46,8 @@
 #define MISC_DRAM_RANGE_EN		0x28
 #define MISC_CUR_PIC_START		0x3c
 #define MISC_CUR_PIC_END		0x40
-#define MISC_REF_PIC_START		0x54
-#define MISC_REF_PIC_END		0x58
+#define MISC_MV_START			0x54
+#define MISC_MV_END			0x58
 #define MISC_SYS_SEL			0x84
 #define MISC_SPEC_CON			0xc8
 #define MISC_FUNC_CON			0xcc
@@ -118,7 +124,12 @@
 #define AVC_SLICE2			0x9c
 #define AVC_MAX_PIC_NUM			0xa0
 #define AVC_CUR_PIC_NUM			0xa4
+#define AVC_P_REF(i)			(0xa8 + 4 * (i))
+#define AVC_B0_REF(i)			(0x128 + 4 * (i))
+#define AVC_B1_REF(i)			(0x1a8 + 4 * (i))
 #define AVC_P_LIST_INIT			0x228
+#define AVC_REORDER			0x22c
+#define AVC_PRED_WEIGHT			0x230
 #define AVC_CABAC_INIT			0x234
 #define AVC_DEC_START			0x238
 #define AVC_UE				0x23c
@@ -134,6 +145,9 @@
 #define AVC_START_CODE_SEARCH		0x2d8
 
 /* VDEC_AV: AVC_MV */
+#define MV_P_REF(i)			(8 * (i))
+#define MV_B0_REF(i)			(0x80 + 8 * (i))
+#define MV_B1_REF(i)			(0x100 + 8 * (i))
 #define MV_COL_BUF(i)			(0x180 + 4 * (i))
 #define MV_CUR_POC			0x200
 #define MV_CUR_POC_TOP			0x204
@@ -143,6 +157,12 @@
 
 #define AVC_CFG_VAL			0xae00e007
 #define POC_MASK			GENMASK(17, 0)
+#define PIC_NUM_MASK			GENMASK(18, 0)
+#define REF_LONG_TERM			BIT(19)
+#define MV_REF_LONG_TERM		BIT(20)
+#define MV_REF_TOP_FIRST		BIT(21)
+#define MV_REF_BOTTOM			BIT(22)
+#define MV_REF_ID_SHIFT			23
 
 /* Working buffer sizes from the vendor HAL (independent of resolution) */
 #define VLD_WORKBUF_SZ			0x8000
@@ -155,6 +175,8 @@ static const u8 vdec_h264_hal_end_marker[] = { 0, 0, 0, 1, 9 };
 #define BS_PAD				0x200
 
 #define POLL_TIMEOUT_US			10000
+/* The vendor HAL gives the hardware slice header parsers 1.5 ms. */
+#define PARSE_TIMEOUT_US		1500
 
 /**
  * struct vdec_h264_hal_slice - slice header fields parsed by the hardware
@@ -163,6 +185,9 @@ static const u8 vdec_h264_hal_end_marker[] = { 0, 0, 0, 1, 9 };
  * @first_mb: first_mb_in_slice
  * @slice_type: slice_type (0..9)
  * @frame_num: frame_num
+ * @direct_spatial: direct_spatial_mv_pred_flag
+ * @num_ref_l0: num_ref_idx_l0_active_minus1
+ * @num_ref_l1: num_ref_idx_l1_active_minus1
  * @cabac_init_idc: cabac_init_idc
  * @qp_delta: slice_qp_delta
  * @dbk_idc: disable_deblocking_filter_idc
@@ -175,6 +200,9 @@ struct vdec_h264_hal_slice {
 	u32 first_mb;
 	u32 slice_type;
 	u32 frame_num;
+	bool direct_spatial;
+	u32 num_ref_l0;
+	u32 num_ref_l1;
 	u32 cabac_init_idc;
 	s32 qp_delta;
 	u32 dbk_idc;
@@ -183,12 +211,37 @@ struct vdec_h264_hal_slice {
 };
 
 /**
+ * struct vdec_h264_hal_ref - a picture as the reference list registers see it
+ * @y: luma address, the chroma follows at the MC 0x55c offset
+ * @mv: motion vector buffer address
+ * @id: CAPTURE buffer index; the hardware matches co-located references by it
+ * @lt: long-term reference
+ * @pic_num: FrameNumWrap, or LongTermFrameIdx for a long-term reference
+ * @top_poc: TopFieldOrderCnt
+ * @bot_poc: BottomFieldOrderCnt
+ */
+struct vdec_h264_hal_ref {
+	u32 y;
+	u32 mv;
+	u32 id;
+	bool lt;
+	s32 pic_num;
+	s32 top_poc;
+	s32 bot_poc;
+};
+
+/**
  * struct vdec_h264_hal_inst - decoder instance
  * @ctx: mtk v4l2 context
  * @vld_buf: VLD working buffer (VLD_TOP 0x28)
  * @mc_buf0: MC working buffer (MC 0xa20)
  * @mc_buf1: MC working buffer (MC 0xa24)
- * @mv_buf: motion vector buffer of the picture being decoded
+ * @mv_buf: motion vector buffer of each CAPTURE buffer, by index
+ * @cur: the picture being decoded
+ * @p_list: initial P reference list
+ * @b0_list: initial B list 0
+ * @b1_list: initial B list 1
+ * @num_refs: number of entries in each list
  * @bs_buf: bitstream DMA buffer, one slice NAL unit and the end marker
  * @nal_buf: cached copy of the OUTPUT buffer, searched for slices
  * @nal_buf_sz: size of @nal_buf
@@ -201,8 +254,12 @@ struct vdec_h264_hal_inst {
 	struct mtk_vcodec_mem bs_buf;
 	u8 *nal_buf;
 	size_t nal_buf_sz;
-	/* ponytail: one MV buffer for I-only decoding; P/B need one per DPB picture */
-	struct mtk_vcodec_mem mv_buf;
+	struct mtk_vcodec_mem mv_buf[VB2_MAX_FRAME];
+	struct vdec_h264_hal_ref cur;
+	struct vdec_h264_hal_ref p_list[V4L2_H264_NUM_DPB_ENTRIES];
+	struct vdec_h264_hal_ref b0_list[V4L2_H264_NUM_DPB_ENTRIES];
+	struct vdec_h264_hal_ref b1_list[V4L2_H264_NUM_DPB_ENTRIES];
+	unsigned int num_refs;
 };
 
 static void __iomem *hal_reg(struct vdec_h264_hal_inst *inst, int bank, u32 off)
@@ -365,6 +422,7 @@ static int hal_parse_slice_head(struct vdec_h264_hal_inst *inst,
 				struct vdec_h264_hal_slice *sh)
 {
 	bool field_pic = false;
+	u32 type;
 
 	sh->first_mb = hal_ue(inst);
 	sh->slice_type = hal_ue(inst);
@@ -398,10 +456,25 @@ static int hal_parse_slice_head(struct vdec_h264_hal_inst *inst,
 		mtk_vdec_err(inst->ctx, "field pictures are not supported");
 		return -EINVAL;
 	}
-	if (sh->slice_type % 5 != V4L2_H264_SLICE_TYPE_I) {
+	type = sh->slice_type % 5;
+	if (sh->slice_type > 9 || type == V4L2_H264_SLICE_TYPE_SP ||
+	    type == V4L2_H264_SLICE_TYPE_SI) {
 		mtk_vdec_err(inst->ctx, "slice type %u is not supported", sh->slice_type);
 		return -EINVAL;
 	}
+
+	if (type == V4L2_H264_SLICE_TYPE_B)
+		sh->direct_spatial = hal_bits(inst, 1);
+	sh->num_ref_l0 = pps->num_ref_idx_l0_default_active_minus1;
+	sh->num_ref_l1 = pps->num_ref_idx_l1_default_active_minus1;
+	if (type != V4L2_H264_SLICE_TYPE_I && hal_bits(inst, 1)) {
+		sh->num_ref_l0 = hal_ue(inst);
+		if (type == V4L2_H264_SLICE_TYPE_B)
+			sh->num_ref_l1 = hal_ue(inst);
+	}
+	/* parseSliceHeaderHW clamps the counts to the 5-bit register fields. */
+	sh->num_ref_l0 = min(sh->num_ref_l0, 31U);
+	sh->num_ref_l1 = type == V4L2_H264_SLICE_TYPE_B ? min(sh->num_ref_l1, 31U) : 0;
 
 	return 0;
 }
@@ -437,8 +510,10 @@ static int hal_parse_slice_tail(struct vdec_h264_hal_inst *inst,
 		}
 	}
 
-	/* cabac_init_idc is absent in I slices */
 	sh->cabac_init_idc = 0;
+	if ((pps->flags & V4L2_H264_PPS_FLAG_ENTROPY_CODING_MODE) &&
+	    sh->slice_type % 5 != V4L2_H264_SLICE_TYPE_I)
+		sh->cabac_init_idc = hal_ue(inst);
 	sh->qp_delta = hal_se(inst);
 	sh->dbk_idc = 0;
 	sh->alpha = 0;
@@ -454,17 +529,80 @@ static int hal_parse_slice_tail(struct vdec_h264_hal_inst *inst,
 	return 0;
 }
 
+/* Picture number register of a list entry (AVC_VLD 0xa8, 0x128, 0x1a8) */
+static u32 hal_ref_pic_num(const struct vdec_h264_hal_ref *r)
+{
+	return (r->pic_num & PIC_NUM_MASK) | (r->lt ? REF_LONG_TERM : 0);
+}
+
+/*
+ * Field word of a list entry (AVC_MV 0x0, 0x80, 0x100). The B lists add the
+ * POC of the field, the P list does not (H264_HAL_SetPRefPicListReg,
+ * H264_HAL_SetBRefPicListReg). Bits 18 and 19 flag MBAFF and field
+ * pictures, which are not supported.
+ */
+static u32 hal_ref_field(const struct vdec_h264_hal_ref *r, bool bottom)
+{
+	u32 val = r->id << MV_REF_ID_SHIFT;
+
+	if (bottom)
+		val |= MV_REF_BOTTOM;
+	if (r->lt)
+		val |= MV_REF_LONG_TERM;
+	if (r->top_poc <= r->bot_poc)
+		val |= MV_REF_TOP_FIRST;
+
+	return val;
+}
+
+/* H264_HAL_SetPRefPicListReg for a frame */
+static void hal_set_p_ref(struct vdec_h264_hal_inst *inst, int i,
+			  const struct vdec_h264_hal_ref *r)
+{
+	hal_write(inst, VDEC_CM, MC_P_REF_Y(i), r->y);
+	hal_write(inst, VDEC_AD, AVC_P_REF(i), hal_ref_pic_num(r));
+	hal_write(inst, VDEC_AV, MV_P_REF(i), hal_ref_field(r, false));
+	hal_write(inst, VDEC_AV, MV_P_REF(i) + 4, hal_ref_field(r, true));
+}
+
+/* H264_HAL_SetBRefPicListReg for a frame: entry i of both lists */
+static void hal_set_b_ref(struct vdec_h264_hal_inst *inst, int i,
+			  const struct vdec_h264_hal_ref *r0,
+			  const struct vdec_h264_hal_ref *r1, bool direct_8x8)
+{
+	hal_write(inst, VDEC_CM, MC_B0_REF_Y(i), r0->y);
+	hal_write(inst, VDEC_AD, AVC_B0_REF(i), hal_ref_pic_num(r0));
+	hal_write(inst, VDEC_AV, MV_B0_REF(i),
+		  hal_ref_field(r0, false) | (r0->top_poc & POC_MASK));
+	hal_write(inst, VDEC_AV, MV_B0_REF(i) + 4,
+		  hal_ref_field(r0, true) | (r0->bot_poc & POC_MASK));
+
+	hal_write(inst, VDEC_CM, MC_B1_REF_Y(i), r1->y);
+	hal_write(inst, VDEC_AD, AVC_B1_REF(i), hal_ref_pic_num(r1));
+	hal_write(inst, VDEC_AV, MV_B1_REF(i),
+		  hal_ref_field(r1, false) | (r1->top_poc & POC_MASK));
+	hal_write(inst, VDEC_AV, MV_B1_REF(i) + 4,
+		  hal_ref_field(r1, true) | (r1->bot_poc & POC_MASK));
+
+	/* Co-located motion vectors of the list 1 picture, top then bottom */
+	hal_write(inst, VDEC_AV, MV_COL_BUF(2 * i), r1->mv >> 4);
+	hal_write(inst, VDEC_AV, MV_COL_BUF(2 * i + 1), (r1->mv >> 4) + (direct_8x8 ? 2 : 4));
+}
+
+/* Vdec_Drv_setDecPicInfo: reference lists, POC, SPS, PPS and slice registers */
 static void hal_set_pic_info(struct vdec_h264_hal_inst *inst,
 			     const struct v4l2_ctrl_h264_sps *sps,
 			     const struct v4l2_ctrl_h264_pps *pps,
 			     const struct v4l2_ctrl_h264_decode_params *dec,
-			     const struct vdec_h264_hal_slice *sh, u32 y_addr)
+			     const struct vdec_h264_hal_slice *sh)
 {
-	u32 mv = inst->mv_buf.dma_addr >> 4;
+	bool direct_8x8 = sps->flags & V4L2_H264_SPS_FLAG_DIRECT_8X8_INFERENCE;
+	u32 y_addr = inst->cur.y;
+	u32 mv = inst->cur.mv >> 4;
 	u32 val;
 	int i;
 
-	/* Reference lists: none are used by I slices, point them at valid memory. */
+	/* H264_HAL_InitPRefList */
 	hal_write(inst, VDEC_CM, MC_P_REF_VALID, 0);
 	hal_write(inst, VDEC_AD, AVC_P_LIST_INIT, 1);
 	if (readl_poll_timeout(hal_reg(inst, VDEC_AD, AVC_P_LIST_INIT), val, !(val & BIT(0)),
@@ -472,22 +610,33 @@ static void hal_set_pic_info(struct vdec_h264_hal_inst *inst,
 		mtk_vdec_err(inst->ctx, "P list init timeout");
 	hal_write(inst, VDEC_AD, AVC_MAX_PIC_NUM, 1 << (sps->log2_max_frame_num_minus4 + 4));
 	hal_write(inst, VDEC_AD, AVC_CUR_PIC_NUM, sh->frame_num);
+	/* H264_HAL_SetPRefPicListReg_Extra: unused entries point at valid memory */
 	for (i = 0; i < 32; i++) {
 		hal_write(inst, VDEC_CM, MC_P_REF_Y(i), y_addr);
 		hal_write(inst, VDEC_AV, MV_COL_BUF(i), mv);
 	}
+	for (i = 0; i < inst->num_refs; i++)
+		hal_set_p_ref(inst, i, &inst->p_list[i]);
 
+	/* H264_HAL_SetPOC */
 	hal_write(inst, VDEC_AV, MV_CUR_POC_TOP, dec->top_field_order_cnt & POC_MASK);
 	hal_write(inst, VDEC_AV, MV_CUR_POC_BOTTOM, dec->bottom_field_order_cnt & POC_MASK);
 	hal_write(inst, VDEC_AV, MV_CUR_POC,
 		  min(dec->top_field_order_cnt, dec->bottom_field_order_cnt) & POC_MASK);
 
+	/* H264_HAL_InitBRefList, H264_HAL_SetBRefPicListReg_Extra */
 	hal_write(inst, VDEC_CM, MC_B0_REF_VALID, 0);
 	hal_write(inst, VDEC_CM, MC_B1_REF_VALID, 0);
 	for (i = 0; i < 32; i++) {
 		hal_write(inst, VDEC_CM, MC_B0_REF_Y(i), y_addr);
 		hal_write(inst, VDEC_CM, MC_B1_REF_Y(i), y_addr);
 	}
+	/*
+	 * The vendor HAL swaps the first two list 1 entries when the lists are
+	 * equal (H264_HAL_B1ListSwap); v4l2_h264_build_b_ref_lists() did it.
+	 */
+	for (i = 0; i < inst->num_refs; i++)
+		hal_set_b_ref(inst, i, &inst->b0_list[i], &inst->b1_list[i], direct_8x8);
 
 	hal_write(inst, VDEC_AD, AVC_SPS,
 		  (sps->chroma_format_idc & 3) |
@@ -521,32 +670,82 @@ static void hal_set_pic_info(struct vdec_h264_hal_inst *inst,
 		  pps->num_ref_idx_l0_default_active_minus1 |
 		  pps->num_ref_idx_l1_default_active_minus1 << 5);
 
+	/* H264_HAL_SetSHDRAVLD1 */
 	val = hal_read(inst, VDEC_AD, AVC_SLICE0);
 	hal_write(inst, VDEC_AD, AVC_SLICE0, (val & 0xfffe0000) | (sh->first_mb & 0x1fff));
-	/* I slice: list 0 keeps the PPS default size, list 1 is empty. */
 	val = hal_read(inst, VDEC_AD, AVC_SLICE1);
 	hal_write(inst, VDEC_AD, AVC_SLICE1,
 		  (val & 0x1fff) | (sh->slice_type & 0xf) << 13 |
-		  (pps->num_ref_idx_l0_default_active_minus1 & 0x1f) << 20);
+		  sh->direct_spatial << 19 | sh->num_ref_l0 << 20 | sh->num_ref_l1 << 25);
+}
+
+/*
+ * Let the hardware parse ref_pic_list_modification() and pred_weight_table()
+ * from the bitstream and apply them (Vdec_Drv_Ref_Pic_List_Reordering,
+ * H264_HAL_Reording, H264_HAL_PredWeightTable). Each register reads non-zero
+ * when the parser is done.
+ */
+static int hal_parse_ref_lists(struct vdec_h264_hal_inst *inst,
+			       const struct v4l2_ctrl_h264_pps *pps,
+			       const struct vdec_h264_hal_slice *sh)
+{
+	u32 type = sh->slice_type % 5;
+	u32 val;
+
+	if (type == V4L2_H264_SLICE_TYPE_I)
+		return 0;
+
+	hal_write(inst, VDEC_AD, AVC_REORDER, 1);
+	if (readl_poll_timeout(hal_reg(inst, VDEC_AD, AVC_REORDER), val, val,
+			       0, PARSE_TIMEOUT_US)) {
+		mtk_vdec_err(inst->ctx, "ref_pic_list_modification parse timeout");
+		return -ETIMEDOUT;
+	}
+
+	if (!(type == V4L2_H264_SLICE_TYPE_P && (pps->flags & V4L2_H264_PPS_FLAG_WEIGHTED_PRED)) &&
+	    !(type == V4L2_H264_SLICE_TYPE_B && pps->weighted_bipred_idc == 1))
+		return 0;
+
+	/*
+	 * The vendor HAL then writes the old MISC 0xf0 value with bit 0 cleared
+	 * to AVC_VLD 0xf0, which is P list entry 18 (fields only). That looks
+	 * like a slip; MISC 0xf0 bit 0 is set again before the decode starts.
+	 */
+	hal_set_bits(inst, VDEC_MISC, MISC_DEC_EN, 1);
+	hal_write(inst, VDEC_AD, AVC_PRED_WEIGHT, 1);
+	if (readl_poll_timeout(hal_reg(inst, VDEC_AD, AVC_PRED_WEIGHT), val, val,
+			       0, PARSE_TIMEOUT_US)) {
+		mtk_vdec_err(inst->ctx, "pred_weight_table parse timeout");
+		return -ETIMEDOUT;
+	}
+
+	return 0;
 }
 
 static int hal_dec_start(struct vdec_h264_hal_inst *inst,
 			 const struct v4l2_ctrl_h264_sps *sps,
 			 const struct v4l2_ctrl_h264_pps *pps,
-			 const struct vdec_h264_hal_slice *sh,
-			 struct vdec_fb *fb)
+			 const struct vdec_h264_hal_slice *sh)
 {
 	struct vdec_pic_info *pic = &inst->ctx->picinfo;
 	u32 w = (sps->pic_width_in_mbs_minus1 + 1) * 16;
 	u32 h_mbs = (sps->pic_height_in_map_units_minus1 + 1) *
 		    (sps->flags & V4L2_H264_SPS_FLAG_FRAME_MBS_ONLY ? 1 : 2);
 	u32 h = h_mbs * 16;
-	u32 y = fb->base_y.dma_addr, c = y + pic->fb_sz[0];
+	u32 y = inst->cur.y, c = y + pic->fb_sz[0];
 	u32 end = c + pic->fb_sz[1];
+	u32 mv_lo = inst->cur.mv, mv_hi = inst->cur.mv;
 	u32 val;
+	int i;
 
+	/*
+	 * The vendor HAL only sets bit 5 with direct_8x8_inference_flag, on
+	 * hardware fresh from a power-up. Clear it for streams without.
+	 */
+	val = hal_read(inst, VDEC_AV, MV_220) & ~0x20;
 	if (sps->flags & V4L2_H264_SPS_FLAG_DIRECT_8X8_INFERENCE)
-		hal_set_bits(inst, VDEC_AV, MV_220, 0x20);
+		val |= 0x20;
+	hal_write(inst, VDEC_AV, MV_220, val);
 	hal_write(inst, VDEC_MISC, MISC_IRQ_CON, 3);
 	hal_write(inst, VDEC_CM, MC_90, 4);
 	hal_write(inst, VDEC_TOP, TOP_58, 0xffffffff);
@@ -572,7 +771,7 @@ static int hal_dec_start(struct vdec_h264_hal_inst *inst,
 	hal_write(inst, VDEC_CM, MC_C_OFFSET, pic->fb_sz[0]);
 	hal_write(inst, VDEC_CM, MC_STRIDE_MBS2, pic->buf_w / 16);
 	hal_write(inst, VDEC_AD, AVC_2C8, 0xf9040039);
-	hal_write(inst, VDEC_AV, MV_CUR_BUF, inst->mv_buf.dma_addr >> 4);
+	hal_write(inst, VDEC_AV, MV_CUR_BUF, inst->cur.mv >> 4);
 	hal_write(inst, VDEC_AD, AVC_SLICE2,
 		  (sh->qp_delta & 0x7f) | (sh->dbk_idc & 3) << 7 |
 		  (sh->alpha & 0xf) << 9 | (sh->beta & 0xf) << 13 |
@@ -600,9 +799,14 @@ static int hal_dec_start(struct vdec_h264_hal_inst *inst,
 	hal_set_bits(inst, VDEC_MISC, MISC_DRAM_RANGE_EN, 1);
 	hal_write(inst, VDEC_MISC, MISC_CUR_PIC_START, y);
 	hal_write(inst, VDEC_MISC, MISC_CUR_PIC_END, end);
-	/* No references yet: the reference window is the current picture. */
-	hal_write(inst, VDEC_MISC, MISC_REF_PIC_START, y);
-	hal_write(inst, VDEC_MISC, MISC_REF_PIC_END, end);
+	/* The vendor HAL covers all of its motion vector buffers. */
+	for (i = 0; i < inst->num_refs; i++) {
+		mv_lo = min(mv_lo, inst->b1_list[i].mv);
+		mv_hi = max(mv_hi, inst->b1_list[i].mv);
+	}
+	hal_write(inst, VDEC_MISC, MISC_MV_START, mv_lo);
+	hal_write(inst, VDEC_MISC, MISC_MV_END,
+		  mv_hi + mtk_vdec_h264_get_mv_buf_size(pic->buf_w, pic->buf_h));
 	hal_write(inst, VDEC_AD, AVC_CFG, AVC_CFG_VAL);
 	hal_write(inst, VDEC_AD, AVC_DEC_START, 1);
 
@@ -671,16 +875,96 @@ static int vdec_h264_hal_init(struct mtk_vcodec_dec_ctx *ctx)
 static void vdec_h264_hal_deinit(void *h_vdec)
 {
 	struct vdec_h264_hal_inst *inst = h_vdec;
+	int i;
 
 	mtk_vcodec_mem_free(inst->ctx, &inst->vld_buf);
 	mtk_vcodec_mem_free(inst->ctx, &inst->mc_buf0);
 	mtk_vcodec_mem_free(inst->ctx, &inst->mc_buf1);
-	if (inst->mv_buf.va)
-		mtk_vcodec_mem_free(inst->ctx, &inst->mv_buf);
+	for (i = 0; i < ARRAY_SIZE(inst->mv_buf); i++)
+		if (inst->mv_buf[i].va)
+			mtk_vcodec_mem_free(inst->ctx, &inst->mv_buf[i]);
 	if (inst->bs_buf.va)
 		mtk_vcodec_mem_free(inst->ctx, &inst->bs_buf);
 	kvfree(inst->nal_buf);
 	kfree(inst);
+}
+
+/* Describe a CAPTURE buffer, allocating its motion vector buffer if needed. */
+static int hal_get_pic(struct vdec_h264_hal_inst *inst, struct vb2_buffer *vb,
+		       struct vdec_h264_hal_ref *r)
+{
+	struct vdec_pic_info *pic = &inst->ctx->picinfo;
+	struct mtk_vcodec_mem *mv;
+	int err;
+
+	if (vb->index >= ARRAY_SIZE(inst->mv_buf))
+		return -EINVAL;
+
+	mv = &inst->mv_buf[vb->index];
+	err = vdec_h264_hal_alloc(inst, mv, mtk_vdec_h264_get_mv_buf_size(pic->buf_w,
+									  pic->buf_h));
+	if (err)
+		return err;
+
+	r->y = vb2_dma_contig_plane_dma_addr(vb, 0);
+	r->mv = mv->dma_addr;
+	r->id = vb->index;
+
+	return 0;
+}
+
+/* Build the initial reference lists of the frame from the DPB (8.2.4.2). */
+static int hal_setup_refs(struct vdec_h264_hal_inst *inst,
+			  const struct v4l2_ctrl_h264_decode_params *dec,
+			  const struct v4l2_ctrl_h264_sps *sps,
+			  struct vb2_buffer *dst)
+{
+	struct v4l2_h264_reference p[V4L2_H264_REF_LIST_LEN];
+	struct v4l2_h264_reference b0[V4L2_H264_REF_LIST_LEN];
+	struct v4l2_h264_reference b1[V4L2_H264_REF_LIST_LEN];
+	const struct v4l2_h264_reference *lists[] = { p, b0, b1 };
+	struct vdec_h264_hal_ref *out[] = { inst->p_list, inst->b0_list, inst->b1_list };
+	struct vdec_h264_hal_ref refs[V4L2_H264_NUM_DPB_ENTRIES];
+	struct v4l2_h264_reflist_builder builder;
+	struct vb2_queue *vq = v4l2_m2m_get_dst_vq(inst->ctx->m2m_ctx);
+	unsigned int i, l;
+	int err;
+
+	err = hal_get_pic(inst, dst, &inst->cur);
+	if (err)
+		return err;
+
+	v4l2_h264_init_reflist_builder(&builder, dec, sps, dec->dpb);
+	for (i = 0; i < V4L2_H264_NUM_DPB_ENTRIES; i++) {
+		const struct v4l2_h264_dpb_entry *e = &dec->dpb[i];
+		struct vb2_buffer *vb;
+
+		if (!(e->flags & V4L2_H264_DPB_ENTRY_FLAG_ACTIVE))
+			continue;
+
+		/*
+		 * A reference that is gone points at the picture being decoded,
+		 * so that the hardware reads valid memory.
+		 */
+		refs[i] = inst->cur;
+		vb = vb2_find_buffer(vq, e->reference_ts);
+		if (!vb || hal_get_pic(inst, vb, &refs[i]))
+			mtk_vdec_err(inst->ctx, "reference %u (ts %llu) is missing",
+				     i, e->reference_ts);
+		refs[i].lt = builder.refs[i].longterm;
+		refs[i].pic_num = builder.refs[i].frame_num;
+		refs[i].top_poc = builder.refs[i].top_field_order_cnt;
+		refs[i].bot_poc = builder.refs[i].bottom_field_order_cnt;
+	}
+
+	v4l2_h264_build_p_ref_list(&builder, p);
+	v4l2_h264_build_b_ref_lists(&builder, b0, b1);
+	inst->num_refs = builder.num_valid;
+	for (l = 0; l < ARRAY_SIZE(lists); l++)
+		for (i = 0; i < inst->num_refs; i++)
+			out[l][i] = refs[lists[l][i].index];
+
+	return 0;
 }
 
 /*
@@ -693,7 +977,7 @@ static int vdec_h264_hal_decode_slice(struct vdec_h264_hal_inst *inst,
 				      const struct v4l2_ctrl_h264_sps *sps,
 				      const struct v4l2_ctrl_h264_pps *pps,
 				      const struct v4l2_ctrl_h264_decode_params *dec,
-				      struct vdec_fb *fb, const u8 *nal, size_t len)
+				      const u8 *nal, size_t len)
 {
 	struct mtk_vcodec_dec_ctx *ctx = inst->ctx;
 	struct vdec_h264_hal_slice sh = {};
@@ -719,14 +1003,16 @@ static int vdec_h264_hal_decode_slice(struct vdec_h264_hal_inst *inst,
 	    sh.idr != !!(dec->flags & V4L2_H264_DECODE_PARAM_FLAG_IDR_PIC))
 		mtk_vdec_err(ctx, "hardware slice parse disagrees with decode params");
 
-	hal_set_pic_info(inst, sps, pps, dec, &sh, fb->base_y.dma_addr);
-	err = hal_parse_slice_tail(inst, pps, &sh);
+	hal_set_pic_info(inst, sps, pps, dec, &sh);
+	err = hal_parse_ref_lists(inst, pps, &sh);
+	if (!err)
+		err = hal_parse_slice_tail(inst, pps, &sh);
 	if (err)
 		return err;
 
 	mtk_vdec_debug(ctx, "slice: qp_delta %d dbk %u alpha %d beta %d",
 		       sh.qp_delta, sh.dbk_idc, sh.alpha, sh.beta);
-	err = hal_dec_start(inst, sps, pps, &sh, fb);
+	err = hal_dec_start(inst, sps, pps, &sh);
 	if (err)
 		return err;
 
@@ -801,9 +1087,7 @@ static int vdec_h264_hal_decode(void *h_vdec, struct mtk_vcodec_mem *bs,
 	dst_buf = container_of(fb, struct mtk_video_dec_buf, frame_buffer);
 	v4l2_m2m_buf_copy_metadata(&src_buf->m2m_buf.vb, &dst_buf->m2m_buf.vb);
 
-	err = vdec_h264_hal_alloc(inst, &inst->mv_buf,
-				  mtk_vdec_h264_get_mv_buf_size(ctx->picinfo.buf_w,
-								ctx->picinfo.buf_h));
+	err = hal_setup_refs(inst, dec, sps, &dst_buf->m2m_buf.vb.vb2_buf);
 	if (err)
 		return err;
 
@@ -835,7 +1119,7 @@ static int vdec_h264_hal_decode(void *h_vdec, struct mtk_vcodec_mem *bs,
 		     NAL_TYPE(buf[pos + 3]) != NAL_IDR_SLICE))
 			continue;
 
-		err = vdec_h264_hal_decode_slice(inst, sps, pps, dec, fb, buf + pos, next - pos);
+		err = vdec_h264_hal_decode_slice(inst, sps, pps, dec, buf + pos, next - pos);
 		if (err)
 			return err;
 		slices++;
