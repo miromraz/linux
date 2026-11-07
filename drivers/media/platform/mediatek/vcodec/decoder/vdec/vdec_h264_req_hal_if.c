@@ -9,8 +9,8 @@
  * shifter parse the slice header, program SPS/PPS/slice/picture
  * registers and trigger one hardware run per slice.
  *
- * Supported so far: frame pictures with a single I slice, 8-bit 4:2:0,
- * no scaling matrices, MM21 output.
+ * Supported so far: frame pictures with I slices, 8-bit 4:2:0, no scaling
+ * matrices, MM21 output.
  *
  * The hardware takes one luma address per reference picture and finds its
  * chroma at the fixed offset of MC 0x55c, so a picture is a single buffer
@@ -18,6 +18,7 @@
  */
 
 #include <linux/iopoll.h>
+#include <linux/mm.h>
 #include <linux/module.h>
 #include <linux/slab.h>
 #include <media/v4l2-mem2mem.h>
@@ -150,6 +151,8 @@
 
 /* The vendor HAL marks the end of the slice data with an AUD NAL. */
 static const u8 vdec_h264_hal_end_marker[] = { 0, 0, 0, 1, 9 };
+/* Room after the slice data: end marker, ring end slack (0x100), alignment */
+#define BS_PAD				0x200
 
 #define POLL_TIMEOUT_US			10000
 
@@ -186,12 +189,18 @@ struct vdec_h264_hal_slice {
  * @mc_buf0: MC working buffer (MC 0xa20)
  * @mc_buf1: MC working buffer (MC 0xa24)
  * @mv_buf: motion vector buffer of the picture being decoded
+ * @bs_buf: bitstream DMA buffer, one slice NAL unit and the end marker
+ * @nal_buf: cached copy of the OUTPUT buffer, searched for slices
+ * @nal_buf_sz: size of @nal_buf
  */
 struct vdec_h264_hal_inst {
 	struct mtk_vcodec_dec_ctx *ctx;
 	struct mtk_vcodec_mem vld_buf;
 	struct mtk_vcodec_mem mc_buf0;
 	struct mtk_vcodec_mem mc_buf1;
+	struct mtk_vcodec_mem bs_buf;
+	u8 *nal_buf;
+	size_t nal_buf_sz;
 	/* ponytail: one MV buffer for I-only decoding; P/B need one per DPB picture */
 	struct mtk_vcodec_mem mv_buf;
 };
@@ -668,7 +677,77 @@ static void vdec_h264_hal_deinit(void *h_vdec)
 	mtk_vcodec_mem_free(inst->ctx, &inst->mc_buf1);
 	if (inst->mv_buf.va)
 		mtk_vcodec_mem_free(inst->ctx, &inst->mv_buf);
+	if (inst->bs_buf.va)
+		mtk_vcodec_mem_free(inst->ctx, &inst->bs_buf);
+	kvfree(inst->nal_buf);
 	kfree(inst);
+}
+
+/*
+ * Decode one slice NAL unit. Like the vendor HAL (handleSLICENALU), every
+ * slice is a separate hardware run: the slice is copied to the start of the
+ * bitstream buffer, followed by the end marker, and the hardware is reset
+ * and set up again.
+ */
+static int vdec_h264_hal_decode_slice(struct vdec_h264_hal_inst *inst,
+				      const struct v4l2_ctrl_h264_sps *sps,
+				      const struct v4l2_ctrl_h264_pps *pps,
+				      const struct v4l2_ctrl_h264_decode_params *dec,
+				      struct vdec_fb *fb, const u8 *nal, size_t len)
+{
+	struct mtk_vcodec_dec_ctx *ctx = inst->ctx;
+	struct vdec_h264_hal_slice sh = {};
+	u32 bs = inst->bs_buf.dma_addr;
+	int err;
+
+	memcpy(inst->bs_buf.va, nal, len);
+	memcpy(inst->bs_buf.va + len, vdec_h264_hal_end_marker,
+	       sizeof(vdec_h264_hal_end_marker));
+
+	hal_reset(inst);
+	err = hal_init_shifter(inst, bs, bs + len + sizeof(vdec_h264_hal_end_marker) + 0x100);
+	if (!err)
+		err = hal_find_slice(inst, &sh);
+	if (!err)
+		err = hal_parse_slice_head(inst, sps, pps, &sh);
+	if (err)
+		return err;
+
+	mtk_vdec_debug(ctx, "slice: ref_idc %u idr %d first_mb %u type %u frame_num %u",
+		       sh.nal_ref_idc, sh.idr, sh.first_mb, sh.slice_type, sh.frame_num);
+	if (sh.frame_num != dec->frame_num || sh.nal_ref_idc != dec->nal_ref_idc ||
+	    sh.idr != !!(dec->flags & V4L2_H264_DECODE_PARAM_FLAG_IDR_PIC))
+		mtk_vdec_err(ctx, "hardware slice parse disagrees with decode params");
+
+	hal_set_pic_info(inst, sps, pps, dec, &sh, fb->base_y.dma_addr);
+	err = hal_parse_slice_tail(inst, pps, &sh);
+	if (err)
+		return err;
+
+	mtk_vdec_debug(ctx, "slice: qp_delta %d dbk %u alpha %d beta %d",
+		       sh.qp_delta, sh.dbk_idc, sh.alpha, sh.beta);
+	err = hal_dec_start(inst, sps, pps, &sh, fb);
+	if (err)
+		return err;
+
+	err = mtk_vcodec_wait_for_done_ctx(ctx, MTK_INST_IRQ_RECEIVED,
+					   WAIT_INTR_TIMEOUT_MS, MTK_VDEC_CORE);
+	if (err) {
+		hal_check_result(inst);
+		return -ETIMEDOUT;
+	}
+
+	return hal_check_result(inst);
+}
+
+/* Offset of the next 00 00 01 start code at or after @pos, or @size */
+static size_t hal_next_start_code(const u8 *buf, size_t pos, size_t size)
+{
+	for (; pos + 3 <= size; pos++)
+		if (!buf[pos] && !buf[pos + 1] && buf[pos + 2] == 1)
+			return pos;
+
+	return size;
 }
 
 static int vdec_h264_hal_decode(void *h_vdec, struct mtk_vcodec_mem *bs,
@@ -680,10 +759,10 @@ static int vdec_h264_hal_decode(void *h_vdec, struct mtk_vcodec_mem *bs,
 	const struct v4l2_ctrl_h264_sps *sps;
 	const struct v4l2_ctrl_h264_pps *pps;
 	struct mtk_video_dec_buf *src_buf, *dst_buf;
-	struct vdec_h264_hal_slice sh = {};
+	unsigned int slices = 0;
 	struct vdec_fb *fb;
-	size_t plane_sz;
-	u32 bs_end;
+	size_t plane_sz, pos, next;
+	u8 *buf;
 	int err;
 
 	*res_chg = false;
@@ -728,51 +807,46 @@ static int vdec_h264_hal_decode(void *h_vdec, struct mtk_vcodec_mem *bs,
 	if (err)
 		return err;
 
-	/*
-	 * ponytail: the end marker goes straight into the OUTPUT buffer. This
-	 * relies on the default coherent vb2 allocation; flush it before the
-	 * hardware reads it if non-coherent buffers ever matter.
-	 */
+	/* Both buffers are sized for the OUTPUT plane, which is fixed per queue. */
 	plane_sz = vb2_plane_size(&src_buf->m2m_buf.vb.vb2_buf, 0);
-	if (bs->size + sizeof(vdec_h264_hal_end_marker) <= plane_sz)
-		memcpy(bs->va + bs->size, vdec_h264_hal_end_marker,
-		       sizeof(vdec_h264_hal_end_marker));
-	bs_end = bs->dma_addr + min_t(size_t, bs->size + 0x100, plane_sz);
-
-	hal_reset(inst);
-	err = hal_init_shifter(inst, bs->dma_addr, bs_end);
-	if (!err)
-		err = hal_find_slice(inst, &sh);
-	if (!err)
-		err = hal_parse_slice_head(inst, sps, pps, &sh);
+	err = vdec_h264_hal_alloc(inst, &inst->bs_buf, plane_sz + BS_PAD);
 	if (err)
 		return err;
-
-	mtk_vdec_debug(ctx, "slice: ref_idc %u idr %d first_mb %u type %u frame_num %u",
-		       sh.nal_ref_idc, sh.idr, sh.first_mb, sh.slice_type, sh.frame_num);
-	if (sh.frame_num != dec->frame_num || sh.nal_ref_idc != dec->nal_ref_idc ||
-	    sh.idr != !!(dec->flags & V4L2_H264_DECODE_PARAM_FLAG_IDR_PIC))
-		mtk_vdec_err(ctx, "hardware slice parse disagrees with decode params");
-
-	hal_set_pic_info(inst, sps, pps, dec, &sh, fb->base_y.dma_addr);
-	err = hal_parse_slice_tail(inst, pps, &sh);
-	if (err)
-		return err;
-
-	mtk_vdec_debug(ctx, "slice: qp_delta %d dbk %u alpha %d beta %d",
-		       sh.qp_delta, sh.dbk_idc, sh.alpha, sh.beta);
-	err = hal_dec_start(inst, sps, pps, &sh, fb);
-	if (err)
-		return err;
-
-	err = mtk_vcodec_wait_for_done_ctx(ctx, MTK_INST_IRQ_RECEIVED,
-					   WAIT_INTR_TIMEOUT_MS, MTK_VDEC_CORE);
-	if (err) {
-		hal_check_result(inst);
-		return -ETIMEDOUT;
+	if (inst->nal_buf_sz != plane_sz) {
+		kvfree(inst->nal_buf);
+		inst->nal_buf_sz = 0;
+		inst->nal_buf = kvmalloc(plane_sz, GFP_KERNEL);
+		if (!inst->nal_buf)
+			return -ENOMEM;
+		inst->nal_buf_sz = plane_sz;
 	}
 
-	return hal_check_result(inst);
+	/*
+	 * The OUTPUT buffer is mapped uncached: copy it once with wide loads
+	 * instead of searching it for start codes byte by byte.
+	 */
+	buf = inst->nal_buf;
+	memcpy(buf, bs->va, bs->size);
+
+	for (pos = hal_next_start_code(buf, 0, bs->size); pos < bs->size; pos = next) {
+		next = hal_next_start_code(buf, pos + 3, bs->size);
+		if (pos + 3 == bs->size ||
+		    (NAL_TYPE(buf[pos + 3]) != NAL_NON_IDR_SLICE &&
+		     NAL_TYPE(buf[pos + 3]) != NAL_IDR_SLICE))
+			continue;
+
+		err = vdec_h264_hal_decode_slice(inst, sps, pps, dec, fb, buf + pos, next - pos);
+		if (err)
+			return err;
+		slices++;
+	}
+
+	if (!slices) {
+		mtk_vdec_err(ctx, "no slice NAL unit in the OUTPUT buffer");
+		return -EINVAL;
+	}
+
+	return 0;
 }
 
 static int vdec_h264_hal_get_param(void *h_vdec, enum vdec_get_param_type type, void *out)
