@@ -5,9 +5,10 @@
  * MT6797 has the MT8173-generation VDEC (same register banks), but no VPU
  * to run MediaTek's slice-level firmware. The CPU therefore programs the
  * hardware itself, following the sequence of the vendor Android HAL:
- * reset, point the bitstream shifter at the slice, let the hardware
- * shifter parse the slice header, program SPS/PPS/slice/picture
- * registers and trigger one hardware run per slice.
+ * reset, point the bitstream shifter at the slice data, let the hardware
+ * shifter parse the first slice header, program SPS/PPS/slice/picture
+ * registers and trigger one hardware run per picture. The hardware parses
+ * the headers of the other slices of the picture itself.
  *
  * Supported so far: frame pictures with I, P and B slices, 8-bit 4:2:0,
  * MM21 output.
@@ -248,7 +249,7 @@ struct vdec_h264_hal_ref {
  * @b0_list: initial B list 0
  * @b1_list: initial B list 1
  * @num_refs: number of entries in each list
- * @bs_buf: bitstream DMA buffer, one slice NAL unit and the end marker
+ * @bs_buf: bitstream DMA buffer, the slices of a picture and the end marker
  * @nal_buf: cached copy of the OUTPUT buffer, searched for slices
  * @nal_buf_sz: size of @nal_buf
  */
@@ -1043,24 +1044,24 @@ static int hal_setup_refs(struct vdec_h264_hal_inst *inst,
 }
 
 /*
- * Decode one slice NAL unit. Like the vendor HAL (handleSLICENALU), every
- * slice is a separate hardware run: the slice is copied to the start of the
- * bitstream buffer, followed by the end marker, and the hardware is reset
- * and set up again.
+ * Decode the picture whose slice NAL units are the first @len bytes of the
+ * bitstream buffer. Like the vendor HAL (handleSLICENALU), the CPU parses the
+ * first slice header and the hardware all following ones: it runs through
+ * the slices up to the end marker and raises the interrupt when the picture
+ * is complete.
  */
-static int vdec_h264_hal_decode_slice(struct vdec_h264_hal_inst *inst,
-				      const struct v4l2_ctrl_h264_sps *sps,
-				      const struct v4l2_ctrl_h264_pps *pps,
-				      const struct v4l2_ctrl_h264_decode_params *dec,
-				      const struct v4l2_ctrl_h264_scaling_matrix *scaling,
-				      const u8 *nal, size_t len)
+static int vdec_h264_hal_decode_pic(struct vdec_h264_hal_inst *inst,
+				    const struct v4l2_ctrl_h264_sps *sps,
+				    const struct v4l2_ctrl_h264_pps *pps,
+				    const struct v4l2_ctrl_h264_decode_params *dec,
+				    const struct v4l2_ctrl_h264_scaling_matrix *scaling,
+				    size_t len)
 {
 	struct mtk_vcodec_dec_ctx *ctx = inst->ctx;
 	struct vdec_h264_hal_slice sh = {};
 	u32 bs = inst->bs_buf.dma_addr;
 	int err;
 
-	memcpy(inst->bs_buf.va, nal, len);
 	memcpy(inst->bs_buf.va + len, vdec_h264_hal_end_marker,
 	       sizeof(vdec_h264_hal_end_marker));
 
@@ -1130,9 +1131,8 @@ static int vdec_h264_hal_decode(void *h_vdec, struct mtk_vcodec_mem *bs,
 	const struct v4l2_ctrl_h264_sps *sps;
 	const struct v4l2_ctrl_h264_pps *pps;
 	struct mtk_video_dec_buf *src_buf, *dst_buf;
-	unsigned int slices = 0;
 	struct vdec_fb *fb;
-	size_t plane_sz, pos, next;
+	size_t plane_sz, pos, next, len = 0;
 	u8 *buf;
 	int err;
 
@@ -1201,6 +1201,11 @@ static int vdec_h264_hal_decode(void *h_vdec, struct mtk_vcodec_mem *bs,
 	buf = inst->nal_buf;
 	memcpy(buf, bs->va, bs->size);
 
+	/*
+	 * Gather the slice NAL units of the picture one after the other, as
+	 * Vdec_Drv_H264_decode does before it hands the picture to
+	 * handleSLICENALU.
+	 */
 	for (pos = hal_next_start_code(buf, 0, bs->size); pos < bs->size; pos = next) {
 		next = hal_next_start_code(buf, pos + 3, bs->size);
 		if (pos + 3 == bs->size ||
@@ -1208,19 +1213,25 @@ static int vdec_h264_hal_decode(void *h_vdec, struct mtk_vcodec_mem *bs,
 		     NAL_TYPE(buf[pos + 3]) != NAL_IDR_SLICE))
 			continue;
 
-		err = vdec_h264_hal_decode_slice(inst, sps, pps, dec, scaling,
-						 buf + pos, next - pos);
-		if (err)
-			return err;
-		slices++;
+		memcpy(inst->bs_buf.va + len, buf + pos, next - pos);
+		len += next - pos;
+		/*
+		 * The PPS registers have no redundant_pic_cnt_present_flag
+		 * (H264_HAL_SetPPSAVLD), so the hardware cannot be expected to
+		 * parse the later slice headers of such a picture. Decode the
+		 * first slice only: that keeps single-slice primary pictures
+		 * right and drops the redundant slices that follow them.
+		 */
+		if (pps->flags & V4L2_H264_PPS_FLAG_REDUNDANT_PIC_CNT_PRESENT)
+			break;
 	}
 
-	if (!slices) {
+	if (!len) {
 		mtk_vdec_err(ctx, "no slice NAL unit in the OUTPUT buffer");
 		return -EINVAL;
 	}
 
-	return 0;
+	return vdec_h264_hal_decode_pic(inst, sps, pps, dec, scaling, len);
 }
 
 static int vdec_h264_hal_get_param(void *h_vdec, enum vdec_get_param_type type, void *out)
