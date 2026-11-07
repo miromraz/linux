@@ -56,6 +56,18 @@ config MTK_MT6797_SPM
 	  of the MediaTek MT6797. It loads and validates the SPM PCM
 	  firmware. It does not implement any low-power state yet.
 
+config MTK_MT6797_CPU_CL2
+	bool "MediaTek MT6797 Cortex-A72 cluster hotplug sequencing"
+	depends on ARM64 && HOTPLUG_CPU && OF
+	depends on ARCH_MEDIATEK || COMPILE_TEST
+	depends on RESET_CONTROLLER && REGULATOR
+	select MFD_SYSCON
+	help
+	  Say Y here to let the MediaTek MT6797 Cortex-A72 cores be taken
+	  offline and back online (and so deep suspend with all ten CPUs).
+	  Only takes effect with psci_allow_broken_cpu_off on the kernel
+	  command line. Experimental.
+
 config MTK_PMIC_WRAP
 	tristate "MediaTek PMIC Wrapper Support"
 	depends on RESET_CONTROLLER

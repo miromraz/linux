@@ -3,6 +3,7 @@ obj-$(CONFIG_MTK_CMDQ) += mtk-cmdq-helper.o
 obj-$(CONFIG_MTK_DEVAPC) += mtk-devapc.o
 obj-$(CONFIG_MTK_DVFSRC) += mtk-dvfsrc.o
 obj-$(CONFIG_MTK_INFRACFG) += mtk-infracfg.o
+obj-$(CONFIG_MTK_MT6797_CPU_CL2) += mt6797-cpu-cl2.o
 obj-$(CONFIG_MTK_MT6797_SPM) += mt6797-spm.o
 mt6797-spm-y := mt6797-spm-core.o mt6797-spm-pcm.o
 obj-$(CONFIG_MTK_PMIC_WRAP) += mtk-pmic-wrap.o
