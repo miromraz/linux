@@ -11,6 +11,10 @@
  *
  * Supported so far: frame pictures with a single I slice, 8-bit 4:2:0,
  * no scaling matrices, MM21 output.
+ *
+ * The hardware takes one luma address per reference picture and finds its
+ * chroma at the fixed offset of MC 0x55c, so a picture is a single buffer
+ * with the chroma right after the luma (single-plane MM21).
  */
 
 #include <linux/iopoll.h>
@@ -528,9 +532,8 @@ static int hal_dec_start(struct vdec_h264_hal_inst *inst,
 	u32 h_mbs = (sps->pic_height_in_map_units_minus1 + 1) *
 		    (sps->flags & V4L2_H264_SPS_FLAG_FRAME_MBS_ONLY ? 1 : 2);
 	u32 h = h_mbs * 16;
-	u32 y = fb->base_y.dma_addr, c = fb->base_c.dma_addr;
-	/* The planes are separate buffers: cover both with the address windows. */
-	u32 lo = min(y, c), hi = max(y + pic->fb_sz[0], c + pic->fb_sz[1]);
+	u32 y = fb->base_y.dma_addr, c = y + pic->fb_sz[0];
+	u32 end = c + pic->fb_sz[1];
 	u32 val;
 
 	if (sps->flags & V4L2_H264_SPS_FLAG_DIRECT_8X8_INFERENCE)
@@ -552,12 +555,12 @@ static int hal_dec_start(struct vdec_h264_hal_inst *inst,
 	hal_write(inst, VDEC_CM, MC_H_MBS_M1, h_mbs - 1);
 	/* MM21 rows are buf_w bytes long: the vendor "stride override" */
 	hal_write(inst, VDEC_CM, MC_STRIDE_MBS, pic->buf_w / 16);
-	hal_write(inst, VDEC_CM, MC_PIC_END, hi >> 4);
-	hal_write(inst, VDEC_CM, MC_PIC_START, lo >> 4);
+	hal_write(inst, VDEC_CM, MC_PIC_END, end >> 4);
+	hal_write(inst, VDEC_CM, MC_PIC_START, y >> 4);
 	hal_write(inst, VDEC_CM, MC_PIC_RANGE_EN, 1);
 	hal_write(inst, VDEC_CM, MC_5E4, 0x20000);
 	hal_write(inst, VDEC_CM, MC_Y_ADDR, y);
-	hal_write(inst, VDEC_CM, MC_C_OFFSET, c - y);
+	hal_write(inst, VDEC_CM, MC_C_OFFSET, pic->fb_sz[0]);
 	hal_write(inst, VDEC_CM, MC_STRIDE_MBS2, pic->buf_w / 16);
 	hal_write(inst, VDEC_AD, AVC_2C8, 0xf9040039);
 	hal_write(inst, VDEC_AV, MV_CUR_BUF, inst->mv_buf.dma_addr >> 4);
@@ -586,11 +589,11 @@ static int hal_dec_start(struct vdec_h264_hal_inst *inst,
 	hal_write(inst, VDEC_AD, AVC_2D0, 0x101);
 	hal_write(inst, VDEC_AD, AVC_2D4, 0xc210);
 	hal_set_bits(inst, VDEC_MISC, MISC_DRAM_RANGE_EN, 1);
-	hal_write(inst, VDEC_MISC, MISC_CUR_PIC_START, lo);
-	hal_write(inst, VDEC_MISC, MISC_CUR_PIC_END, hi);
+	hal_write(inst, VDEC_MISC, MISC_CUR_PIC_START, y);
+	hal_write(inst, VDEC_MISC, MISC_CUR_PIC_END, end);
 	/* No references yet: the reference window is the current picture. */
-	hal_write(inst, VDEC_MISC, MISC_REF_PIC_START, lo);
-	hal_write(inst, VDEC_MISC, MISC_REF_PIC_END, hi);
+	hal_write(inst, VDEC_MISC, MISC_REF_PIC_START, y);
+	hal_write(inst, VDEC_MISC, MISC_REF_PIC_END, end);
 	hal_write(inst, VDEC_AD, AVC_CFG, AVC_CFG_VAL);
 	hal_write(inst, VDEC_AD, AVC_DEC_START, 1);
 

@@ -816,6 +816,9 @@ static void mtk_vcodec_add_formats(unsigned int fourcc,
 		mtk_video_formats[count_formats].fourcc = fourcc;
 		mtk_video_formats[count_formats].type = MTK_FMT_FRAME;
 		mtk_video_formats[count_formats].num_planes = 2;
+		/* MT6797 finds the chroma of a reference at a fixed offset from its luma */
+		if (dev->chip_name == MTK_VDEC_MT6797)
+			mtk_video_formats[count_formats].num_planes = 1;
 		break;
 	default:
 		mtk_v4l2_vdec_err(ctx, "Can not add unsupported format type");
