@@ -421,7 +421,10 @@ static int hal_find_slice(struct vdec_h264_hal_inst *inst, struct vdec_h264_hal_
 	return -EINVAL;
 }
 
-/* Parse the slice header up to ref_pic_list_modification(). */
+/*
+ * Parse the slice header up to ref_pic_list_modification(). Returns 1 for a
+ * redundant slice, which a decoder may ignore when it has the primary one.
+ */
 static int hal_parse_slice_head(struct vdec_h264_hal_inst *inst,
 				const struct v4l2_ctrl_h264_sps *sps,
 				const struct v4l2_ctrl_h264_pps *pps,
@@ -455,8 +458,8 @@ static int hal_parse_slice_head(struct vdec_h264_hal_inst *inst,
 		    !field_pic)
 			hal_se(inst);
 	}
-	if (pps->flags & V4L2_H264_PPS_FLAG_REDUNDANT_PIC_CNT_PRESENT)
-		hal_ue(inst);
+	if ((pps->flags & V4L2_H264_PPS_FLAG_REDUNDANT_PIC_CNT_PRESENT) && hal_ue(inst))
+		return 1;
 
 	if (field_pic) {
 		mtk_vdec_err(inst->ctx, "field pictures are not supported");
@@ -1067,6 +1070,8 @@ static int vdec_h264_hal_decode_slice(struct vdec_h264_hal_inst *inst,
 		err = hal_find_slice(inst, &sh);
 	if (!err)
 		err = hal_parse_slice_head(inst, sps, pps, &sh);
+	if (err > 0)
+		return 0;
 	if (err)
 		goto out;
 
