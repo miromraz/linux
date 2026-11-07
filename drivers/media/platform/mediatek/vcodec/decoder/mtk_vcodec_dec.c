@@ -228,6 +228,8 @@ void mtk_vcodec_dec_set_default_params(struct mtk_vcodec_dec_ctx *ctx)
 	q_data->bytesperline[0] = q_data->coded_width;
 	q_data->sizeimage[1] = q_data->sizeimage[0] / 2;
 	q_data->bytesperline[1] = q_data->coded_width;
+	if (q_data->fmt->num_planes == 1)
+		q_data->sizeimage[0] += q_data->sizeimage[1];
 }
 
 static int vidioc_vdec_qbuf(struct file *file, void *priv,
@@ -337,6 +339,11 @@ static int vidioc_try_fmt(struct mtk_vcodec_dec_ctx *ctx, struct v4l2_format *f,
 		pix_fmt_mp->plane_fmt[0].sizeimage =
 				pix_fmt_mp->width * pix_fmt_mp->height;
 		pix_fmt_mp->plane_fmt[0].bytesperline = pix_fmt_mp->width;
+
+		/* A single plane holds the 4:2:0 luma and chroma */
+		if (pix_fmt_mp->num_planes == 1)
+			pix_fmt_mp->plane_fmt[0].sizeimage =
+				pix_fmt_mp->width * pix_fmt_mp->height * 3 / 2;
 
 		if (pix_fmt_mp->num_planes == 2) {
 			pix_fmt_mp->plane_fmt[1].sizeimage =
@@ -694,6 +701,8 @@ static int vidioc_vdec_g_fmt(struct file *file, void *priv,
 		 */
 		q_data->sizeimage[0] = ctx->picinfo.fb_sz[0];
 		q_data->sizeimage[1] = ctx->picinfo.fb_sz[1];
+		if (q_data->fmt->num_planes == 1)
+			q_data->sizeimage[0] += q_data->sizeimage[1];
 		q_data->bytesperline[0] = ctx->last_decoded_picinfo.buf_w;
 		q_data->bytesperline[1] = ctx->last_decoded_picinfo.buf_w;
 		q_data->coded_width = ctx->picinfo.buf_w;
