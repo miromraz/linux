@@ -50,11 +50,14 @@
 #define MISC_MV_START			0x54
 #define MISC_MV_END			0x58
 #define MISC_SYS_SEL			0x84
+#define MISC_IRQ_STATUS			0xa4
 #define MISC_SPEC_CON			0xc8
 #define MISC_FUNC_CON			0xcc
 #define MISC_DCM_CON			0xec
 #define MISC_DEC_EN			0xf0
 #define MISC_SRST			0xf4
+#define MISC_SAFE_BREAK			0x100
+#define MISC_SAFE_BREAK_STATUS		0x104
 #define MISC_160			0x160
 #define MISC_178			0x178
 
@@ -850,6 +853,38 @@ static int hal_dec_start(struct vdec_h264_hal_inst *inst,
 	return 0;
 }
 
+/*
+ * Stop a decoder that did not finish. The safe break (H264_HAL_SafeBreak)
+ * lets it complete its outstanding bus transactions, MISC 0x104 bits 0 and 4
+ * report it idle, before the VLD reset of H264_HAL_ResetForError, so that no
+ * DMA runs on into buffers that go back to user space or get freed.
+ */
+static void hal_recover(struct vdec_h264_hal_inst *inst)
+{
+	u32 val;
+
+	hal_set_bits(inst, VDEC_MISC, MISC_SAFE_BREAK, 1);
+	if (readl_poll_timeout(hal_reg(inst, VDEC_MISC, MISC_SAFE_BREAK_STATUS), val,
+			       (val & 0x11) == 0x11, 0, POLL_TIMEOUT_US))
+		mtk_vdec_err(inst->ctx, "safe break timeout: 0x%08x", val);
+	hal_write(inst, VDEC_LD, VLD_SRST, 0x101);
+	hal_write(inst, VDEC_LD, VLD_SRST, 0);
+
+	/*
+	 * The vendor driver powers the decoder down after every slice, which
+	 * also ends the safe break; here it stays powered. Acknowledge a
+	 * decode-done interrupt that may be pending (as the ISR does) and
+	 * forget an interrupt that came too late, so that the next run does
+	 * not complete on a stale one.
+	 */
+	val = hal_read(inst, VDEC_MISC, MISC_SAFE_BREAK);
+	hal_write(inst, VDEC_MISC, MISC_SAFE_BREAK, val & ~1);
+	hal_set_bits(inst, VDEC_MISC, MISC_IRQ_STATUS, 0x11);
+	val = hal_read(inst, VDEC_MISC, MISC_IRQ_STATUS);
+	hal_write(inst, VDEC_MISC, MISC_IRQ_STATUS, val & ~0x10);
+	inst->ctx->int_cond[MTK_VDEC_CORE] = 0;
+}
+
 static int hal_check_result(struct vdec_h264_hal_inst *inst)
 {
 	u32 err = hal_read(inst, VDEC_AD, AVC_ERR_MASK) & hal_read(inst, VDEC_AD, AVC_ERR_STATUS);
@@ -1033,7 +1068,7 @@ static int vdec_h264_hal_decode_slice(struct vdec_h264_hal_inst *inst,
 	if (!err)
 		err = hal_parse_slice_head(inst, sps, pps, &sh);
 	if (err)
-		return err;
+		goto out;
 
 	mtk_vdec_debug(ctx, "slice: ref_idc %u idr %d first_mb %u type %u frame_num %u",
 		       sh.nal_ref_idc, sh.idr, sh.first_mb, sh.slice_type, sh.frame_num);
@@ -1046,22 +1081,28 @@ static int vdec_h264_hal_decode_slice(struct vdec_h264_hal_inst *inst,
 	if (!err)
 		err = hal_parse_slice_tail(inst, pps, &sh);
 	if (err)
-		return err;
+		goto out;
 
 	mtk_vdec_debug(ctx, "slice: qp_delta %d dbk %u alpha %d beta %d",
 		       sh.qp_delta, sh.dbk_idc, sh.alpha, sh.beta);
 	err = hal_dec_start(inst, sps, pps, &sh);
 	if (err)
-		return err;
+		goto out;
 
-	err = mtk_vcodec_wait_for_done_ctx(ctx, MTK_INST_IRQ_RECEIVED,
-					   WAIT_INTR_TIMEOUT_MS, MTK_VDEC_CORE);
-	if (err) {
+	if (mtk_vcodec_wait_for_done_ctx(ctx, MTK_INST_IRQ_RECEIVED,
+					 WAIT_INTR_TIMEOUT_MS, MTK_VDEC_CORE)) {
 		hal_check_result(inst);
-		return -ETIMEDOUT;
+		err = -ETIMEDOUT;
+		goto out;
 	}
 
 	return hal_check_result(inst);
+
+out:
+	/* A timed out step may have left the decoder or its DMA running. */
+	if (err == -ETIMEDOUT)
+		hal_recover(inst);
+	return err;
 }
 
 /* Offset of the next 00 00 01 start code at or after @pos, or @size */
