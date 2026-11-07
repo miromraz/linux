@@ -584,6 +584,12 @@
 	cpu-supply = <&da9214_buckb>;
 };
 
+/* Re-powers the cluster for CPU hotplug (psci_allow_broken_cpu_off only). */
+&a72_power {
+	vproc-supply = <&da9214_buckb>;
+	status = "okay";
+};
+
 /*
  * The CCI shares the DA9214 buck A rail with the Cortex-A53 clusters. As a
  * devfreq consumer it holds that rail at the voltage its own frequency needs,

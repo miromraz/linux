@@ -1202,7 +1202,7 @@
 		};
 	};
 
-	syscon@10006000 {
+	spm_syscon: syscon@10006000 {
 		compatible = "mediatek,mt6797-scpsys", "syscon", "simple-mfd";
 		reg = <0 0x10006000 0 0x1000>;
 
@@ -1580,6 +1580,15 @@
 		#clock-cells = <0>;
 		#phy-cells = <0>;
 
+		status = "disabled";
+	};
+
+	a72_power: power-sequencer@10222000 {
+		compatible = "mediatek,mt6797-a72-power";
+		reg = <0 0x10222000 0 0x1000>;
+		mediatek,spm = <&spm_syscon>;
+		resets = <&watchdog MT6797_TOPRGU_PWRAP_SPI_CTL_RST>;
+		reset-names = "pwrap";
 		status = "disabled";
 	};
 
