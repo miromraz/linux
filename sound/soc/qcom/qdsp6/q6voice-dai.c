@@ -12,6 +12,11 @@
 
 #define DRV_NAME	"q6voice-dai"
 
+/* ponytail: test knob, lets the CVD init sequence be flipped without a new DTB */
+static int cvd_version = -1;
+module_param(cvd_version, int, 0444);
+MODULE_PARM_DESC(cvd_version, "override qcom,cvd-v2.3: -1 = from DT, 0 = CVD 2.2 sequence, 1 = CVD 2.3 sequence");
+
 static enum q6voice_path_type q6voice_get_path(unsigned int dai_id)
 {
 	switch (dai_id) {
@@ -1310,6 +1315,8 @@ static int q6voice_dai_probe(struct platform_device *pdev)
 	bool cvd_v2_3;
 
 	cvd_v2_3 = of_property_read_bool(np, "qcom,cvd-v2.3");
+	if (cvd_version >= 0)
+		cvd_v2_3 = cvd_version;
 
 	v = q6voice_create(dev, cvd_v2_3);
 	if (IS_ERR(v))
