@@ -1,3 +1,13 @@
+linux-sunfish (7.2.8-sm7150-20261107.2+combined1) trixie; urgency=medium
+
+  * Combine tested q6voice APR services, sunfish routing and CVD 2.3 support
+    with the fingerprint trustlet-shutdown and QRTR early-packet fixes.
+  * Enable voice modules in sunfish_defconfig for packaged builds.
+  * Publish the measured sunfish modem SMEM record before MPSS registration.
+  * Propagate CVD setup errors and release partially configured CVP sessions.
+
+ -- Miroslav Mraz <mraz.miro@seznam.cz>  Sat, 07 Nov 2026 22:00:00 +0000
+
 linux-sunfish (7.2.8-sm7150-20261107.1+git9a66fdc0d7fd) trixie; urgency=medium
 
   * misc: fpc1020: shut the trustlet down on remove. Adds

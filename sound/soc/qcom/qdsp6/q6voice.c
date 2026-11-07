@@ -50,20 +50,35 @@ static struct q6voice_session *session_create_v3(enum q6voice_path_type type,
 						 u32 tx_topo, u32 rx_topo)
 {
 	struct q6voice_session *cvp;
+	int ret;
 
 	cvp = q6cvp_session_create_v3(type, tx_port, rx_port, tx_topo, rx_topo);
 	if (IS_ERR(cvp))
 		return cvp;
 
-	q6cvp_send_channel_info(cvp, false);
-	q6cvp_send_channel_info(cvp, true);
+	ret = q6cvp_send_channel_info(cvp, false);
+	if (ret)
+		goto err_release;
+	ret = q6cvp_send_channel_info(cvp, true);
+	if (ret)
+		goto err_release;
 
-	q6cvp_send_media_format(cvp, rx_port, false);
-	q6cvp_send_media_format(cvp, tx_port, true);
+	ret = q6cvp_send_media_format(cvp, rx_port, false);
+	if (ret)
+		goto err_release;
+	ret = q6cvp_send_media_format(cvp, tx_port, true);
+	if (ret)
+		goto err_release;
 
-	q6cvp_topology_commit(cvp);
+	ret = q6cvp_topology_commit(cvp);
+	if (ret)
+		goto err_release;
 
 	return cvp;
+
+err_release:
+	q6voice_session_release(cvp);
+	return ERR_PTR(ret);
 }
 
 static int q6voice_path_start(struct q6voice_path *p)
