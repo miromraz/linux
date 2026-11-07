@@ -2187,6 +2187,10 @@
 		power-domains = <&scpsys MT6797_POWER_DOMAIN_VDEC>;
 		clocks = <&vdecsys CLK_VDEC_CKEN>;
 		clock-names = "vdec";
+		assigned-clocks = <&topckgen CLK_TOP_MUX_VDEC>,
+				  <&apmixedsys CLK_APMIXED_VDECPLL>;
+		assigned-clock-parents = <&topckgen CLK_TOP_VDECPLL_CK>;
+		assigned-clock-rates = <0>, <338000000>;
 		status = "disabled";
 	};
 
