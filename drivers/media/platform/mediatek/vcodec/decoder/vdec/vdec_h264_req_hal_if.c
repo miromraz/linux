@@ -973,7 +973,13 @@ static int hal_get_pic(struct vdec_h264_hal_inst *inst, struct vb2_buffer *vb,
 	struct mtk_vcodec_mem *mv;
 	int err;
 
-	if (vb->index >= ARRAY_SIZE(inst->mv_buf))
+	/*
+	 * The hardware writes and reads fb_sz[0] + fb_sz[1] bytes from the
+	 * luma address. The stateless OUTPUT format, and with it the picture
+	 * info, may change while CAPTURE buffers of the old size exist.
+	 */
+	if (vb->index >= ARRAY_SIZE(inst->mv_buf) ||
+	    vb2_plane_size(vb, 0) < pic->fb_sz[0] + pic->fb_sz[1])
 		return -EINVAL;
 
 	mv = &inst->mv_buf[vb->index];
@@ -1032,6 +1038,10 @@ static int hal_setup_refs(struct vdec_h264_hal_inst *inst,
 		refs[i].top_poc = builder.refs[i].top_field_order_cnt;
 		refs[i].bot_poc = builder.refs[i].bottom_field_order_cnt;
 	}
+
+	/* One entry per DPB frame: field pictures, two per frame, are rejected earlier. */
+	if (WARN_ON(builder.num_valid > ARRAY_SIZE(inst->p_list)))
+		return -EINVAL;
 
 	v4l2_h264_build_p_ref_list(&builder, p);
 	v4l2_h264_build_b_ref_lists(&builder, b0, b1);
@@ -1153,6 +1163,15 @@ static int vdec_h264_hal_decode(void *h_vdec, struct mtk_vcodec_mem *bs,
 	    pps->num_slice_groups_minus1) {
 		mtk_vdec_err(ctx, "unsupported stream: sps flags 0x%x pps flags 0x%x",
 			     sps->flags, pps->flags);
+		return -EINVAL;
+	}
+	/*
+	 * Only frame pictures are supported, and their reference lists hold
+	 * one entry per DPB frame; those of a field picture can hold two.
+	 */
+	if (dec->flags & (V4L2_H264_DECODE_PARAM_FLAG_FIELD_PIC |
+			  V4L2_H264_DECODE_PARAM_FLAG_BOTTOM_FIELD)) {
+		mtk_vdec_err(ctx, "field pictures are not supported");
 		return -EINVAL;
 	}
 	if (pps->flags & V4L2_H264_PPS_FLAG_SCALING_MATRIX_PRESENT) {
