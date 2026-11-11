@@ -1,3 +1,13 @@
+linux-sunfish (7.2.8-sm7150-camera1-20261111.2) trixie; urgency=medium
+
+  * Report the accessible sensor array and distinguish its VT timing clock
+    from the CSI-2 output clock; keep the endpoint link frequency in sync.
+  * Restrict the sensor configuration to the implemented four-lane mode.
+  * Keep all SM7150 Bayer phases unverified for AWB statistics until measured;
+    a sensor flip must not inherit another board's qualification.
+
+ -- Miroslav Mraz <mraz.miro@seznam.cz>  Wed, 11 Nov 2026 13:00:00 +0000
+
 linux-sunfish (7.2.8-sm7150-camera1-20261111.1) trixie; urgency=medium
 
   * Add the experimental Titan 170 typed ISP parameters and statistics path,
