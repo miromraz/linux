@@ -466,6 +466,23 @@ static void imx363_test_cluster_failure_keeps_cached_values(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, atomic_read(&ctx->sensor.sd.dev->power.usage_count), 1);
 }
 
+static void imx363_test_initial_exposure_range_matches_frame(struct kunit *test)
+{
+	struct imx363_test_context *ctx = test->priv;
+	struct v4l2_control control = { .id = V4L2_CID_EXPOSURE, .value = 65515 };
+	int ret;
+
+	KUNIT_ASSERT_EQ(test, ctx->sensor.exposure->maximum, 3126);
+	KUNIT_ASSERT_EQ(test, ctx->sensor.exposure->default_value, 1600);
+	ret = v4l2_s_ctrl(NULL, &ctx->sensor.ctrl_handler, &control);
+	KUNIT_ASSERT_EQ(test, ret, 0);
+	KUNIT_EXPECT_EQ(test, control.value, 3126);
+	KUNIT_EXPECT_EQ(test, v4l2_ctrl_g_ctrl(ctx->sensor.exposure), 3126);
+	KUNIT_ASSERT_EQ(test, ctx->num_writes, 9);
+	imx363_test_expect_write(test, 1, 0x0340, 3136, 2);
+	imx363_test_expect_write(test, 2, 0x0202, 3126, 2);
+}
+
 static struct kunit_case imx363_control_test_cases[] = {
 	KUNIT_CASE(imx363_test_held_transaction),
 	KUNIT_CASE(imx363_test_release_after_each_failure),
@@ -483,6 +500,7 @@ static struct kunit_case imx363_control_test_cases[] = {
 	KUNIT_CASE(imx363_test_other_controls_keep_own_sequence),
 	KUNIT_CASE(imx363_test_control_path_preserves_native_gain_codes),
 	KUNIT_CASE(imx363_test_cluster_failure_keeps_cached_values),
+	KUNIT_CASE(imx363_test_initial_exposure_range_matches_frame),
 	{}
 };
 
