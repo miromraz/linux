@@ -37,8 +37,15 @@ static int imx363_test_bus_write(void *context, const void *data, size_t count)
 	return ctx->errors[index];
 }
 
+static int imx363_test_bus_read(void *context, const void *reg, size_t reg_size,
+				 void *val, size_t val_size)
+{
+	return -EOPNOTSUPP;
+}
+
 static const struct regmap_bus imx363_test_bus = {
 	.write = imx363_test_bus_write,
+	.read = imx363_test_bus_read,
 	.reg_format_endian_default = REGMAP_ENDIAN_BIG,
 };
 
