@@ -20,6 +20,7 @@
 #define IMX363_MODE_STREAMING	0x01
 
 #define IMX363_REG_RESET		CCI_REG8(0x0103)
+#define IMX363_REG_GROUP_HOLD	CCI_REG8(0x0104)
 
 /* Chip ID */
 #define IMX363_REG_CHIP_ID		CCI_REG16(0x0016)
@@ -498,6 +499,9 @@ struct imx363 {
 	struct v4l2_ctrl *vblank;
 	struct v4l2_ctrl *hblank;
 	struct v4l2_ctrl *exposure;
+	struct v4l2_ctrl *analogue_gain;
+	struct v4l2_ctrl *digital_gain;
+	struct v4l2_ctrl *exposure_ctrls[3];
 	struct v4l2_ctrl *hflip;
 	struct v4l2_ctrl *vflip;
 
@@ -567,63 +571,74 @@ static int imx363_open(struct v4l2_subdev *sd, struct v4l2_subdev_fh *fh)
 	return 0;
 }
 
-static int imx363_update_digital_gain(struct imx363 *imx363, u32 val)
+static int imx363_update_exposure(struct imx363 *imx363, u32 frame_length,
+				  u32 exposure, u32 analogue_gain, u32 digital_gain)
 {
-	int ret = 0;
+	int ret = 0, ret_hold;
 
-	cci_write(imx363->regmap, IMX363_REG_GR_DIGITAL_GAIN, val, &ret);
-	cci_write(imx363->regmap, IMX363_REG_GB_DIGITAL_GAIN, val, &ret);
-	cci_write(imx363->regmap, IMX363_REG_R_DIGITAL_GAIN, val, &ret);
-	cci_write(imx363->regmap, IMX363_REG_B_DIGITAL_GAIN, val, &ret);
+	cci_write(imx363->regmap, IMX363_REG_GROUP_HOLD, 1, &ret);
+	cci_write(imx363->regmap, IMX363_REG_FRM_LENGTH_LINES, frame_length, &ret);
+	cci_write(imx363->regmap, IMX363_REG_EXPOSURE, exposure, &ret);
+	cci_write(imx363->regmap, IMX363_REG_ANALOG_GAIN, analogue_gain, &ret);
+	cci_write(imx363->regmap, IMX363_REG_GR_DIGITAL_GAIN, digital_gain, &ret);
+	cci_write(imx363->regmap, IMX363_REG_GB_DIGITAL_GAIN, digital_gain, &ret);
+	cci_write(imx363->regmap, IMX363_REG_R_DIGITAL_GAIN, digital_gain, &ret);
+	cci_write(imx363->regmap, IMX363_REG_B_DIGITAL_GAIN, digital_gain, &ret);
 
-	return ret;
+	/* A failed transfer may still have reached the sensor. Always release. */
+	ret_hold = cci_write(imx363->regmap, IMX363_REG_GROUP_HOLD, 0, NULL);
+
+	return ret ?: ret_hold;
 }
 
-static void imx363_adjust_exposure_range(struct imx363 *imx363)
+static int imx363_adjust_exposure_range(struct imx363 *imx363)
 {
 	int exposure_max, exposure_def;
 
 	/* Honour the VBLANK limits when setting exposure. */
 	exposure_max = imx363->cur_mode->height + imx363->vblank->val -
 		       IMX363_EXPOSURE_OFFSET;
-	exposure_def = min(exposure_max, imx363->exposure->val);
-	__v4l2_ctrl_modify_range(imx363->exposure, imx363->exposure->minimum,
-				 exposure_max, imx363->exposure->step,
-				 exposure_def);
+	exposure_def = min(exposure_max, imx363->exposure->cur.val);
+	return __v4l2_ctrl_modify_range(imx363->exposure,
+					imx363->exposure->minimum, exposure_max,
+					imx363->exposure->step, exposure_def);
 }
 
 static int imx363_set_ctrl(struct v4l2_ctrl *ctrl)
 {
 	struct imx363 *imx363 =
 		container_of(ctrl->handler, struct imx363, ctrl_handler);
-	struct i2c_client *client = v4l2_get_subdevdata(&imx363->sd);
+	struct device *dev = imx363->sd.dev;
 	int ret = 0;
 
 	/*
 	 * The VBLANK control may change the limits of usable exposure, so check
 	 * and adjust if necessary.
 	 */
-	if (ctrl->id == V4L2_CID_VBLANK)
-		imx363_adjust_exposure_range(imx363);
+	if (ctrl->id == V4L2_CID_VBLANK) {
+		ret = imx363_adjust_exposure_range(imx363);
+		if (ret)
+			return ret;
+	}
 
 	/*
 	 * Applying V4L2 control value only happens
 	 * when power is up for streaming
 	 */
-	if (pm_runtime_get_if_in_use(&client->dev) == 0)
-		return 0;
+	if (IS_ENABLED(CONFIG_PM)) {
+		ret = pm_runtime_get_if_in_use(dev);
+		if (ret <= 0)
+			return ret;
+	}
+	ret = 0;
 
 	switch (ctrl->id) {
-	case V4L2_CID_ANALOGUE_GAIN:
-		ret = cci_write(imx363->regmap, IMX363_REG_ANALOG_GAIN,
-				ctrl->val, NULL);
-		break;
 	case V4L2_CID_EXPOSURE:
-		ret = cci_write(imx363->regmap, IMX363_REG_EXPOSURE,
-				ctrl->val, NULL);
-		break;
-	case V4L2_CID_DIGITAL_GAIN:
-		ret = imx363_update_digital_gain(imx363, ctrl->val);
+		/* VBLANK may retain a pending value from TRY or a failed SET. */
+		ret = imx363_update_exposure(imx363,
+			imx363->cur_mode->height + imx363->vblank->cur.val,
+			imx363->exposure->val, imx363->analogue_gain->val,
+			imx363->digital_gain->val);
 		break;
 	case V4L2_CID_TEST_PATTERN:
 		/* Stock IMX363 sequences clear this companion register first. */
@@ -644,8 +659,11 @@ static int imx363_set_ctrl(struct v4l2_ctrl *ctrl)
 		}
 		break;
 	case V4L2_CID_VBLANK:
-		ret = cci_write(imx363->regmap, IMX363_REG_FRM_LENGTH_LINES,
-				imx363->cur_mode->height + ctrl->val, NULL);
+		/* Range adjustment above may have committed a shorter exposure. */
+		ret = imx363_update_exposure(imx363,
+			imx363->cur_mode->height + ctrl->val,
+			imx363->exposure->cur.val, imx363->analogue_gain->cur.val,
+			imx363->digital_gain->cur.val);
 		break;
 	case V4L2_CID_VFLIP:
 	case V4L2_CID_HFLIP:
@@ -657,14 +675,14 @@ static int imx363_set_ctrl(struct v4l2_ctrl *ctrl)
 				NULL);
 		break;
 	default:
-		dev_info(&client->dev,
+		dev_info(dev,
 			 "ctrl(id:0x%x,val:0x%x) is not handled\n",
 			 ctrl->id, ctrl->val);
 		ret = -EINVAL;
 		break;
 	}
 
-	pm_runtime_put(&client->dev);
+	pm_runtime_put(dev);
 
 	return ret;
 }
@@ -1071,7 +1089,7 @@ static const struct v4l2_subdev_internal_ops imx363_internal_ops = {
 /* Initialize control handlers */
 static int imx363_init_controls(struct imx363 *imx363)
 {
-	struct i2c_client *client = v4l2_get_subdevdata(&imx363->sd);
+	struct device *dev = imx363->sd.dev;
 	struct v4l2_fwnode_device_properties props;
 	struct v4l2_ctrl_handler *ctrl_hdlr;
 	s64 vblank_def;
@@ -1138,11 +1156,13 @@ static int imx363_init_controls(struct imx363 *imx363)
 				IMX363_EXPOSURE_MAX, IMX363_EXPOSURE_STEP,
 				IMX363_EXPOSURE_DEFAULT);
 
-	v4l2_ctrl_new_std(ctrl_hdlr, &imx363_ctrl_ops, V4L2_CID_ANALOGUE_GAIN,
+	imx363->analogue_gain = v4l2_ctrl_new_std(
+				ctrl_hdlr, &imx363_ctrl_ops, V4L2_CID_ANALOGUE_GAIN,
 				IMX363_ANA_GAIN_MIN, IMX363_ANA_GAIN_MAX,
 				IMX363_ANA_GAIN_STEP, IMX363_ANA_GAIN_DEFAULT);
 
-	v4l2_ctrl_new_std(ctrl_hdlr, &imx363_ctrl_ops, V4L2_CID_DIGITAL_GAIN,
+	imx363->digital_gain = v4l2_ctrl_new_std(
+				ctrl_hdlr, &imx363_ctrl_ops, V4L2_CID_DIGITAL_GAIN,
 				IMX363_DGTL_GAIN_MIN, IMX363_DGTL_GAIN_MAX,
 				IMX363_DGTL_GAIN_STEP,
 				IMX363_DGTL_GAIN_DEFAULT);
@@ -1157,12 +1177,19 @@ static int imx363_init_controls(struct imx363 *imx363)
 
 	if (ctrl_hdlr->error) {
 		ret = ctrl_hdlr->error;
-		dev_err(&client->dev, "%s control init failed (%d)\n",
+		dev_err(dev, "%s control init failed (%d)\n",
 				__func__, ret);
 		goto error;
 	}
 
-	ret = v4l2_fwnode_device_parse(&client->dev, &props);
+	/* VBLANK stays separate so its callback can update the exposure range. */
+	imx363->exposure_ctrls[0] = imx363->exposure;
+	imx363->exposure_ctrls[1] = imx363->analogue_gain;
+	imx363->exposure_ctrls[2] = imx363->digital_gain;
+	v4l2_ctrl_cluster(ARRAY_SIZE(imx363->exposure_ctrls),
+			  imx363->exposure_ctrls);
+
+	ret = v4l2_fwnode_device_parse(dev, &props);
 	if (ret)
 		goto error;
 
@@ -1399,3 +1426,7 @@ MODULE_AUTHOR("Chiang, Alan");
 MODULE_AUTHOR("Chen, Jason");
 MODULE_DESCRIPTION("Sony IMX363 sensor driver");
 MODULE_LICENSE("GPL");
+
+#if IS_ENABLED(CONFIG_VIDEO_IMX363_KUNIT_TEST)
+#include "imx363-test.c"
+#endif
