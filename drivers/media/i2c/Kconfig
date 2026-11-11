@@ -267,6 +267,15 @@ config VIDEO_IMX363
 	  To compile this driver as a module, choose M here: the
 	  module will be called imx363.
 
+config VIDEO_IMX363_KUNIT_TEST
+	bool "KUnit tests for IMX363 controls" if !KUNIT_ALL_TESTS
+	depends on KUNIT=y && VIDEO_IMX363=y && PM
+	default KUNIT_ALL_TESTS
+	help
+	  Test IMX363 exposure control transactions through the CCI and regmap
+	  helpers, including group hold ordering and transfer failures.
+	  No sensor hardware is required.
+
 config VIDEO_IMX355
 	tristate "Sony IMX355 sensor support"
 	help
