@@ -42,7 +42,6 @@
 #define IMX363_EXPOSURE_MIN		4
 #define IMX363_EXPOSURE_STEP	1
 #define IMX363_EXPOSURE_DEFAULT	0x640
-#define IMX363_EXPOSURE_MAX		(IMX363_VTS_MAX - IMX363_EXPOSURE_OFFSET)
 
 /* Analog gain = 512 / (512 - code), from 1x to 8x. */
 #define IMX363_REG_ANALOG_GAIN	CCI_REG16(0x0204)
@@ -1153,7 +1152,8 @@ static int imx363_init_controls(struct imx363 *imx363)
 	imx363->exposure = v4l2_ctrl_new_std(
 				ctrl_hdlr, &imx363_ctrl_ops,
 				V4L2_CID_EXPOSURE, IMX363_EXPOSURE_MIN,
-				IMX363_EXPOSURE_MAX, IMX363_EXPOSURE_STEP,
+				imx363->cur_mode->vts_def - IMX363_EXPOSURE_OFFSET,
+				IMX363_EXPOSURE_STEP,
 				IMX363_EXPOSURE_DEFAULT);
 
 	imx363->analogue_gain = v4l2_ctrl_new_std(
