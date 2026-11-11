@@ -251,8 +251,6 @@ static_assert(offsetof(struct icp_ipe_frame_package, array) == 3816);
 
 int icp_ipe_config_build(struct icp_ipe_config_io *dst,
 			 const struct icp_ipe_config *config, u64 user_arg);
-int icp_ipe_config_result_parse(const void *payload, size_t size,
-				struct icp_ipe_requirements *requirements);
 int icp_ipe_frame_build(const struct icp_ipe_config *config,
 			const struct icp_ipe_requirements *requirements,
 			const struct icp_ipe_frame_buffers *buffers,
