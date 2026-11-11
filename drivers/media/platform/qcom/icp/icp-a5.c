@@ -472,58 +472,73 @@ static void icp_power_off(struct icp_a5 *icp)
 	icp_voltage_off(icp);
 }
 
-static int icp_attach_context(struct icp_a5 *icp)
+static int icp_register_context_device(struct icp_a5 *icp, struct fwnode_handle *fwnode)
 {
 	struct platform_device_info info = {
 		.parent = icp->dev, .name = "qcom-icp-iommu",
 		.id = PLATFORM_DEVID_NONE, .dma_mask = DMA_BIT_MASK(32),
+		.fwnode = fwnode,
 	};
+	int ret;
+
+	icp->context = platform_device_register_full(&info);
+	if (!IS_ERR(icp->context))
+		return 0;
+	ret = PTR_ERR(icp->context);
+	icp->context = NULL;
+	return ret;
+}
+
+/* Device registration may resume its parent; never call this from runtime PM. */
+static int icp_register_context(struct icp_a5 *icp)
+{
 	struct device_node *node;
 	int ret;
 
 	node = of_get_child_by_name(icp->dev->of_node, "iommu");
 	if (!node)
 		return -ENODEV;
-	info.fwnode = of_fwnode_handle(node);
-	icp->context = platform_device_register_full(&info);
-	if (IS_ERR(icp->context)) {
-		ret = PTR_ERR(icp->context);
+	ret = icp_register_context_device(icp, of_fwnode_handle(node));
+	if (ret)
 		goto put_node;
-	}
 	ret = of_dma_configure(&icp->context->dev, node, true);
-	if (ret)
-		goto unregister;
-	icp->domain = iommu_paging_domain_alloc(&icp->context->dev);
-	if (IS_ERR(icp->domain)) {
-		ret = PTR_ERR(icp->domain);
-		goto unregister;
+	if (ret) {
+		platform_device_unregister(icp->context);
+		icp->context = NULL;
 	}
-	ret = iommu_attach_device(icp->domain, &icp->context->dev);
-	if (ret)
-		goto free_domain;
-	iommu_set_fault_handler(icp->domain, icp_iommu_fault, icp);
-	of_node_put(node);
-	return 0;
-free_domain:
-	iommu_domain_free(icp->domain);
-	icp->domain = NULL;
-unregister:
-	platform_device_unregister(icp->context);
-	icp->context = NULL;
 put_node:
 	of_node_put(node);
 	return ret;
 }
 
+static int icp_attach_context(struct icp_a5 *icp)
+{
+	int ret;
+
+	icp->domain = iommu_paging_domain_alloc(&icp->context->dev);
+	if (IS_ERR(icp->domain)) {
+		ret = PTR_ERR(icp->domain);
+		icp->domain = NULL;
+		return ret;
+	}
+	ret = iommu_attach_device(icp->domain, &icp->context->dev);
+	if (ret)
+		goto free_domain;
+	iommu_set_fault_handler(icp->domain, icp_iommu_fault, icp);
+	return 0;
+free_domain:
+	iommu_domain_free(icp->domain);
+	icp->domain = NULL;
+	return ret;
+}
+
 static void icp_detach_context(struct icp_a5 *icp)
 {
-	if (!icp->context)
+	if (!icp->domain)
 		return;
 	iommu_detach_device(icp->domain, &icp->context->dev);
 	iommu_domain_free(icp->domain);
 	icp->domain = NULL;
-	platform_device_unregister(icp->context);
-	icp->context = NULL;
 }
 
 static void icp_mapping(struct icp_a5 *icp, unsigned int i,
@@ -1106,6 +1121,8 @@ static void icp_keep_resources(struct icp_a5 *icp)
 
 static void icp_free_resources(struct icp_a5 *icp)
 {
+	if (icp->context)
+		platform_device_unregister(icp->context);
 	if (icp->irq_requested)
 		free_irq(icp->irq, icp);
 	if (icp->have_sgt)
@@ -1246,6 +1263,9 @@ static int icp_probe(struct platform_device *pdev)
 	INIT_LIST_HEAD(&icp->quarantine);
 	platform_set_drvdata(pdev, icp);
 	ret = icp_get_resources(icp, pdev);
+	if (ret)
+		goto free;
+	ret = icp_register_context(icp);
 	if (ret)
 		goto free;
 	pm_runtime_set_autosuspend_delay(icp->dev, 1000);
