@@ -241,6 +241,20 @@ static int icp_send(struct icp_a5 *icp, const void *packet, size_t bytes)
 	return ret;
 }
 
+/* A reply racing the timeout owns the same state transition under reply_lock. */
+static void icp_expire(struct icp_a5 *icp)
+{
+	unsigned long flags;
+
+	spin_lock_irqsave(&icp->reply_lock, flags);
+	if (icp->waiting) {
+		icp->waiting = false;
+		icp->result = -ETIMEDOUT;
+		atomic_cmpxchg(&icp->fault, 0, -ETIMEDOUT);
+	}
+	spin_unlock_irqrestore(&icp->reply_lock, flags);
+}
+
 static int icp_transaction(struct icp_a5 *icp, const void *packet, size_t bytes,
 			    u32 reply_type, u64 cookie)
 {
@@ -262,10 +276,12 @@ static int icp_transaction(struct icp_a5 *icp, const void *packet, size_t bytes,
 	if (ret)
 		icp_fail(icp, ret);
 	else if (!wait_for_completion_timeout(&icp->reply, msecs_to_jiffies(1000)))
-		icp_fail(icp, -ETIMEDOUT);
+		icp_expire(icp);
 	spin_lock_irqsave(&icp->reply_lock, flags);
 	ret = icp->result;
 	spin_unlock_irqrestore(&icp->reply_lock, flags);
+	if (!ret)
+		ret = atomic_read(&icp->fault);
 unlock:
 	mutex_unlock(&icp->command_lock);
 	return ret;
