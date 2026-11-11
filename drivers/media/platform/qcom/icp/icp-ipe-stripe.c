@@ -1,0 +1,512 @@
+// SPDX-License-Identifier: GPL-2.0-only
+/*
+ * SM7150 IPE striping for one unscaled, first-frame linear NV12 pass.
+ *
+ * These are firmware structures, not a userspace interface. The layout comes
+ * from the Pixel firmware's DWARF and its consumers. Geometry and module
+ * defaults are checked against execution of the original Pixel host routine.
+ * Enabling IQ modules, scaling, temporal references or more passes requires a
+ * different generator; changing an enable bit in this profile is not enough.
+ */
+#include <linux/build_bug.h>
+#include <linux/errno.h>
+#include <linux/kernel.h>
+#include <linux/slab.h>
+#include <linux/string.h>
+
+#include <asm/byteorder.h>
+
+#include "icp-ipe-stripe.h"
+
+#define IPE_STRIPE_MAX_OUTPUT	328
+#define IPE_STRIPE_FETCH_MARGIN	4
+#define IPE_STRIPE_ALLOC_UNIT	200
+#define IPE_STRIPE_ALLOC_EXTRA	8
+#define IPE_STRIPE_ALLOC_BYTES	632
+#define IPE_CDM_FIXED_BYTES	12608
+#define IPE_CDM_STRIPE_BYTES	12064
+
+struct ipe_range {
+	__le16 first;
+	__le16 last;
+};
+
+struct ipe_chroma_up {
+	__le16 enable;
+	__le16 output_last;
+	__le16 index_offset;
+	__le16 rounding;
+	__le32 phase;
+};
+
+struct ipe_ltm_ip {
+	__le16 cell_size;
+	__le16 inverse_cell_size;
+	__le16 initial_cell;
+	__le16 initial_distance;
+	__le16 initial_phase;
+	__le16 padding;
+};
+
+struct ipe_anr_axis {
+	__le16 face_offset;
+	struct ipe_range input_crop;
+	struct ipe_range output_crop;
+	__le16 lnr_start;
+	__le32 log_start;
+};
+
+struct ipe_mnds_axis {
+	__le32 initial_phase;
+	__le32 phase_step;
+	__le16 enable;
+	__le16 input_length;
+	__le16 output_length;
+	__le16 pixel_offset;
+	__le16 interpolation;
+	__le16 rounding_vertical;
+	__le16 rounding_horizontal;
+	__le16 padding0;
+	__le32 drop_first;
+	__le16 dummy;
+	__le16 padding1;
+};
+
+struct ipe_axis {
+	u8 disabled_upscaler[32];
+	struct ipe_chroma_up chroma;
+	u8 disabled_ltm_dc[40];
+	struct ipe_ltm_ip ltm;
+	struct ipe_anr_axis anr;
+	struct ipe_range tf_image;
+	struct ipe_range tf_motion;
+	struct ipe_range tf_indications;
+	struct ipe_mnds_axis mnds[2][2];
+	struct ipe_range crop[17];
+};
+
+struct ipe_zoom {
+	__le16 x;
+	__le16 y;
+	__le16 width;
+	__le16 height;
+	__le16 enable;
+};
+
+struct ipe_pass {
+	struct ipe_axis vertical;
+	struct ipe_zoom zoom[3];
+	struct ipe_range lines[11];
+	__le16 ltm_dc_enable;
+	__le16 ltm_ip_enable;
+	__le16 tf_work_start;
+	u8 upscaler_enable;
+	u8 padding0[3];
+	__le32 formats_backward;
+	__le16 num_stripes;
+	__le16 padding1;
+	__le32 stripes_forward;
+};
+
+struct ipe_window {
+	__le32 full_width;
+	__le32 full_height;
+	__le32 left;
+	__le32 top;
+	__le32 width;
+	__le32 height;
+};
+
+struct ipe_zoom_config {
+	u8 enable[2];
+	u8 padding[2];
+	__le32 alignment[2];
+	__le32 ica_phase_x[2];
+	__le32 ica_phase_y[2];
+	struct ipe_window window[2];
+	struct ipe_window window_q16[2][4];
+	struct ipe_window output_crop[2][2];
+};
+
+struct ipe_mnds_config {
+	u8 enable;
+	u8 padding[3];
+	__le32 phase_step_h;
+	__le32 phase_step_v;
+	__le32 interpolation_h;
+	__le32 interpolation_v;
+};
+
+struct ipe_isp_config {
+	struct ipe_zoom_config zoom;
+	u8 disabled_temporal_filter[20];
+	u8 disabled_temporal_refine[145];
+	u8 padding[3];
+	u8 disabled_upscaler[28];
+	struct ipe_mnds_config mnds[2];
+};
+
+struct ipe_striping_header {
+	u8 recalculate;
+	u8 padding;
+	__le16 formats[7];
+	__le16 num_stripes;
+	__le16 stripe_capacity;
+	__le32 num_passes;
+	struct ipe_pass pass[4];
+	__le32 work_pixels;
+	struct ipe_isp_config isp;
+};
+
+struct ipe_anr {
+	struct ipe_anr_axis x;
+	struct ipe_anr_axis y;
+	__le32 cylpf_seed;
+	__le32 dcus_seed;
+	__le32 log_y_start;
+	__le16 pdi_phase;
+	struct ipe_range pdi_crop;
+	__le16 padding;
+	__le32 pdi_fetch_enable;
+};
+
+struct ipe_tf {
+	__le32 input_enable;
+	__le32 indications_enable;
+	__le16 refinement_enable;
+	__le16 refinement_start_x;
+	__le16 refinement_blocks_x;
+	__le16 refinement_start_index;
+	__le32 prng_seed;
+	__le32 lnr_start_h;
+	__le32 lnr_start_v;
+	__le32 crop_enable[3];
+	__le32 erode_input_left;
+	__le32 erode_input_right;
+	struct ipe_range indications_output_h;
+	struct ipe_range indications_output_v;
+	__le32 indications_input_left;
+	__le32 indications_input_right;
+	struct ipe_range erode_output_v;
+	struct ipe_range dilate_output_v;
+	__le32 reference_range;
+};
+
+struct ipe_radial {
+	__le16 x;
+	__le16 y;
+	__le32 radius_squared;
+	__le16 shift;
+	__le16 scale;
+};
+
+struct ipe_lenr {
+	__le16 upscaler_crop[4];
+	struct ipe_radial radial[3];
+	__le16 face_x;
+	__le16 face_y;
+	__le16 boundary_distance_left;
+	__le16 output_width;
+	__le16 boundary_align_right;
+	__le16 post_crop_enable;
+	struct ipe_range post_crop_h;
+	struct ipe_range post_crop_v;
+};
+
+struct ipe_asf {
+	__le16 face_x;
+	__le16 face_y;
+	__le16 radial_shift;
+	__le16 radial_scale;
+	__le32 radius_squared;
+	__le16 center_x;
+	__le16 center_y;
+};
+
+struct ipe_hnr {
+	struct ipe_radial radial;
+	__le16 face_x;
+	__le16 face_y;
+};
+
+struct ipe_stripe {
+	struct ipe_range pixels[11];
+	u8 edge[2][2];
+	struct ipe_axis horizontal;
+	struct ipe_anr anr;
+	struct ipe_tf tf;
+	struct ipe_lenr lenr;
+	__le32 grain_seed;
+	struct ipe_asf asf;
+	struct ipe_hnr hnr;
+	__le32 work_pixels;
+	__le32 ltm_downscale;
+	__le16 tf_work_start;
+	u8 enable[17];
+	u8 padding;
+};
+
+struct ipe_striping {
+	struct ipe_striping_header header;
+	__le32 padding;
+	struct ipe_stripe stripes[];
+};
+
+static_assert(sizeof(struct ipe_axis) == 320);
+static_assert(sizeof(struct ipe_pass) == 416);
+static_assert(offsetof(struct ipe_pass, formats_backward) == 404);
+static_assert(offsetof(struct ipe_pass, stripes_forward) == 412);
+static_assert(sizeof(struct ipe_isp_config) == 600);
+static_assert(sizeof(struct ipe_striping_header) == 2292);
+static_assert(offsetof(struct ipe_striping_header, pass) == 24);
+static_assert(offsetof(struct ipe_striping_header, work_pixels) == 1688);
+static_assert(offsetof(struct ipe_striping, stripes) == 2296);
+static_assert(sizeof(struct ipe_stripe) == 628);
+static_assert(offsetof(struct ipe_stripe, horizontal) == 48);
+static_assert(offsetof(struct ipe_stripe, tf) == 424);
+static_assert(offsetof(struct ipe_stripe, asf) == 568);
+static_assert(offsetof(struct ipe_stripe, enable) == 610);
+
+struct ipe_stripe_profile {
+	u16 width;
+	u16 height;
+	u16 cell_x;
+	u16 cell_y;
+	u16 radial_shift;
+	u16 asf_scale;
+	u16 hnr_scale;
+};
+
+/*
+ * Qualified against the original host routine, including every defined field.
+ * The small profile is an offline oracle fixture. Radial normalization and LTM
+ * cell selection are deliberately not extrapolated to unqualified geometries.
+ */
+static const struct ipe_stripe_profile ipe_profiles[] = {
+	{ 128, 96, 27, 27, 0, 40, 43 },
+	{ 2016, 1512, 168, 168, 8, 42, 42 },
+	{ 4032, 3024, 336, 336, 10, 42, 42 },
+};
+
+static const struct ipe_stripe_profile *ipe_profile_find(u32 width, u32 height)
+{
+	unsigned int i;
+
+	for (i = 0; i < ARRAY_SIZE(ipe_profiles); i++)
+		if (width == ipe_profiles[i].width && height == ipe_profiles[i].height)
+			return &ipe_profiles[i];
+	return NULL;
+}
+
+static void ipe_range_set(struct ipe_range *range, int first, int last)
+{
+	range->first = cpu_to_le16(first);
+	range->last = cpu_to_le16(last);
+}
+
+static void ipe_window_set(struct ipe_window *window, u32 width, u32 height)
+{
+	window->full_width = cpu_to_le32(width);
+	window->full_height = cpu_to_le32(height);
+	window->width = cpu_to_le32(width);
+	window->height = cpu_to_le32(height);
+}
+
+/* Length/start refer to the output interval, not its overlapping fetch. */
+static void ipe_axis_set(struct ipe_axis *axis, u32 length, u32 fetch_length,
+			 u32 start, u32 fetch_start, u32 cell, bool vertical)
+{
+	unsigned int i;
+	u32 inverse = 65536 / cell;
+	u32 distance = start % cell;
+
+	axis->chroma.enable = cpu_to_le16(1);
+	axis->chroma.output_last = cpu_to_le16(length - 1);
+	axis->chroma.index_offset = cpu_to_le16(start ? 1 : -1);
+	axis->chroma.rounding = cpu_to_le16(vertical ? 2 : 1);
+	axis->chroma.phase = cpu_to_le32(0x180000);
+	axis->ltm.cell_size = cpu_to_le16(cell);
+	axis->ltm.inverse_cell_size = cpu_to_le16(inverse);
+	axis->ltm.initial_cell = cpu_to_le16(start / cell);
+	axis->ltm.initial_distance = cpu_to_le16(distance);
+	axis->ltm.initial_phase = cpu_to_le16(distance * inverse);
+	axis->anr.face_offset = cpu_to_le16(start);
+	axis->anr.lnr_start = cpu_to_le16(fetch_start);
+	ipe_range_set(&axis->tf_image, 0, fetch_length - 1);
+	for (i = 0; i < 4; i++) {
+		struct ipe_mnds_axis *mnds = &axis->mnds[i / 2][i % 2];
+
+		mnds->phase_step = cpu_to_le32(i == 3 ? 0x400000 : 0x200000);
+		mnds->enable = cpu_to_le16(i == 3);
+		mnds->input_length = cpu_to_le16(length);
+		mnds->output_length = cpu_to_le16(i == 3 ? length / 2 : length);
+		mnds->interpolation = cpu_to_le16(3);
+	}
+	for (i = 6; i < ARRAY_SIZE(axis->crop); i++) {
+		u32 size = length;
+
+		if (i == 13 || i == 15 || (vertical && i == 7))
+			size /= 2;
+		ipe_range_set(&axis->crop[i], 0, size - 1);
+	}
+	if (!vertical) {
+		ipe_range_set(&axis->crop[6], start - fetch_start,
+			      start - fetch_start + length - 1);
+		ipe_range_set(&axis->crop[7], 0, fetch_length - 1);
+	}
+}
+
+static void ipe_stripe_set(struct ipe_stripe *stripe,
+			   const struct ipe_stripe_profile *profile, u32 start, u32 end)
+{
+	u32 width = profile->width;
+	u32 height = profile->height;
+	u32 fetch_start = start > IPE_STRIPE_FETCH_MARGIN ?
+			  start - IPE_STRIPE_FETCH_MARGIN : 0;
+	u32 fetch_end = min(width, end + IPE_STRIPE_FETCH_MARGIN);
+	u32 fetch_length = fetch_end - fetch_start;
+	s32 x = (s32)start - (s32)(width / 2);
+	s32 y = -(s32)(height / 2);
+	s32 hnr_x = (s32)fetch_start - (s32)(width / 2) + 2;
+	s32 hnr_y = -(s32)(height / 2) + 2;
+	unsigned int i;
+
+	ipe_range_set(&stripe->pixels[0], fetch_start, fetch_end - 1);
+	ipe_range_set(&stripe->pixels[4], start, end - 1);
+	stripe->edge[0][0] = !start;
+	stripe->edge[0][1] = end == width;
+	ipe_axis_set(&stripe->horizontal, end - start, fetch_length, start,
+		     fetch_start, profile->cell_x, false);
+	stripe->anr.x = stripe->horizontal.anr;
+	stripe->tf.refinement_start_x = cpu_to_le16(1);
+	stripe->tf.refinement_blocks_x = cpu_to_le16(1);
+	stripe->tf.refinement_start_index = cpu_to_le16(-1);
+	stripe->tf.prng_seed = cpu_to_le32(1);
+	ipe_range_set(&stripe->tf.indications_output_h, 0, -1);
+	ipe_range_set(&stripe->tf.indications_output_v, 0, -1);
+	stripe->tf.reference_range = cpu_to_le32(1);
+	stripe->lenr.face_x = cpu_to_le16(fetch_start);
+	stripe->lenr.boundary_distance_left = cpu_to_le16(start ? 16 : 0);
+	stripe->lenr.output_width = cpu_to_le16(1);
+	stripe->asf.face_x = cpu_to_le16(start);
+	stripe->asf.radial_shift = cpu_to_le16(profile->radial_shift);
+	stripe->asf.radial_scale = cpu_to_le16(profile->asf_scale);
+	stripe->asf.radius_squared = cpu_to_le32(x * x + y * y);
+	stripe->asf.center_x = cpu_to_le16(x);
+	stripe->asf.center_y = cpu_to_le16(y);
+	stripe->hnr.radial.x = cpu_to_le16(hnr_x);
+	stripe->hnr.radial.y = cpu_to_le16(hnr_y);
+	stripe->hnr.radial.radius_squared = cpu_to_le32(hnr_x * hnr_x + hnr_y * hnr_y);
+	stripe->hnr.radial.shift = cpu_to_le16(profile->radial_shift);
+	stripe->hnr.radial.scale = cpu_to_le16(profile->hnr_scale);
+	stripe->hnr.face_x = cpu_to_le16(fetch_start);
+	stripe->work_pixels = cpu_to_le32(fetch_length * height);
+	stripe->tf_work_start = cpu_to_le16(fetch_start);
+	for (i = 6; i < 16; i++)
+		stripe->enable[i] = 1;
+}
+
+int icp_ipe_stripe_generate(void *data, size_t capacity, u32 width, u32 height,
+			    struct icp_ipe_stripe_info *info)
+{
+	struct ipe_striping *striping = data;
+	const struct ipe_stripe_profile *profile;
+	struct ipe_striping_header *header;
+	struct ipe_pass *pass;
+	u32 count, maximum;
+	unsigned int i, j;
+
+	if (!info)
+		return -EINVAL;
+	memset(info, 0, sizeof(*info));
+	profile = ipe_profile_find(width, height);
+	if (!profile)
+		return -EOPNOTSUPP;
+	count = DIV_ROUND_UP(width, IPE_STRIPE_MAX_OUTPUT);
+	maximum = DIV_ROUND_UP(width, IPE_STRIPE_ALLOC_UNIT) + IPE_STRIPE_ALLOC_EXTRA;
+	info->stripes = count;
+	info->bytes = offsetof(struct ipe_striping, stripes) + maximum * IPE_STRIPE_ALLOC_BYTES;
+	info->used_bytes = offsetof(struct ipe_striping, stripes) + count * sizeof(struct ipe_stripe);
+	info->cdm_bytes = IPE_CDM_FIXED_BYTES + maximum * IPE_CDM_STRIPE_BYTES;
+	info->work_pixels = (width + 2 * IPE_STRIPE_FETCH_MARGIN * (count - 1)) * height;
+	if (!data || capacity < info->bytes)
+		return -ENOSPC;
+	if (!IS_ALIGNED((unsigned long)data, __alignof__(*striping)))
+		return -EINVAL;
+	memset(data, 0, info->bytes);
+	header = &striping->header;
+	pass = &header->pass[0];
+	header->recalculate = 1;
+	header->formats[1] = cpu_to_le16(20);
+	header->num_stripes = cpu_to_le16(count);
+	header->stripe_capacity = cpu_to_le16(maximum);
+	header->num_passes = cpu_to_le32(1);
+	header->work_pixels = cpu_to_le32(info->work_pixels);
+	ipe_axis_set(&pass->vertical, height, height, 0, 0,
+		     profile->cell_y, true);
+	for (i = 0; i < 2; i++) {
+		pass->zoom[i].width = cpu_to_le16(width);
+		pass->zoom[i].height = cpu_to_le16(height);
+		header->isp.zoom.alignment[i] = cpu_to_le32(8);
+		ipe_window_set(&header->isp.zoom.window[i], width, height);
+		ipe_window_set(&header->isp.zoom.output_crop[i][1], width, height);
+		for (j = 0; j < 4; j++) {
+			u32 divisor = 1U << (2 * j);
+			u32 w = ALIGN(DIV_ROUND_UP(width, divisor), 2);
+			u32 h = ALIGN(DIV_ROUND_UP(height, divisor), 2);
+
+			ipe_window_set(&header->isp.zoom.window_q16[i][j], w << 16, h << 16);
+		}
+	}
+	ipe_range_set(&pass->lines[0], 0, height - 1);
+	ipe_range_set(&pass->lines[4], 0, height - 1);
+	/* Unlike stripes_forward, this is subtracted from the pass address. */
+	pass->formats_backward = cpu_to_le32(offsetof(struct ipe_striping_header, pass) -
+					   offsetof(struct ipe_striping_header, formats));
+	pass->num_stripes = cpu_to_le16(count);
+	pass->stripes_forward = cpu_to_le32(offsetof(struct ipe_striping, stripes) -
+					  offsetof(struct ipe_striping_header, pass));
+	header->isp.mnds[1].phase_step_h = cpu_to_le32(0x200000);
+	header->isp.mnds[1].phase_step_v = cpu_to_le32(0x200000);
+	header->isp.mnds[1].interpolation_h = cpu_to_le32(3);
+	header->isp.mnds[1].interpolation_v = cpu_to_le32(3);
+	for (i = 0; i < count; i++) {
+		u32 index = count - i - 1;
+		u32 start = 2 * (width * index / (2 * count));
+		u32 end = 2 * (width * (index + 1) / (2 * count));
+
+		ipe_stripe_set(&striping->stripes[i], profile, start, end);
+	}
+	return 0;
+}
+
+int icp_ipe_stripe_validate(const void *data, size_t bytes, u32 width, u32 height,
+			    struct icp_ipe_stripe_info *info)
+{
+	struct icp_ipe_stripe_info expected;
+	void *canonical;
+	int ret;
+
+	if (!info)
+		return -EINVAL;
+	memset(info, 0, sizeof(*info));
+	ret = icp_ipe_stripe_generate(NULL, 0, width, height, &expected);
+	if (ret != -ENOSPC)
+		return ret;
+	if (!data || bytes != expected.bytes)
+		return -EINVAL;
+	canonical = kvzalloc(expected.bytes, GFP_KERNEL);
+	if (!canonical)
+		return -ENOMEM;
+	ret = icp_ipe_stripe_generate(canonical, expected.bytes, width, height, &expected);
+	if (!ret && memcmp(data, canonical, expected.bytes))
+		ret = -EINVAL;
+	kvfree(canonical);
+	if (!ret)
+		*info = expected;
+	return ret;
+}
+
+#if IS_ENABLED(CONFIG_VIDEO_QCOM_ICP_KUNIT_TEST)
+#include "icp-ipe-stripe-test.c"
+#endif
