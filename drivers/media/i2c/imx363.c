@@ -80,11 +80,15 @@
 #define REG_CONFIG_MIRROR_HFLIP		0x01
 #define REG_CONFIG_MIRROR_VFLIP		0x02
 
-/* IMX363 native and active pixel array size. */
-#define IMX363_NATIVE_WIDTH			4048U
-#define IMX363_NATIVE_HEIGHT		3168U
-#define IMX363_PIXEL_ARRAY_LEFT		8U
-#define IMX363_PIXEL_ARRAY_TOP		24U
+/*
+ * Accessible array in the supported modes: analogue window (0, 0) through
+ * (4031, 3023), with zero digital crop offsets. Stock module metadata also
+ * reports 4032x3024 with no dummy borders. No larger silicon array is known.
+ */
+#define IMX363_NATIVE_WIDTH			4032U
+#define IMX363_NATIVE_HEIGHT		3024U
+#define IMX363_PIXEL_ARRAY_LEFT		0U
+#define IMX363_PIXEL_ARRAY_TOP		0U
 #define IMX363_PIXEL_ARRAY_WIDTH	4032U
 #define IMX363_PIXEL_ARRAY_HEIGHT	3024U
 
