@@ -2,7 +2,10 @@
 #ifndef QCOM_ICP_H
 #define QCOM_ICP_H
 
+#include <linux/types.h>
+
 struct device;
+struct dma_buf;
 struct icp_ipe_config;
 struct icp_ipe_requirements;
 struct icp_ipe_session;
@@ -14,14 +17,18 @@ struct icp_ipe_session;
  * configuration only; no caller-supplied firmware pointer or packet is used.
  * The owning client must serialize destruction with its other session calls.
  *
- * No frame submission is provided: configuration alone does not establish an
- * image-processing or DMA-quiescence contract for IPE jobs.
+ * Frame processing imports separate linear NV12 DMA-BUFs. The client must keep
+ * both images exclusively queued until this synchronous operation completes.
+ * On an uncertain frame error their references/mappings remain quarantined;
+ * callers must not report those buffers ready or reuse them for another job.
  */
 int icp_ipe_session_create(struct device *provider,
 			   struct icp_ipe_session **session);
 int icp_ipe_session_configure(struct icp_ipe_session *session,
 			      const struct icp_ipe_config *config,
 			      struct icp_ipe_requirements *requirements);
+int icp_ipe_session_process(struct icp_ipe_session *session, struct dma_buf *input,
+			    struct dma_buf *output, u32 request_id);
 /* Consumes session even on error; uncertain firmware ownership is retained. */
 int icp_ipe_session_destroy(struct icp_ipe_session *session);
 
