@@ -1,6 +1,244 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /* The actual outstanding-command dispatcher, without hardware access. */
 #include <kunit/test.h>
+#include <kunit/device.h>
+#include <linux/kthread.h>
+
+enum icp_session_test_failure {
+	ICP_TEST_NONE,
+	ICP_TEST_REMOTE_ERROR,
+	ICP_TEST_PAYLOAD_ERROR,
+	ICP_TEST_SHORT_REPLY,
+	ICP_TEST_TIMEOUT,
+};
+
+struct icp_session_test_context {
+	struct icp_a5 icp;
+	struct task_struct *responder;
+	unsigned int commands, allocations, releases, stale_replies;
+	u32 opcodes[32];
+	u32 next_handle, fail_opcode;
+	enum icp_session_test_failure failure;
+	bool stale_first, fail_alloc, fail_release;
+	int responder_error;
+};
+
+static int icp_session_test_alloc(struct icp_a5 *icp, struct icp_config_buffer *buffer)
+{
+	struct icp_session_test_context *ctx = container_of(icp, typeof(*ctx), icp);
+
+	if (ctx->fail_alloc)
+		return -ENOMEM;
+	buffer->cpu = kzalloc(PAGE_SIZE, GFP_KERNEL);
+	if (!buffer->cpu)
+		return -ENOMEM;
+	buffer->size = PAGE_SIZE;
+	buffer->iova = ICP_IMAGE_IOVA + ctx->allocations++ * PAGE_SIZE;
+	buffer->mapped = true;
+	return 0;
+}
+
+static int icp_session_test_release(struct icp_a5 *icp, struct icp_config_buffer *buffer)
+{
+	struct icp_session_test_context *ctx = container_of(icp, typeof(*ctx), icp);
+
+	if (!buffer->cpu)
+		return 0;
+	if (ctx->fail_release)
+		return -EIO;
+	kfree(buffer->cpu);
+	memset(buffer, 0, sizeof(*buffer));
+	ctx->releases++;
+	return 0;
+}
+
+static const struct icp_config_buffer_ops icp_session_test_buffer_ops = {
+	.alloc = icp_session_test_alloc,
+	.release = icp_session_test_release,
+};
+
+/* Read actual published ring commands and feed independent Pixel wire replies. */
+static int icp_session_test_responder(void *data)
+{
+	struct icp_session_test_context *ctx = data;
+	struct icp_a5 *icp = &ctx->icp;
+	__le32 command[32];
+	u8 reply[56];
+	u32 type, opcode, bytes, reply_type;
+	u64 cookie1, cookie2;
+	int words;
+
+	while (!kthread_should_stop()) {
+		words = icp_hfi_read(&icp->queues->q[ICP_HFI_Q_CMD],
+			icp->shared + ICP_CMD_OFF, ICP_CMD_WORDS, command, ARRAY_SIZE(command));
+		if (!words) {
+			usleep_range(100, 200);
+			continue;
+		}
+		if (words < 0) {
+			ctx->responder_error = words;
+			icp_fail(icp, words);
+			break;
+		}
+		type = le32_to_cpu(command[1]);
+		memset(reply, 0, sizeof(reply));
+		if (type == ICP_HFI_CMD_IPEBPS_CREATE_HANDLE) {
+			if (words != 7 || le32_to_cpu(command[2]) != ICP_HFI_HANDLE_IPE_RT)
+				goto bad_command;
+			opcode = 0;
+			cookie1 = get_unaligned_le64((u8 *)command + 12);
+			cookie2 = get_unaligned_le64((u8 *)command + 20);
+			bytes = 32;
+			reply_type = ICP_HFI_MSG_IPEBPS_CREATE_HANDLE_ACK;
+			put_unaligned_le32(++ctx->next_handle, reply + 12);
+			put_unaligned_le64(cookie1, reply + 16);
+			put_unaligned_le64(cookie2, reply + 24);
+		} else {
+			if (words < 10 || le32_to_cpu(command[7]) != 1 || !command[8])
+				goto bad_command;
+			opcode = le32_to_cpu(command[2]);
+			cookie1 = get_unaligned_le64((u8 *)command + 12);
+			cookie2 = get_unaligned_le64((u8 *)command + 20);
+			if (opcode == ICP_HFI_OP_IPE_CONFIG_IO) {
+				if (words != 10 || type != ICP_HFI_CMD_IPEBPS_ASYNC_INDIRECT ||
+				    le32_to_cpu(command[9]) < ICP_IMAGE_IOVA)
+					goto bad_command;
+				bytes = 56;
+				reply_type = ICP_HFI_MSG_IPEBPS_ASYNC_INDIRECT_ACK;
+				put_unaligned_le32(123456, reply + 36);
+				put_unaligned_le32(765432, reply + 40);
+			} else {
+				if (type != ICP_HFI_CMD_IPEBPS_ASYNC_DIRECT)
+					goto bad_command;
+				reply_type = ICP_HFI_MSG_IPEBPS_ASYNC_DIRECT_ACK;
+				if (opcode == ICP_HFI_OP_MEM_MAP || opcode == ICP_HFI_OP_MEM_UNMAP) {
+					if (words != 14 || command[9] || command[10] ||
+					    le32_to_cpu(command[11]) != 1 ||
+					    le32_to_cpu(command[12]) < ICP_IMAGE_IOVA ||
+					    le32_to_cpu(command[12]) % PAGE_SIZE ||
+					    le32_to_cpu(command[13]) != PAGE_SIZE)
+						goto bad_command;
+					bytes = 44;
+				} else if (opcode == ICP_HFI_OP_IPE_ABORT) {
+					if (words != 13 || command[9] || command[10] ||
+					    command[11] || command[12])
+						goto bad_command;
+					bytes = 48;
+				} else if (opcode == ICP_HFI_OP_IPE_DESTROY) {
+					if (words != 11 || command[9] || command[10])
+						goto bad_command;
+					bytes = 48;
+				} else {
+					goto bad_command;
+				}
+			}
+			put_unaligned_le32(opcode, reply + 8);
+			put_unaligned_le64(cookie1, reply + 12);
+			put_unaligned_le64(cookie2, reply + 20);
+		}
+		if (!cookie1 || !cookie2 || ctx->commands >= ARRAY_SIZE(ctx->opcodes))
+			goto bad_command;
+		ctx->opcodes[ctx->commands++] = opcode;
+		put_unaligned_le32(bytes, reply);
+		put_unaligned_le32(reply_type, reply + 4);
+		if (ctx->stale_first) {
+			unsigned int offset = opcode ? 20 : 24;
+
+			put_unaligned_le64(cookie2 - 1, reply + offset);
+			icp_receive(icp, reply, bytes);
+			if (!READ_ONCE(icp->waiting))
+				goto bad_command;
+			ctx->stale_replies++;
+			put_unaligned_le64(cookie2, reply + offset);
+		}
+		if (opcode == ctx->fail_opcode) {
+			if (ctx->failure == ICP_TEST_TIMEOUT)
+				continue;
+			if (ctx->failure == ICP_TEST_REMOTE_ERROR)
+				put_unaligned_le32(1, reply + (opcode ? 28 : 8));
+			if (ctx->failure == ICP_TEST_PAYLOAD_ERROR)
+				put_unaligned_le32(1, reply + 32);
+			if (ctx->failure == ICP_TEST_SHORT_REPLY) {
+				bytes -= 4;
+				put_unaligned_le32(bytes, reply);
+			}
+		}
+		icp_receive(icp, reply, bytes);
+	}
+	return 0;
+
+bad_command:
+	ctx->responder_error = -EINVAL;
+	icp_fail(icp, -EINVAL);
+	return -EINVAL;
+}
+
+static void icp_session_test_exit(void *data)
+{
+	struct icp_session_test_context *ctx = data;
+	struct icp_a5 *icp = &ctx->icp;
+	struct icp_ipe_session *session;
+
+	if (ctx->responder)
+		kthread_stop(ctx->responder);
+	ctx->fail_release = false;
+	while (!list_empty(&icp->sessions)) {
+		session = list_first_entry(&icp->sessions, struct icp_ipe_session, list);
+		if (!session->closed)
+			pm_runtime_put_noidle(icp->dev);
+		icp_session_test_release(icp, &session->config);
+		icp_session_free(session);
+	}
+	pm_runtime_disable(icp->dev);
+	while (atomic_read(&icp->dev->power.usage_count) > 0)
+		pm_runtime_put_noidle(icp->dev);
+	pm_runtime_set_suspended(icp->dev);
+}
+
+static struct icp_session_test_context *icp_session_test_init(struct kunit *test)
+{
+	static const u32 start[] = { ICP_SHARED_IOVA + ICP_CMD_OFF,
+		ICP_SHARED_IOVA + ICP_MSG_OFF, ICP_SHARED_IOVA + ICP_DEBUG_OFF };
+	static const u32 words[] = { ICP_CMD_WORDS, ICP_MSG_WORDS, ICP_DEBUG_WORDS };
+	struct icp_session_test_context *ctx;
+	struct icp_a5 *icp;
+	int ret;
+
+	ctx = kunit_kzalloc(test, sizeof(*ctx), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, ctx);
+	icp = &ctx->icp;
+	icp->dev = kunit_device_register(test, "icp-session");
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, icp->dev);
+	dev_set_drvdata(icp->dev, icp);
+	icp->shared = kunit_kzalloc(test, ICP_HFI_SIZE, GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, icp->shared);
+	icp->sierra = (void __iomem *)kunit_kzalloc(test, SZ_4K, GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, icp->sierra);
+	icp->queues = icp->shared;
+	icp_hfi_qtbl_init(icp->queues, start, words);
+	kref_init(&icp->reference);
+	mutex_init(&icp->session_lock);
+	mutex_init(&icp->command_lock);
+	spin_lock_init(&icp->reply_lock);
+	init_completion(&icp->reply);
+	INIT_LIST_HEAD(&icp->sessions);
+	icp->buffer_ops = &icp_session_test_buffer_ops;
+	icp->hfi_ready = true;
+	ctx->fail_opcode = U32_MAX;
+	ret = pm_runtime_set_active(icp->dev);
+	KUNIT_ASSERT_EQ(test, ret, 0);
+	pm_runtime_enable(icp->dev);
+	pm_runtime_get_noresume(icp->dev);
+	ret = kunit_add_action_or_reset(test, icp_session_test_exit, ctx);
+	KUNIT_ASSERT_EQ(test, ret, 0);
+	ctx->responder = kthread_run(icp_session_test_responder, ctx, "icp-hfi-test");
+	if (IS_ERR(ctx->responder)) {
+		ctx->responder = NULL;
+		KUNIT_FAIL(test, "could not start firmware responder");
+		return NULL;
+	}
+	return ctx;
+}
 
 static struct icp_a5 *icp_dispatch_test_init(struct kunit *test)
 {
@@ -90,11 +328,349 @@ static void icp_dispatch_timeout_race(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, atomic_read(&icp->fault), 0);
 }
 
+static const struct icp_ipe_config icp_session_test_config = {
+	.width = 64, .height = 64, .stride = 64,
+};
+
+static void icp_session_roundtrip(struct kunit *test)
+{
+	static const u32 opcodes[] = { 0, ICP_HFI_OP_MEM_MAP, ICP_HFI_OP_IPE_CONFIG_IO,
+		ICP_HFI_OP_IPE_ABORT, ICP_HFI_OP_MEM_UNMAP, ICP_HFI_OP_IPE_DESTROY };
+	struct icp_session_test_context *ctx = icp_session_test_init(test);
+	struct icp_ipe_requirements requirements = {};
+	struct icp_ipe_session *session;
+	unsigned int i;
+	int ret;
+
+	KUNIT_ASSERT_NOT_NULL(test, ctx);
+	ctx->stale_first = true;
+	ret = icp_ipe_session_create(ctx->icp.dev, &session);
+	KUNIT_ASSERT_EQ(test, ret, 0);
+	KUNIT_EXPECT_EQ(test, atomic_read(&ctx->icp.dev->power.usage_count), 2);
+	KUNIT_EXPECT_EQ(test, kref_read(&ctx->icp.reference), 2);
+	ret = icp_ipe_session_configure(session, &icp_session_test_config, &requirements);
+	KUNIT_ASSERT_EQ(test, ret, 0);
+	KUNIT_EXPECT_EQ(test, requirements.scratch_bytes, 123456);
+	KUNIT_EXPECT_EQ(test, requirements.cdm_bytes, 765432);
+	KUNIT_EXPECT_EQ(test, get_unaligned_le32(session->config.cpu + 4), 64);
+	KUNIT_EXPECT_EQ(test, get_unaligned_le32(session->config.cpu + 8), 64);
+	KUNIT_EXPECT_EQ(test, get_unaligned_le32(session->config.cpu + 8 * 84), 20);
+	KUNIT_EXPECT_EQ(test, get_unaligned_le64(session->config.cpu + 1208), 0);
+	KUNIT_EXPECT_EQ(test, ctx->releases, 0);
+	ret = icp_ipe_session_configure(session, &icp_session_test_config, &requirements);
+	KUNIT_EXPECT_EQ(test, ret, -EBUSY);
+	KUNIT_EXPECT_EQ(test, ctx->commands, 3);
+	ret = icp_ipe_session_destroy(session);
+	KUNIT_ASSERT_EQ(test, ret, 0);
+	KUNIT_EXPECT_TRUE(test, list_empty(&ctx->icp.sessions));
+	KUNIT_EXPECT_EQ(test, ctx->icp.active_sessions, 0);
+	KUNIT_EXPECT_EQ(test, atomic_read(&ctx->icp.dev->power.usage_count), 1);
+	KUNIT_EXPECT_EQ(test, kref_read(&ctx->icp.reference), 1);
+	KUNIT_EXPECT_EQ(test, ctx->allocations, 1);
+	KUNIT_EXPECT_EQ(test, ctx->releases, 1);
+	KUNIT_ASSERT_EQ(test, ctx->commands, ARRAY_SIZE(opcodes));
+	KUNIT_EXPECT_EQ(test, ctx->stale_replies, ARRAY_SIZE(opcodes));
+	for (i = 0; i < ARRAY_SIZE(opcodes); i++)
+		KUNIT_EXPECT_EQ(test, ctx->opcodes[i], opcodes[i]);
+	KUNIT_EXPECT_EQ(test, ctx->responder_error, 0);
+}
+
+static void icp_session_config_failure(struct kunit *test, u32 opcode,
+				     enum icp_session_test_failure failure, int expected)
+{
+	struct icp_session_test_context *ctx = icp_session_test_init(test);
+	struct icp_ipe_requirements requirements = { 111, 222 };
+	struct icp_ipe_session *session, *other;
+	unsigned int commands;
+	int ret;
+
+	KUNIT_ASSERT_NOT_NULL(test, ctx);
+	KUNIT_ASSERT_EQ(test, icp_ipe_session_create(ctx->icp.dev, &session), 0);
+	ctx->fail_opcode = opcode;
+	ctx->failure = failure;
+	ret = icp_ipe_session_configure(session, &icp_session_test_config, &requirements);
+	KUNIT_ASSERT_EQ(test, ret, expected);
+	KUNIT_EXPECT_FALSE(test, session->configured);
+	KUNIT_EXPECT_EQ(test, requirements.scratch_bytes, 111);
+	KUNIT_EXPECT_EQ(test, requirements.cdm_bytes, 222);
+	KUNIT_EXPECT_EQ(test, ctx->releases, 0);
+	KUNIT_EXPECT_NOT_NULL(test, session->config.cpu);
+	commands = ctx->commands;
+	KUNIT_EXPECT_EQ(test, icp_ipe_session_create(ctx->icp.dev, &other), expected);
+	KUNIT_EXPECT_PTR_EQ(test, other, NULL);
+	KUNIT_EXPECT_EQ(test, icp_ipe_session_destroy(session), expected);
+	KUNIT_EXPECT_EQ(test, ctx->commands, commands);
+	KUNIT_EXPECT_EQ(test, ctx->releases, 0);
+	KUNIT_EXPECT_EQ(test, ctx->icp.active_sessions, 0);
+	KUNIT_EXPECT_FALSE(test, list_empty(&ctx->icp.sessions));
+	/* The fake device pins PM active; exercise the post-halt retire path. */
+	mutex_lock(&ctx->icp.session_lock);
+	icp_retire_sessions(&ctx->icp);
+	mutex_unlock(&ctx->icp.session_lock);
+	KUNIT_EXPECT_EQ(test, ctx->releases, 1);
+	KUNIT_EXPECT_TRUE(test, list_empty(&ctx->icp.sessions));
+	KUNIT_EXPECT_EQ(test, kref_read(&ctx->icp.reference), 1);
+	KUNIT_EXPECT_EQ(test, ctx->responder_error, 0);
+}
+
+static void icp_session_map_error_retains_buffer(struct kunit *test)
+{
+	icp_session_config_failure(test, ICP_HFI_OP_MEM_MAP, ICP_TEST_REMOTE_ERROR, -EREMOTEIO);
+}
+
+static void icp_session_config_status_error_retains_buffer(struct kunit *test)
+{
+	icp_session_config_failure(test, ICP_HFI_OP_IPE_CONFIG_IO, ICP_TEST_PAYLOAD_ERROR, -EREMOTEIO);
+}
+
+static void icp_session_config_malformed_retains_buffer(struct kunit *test)
+{
+	icp_session_config_failure(test, ICP_HFI_OP_IPE_CONFIG_IO, ICP_TEST_SHORT_REPLY, -EPROTO);
+}
+
+static void icp_session_config_timeout_retains_buffer(struct kunit *test)
+{
+	icp_session_config_failure(test, ICP_HFI_OP_IPE_CONFIG_IO, ICP_TEST_TIMEOUT, -ETIMEDOUT);
+}
+
+static void icp_session_close_failure(struct kunit *test, u32 opcode)
+{
+	struct icp_session_test_context *ctx = icp_session_test_init(test);
+	struct icp_ipe_requirements requirements;
+	struct icp_ipe_session *session;
+	int ret;
+
+	KUNIT_ASSERT_NOT_NULL(test, ctx);
+	KUNIT_ASSERT_EQ(test, icp_ipe_session_create(ctx->icp.dev, &session), 0);
+	KUNIT_ASSERT_EQ(test,
+		icp_ipe_session_configure(session, &icp_session_test_config, &requirements), 0);
+	ctx->fail_opcode = opcode;
+	ctx->failure = ICP_TEST_REMOTE_ERROR;
+	ret = icp_ipe_session_destroy(session);
+	KUNIT_EXPECT_EQ(test, ret, -EREMOTEIO);
+	KUNIT_EXPECT_EQ(test, ctx->releases, 0);
+	KUNIT_EXPECT_EQ(test, ctx->icp.active_sessions, 0);
+	KUNIT_EXPECT_EQ(test, atomic_read(&ctx->icp.dev->power.usage_count), 1);
+	KUNIT_EXPECT_FALSE(test, list_empty(&ctx->icp.sessions));
+	mutex_lock(&ctx->icp.session_lock);
+	icp_retire_sessions(&ctx->icp);
+	mutex_unlock(&ctx->icp.session_lock);
+	KUNIT_EXPECT_EQ(test, ctx->releases, 1);
+	KUNIT_EXPECT_EQ(test, ctx->responder_error, 0);
+}
+
+static void icp_session_abort_error_retains_buffer(struct kunit *test)
+{
+	icp_session_close_failure(test, ICP_HFI_OP_IPE_ABORT);
+}
+
+static void icp_session_unmap_error_retains_buffer(struct kunit *test)
+{
+	icp_session_close_failure(test, ICP_HFI_OP_MEM_UNMAP);
+}
+
+static void icp_session_destroy_error_retains_buffer(struct kunit *test)
+{
+	icp_session_close_failure(test, ICP_HFI_OP_IPE_DESTROY);
+}
+
+static void icp_session_create_error_retains_owner(struct kunit *test)
+{
+	struct icp_session_test_context *ctx = icp_session_test_init(test);
+	struct icp_ipe_session *session;
+
+	KUNIT_ASSERT_NOT_NULL(test, ctx);
+	ctx->fail_opcode = 0;
+	ctx->failure = ICP_TEST_REMOTE_ERROR;
+	KUNIT_EXPECT_EQ(test, icp_ipe_session_create(ctx->icp.dev, &session), -EREMOTEIO);
+	KUNIT_EXPECT_PTR_EQ(test, session, NULL);
+	KUNIT_EXPECT_EQ(test, ctx->icp.active_sessions, 0);
+	KUNIT_EXPECT_EQ(test, atomic_read(&ctx->icp.dev->power.usage_count), 1);
+	KUNIT_EXPECT_EQ(test, kref_read(&ctx->icp.reference), 2);
+	mutex_lock(&ctx->icp.session_lock);
+	icp_retire_sessions(&ctx->icp);
+	mutex_unlock(&ctx->icp.session_lock);
+	KUNIT_EXPECT_EQ(test, kref_read(&ctx->icp.reference), 1);
+}
+
+static void icp_session_alloc_error_can_retry(struct kunit *test)
+{
+	struct icp_session_test_context *ctx = icp_session_test_init(test);
+	struct icp_ipe_config invalid = { 65, 64, 64 };
+	struct icp_ipe_requirements requirements = { 111, 222 };
+	struct icp_ipe_session *session;
+
+	KUNIT_ASSERT_NOT_NULL(test, ctx);
+	KUNIT_ASSERT_EQ(test, icp_ipe_session_create(ctx->icp.dev, &session), 0);
+	KUNIT_EXPECT_EQ(test, icp_ipe_session_configure(session, &invalid, &requirements), -EINVAL);
+	ctx->fail_alloc = true;
+	KUNIT_EXPECT_EQ(test,
+		icp_ipe_session_configure(session, &icp_session_test_config, &requirements), -ENOMEM);
+	KUNIT_EXPECT_EQ(test, ctx->commands, 1);
+	KUNIT_EXPECT_EQ(test, requirements.scratch_bytes, 111);
+	KUNIT_EXPECT_EQ(test, requirements.cdm_bytes, 222);
+	KUNIT_EXPECT_EQ(test, atomic_read(&ctx->icp.fault), 0);
+	ctx->fail_alloc = false;
+	KUNIT_ASSERT_EQ(test,
+		icp_ipe_session_configure(session, &icp_session_test_config, &requirements), 0);
+	KUNIT_EXPECT_EQ(test, icp_ipe_session_destroy(session), 0);
+	KUNIT_EXPECT_EQ(test, ctx->responder_error, 0);
+}
+
+static void icp_session_host_unmap_failure_retains_buffer(struct kunit *test)
+{
+	struct icp_session_test_context *ctx = icp_session_test_init(test);
+	struct icp_ipe_requirements requirements;
+	struct icp_ipe_session *session;
+
+	KUNIT_ASSERT_NOT_NULL(test, ctx);
+	KUNIT_ASSERT_EQ(test, icp_ipe_session_create(ctx->icp.dev, &session), 0);
+	KUNIT_ASSERT_EQ(test,
+		icp_ipe_session_configure(session, &icp_session_test_config, &requirements), 0);
+	ctx->fail_release = true;
+	KUNIT_EXPECT_EQ(test, icp_ipe_session_destroy(session), -EIO);
+	KUNIT_EXPECT_EQ(test, ctx->releases, 0);
+	KUNIT_EXPECT_EQ(test, atomic_read(&ctx->icp.fault), -EIO);
+	ctx->fail_release = false;
+	mutex_lock(&ctx->icp.session_lock);
+	icp_retire_sessions(&ctx->icp);
+	mutex_unlock(&ctx->icp.session_lock);
+	KUNIT_EXPECT_EQ(test, ctx->releases, 1);
+}
+
+static void icp_session_removed_provider_rejects_calls(struct kunit *test)
+{
+	struct icp_session_test_context *ctx = icp_session_test_init(test);
+	struct icp_ipe_requirements requirements = { 111, 222 };
+	struct icp_ipe_session *session, *other;
+	unsigned int commands;
+
+	KUNIT_ASSERT_NOT_NULL(test, ctx);
+	KUNIT_ASSERT_EQ(test, icp_ipe_session_create(ctx->icp.dev, &session), 0);
+	KUNIT_ASSERT_EQ(test,
+		icp_ipe_session_configure(session, &icp_session_test_config, &requirements), 0);
+	commands = ctx->commands;
+	mutex_lock(&ctx->icp.session_lock);
+	ctx->icp.removing = true;
+	icp_retire_sessions(&ctx->icp);
+	mutex_unlock(&ctx->icp.session_lock);
+	KUNIT_EXPECT_EQ(test, icp_ipe_session_create(ctx->icp.dev, &other), -ENODEV);
+	KUNIT_EXPECT_EQ(test,
+		icp_ipe_session_configure(session, &icp_session_test_config, &requirements), -ENODEV);
+	KUNIT_EXPECT_EQ(test, icp_ipe_session_destroy(session), 0);
+	KUNIT_EXPECT_EQ(test, ctx->commands, commands);
+	KUNIT_EXPECT_EQ(test, ctx->releases, 1);
+	KUNIT_EXPECT_EQ(test, kref_read(&ctx->icp.reference), 1);
+}
+
+static void icp_session_multiple_owners(struct kunit *test)
+{
+	struct icp_session_test_context *ctx = icp_session_test_init(test);
+	struct icp_ipe_requirements requirements;
+	struct icp_ipe_session *first, *second;
+
+	KUNIT_ASSERT_NOT_NULL(test, ctx);
+	KUNIT_ASSERT_EQ(test, icp_ipe_session_create(ctx->icp.dev, &first), 0);
+	KUNIT_ASSERT_EQ(test, icp_ipe_session_create(ctx->icp.dev, &second), 0);
+	KUNIT_EXPECT_NE(test, first->handle, second->handle);
+	KUNIT_EXPECT_NE(test, first->cookie, second->cookie);
+	KUNIT_ASSERT_EQ(test,
+		icp_ipe_session_configure(first, &icp_session_test_config, &requirements), 0);
+	KUNIT_ASSERT_EQ(test,
+		icp_ipe_session_configure(second, &icp_session_test_config, &requirements), 0);
+	KUNIT_EXPECT_NE(test, first->config.iova, second->config.iova);
+	KUNIT_EXPECT_EQ(test, icp_runtime_suspend(ctx->icp.dev), -EBUSY);
+	KUNIT_EXPECT_EQ(test, icp_ipe_session_destroy(first), 0);
+	KUNIT_EXPECT_EQ(test, ctx->icp.active_sessions, 1);
+	KUNIT_EXPECT_EQ(test, ctx->releases, 1);
+	KUNIT_EXPECT_EQ(test, atomic_read(&ctx->icp.dev->power.usage_count), 2);
+	KUNIT_EXPECT_FALSE(test, second->dead);
+	KUNIT_EXPECT_EQ(test, icp_ipe_session_destroy(second), 0);
+	KUNIT_EXPECT_EQ(test, ctx->releases, 2);
+	KUNIT_EXPECT_EQ(test, kref_read(&ctx->icp.reference), 1);
+	KUNIT_EXPECT_EQ(test, ctx->responder_error, 0);
+}
+
+static void icp_session_resume_failure_has_no_command(struct kunit *test)
+{
+	struct icp_session_test_context *ctx = icp_session_test_init(test);
+	struct icp_ipe_session *session;
+
+	KUNIT_ASSERT_NOT_NULL(test, ctx);
+	pm_runtime_disable(ctx->icp.dev);
+	KUNIT_ASSERT_EQ(test, pm_runtime_set_suspended(ctx->icp.dev), 0);
+	KUNIT_EXPECT_EQ(test, icp_ipe_session_create(ctx->icp.dev, &session), -EACCES);
+	KUNIT_EXPECT_PTR_EQ(test, session, NULL);
+	KUNIT_EXPECT_EQ(test, ctx->commands, 0);
+	KUNIT_EXPECT_EQ(test, kref_read(&ctx->icp.reference), 1);
+	KUNIT_EXPECT_TRUE(test, list_empty(&ctx->icp.sessions));
+}
+
+static void icp_session_full_ring_retains_owner(struct kunit *test)
+{
+	struct icp_session_test_context *ctx = icp_session_test_init(test);
+	struct icp_ipe_requirements requirements = { 111, 222 };
+	struct icp_ipe_session *session;
+	unsigned int commands;
+
+	KUNIT_ASSERT_NOT_NULL(test, ctx);
+	KUNIT_ASSERT_EQ(test, icp_ipe_session_create(ctx->icp.dev, &session), 0);
+	kthread_stop(ctx->responder);
+	ctx->responder = NULL;
+	commands = ctx->commands;
+	WRITE_ONCE(ctx->icp.queues->q[ICP_HFI_Q_CMD].read_idx, cpu_to_le32(0));
+	WRITE_ONCE(ctx->icp.queues->q[ICP_HFI_Q_CMD].write_idx, cpu_to_le32(ICP_CMD_WORDS - 1));
+	KUNIT_EXPECT_EQ(test,
+		icp_ipe_session_configure(session, &icp_session_test_config, &requirements), -ENOSPC);
+	KUNIT_EXPECT_EQ(test, requirements.scratch_bytes, 111);
+	KUNIT_EXPECT_EQ(test, requirements.cdm_bytes, 222);
+	KUNIT_EXPECT_EQ(test, icp_ipe_session_destroy(session), -ENOSPC);
+	KUNIT_EXPECT_EQ(test, ctx->commands, commands);
+	KUNIT_EXPECT_EQ(test, ctx->releases, 0);
+	mutex_lock(&ctx->icp.session_lock);
+	icp_retire_sessions(&ctx->icp);
+	mutex_unlock(&ctx->icp.session_lock);
+	KUNIT_EXPECT_EQ(test, ctx->releases, 1);
+}
+
+static void icp_session_cookie_exhaustion_is_terminal(struct kunit *test)
+{
+	struct icp_session_test_context *ctx = icp_session_test_init(test);
+	struct icp_ipe_session *session;
+
+	KUNIT_ASSERT_NOT_NULL(test, ctx);
+	ctx->icp.serial = U64_MAX;
+	KUNIT_EXPECT_EQ(test, icp_ipe_session_create(ctx->icp.dev, &session), -EOVERFLOW);
+	KUNIT_EXPECT_PTR_EQ(test, session, NULL);
+	KUNIT_EXPECT_EQ(test, ctx->commands, 0);
+	KUNIT_EXPECT_EQ(test, atomic_read(&ctx->icp.fault), -EOVERFLOW);
+	mutex_lock(&ctx->icp.session_lock);
+	icp_retire_sessions(&ctx->icp);
+	mutex_unlock(&ctx->icp.session_lock);
+	KUNIT_EXPECT_EQ(test, kref_read(&ctx->icp.reference), 1);
+}
+
 static struct kunit_case icp_dispatch_cases[] = {
 	KUNIT_CASE(icp_dispatch_stale_cookie),
 	KUNIT_CASE(icp_dispatch_fault_cancels),
 	KUNIT_CASE(icp_dispatch_malformed_reply),
 	KUNIT_CASE(icp_dispatch_timeout_race),
+	KUNIT_CASE(icp_session_roundtrip),
+	KUNIT_CASE(icp_session_map_error_retains_buffer),
+	KUNIT_CASE(icp_session_config_status_error_retains_buffer),
+	KUNIT_CASE(icp_session_config_malformed_retains_buffer),
+	KUNIT_CASE(icp_session_config_timeout_retains_buffer),
+	KUNIT_CASE(icp_session_abort_error_retains_buffer),
+	KUNIT_CASE(icp_session_unmap_error_retains_buffer),
+	KUNIT_CASE(icp_session_destroy_error_retains_buffer),
+	KUNIT_CASE(icp_session_create_error_retains_owner),
+	KUNIT_CASE(icp_session_alloc_error_can_retry),
+	KUNIT_CASE(icp_session_host_unmap_failure_retains_buffer),
+	KUNIT_CASE(icp_session_removed_provider_rejects_calls),
+	KUNIT_CASE(icp_session_multiple_owners),
+	KUNIT_CASE(icp_session_resume_failure_has_no_command),
+	KUNIT_CASE(icp_session_full_ring_retains_owner),
+	KUNIT_CASE(icp_session_cookie_exhaustion_is_terminal),
 	{}
 };
 

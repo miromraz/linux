@@ -3,10 +3,13 @@ config VIDEO_QCOM_ICP
 	tristate "Qualcomm SM7150 image control processor"
 	depends on (ARCH_QCOM && IOMMU_API) || COMPILE_TEST
 	depends on OF && PM
+	select GENERIC_ALLOCATOR
 	help
 	  Firmware and Host Firmware Interface support for the SM7150 A5 image
 	  control processor. This initial provider initializes the processor,
 	  checks the supported protocol and PING, and supports runtime shutdown.
+	  Private in-kernel IPE sessions and bounded first-frame construction are
+	  available for integration; image jobs are not submitted by this provider.
 	  It provides no image-processing node or userspace command interface.
 	  The SM7150 device-tree node remains disabled until hardware validation.
 

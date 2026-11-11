@@ -5,12 +5,16 @@
 #include <linux/completion.h>
 #include <linux/dma-mapping.h>
 #include <linux/firmware.h>
+#include <linux/genalloc.h>
 #include <linux/interconnect.h>
 #include <linux/interrupt.h>
 #include <linux/io.h>
 #include <linux/iommu.h>
 #include <linux/iopoll.h>
 #include <linux/list.h>
+#include <linux/kref.h>
+#include <linux/limits.h>
+#include <linux/mm.h>
 #include <linux/module.h>
 #include <linux/mutex.h>
 #include <linux/of.h>
@@ -26,6 +30,8 @@
 #include <dt-bindings/power/qcom,rpmhpd.h>
 
 #include "icp-hfi.h"
+#include "icp-ipe.h"
+#include "icp.h"
 
 /* Stock SM7150 A5 address space, independent of the host DMA domain. */
 #define ICP_FW_SIZE		(SZ_4M + SZ_1M)
@@ -95,7 +101,33 @@ static const struct {
 
 static const char * const icp_domain_names[] = { "top", "bps", "ipe0", "ipe1", "cx" };
 
+struct icp_a5;
+
+struct icp_config_buffer {
+	void *cpu;
+	dma_addr_t dma;
+	struct sg_table sgt;
+	u32 iova;
+	size_t size;
+	bool mapped;
+};
+
+struct icp_config_buffer_ops {
+	int (*alloc)(struct icp_a5 *icp, struct icp_config_buffer *buffer);
+	int (*release)(struct icp_a5 *icp, struct icp_config_buffer *buffer);
+};
+
+struct icp_ipe_session {
+	struct icp_a5 *icp;
+	struct list_head list;
+	struct icp_config_buffer config;
+	u64 cookie;
+	u32 handle;
+	bool configured, closed, dead, firmware_mapped;
+};
+
 struct icp_a5 {
+	struct kref reference;
 	struct device *dev;
 	void __iomem *sierra;
 	struct resource *mmio;
@@ -118,6 +150,12 @@ struct icp_a5 {
 	struct iommu_domain *domain;
 	unsigned int mapped;
 	struct icp_hfi_qtbl *queues;
+	struct gen_pool *iova_pool;
+	const struct icp_config_buffer_ops *buffer_ops;
+	struct mutex session_lock;
+	struct list_head sessions;
+	unsigned int active_sessions;
+	bool removing;
 
 	struct mutex command_lock;
 	spinlock_t reply_lock;
@@ -125,6 +163,9 @@ struct icp_a5 {
 	bool waiting;
 	u32 expected_type;
 	u64 expected_cookie, serial;
+	u64 expected_cookie2;
+	u32 expected_opcode;
+	struct icp_hfi_session_result session_result;
 	int result;
 	atomic_t fault;
 	struct list_head quarantine;
@@ -133,6 +174,18 @@ struct icp_a5 {
 /* Failed halt retains its complete non-devm resource owner, not just pages. */
 static LIST_HEAD(icp_quarantine);
 static DEFINE_MUTEX(icp_quarantine_lock);
+
+static void icp_release(struct kref *reference);
+
+static void icp_session_free(struct icp_ipe_session *session)
+{
+	struct icp_a5 *icp = session->icp;
+
+	list_del(&session->list);
+	kfree(session);
+	kref_put(&icp->reference, icp_release);
+	module_put(THIS_MODULE);
+}
 
 static void icp_fail(struct icp_a5 *icp, int error)
 {
@@ -174,8 +227,13 @@ static void icp_receive(struct icp_a5 *icp, const void *packet, size_t size)
 	}
 	spin_lock_irqsave(&icp->reply_lock, flags);
 	if (icp->waiting) {
-		ret = icp_hfi_match_response(packet, size, icp->expected_type,
-					     icp->expected_cookie);
+		if (icp->expected_cookie2)
+			ret = icp_hfi_match_session_response(packet, size, icp->expected_type,
+							icp->expected_opcode, icp->expected_cookie,
+							icp->expected_cookie2, &icp->session_result);
+		else
+			ret = icp_hfi_match_response(packet, size, icp->expected_type,
+						     icp->expected_cookie);
 		if (ret != -EAGAIN) {
 			icp->waiting = false;
 			icp->result = ret;
@@ -255,8 +313,9 @@ static void icp_expire(struct icp_a5 *icp)
 	spin_unlock_irqrestore(&icp->reply_lock, flags);
 }
 
-static int icp_transaction(struct icp_a5 *icp, const void *packet, size_t bytes,
-			    u32 reply_type, u64 cookie)
+static int icp_transaction_result(struct icp_a5 *icp, const void *packet, size_t bytes,
+				  u32 reply_type, u32 opcode, u64 cookie1, u64 cookie2,
+				  struct icp_hfi_session_result *result)
 {
 	unsigned long flags;
 	int ret;
@@ -268,7 +327,9 @@ static int icp_transaction(struct icp_a5 *icp, const void *packet, size_t bytes,
 	reinit_completion(&icp->reply);
 	spin_lock_irqsave(&icp->reply_lock, flags);
 	icp->expected_type = reply_type;
-	icp->expected_cookie = cookie;
+	icp->expected_opcode = opcode;
+	icp->expected_cookie = cookie1;
+	icp->expected_cookie2 = cookie2;
 	icp->result = -ETIMEDOUT;
 	icp->waiting = true;
 	spin_unlock_irqrestore(&icp->reply_lock, flags);
@@ -282,9 +343,17 @@ static int icp_transaction(struct icp_a5 *icp, const void *packet, size_t bytes,
 	spin_unlock_irqrestore(&icp->reply_lock, flags);
 	if (!ret)
 		ret = atomic_read(&icp->fault);
+	if (!ret && result)
+		*result = icp->session_result;
 unlock:
 	mutex_unlock(&icp->command_lock);
 	return ret;
+}
+
+static int icp_transaction(struct icp_a5 *icp, const void *packet, size_t bytes,
+			    u32 reply_type, u64 cookie)
+{
+	return icp_transaction_result(icp, packet, bytes, reply_type, 0, cookie, 0, NULL);
 }
 
 static void icp_voltage_off(struct icp_a5 *icp)
@@ -437,6 +506,7 @@ static int icp_attach_context(struct icp_a5 *icp)
 	return 0;
 free_domain:
 	iommu_domain_free(icp->domain);
+	icp->domain = NULL;
 unregister:
 	platform_device_unregister(icp->context);
 	icp->context = NULL;
@@ -451,6 +521,7 @@ static void icp_detach_context(struct icp_a5 *icp)
 		return;
 	iommu_detach_device(icp->domain, &icp->context->dev);
 	iommu_domain_free(icp->domain);
+	icp->domain = NULL;
 	platform_device_unregister(icp->context);
 	icp->context = NULL;
 }
@@ -498,6 +569,312 @@ static int icp_map(struct icp_a5 *icp)
 		}
 	}
 	return 0;
+}
+
+static int icp_config_alloc(struct icp_a5 *icp, struct icp_config_buffer *buffer)
+{
+	int ret;
+
+	buffer->size = PAGE_ALIGN(sizeof(struct icp_ipe_config_io));
+	buffer->iova = gen_pool_alloc(icp->iova_pool, buffer->size);
+	if (!buffer->iova)
+		return -ENOMEM;
+	buffer->cpu = dma_alloc_coherent(icp->dev, buffer->size, &buffer->dma, GFP_KERNEL);
+	if (!buffer->cpu) {
+		ret = -ENOMEM;
+		goto free_iova;
+	}
+	ret = dma_get_sgtable(icp->dev, &buffer->sgt, buffer->cpu,
+			      buffer->dma, buffer->size);
+	if (ret)
+		goto free_dma;
+	if (buffer->sgt.orig_nents != 1 || buffer->sgt.sgl->length < buffer->size) {
+		ret = -EINVAL;
+		goto free_sgt;
+	}
+	ret = iommu_map(icp->domain, buffer->iova, sg_phys(buffer->sgt.sgl),
+			buffer->size, IOMMU_READ | IOMMU_WRITE, GFP_KERNEL);
+	if (ret)
+		goto free_sgt;
+	buffer->mapped = true;
+	return 0;
+
+free_sgt:
+	sg_free_table(&buffer->sgt);
+free_dma:
+	dma_free_coherent(icp->dev, buffer->size, buffer->cpu, buffer->dma);
+	buffer->cpu = NULL;
+free_iova:
+	gen_pool_free(icp->iova_pool, buffer->iova, buffer->size);
+	buffer->iova = 0;
+	return ret;
+}
+
+/* Called only after MEM_UNMAP/DESTROY ACKs or confirmed halt/domain detach. */
+static int icp_config_release(struct icp_a5 *icp, struct icp_config_buffer *buffer)
+{
+	if (!buffer->cpu)
+		return 0;
+	if (buffer->mapped && icp->domain &&
+	    iommu_unmap(icp->domain, buffer->iova, buffer->size) != buffer->size)
+		return -EIO;
+	buffer->mapped = false;
+	sg_free_table(&buffer->sgt);
+	dma_free_coherent(icp->dev, buffer->size, buffer->cpu, buffer->dma);
+	gen_pool_free(icp->iova_pool, buffer->iova, buffer->size);
+	memset(buffer, 0, sizeof(*buffer));
+	return 0;
+}
+
+static const struct icp_config_buffer_ops icp_config_ops = {
+	.alloc = icp_config_alloc,
+	.release = icp_config_release,
+};
+
+/* Session lock serializes cookies and lifecycle; command lock owns the ring. */
+static int icp_session_cookie(struct icp_a5 *icp, u64 *cookie)
+{
+	if (icp->serial == U64_MAX) {
+		icp_fail(icp, -EOVERFLOW);
+		return -EOVERFLOW;
+	}
+	*cookie = ++icp->serial;
+	return 0;
+}
+
+static int icp_session_command(struct icp_ipe_session *session, u32 opcode,
+			       const void *payload, size_t size,
+			       struct icp_hfi_session_result *result)
+{
+	struct icp_a5 *icp = session->icp;
+	__le32 packet[14];
+	u32 command_type, reply_type;
+	u64 cookie;
+	int ret;
+
+	ret = icp_session_cookie(icp, &cookie);
+	if (ret)
+		return ret;
+	command_type = opcode == ICP_HFI_OP_IPE_CONFIG_IO ?
+		ICP_HFI_CMD_IPEBPS_ASYNC_INDIRECT : ICP_HFI_CMD_IPEBPS_ASYNC_DIRECT;
+	reply_type = opcode == ICP_HFI_OP_IPE_CONFIG_IO ?
+		ICP_HFI_MSG_IPEBPS_ASYNC_INDIRECT_ACK : ICP_HFI_MSG_IPEBPS_ASYNC_DIRECT_ACK;
+	ret = icp_hfi_async_pack(packet, sizeof(packet), command_type, opcode,
+				 session->cookie, cookie, session->handle, payload, size);
+	if (ret < 0)
+		return ret;
+	return icp_transaction_result(icp, packet, ret, reply_type, opcode,
+				      session->cookie, cookie, result);
+}
+
+static int icp_session_map(struct icp_ipe_session *session, bool map)
+{
+	const struct icp_hfi_mem_map region = {
+		.count = cpu_to_le32(1),
+		.start = cpu_to_le32(session->config.iova),
+		.length = cpu_to_le32(session->config.size),
+	};
+	int ret;
+
+	/* Even a failed command may have changed the firmware page tables. */
+	if (map)
+		session->firmware_mapped = true;
+	ret = icp_session_command(session, map ? ICP_HFI_OP_MEM_MAP : ICP_HFI_OP_MEM_UNMAP,
+				   &region, sizeof(region), NULL);
+	if (!ret && !map)
+		session->firmware_mapped = false;
+	return ret;
+}
+
+/* The caller holds session_lock. Called after A5 halt and domain destruction. */
+static void icp_retire_sessions(struct icp_a5 *icp)
+{
+	struct icp_ipe_session *session, *next;
+
+	list_for_each_entry_safe(session, next, &icp->sessions, list) {
+		session->dead = true;
+		session->firmware_mapped = false;
+		icp->buffer_ops->release(icp, &session->config);
+		if (session->closed)
+			icp_session_free(session);
+	}
+}
+
+int icp_ipe_session_create(struct device *provider, struct icp_ipe_session **out)
+{
+	struct icp_hfi_create_handle create = {
+		.size = cpu_to_le32(sizeof(create)),
+		.type = cpu_to_le32(ICP_HFI_CMD_IPEBPS_CREATE_HANDLE),
+		.handle_type = cpu_to_le32(ICP_HFI_HANDLE_IPE_RT),
+	};
+	struct icp_hfi_session_result result;
+	struct icp_ipe_session *session, *other;
+	struct icp_a5 *icp;
+	u64 cookie;
+	int ret;
+
+	if (!provider || !out)
+		return -EINVAL;
+	*out = NULL;
+	session = kzalloc(sizeof(*session), GFP_KERNEL);
+	if (!session)
+		return -ENOMEM;
+	device_lock(provider);
+	icp = dev_get_drvdata(provider);
+	if (!icp || icp->dev != provider || icp->removing) {
+		ret = -ENODEV;
+		goto free;
+	}
+	ret = pm_runtime_resume_and_get(provider);
+	if (ret < 0)
+		goto free;
+	mutex_lock(&icp->session_lock);
+	ret = atomic_read(&icp->fault);
+	if (ret || !icp->hfi_ready) {
+		ret = ret ?: -EIO;
+		goto put_pm;
+	}
+	if (!try_module_get(THIS_MODULE)) {
+		ret = -ENODEV;
+		goto put_pm;
+	}
+	kref_get(&icp->reference);
+	session->icp = icp;
+	list_add_tail(&session->list, &icp->sessions);
+	icp->active_sessions++;
+	ret = icp_session_cookie(icp, &session->cookie);
+	if (!ret)
+		ret = icp_session_cookie(icp, &cookie);
+	if (ret)
+		goto retire;
+	create.user_data1 = cpu_to_le64(session->cookie);
+	create.user_data2 = cpu_to_le64(cookie);
+	ret = icp_transaction_result(icp, &create, sizeof(create),
+				      ICP_HFI_MSG_IPEBPS_CREATE_HANDLE_ACK, 0,
+				      session->cookie, cookie, &result);
+	if (ret)
+		goto retire;
+	list_for_each_entry(other, &icp->sessions, list)
+		if (other != session && !other->dead && other->handle == result.handle) {
+			ret = -EPROTO;
+			icp_fail(icp, ret);
+			goto retire;
+		}
+	session->handle = result.handle;
+	*out = session;
+	mutex_unlock(&icp->session_lock);
+	device_unlock(provider);
+	return 0;
+
+retire:
+	session->closed = true;
+	session->dead = true;
+	icp->active_sessions--;
+	mutex_unlock(&icp->session_lock);
+	/* A failed create may have allocated an unknown firmware handle. */
+	pm_runtime_put_sync_suspend(provider);
+	device_unlock(provider);
+	return ret;
+put_pm:
+	mutex_unlock(&icp->session_lock);
+	pm_runtime_put_sync_suspend(provider);
+free:
+	device_unlock(provider);
+	kfree(session);
+	return ret;
+}
+
+int icp_ipe_session_configure(struct icp_ipe_session *session,
+			      const struct icp_ipe_config *config,
+			      struct icp_ipe_requirements *requirements)
+{
+	struct icp_ipe_config_io prepared;
+	struct icp_hfi_session_result result;
+	struct icp_a5 *icp;
+	__le32 address;
+	int ret;
+
+	if (!session || !config || !requirements)
+		return -EINVAL;
+	ret = icp_ipe_config_build(&prepared, config, 0);
+	if (ret)
+		return ret;
+	icp = session->icp;
+	device_lock(icp->dev);
+	mutex_lock(&icp->session_lock);
+	ret = atomic_read(&icp->fault);
+	if (icp->removing || session->dead)
+		ret = -ENODEV;
+	else if (session->configured)
+		ret = -EBUSY;
+	if (ret)
+		goto unlock;
+	ret = icp->buffer_ops->alloc(icp, &session->config);
+	if (ret)
+		goto unlock;
+	memcpy(session->config.cpu, &prepared, sizeof(prepared));
+	/* Publish the owned CONFIG_IO bytes before its indirect ring command. */
+	dma_wmb();
+	ret = icp_session_map(session, true);
+	if (ret)
+		goto unlock;
+	address = cpu_to_le32(session->config.iova);
+	ret = icp_session_command(session, ICP_HFI_OP_IPE_CONFIG_IO,
+				   &address, sizeof(address), &result);
+	if (ret)
+		goto unlock;
+	requirements->scratch_bytes = result.scratch_size;
+	requirements->cdm_bytes = result.cdm_size;
+	session->configured = true;
+unlock:
+	mutex_unlock(&icp->session_lock);
+	device_unlock(icp->dev);
+	return ret;
+}
+
+int icp_ipe_session_destroy(struct icp_ipe_session *session)
+{
+	const __le32 abort[4] = {};
+	const __le64 destroy = 0;
+	struct icp_a5 *icp;
+	struct device *dev;
+	int ret = 0;
+	bool retired;
+
+	if (!session)
+		return -EINVAL;
+	icp = session->icp;
+	dev = icp->dev;
+	/* The consumed session may hold the last reference after provider unbind. */
+	kref_get(&icp->reference);
+	__module_get(THIS_MODULE);
+	device_lock(dev);
+	mutex_lock(&icp->session_lock);
+	if (!icp->removing && !session->dead) {
+		ret = icp_session_command(session, ICP_HFI_OP_IPE_ABORT,
+					   abort, sizeof(abort), NULL);
+		if (!ret && session->firmware_mapped)
+			ret = icp_session_map(session, false);
+		if (!ret)
+			ret = icp_session_command(session, ICP_HFI_OP_IPE_DESTROY,
+						   &destroy, sizeof(destroy), NULL);
+		if (!ret)
+			ret = icp->buffer_ops->release(icp, &session->config);
+		if (ret)
+			icp_fail(icp, ret);
+	}
+	session->closed = true;
+	icp->active_sessions--;
+	retired = !ret && !session->config.cpu;
+	if (retired)
+		icp_session_free(session);
+	mutex_unlock(&icp->session_lock);
+	/* Last reference attempts halt; uncertain mappings remain owned until then. */
+	pm_runtime_put_sync_suspend(dev);
+	device_unlock(dev);
+	kref_put(&icp->reference, icp_release);
+	module_put(THIS_MODULE);
+	return ret;
 }
 
 static int icp_boot(struct icp_a5 *icp)
@@ -618,7 +995,7 @@ static int icp_halt(struct icp_a5 *icp)
 	return 0;
 }
 
-static int icp_runtime_resume(struct device *dev)
+static int icp_runtime_resume_locked(struct device *dev)
 {
 	struct icp_a5 *icp = dev_get_drvdata(dev);
 	const struct firmware *firmware;
@@ -660,9 +1037,11 @@ static int icp_runtime_resume(struct device *dev)
 	icp_power_off(icp);
 	icp_unmap(icp);
 	icp_detach_context(icp);
+	icp_retire_sessions(icp);
 	goto put_module;
 detach:
 	icp_detach_context(icp);
+	icp_retire_sessions(icp);
 power_off:
 	icp_power_off(icp);
 put_module:
@@ -671,12 +1050,14 @@ put_module:
 	return ret;
 }
 
-static int icp_runtime_suspend(struct device *dev)
+static int icp_runtime_suspend_locked(struct device *dev)
 {
 	struct icp_a5 *icp = dev_get_drvdata(dev);
 	int ret;
 
 	if (icp->wedged)
+		return -EBUSY;
+	if (icp->active_sessions && !icp->removing)
 		return -EBUSY;
 	ret = icp_halt(icp);
 	if (ret)
@@ -684,6 +1065,7 @@ static int icp_runtime_suspend(struct device *dev)
 	icp_power_off(icp);
 	icp_unmap(icp);
 	icp_detach_context(icp);
+	icp_retire_sessions(icp);
 	if (icp->module_held) {
 		icp->module_held = false;
 		module_put(THIS_MODULE);
@@ -691,8 +1073,31 @@ static int icp_runtime_suspend(struct device *dev)
 	return 0;
 }
 
+static int icp_runtime_resume(struct device *dev)
+{
+	struct icp_a5 *icp = dev_get_drvdata(dev);
+	int ret;
+
+	mutex_lock(&icp->session_lock);
+	ret = icp_runtime_resume_locked(dev);
+	mutex_unlock(&icp->session_lock);
+	return ret;
+}
+
+static int icp_runtime_suspend(struct device *dev)
+{
+	struct icp_a5 *icp = dev_get_drvdata(dev);
+	int ret;
+
+	mutex_lock(&icp->session_lock);
+	ret = icp_runtime_suspend_locked(dev);
+	mutex_unlock(&icp->session_lock);
+	return ret;
+}
+
 static void icp_keep_resources(struct icp_a5 *icp)
 {
+	icp->removing = true;
 	dev_crit(icp->dev, "A5 halt unconfirmed; retaining DMA, mappings, IRQ and power until reboot\n");
 	mutex_lock(&icp_quarantine_lock);
 	list_add_tail(&icp->quarantine, &icp_quarantine);
@@ -709,6 +1114,8 @@ static void icp_free_resources(struct icp_a5 *icp)
 		dma_free_coherent(icp->dev, ICP_DMA_SIZE, icp->shared, icp->shared_dma);
 	if (icp->firmware)
 		memunmap(icp->firmware);
+	if (icp->iova_pool)
+		gen_pool_destroy(icp->iova_pool);
 	if (icp->domains)
 		dev_pm_domain_detach_list(icp->domains);
 	icc_put(icp->memory);
@@ -720,6 +1127,11 @@ static void icp_free_resources(struct icp_a5 *icp)
 		release_mem_region(icp->mmio->start, resource_size(icp->mmio));
 	put_device(icp->dev);
 	kfree(icp);
+}
+
+static void icp_release(struct kref *reference)
+{
+	icp_free_resources(container_of(reference, struct icp_a5, reference));
 }
 
 static int icp_get_resources(struct icp_a5 *icp, struct platform_device *pdev)
@@ -799,6 +1211,12 @@ static int icp_get_resources(struct icp_a5 *icp, struct platform_device *pdev)
 	if (icp->shared_sgt.orig_nents != 1 || icp->shared_sgt.sgl->length < ICP_DMA_SIZE)
 		return -EINVAL;
 	icp->queues = icp->shared;
+	icp->iova_pool = gen_pool_create(PAGE_SHIFT, -1);
+	if (!icp->iova_pool)
+		return -ENOMEM;
+	ret = gen_pool_add(icp->iova_pool, ICP_IMAGE_IOVA, ICP_IMAGE_SIZE, -1);
+	if (ret)
+		return ret;
 	icp->irq = platform_get_irq(pdev, 0);
 	if (icp->irq < 0)
 		return icp->irq;
@@ -818,6 +1236,10 @@ static int icp_probe(struct platform_device *pdev)
 	if (!icp)
 		return -ENOMEM;
 	icp->dev = get_device(&pdev->dev);
+	kref_init(&icp->reference);
+	mutex_init(&icp->session_lock);
+	INIT_LIST_HEAD(&icp->sessions);
+	icp->buffer_ops = &icp_config_ops;
 	mutex_init(&icp->command_lock);
 	spin_lock_init(&icp->reply_lock);
 	init_completion(&icp->reply);
@@ -842,7 +1264,8 @@ static int icp_probe(struct platform_device *pdev)
 	pm_runtime_put_autosuspend(icp->dev);
 	return 0;
 free:
-	icp_free_resources(icp);
+	platform_set_drvdata(pdev, NULL);
+	kref_put(&icp->reference, icp_release);
 	return dev_err_probe(&pdev->dev, ret, "failed to initialize ICP provider\n");
 }
 
@@ -850,19 +1273,26 @@ static void icp_remove(struct platform_device *pdev)
 {
 	struct icp_a5 *icp = platform_get_drvdata(pdev);
 
+	mutex_lock(&icp->session_lock);
+	icp->removing = true;
+	mutex_unlock(&icp->session_lock);
 	pm_runtime_barrier(icp->dev);
 	pm_runtime_disable(icp->dev);
 	if (icp->powered && icp_runtime_suspend(icp->dev)) {
 		icp_keep_resources(icp);
 		return;
 	}
-	icp_free_resources(icp);
+	platform_set_drvdata(pdev, NULL);
+	kref_put(&icp->reference, icp_release);
 }
 
 static void icp_shutdown(struct platform_device *pdev)
 {
 	struct icp_a5 *icp = platform_get_drvdata(pdev);
 
+	mutex_lock(&icp->session_lock);
+	icp->removing = true;
+	mutex_unlock(&icp->session_lock);
 	pm_runtime_barrier(icp->dev);
 	pm_runtime_disable(icp->dev);
 	if (icp->powered && icp_runtime_suspend(icp->dev))

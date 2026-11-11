@@ -186,6 +186,40 @@ struct icp_hfi_async_ack {
 	__le32 err;
 } __packed;
 
+/* Pixel firmware's naturally aligned IpeConfigIoDone command payload. */
+struct icp_hfi_ipe_config_done {
+	__le32 status;
+	__le32 scratch_size;
+	__le32 cdm_size;
+	__le32 padding;
+	__le64 user_arg;
+} __packed;
+
+/* Abort/destroy use natural u64 alignment; MEM_MAP's payload is packed. */
+struct icp_hfi_ipe_done {
+	__le32 status;
+	__le32 padding;
+	__le64 user_arg;
+} __packed;
+
+struct icp_hfi_mem_map {
+	__le64 user_arg;
+	__le32 count;
+	__le32 start;
+	__le32 length;
+} __packed;
+
+struct icp_hfi_mem_map_done {
+	__le32 status;
+	__le64 user_arg;
+} __packed;
+
+struct icp_hfi_session_result {
+	u32 handle;
+	u32 scratch_size;
+	u32 cdm_size;
+};
+
 static_assert(sizeof(struct icp_hfi_qtbl_hdr) == 24);
 static_assert(sizeof(struct icp_hfi_qhdr) == 956);
 static_assert(offsetof(struct icp_hfi_qhdr, status) == 60);
@@ -222,6 +256,11 @@ static_assert(offsetof(struct icp_hfi_async, user_data2) == 20);
 static_assert(offsetof(struct icp_hfi_async, num_handles) == 28);
 static_assert(sizeof(struct icp_hfi_async_ack) == 32);
 static_assert(offsetof(struct icp_hfi_async_ack, err) == 28);
+static_assert(sizeof(struct icp_hfi_ipe_config_done) == 24);
+static_assert(offsetof(struct icp_hfi_ipe_config_done, user_arg) == 16);
+static_assert(sizeof(struct icp_hfi_ipe_done) == 16);
+static_assert(sizeof(struct icp_hfi_mem_map) == 20);
+static_assert(sizeof(struct icp_hfi_mem_map_done) == 12);
 
 void icp_hfi_qtbl_init(struct icp_hfi_qtbl *t,
 		       const u32 start[ICP_HFI_NUM_Q],
@@ -242,5 +281,8 @@ int icp_hfi_match_response(const void *buf, size_t size, u32 expected_type,
 			   u64 expected_cookie);
 int icp_hfi_set_property_pack(void *buf, size_t cap, const u32 *props,
 			      u32 count);
+int icp_hfi_match_session_response(const void *buf, size_t size, u32 type,
+				   u32 opcode, u64 cookie1, u64 cookie2,
+				   struct icp_hfi_session_result *result);
 
 #endif

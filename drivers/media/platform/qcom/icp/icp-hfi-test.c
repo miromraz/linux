@@ -642,6 +642,127 @@ static void icp_hfi_test_property_packet(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, icp_hfi_set_property_pack(data, sizeof(data), props, 0), -EINVAL);
 }
 
+static void icp_hfi_test_session_replies(struct kunit *test)
+{
+	struct icp_hfi_session_result result = { .handle = 99 };
+	u8 ack[60] = {};
+	unsigned int bytes;
+	int ret;
+
+	/* Exact Pixel completion: header32, rc4, result8, gap4, userArg8. */
+	put_unaligned_le32(56, ack);
+	put_unaligned_le32(ICP_HFI_MSG_IPEBPS_ASYNC_INDIRECT_ACK, ack + 4);
+	put_unaligned_le32(ICP_HFI_OP_IPE_CONFIG_IO, ack + 8);
+	put_unaligned_le64(0x123400000001ULL, ack + 12);
+	put_unaligned_le64(0x567800000002ULL, ack + 20);
+	put_unaligned_le32(123456, ack + 36);
+	put_unaligned_le32(U32_MAX, ack + 40);
+	put_unaligned_le32(0xa5a5a5a5, ack + 44); /* Alignment gap is not a size. */
+	ret = icp_hfi_match_session_response(ack, 56,
+		ICP_HFI_MSG_IPEBPS_ASYNC_INDIRECT_ACK, ICP_HFI_OP_IPE_CONFIG_IO,
+		0x123400000001ULL, 0x567800000002ULL, &result);
+	KUNIT_ASSERT_EQ(test, ret, 0);
+	KUNIT_EXPECT_EQ(test, result.handle, 0);
+	KUNIT_EXPECT_EQ(test, result.scratch_size, 123456);
+	KUNIT_EXPECT_EQ(test, result.cdm_size, U32_MAX);
+	put_unaligned_le32(0, ack + 36);
+	put_unaligned_le32(0, ack + 40);
+	ret = icp_hfi_match_session_response(ack, 56,
+		ICP_HFI_MSG_IPEBPS_ASYNC_INDIRECT_ACK, ICP_HFI_OP_IPE_CONFIG_IO,
+		0x123400000001ULL, 0x567800000002ULL, &result);
+	KUNIT_ASSERT_EQ(test, ret, 0);
+	KUNIT_EXPECT_EQ(test, result.scratch_size, 0);
+	KUNIT_EXPECT_EQ(test, result.cdm_size, 0);
+
+	for (bytes = 0; bytes <= sizeof(ack); bytes += 4) {
+		if (bytes == 56)
+			continue;
+		result.handle = 99;
+		put_unaligned_le32(bytes, ack);
+		ret = icp_hfi_match_session_response(ack, bytes,
+			ICP_HFI_MSG_IPEBPS_ASYNC_INDIRECT_ACK, ICP_HFI_OP_IPE_CONFIG_IO,
+			0x123400000001ULL, 0x567800000002ULL, &result);
+		KUNIT_EXPECT_EQ_MSG(test, ret, -EPROTO, "size %u", bytes);
+		KUNIT_EXPECT_EQ(test, result.handle, 99);
+	}
+}
+
+static void icp_hfi_test_session_cookies_and_errors(struct kunit *test)
+{
+	struct icp_hfi_session_result result = { .handle = 99 };
+	u8 ack[56] = {};
+	unsigned int offset;
+	int ret;
+
+	put_unaligned_le32(sizeof(ack), ack);
+	put_unaligned_le32(ICP_HFI_MSG_IPEBPS_ASYNC_INDIRECT_ACK, ack + 4);
+	put_unaligned_le32(ICP_HFI_OP_IPE_CONFIG_IO, ack + 8);
+	put_unaligned_le64(1, ack + 12);
+	put_unaligned_le64(2, ack + 20);
+	for (offset = 4; offset <= 24; offset += 4) {
+		ack[offset] ^= 1;
+		ret = icp_hfi_match_session_response(ack, sizeof(ack),
+			ICP_HFI_MSG_IPEBPS_ASYNC_INDIRECT_ACK, ICP_HFI_OP_IPE_CONFIG_IO,
+			1, 2, &result);
+		KUNIT_EXPECT_EQ_MSG(test, ret, -EAGAIN, "offset %u", offset);
+		KUNIT_EXPECT_EQ(test, result.handle, 99);
+		ack[offset] ^= 1;
+	}
+	for (offset = 28; offset <= 32; offset += 4) {
+		put_unaligned_le32(1, ack + offset);
+		ret = icp_hfi_match_session_response(ack, sizeof(ack),
+			ICP_HFI_MSG_IPEBPS_ASYNC_INDIRECT_ACK, ICP_HFI_OP_IPE_CONFIG_IO,
+			1, 2, &result);
+		KUNIT_EXPECT_EQ(test, ret, -EREMOTEIO);
+		KUNIT_EXPECT_EQ(test, result.handle, 99);
+		put_unaligned_le32(0, ack + offset);
+	}
+	put_unaligned_le64(1, ack + 48);
+	KUNIT_EXPECT_EQ(test, icp_hfi_match_session_response(ack, sizeof(ack),
+		ICP_HFI_MSG_IPEBPS_ASYNC_INDIRECT_ACK, ICP_HFI_OP_IPE_CONFIG_IO,
+		1, 2, &result), -EPROTO);
+	KUNIT_EXPECT_EQ(test, result.handle, 99);
+}
+
+static void icp_hfi_test_session_create_and_direct_layouts(struct kunit *test)
+{
+	static const u32 opcodes[] = {
+		ICP_HFI_OP_MEM_MAP, ICP_HFI_OP_MEM_UNMAP,
+		ICP_HFI_OP_IPE_ABORT, ICP_HFI_OP_IPE_DESTROY,
+	};
+	struct icp_hfi_create_handle_ack create = {
+		.size = cpu_to_le32(32),
+		.type = cpu_to_le32(ICP_HFI_MSG_IPEBPS_CREATE_HANDLE_ACK),
+		.handle = cpu_to_le32(123),
+		.user_data1 = cpu_to_le64(1), .user_data2 = cpu_to_le64(2),
+	};
+	struct icp_hfi_session_result result;
+	u8 ack[48] = {};
+	unsigned int i, size;
+
+	KUNIT_ASSERT_EQ(test, icp_hfi_match_session_response(&create, sizeof(create),
+		ICP_HFI_MSG_IPEBPS_CREATE_HANDLE_ACK, 0, 1, 2, &result), 0);
+	KUNIT_EXPECT_EQ(test, result.handle, 123);
+	create.handle = 0;
+	KUNIT_EXPECT_EQ(test, icp_hfi_match_session_response(&create, sizeof(create),
+		ICP_HFI_MSG_IPEBPS_CREATE_HANDLE_ACK, 0, 1, 2, &result), -EPROTO);
+	KUNIT_EXPECT_EQ(test, result.handle, 123);
+	for (i = 0; i < ARRAY_SIZE(opcodes); i++) {
+		size = i < 2 ? 44 : 48;
+		put_unaligned_le32(size, ack);
+		put_unaligned_le32(ICP_HFI_MSG_IPEBPS_ASYNC_DIRECT_ACK, ack + 4);
+		put_unaligned_le32(opcodes[i], ack + 8);
+		put_unaligned_le64(1, ack + 12);
+		put_unaligned_le64(2, ack + 20);
+		KUNIT_EXPECT_EQ(test, icp_hfi_match_session_response(ack, size,
+			ICP_HFI_MSG_IPEBPS_ASYNC_DIRECT_ACK, opcodes[i], 1, 2, &result), 0);
+		put_unaligned_le32(size == 44 ? 48 : 44, ack);
+		KUNIT_EXPECT_EQ(test, icp_hfi_match_session_response(ack,
+			size == 44 ? 48 : 44, ICP_HFI_MSG_IPEBPS_ASYNC_DIRECT_ACK,
+			opcodes[i], 1, 2, &result), -EPROTO);
+	}
+}
+
 static struct kunit_case icp_hfi_test_cases[] = {
 	KUNIT_CASE(icp_hfi_test_layout),
 	KUNIT_CASE(icp_hfi_test_qtbl),
@@ -658,6 +779,9 @@ static struct kunit_case icp_hfi_test_cases[] = {
 	KUNIT_CASE(icp_hfi_test_async_ack),
 	KUNIT_CASE(icp_hfi_test_control_reply_matching),
 	KUNIT_CASE(icp_hfi_test_property_packet),
+	KUNIT_CASE(icp_hfi_test_session_replies),
+	KUNIT_CASE(icp_hfi_test_session_cookies_and_errors),
+	KUNIT_CASE(icp_hfi_test_session_create_and_direct_layouts),
 	{}
 };
 
