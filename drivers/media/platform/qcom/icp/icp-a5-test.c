@@ -2,6 +2,9 @@
 /* The actual outstanding-command dispatcher, without hardware access. */
 #include <kunit/test.h>
 #include <kunit/device.h>
+#include <linux/dma-buf.h>
+#include <linux/dma-map-ops.h>
+#include <linux/file.h>
 #include <linux/kthread.h>
 #include <linux/unaligned.h>
 
@@ -13,16 +16,32 @@ enum icp_session_test_failure {
 	ICP_TEST_TIMEOUT,
 };
 
+struct icp_process_test_image {
+	struct dma_buf *caller;
+	u32 iova, size;
+	unsigned int attached, detached, mapped, unmapped, released;
+};
+
 struct icp_session_test_context {
 	struct icp_a5 icp;
 	struct task_struct *responder;
 	unsigned int commands, allocations, releases, stale_replies;
-	u32 opcodes[32];
+	u32 opcodes[64], types[64];
+	u32 map_iova[16], map_size[16], unmap_iova[16], unmap_size[16];
+	unsigned int maps, unmaps, frames, work_allocations, work_frees;
+	u32 next_dma, full_on_map;
+	bool ring_full, stale_frame;
+	int dma_error;
+	struct { void *cpu; dma_addr_t dma; size_t size; } work[8];
+	struct icp_process_test_image image[2];
+	u32 frame_request;
 	u32 next_handle, fail_opcode;
 	enum icp_session_test_failure failure;
 	bool stale_first, fail_alloc, fail_release;
 	int responder_error;
 };
+
+static bool icp_session_test_frame(struct icp_session_test_context *ctx, u32 iova);
 
 static int icp_session_test_alloc(struct icp_a5 *icp, struct icp_config_buffer *buffer)
 {
@@ -63,12 +82,17 @@ static int icp_session_test_responder(void *data)
 	struct icp_session_test_context *ctx = data;
 	struct icp_a5 *icp = &ctx->icp;
 	__le32 command[32];
-	u8 reply[56];
+	u8 reply[72];
 	u32 type, opcode, bytes, reply_type;
 	u64 cookie1, cookie2;
+	bool async;
 	int words;
 
 	while (!kthread_should_stop()) {
+		if (READ_ONCE(ctx->ring_full)) {
+			usleep_range(100, 200);
+			continue;
+		}
 		words = icp_hfi_read(&icp->queues->q[ICP_HFI_Q_CMD],
 			icp->shared + ICP_CMD_OFF, ICP_CMD_WORDS, command, ARRAY_SIZE(command));
 		if (!words) {
@@ -82,7 +106,47 @@ static int icp_session_test_responder(void *data)
 		}
 		type = le32_to_cpu(command[1]);
 		memset(reply, 0, sizeof(reply));
-		if (type == ICP_HFI_CMD_IPEBPS_CREATE_HANDLE) {
+		async = false;
+		cookie1 = 0;
+		cookie2 = 0;
+		if (type == ICP_HFI_CMD_SYS_INIT) {
+			if (words != 2 || ctx->commands)
+				goto bad_command;
+			opcode = type;
+			bytes = 56;
+			reply_type = ICP_HFI_MSG_SYS_INIT_DONE;
+			put_unaligned_le32(1, reply + 12);
+			put_unaligned_le32(4, reply + 16);
+			put_unaligned_le32(0x01000034, reply + 20);
+		} else if (type == ICP_HFI_CMD_SYS_SET_PROPERTY) {
+			if (words != 6 || le32_to_cpu(command[2]) != 1)
+				goto bad_command;
+			opcode = le32_to_cpu(command[3]);
+			if (ctx->commands == 1) {
+				if (opcode != 2 || le32_to_cpu(command[4]) != 0x73 ||
+				    le32_to_cpu(command[5]) != 0x1cf)
+					goto bad_command;
+			} else if (ctx->commands == 2) {
+				if (opcode != 5 || command[4] || le32_to_cpu(command[5]) != 0x30001)
+					goto bad_command;
+			} else {
+				goto bad_command;
+			}
+			ctx->types[ctx->commands] = type;
+			ctx->opcodes[ctx->commands++] = opcode;
+			continue; /* SET_PROPERTY has no individual completion. */
+		} else if (type == ICP_HFI_CMD_SYS_PING) {
+			if (words != 4 || ctx->commands != 3)
+				goto bad_command;
+			opcode = type;
+			bytes = 16;
+			reply_type = ICP_HFI_MSG_SYS_PING_ACK;
+			cookie1 = get_unaligned_le64((u8 *)command + 8);
+			if (!cookie1)
+				goto bad_command;
+			put_unaligned_le64(cookie1, reply + 8);
+		} else if (type == ICP_HFI_CMD_IPEBPS_CREATE_HANDLE) {
+			async = true;
 			if (words != 7 || le32_to_cpu(command[2]) != ICP_HFI_HANDLE_IPE_RT)
 				goto bad_command;
 			opcode = 0;
@@ -94,6 +158,7 @@ static int icp_session_test_responder(void *data)
 			put_unaligned_le64(cookie1, reply + 16);
 			put_unaligned_le64(cookie2, reply + 24);
 		} else {
+			async = true;
 			if (words < 10 || le32_to_cpu(command[7]) != 1 || !command[8])
 				goto bad_command;
 			opcode = le32_to_cpu(command[2]);
@@ -107,6 +172,14 @@ static int icp_session_test_responder(void *data)
 				reply_type = ICP_HFI_MSG_IPEBPS_ASYNC_INDIRECT_ACK;
 				put_unaligned_le32(123456, reply + 36);
 				put_unaligned_le32(765432, reply + 40);
+			} else if (opcode == ICP_HFI_OP_IPE_FRAME_PROCESS) {
+				if (words != 10 || type != ICP_HFI_CMD_IPEBPS_ASYNC_INDIRECT ||
+				    !icp_session_test_frame(ctx, le32_to_cpu(command[9])))
+					goto bad_command;
+				ctx->frames++;
+				bytes = 72;
+				reply_type = ICP_HFI_MSG_IPEBPS_ASYNC_INDIRECT_ACK;
+				put_unaligned_le32(0xabadcafe, reply + 60);
 			} else {
 				if (type != ICP_HFI_CMD_IPEBPS_ASYNC_DIRECT)
 					goto bad_command;
@@ -115,9 +188,22 @@ static int icp_session_test_responder(void *data)
 					if (words != 14 || command[9] || command[10] ||
 					    le32_to_cpu(command[11]) != 1 ||
 					    le32_to_cpu(command[12]) < ICP_IMAGE_IOVA ||
-					    le32_to_cpu(command[12]) % PAGE_SIZE ||
-					    le32_to_cpu(command[13]) != PAGE_SIZE)
+					    le32_to_cpu(command[12]) % PAGE_SIZE || !command[13] ||
+					    le32_to_cpu(command[13]) % PAGE_SIZE ||
+					    (u64)le32_to_cpu(command[12]) + le32_to_cpu(command[13]) >
+					    (u64)ICP_IMAGE_IOVA + ICP_IMAGE_SIZE)
 						goto bad_command;
+					if (opcode == ICP_HFI_OP_MEM_MAP) {
+						if (ctx->maps == ARRAY_SIZE(ctx->map_iova))
+							goto bad_command;
+						ctx->map_iova[ctx->maps] = le32_to_cpu(command[12]);
+						ctx->map_size[ctx->maps++] = le32_to_cpu(command[13]);
+					} else {
+						if (ctx->unmaps == ARRAY_SIZE(ctx->unmap_iova))
+							goto bad_command;
+						ctx->unmap_iova[ctx->unmaps] = le32_to_cpu(command[12]);
+						ctx->unmap_size[ctx->unmaps++] = le32_to_cpu(command[13]);
+					}
 					bytes = 44;
 				} else if (opcode == ICP_HFI_OP_IPE_ABORT) {
 					if (words != 13 || command[9] || command[10] ||
@@ -136,12 +222,14 @@ static int icp_session_test_responder(void *data)
 			put_unaligned_le64(cookie1, reply + 12);
 			put_unaligned_le64(cookie2, reply + 20);
 		}
-		if (!cookie1 || !cookie2 || ctx->commands >= ARRAY_SIZE(ctx->opcodes))
+		if ((async && (!cookie1 || !cookie2)) || ctx->commands >= ARRAY_SIZE(ctx->opcodes))
 			goto bad_command;
+		ctx->types[ctx->commands] = type;
 		ctx->opcodes[ctx->commands++] = opcode;
 		put_unaligned_le32(bytes, reply);
 		put_unaligned_le32(reply_type, reply + 4);
-		if (ctx->stale_first) {
+		if (async && (ctx->stale_first ||
+		    (ctx->stale_frame && opcode == ICP_HFI_OP_IPE_FRAME_PROCESS))) {
 			unsigned int offset = opcode ? 20 : 24;
 
 			put_unaligned_le64(cookie2 - 1, reply + offset);
@@ -157,11 +245,20 @@ static int icp_session_test_responder(void *data)
 			if (ctx->failure == ICP_TEST_REMOTE_ERROR)
 				put_unaligned_le32(1, reply + (opcode ? 28 : 8));
 			if (ctx->failure == ICP_TEST_PAYLOAD_ERROR)
-				put_unaligned_le32(1, reply + 32);
+				put_unaligned_le32(opcode == ICP_HFI_OP_IPE_FRAME_PROCESS ? 0xa0005 : 1,
+						   reply + 32);
 			if (ctx->failure == ICP_TEST_SHORT_REPLY) {
 				bytes -= 4;
 				put_unaligned_le32(bytes, reply);
 			}
+		}
+		if (opcode == ICP_HFI_OP_MEM_MAP && ctx->full_on_map == ctx->maps) {
+			struct icp_hfi_qhdr *queue = &icp->queues->q[ICP_HFI_Q_CMD];
+			u32 write = le32_to_cpu(READ_ONCE(queue->write_idx));
+
+			/* Park the fake consumer with one free word before FRAME publish. */
+			WRITE_ONCE(queue->read_idx, cpu_to_le32((write + 1) % ICP_CMD_WORDS));
+			WRITE_ONCE(ctx->ring_full, true);
 		}
 		icp_receive(icp, reply, bytes);
 	}
@@ -178,14 +275,24 @@ static void icp_session_test_exit(void *data)
 	struct icp_session_test_context *ctx = data;
 	struct icp_a5 *icp = &ctx->icp;
 	struct icp_ipe_session *session;
+	unsigned int i;
 
 	if (ctx->responder)
 		kthread_stop(ctx->responder);
+	for (i = 0; i < ARRAY_SIZE(ctx->image); i++)
+		if (ctx->image[i].caller) {
+			dma_buf_put(ctx->image[i].caller);
+			ctx->image[i].caller = NULL;
+		}
 	ctx->fail_release = false;
 	while (!list_empty(&icp->sessions)) {
 		session = list_first_entry(&icp->sessions, struct icp_ipe_session, list);
 		if (session->pm_held)
 			pm_runtime_put_noidle(icp->dev);
+		/* Test-only independent STOP boundary: no engine or DMA was run. */
+		session->frame_submitted = false;
+		icp_ipe_job_release(session->job);
+		session->job = NULL;
 		icp_session_test_release(icp, &session->config);
 		icp_session_free(session);
 	}
@@ -193,6 +300,11 @@ static void icp_session_test_exit(void *data)
 	while (atomic_read(&icp->dev->power.usage_count) > 0)
 		pm_runtime_put_noidle(icp->dev);
 	pm_runtime_set_suspended(icp->dev);
+	if (icp->context) {
+		platform_device_unregister(icp->context);
+		icp->context = NULL;
+	}
+	flush_delayed_fput();
 }
 
 static struct icp_session_test_context *icp_session_test_init(struct kunit *test)
@@ -236,6 +348,185 @@ static struct icp_session_test_context *icp_session_test_init(struct kunit *test
 		ctx->responder = NULL;
 		KUNIT_FAIL(test, "could not start firmware responder");
 		return NULL;
+	}
+	return ctx;
+}
+
+static void *icp_process_test_dma_alloc(struct device *dev, size_t size,
+				       dma_addr_t *dma, gfp_t gfp, unsigned long attrs)
+{
+	struct icp_session_test_context *ctx = dev_get_drvdata(dev);
+	void *cpu;
+	unsigned int i;
+
+	for (i = 0; i < ARRAY_SIZE(ctx->work); i++)
+		if (!ctx->work[i].cpu)
+			break;
+	if (i == ARRAY_SIZE(ctx->work))
+		return NULL;
+	cpu = alloc_pages_exact(size, gfp | __GFP_ZERO);
+	if (!cpu)
+		return NULL;
+	*dma = ctx->next_dma;
+	ctx->next_dma += PAGE_ALIGN(size);
+	ctx->work[i].cpu = cpu;
+	ctx->work[i].dma = *dma;
+	ctx->work[i].size = size;
+	ctx->work_allocations++;
+	return cpu;
+}
+
+static void icp_process_test_dma_free(struct device *dev, size_t size, void *cpu,
+				     dma_addr_t dma, unsigned long attrs)
+{
+	struct icp_session_test_context *ctx = dev_get_drvdata(dev);
+	unsigned int i;
+
+	for (i = 0; i < ARRAY_SIZE(ctx->work); i++)
+		if (ctx->work[i].cpu == cpu && ctx->work[i].dma == dma &&
+		    ctx->work[i].size == size) {
+			ctx->work[i].cpu = NULL;
+			ctx->work_frees++;
+			free_pages_exact(cpu, size);
+			return;
+		}
+	ctx->dma_error = -EINVAL;
+}
+
+static const struct dma_map_ops icp_process_test_dma_ops = {
+	.alloc = icp_process_test_dma_alloc,
+	.free = icp_process_test_dma_free,
+};
+
+static int icp_process_test_attach(struct dma_buf *dmabuf,
+				   struct dma_buf_attachment *attachment)
+{
+	struct icp_process_test_image *image = dmabuf->priv;
+
+	image->attached++;
+	return 0;
+}
+
+static void icp_process_test_detach(struct dma_buf *dmabuf,
+				    struct dma_buf_attachment *attachment)
+{
+	struct icp_process_test_image *image = dmabuf->priv;
+
+	image->detached++;
+}
+
+static struct sg_table *icp_process_test_map(struct dma_buf_attachment *attachment,
+					    enum dma_data_direction direction)
+{
+	struct icp_process_test_image *image = attachment->dmabuf->priv;
+	struct sg_table *sgt;
+	int ret;
+
+	sgt = kzalloc(sizeof(*sgt), GFP_KERNEL);
+	if (!sgt)
+		return ERR_PTR(-ENOMEM);
+	ret = sg_alloc_table(sgt, 1, GFP_KERNEL);
+	if (ret) {
+		kfree(sgt);
+		return ERR_PTR(ret);
+	}
+	/* The exporter models only a DMA entry; no pages or actual DMA exist. */
+	sg_dma_address(sgt->sgl) = image->iova;
+	sg_dma_len(sgt->sgl) = image->size;
+	image->mapped++;
+	return sgt;
+}
+
+static void icp_process_test_unmap(struct dma_buf_attachment *attachment,
+				    struct sg_table *sgt, enum dma_data_direction direction)
+{
+	struct icp_process_test_image *image = attachment->dmabuf->priv;
+
+	image->unmapped++;
+	sg_free_table(sgt);
+	kfree(sgt);
+}
+
+static void icp_process_test_image_release(struct dma_buf *dmabuf)
+{
+	struct icp_process_test_image *image = dmabuf->priv;
+
+	image->released++;
+}
+
+static const struct dma_buf_ops icp_process_test_image_ops = {
+	.attach = icp_process_test_attach,
+	.detach = icp_process_test_detach,
+	.map_dma_buf = icp_process_test_map,
+	.unmap_dma_buf = icp_process_test_unmap,
+	.release = icp_process_test_image_release,
+};
+
+static bool icp_session_test_frame(struct icp_session_test_context *ctx, u32 iova)
+{
+	const struct icp_ipe_frame_package *package = NULL;
+	const struct icp_ipe_frame_data *frame;
+	unsigned int i;
+
+	for (i = 0; i < ARRAY_SIZE(ctx->work); i++)
+		if (ctx->work[i].cpu && ctx->work[i].dma == iova &&
+		    ctx->work[i].size >= sizeof(*package)) {
+			package = ctx->work[i].cpu;
+			break;
+		}
+	if (!package)
+		return false;
+	frame = &package->frame.data;
+	return le32_to_cpu(frame->request_id) == ctx->frame_request &&
+	       le32_to_cpu(frame->max_cores) == 1 && le32_to_cpu(frame->batch_count) == 1 &&
+	       le32_to_cpu(frame->frame_set[0].image[0].plane[0]) == ctx->image[0].iova &&
+	       le32_to_cpu(frame->frame_set[0].image[0].plane[1]) == ctx->image[0].iova + 128 * 96 &&
+	       le32_to_cpu(frame->frame_set[0].image[8].plane[0]) == ctx->image[1].iova &&
+	       le32_to_cpu(frame->frame_set[0].image[8].plane[1]) == ctx->image[1].iova + 128 * 96;
+}
+
+static struct icp_session_test_context *icp_process_test_init(struct kunit *test)
+{
+	struct icp_session_test_context *ctx = icp_session_test_init(test);
+	struct platform_device_info info = {
+		.name = "icp-process-dma", .id = PLATFORM_DEVID_AUTO,
+		.dma_mask = DMA_BIT_MASK(32),
+	};
+	unsigned int i;
+
+	if (!ctx)
+		return NULL;
+	info.parent = ctx->icp.dev;
+	ctx->icp.context = platform_device_register_full(&info);
+	if (IS_ERR(ctx->icp.context)) {
+		ctx->icp.context = NULL;
+		KUNIT_FAIL(test, "could not create fake DMA child");
+		return NULL;
+	}
+	dev_set_drvdata(&ctx->icp.context->dev, ctx);
+	set_dma_ops(&ctx->icp.context->dev, &icp_process_test_dma_ops);
+	if (get_dma_ops(&ctx->icp.context->dev) != &icp_process_test_dma_ops) {
+		kunit_skip(test, "fake DMA operations require ARCH_HAS_DMA_OPS");
+		return NULL;
+	}
+	ctx->next_dma = ICP_IMAGE_IOVA + SZ_16M;
+	ctx->frame_request = 42;
+	for (i = 0; i < ARRAY_SIZE(ctx->image); i++) {
+		DEFINE_DMA_BUF_EXPORT_INFO(export);
+		struct icp_process_test_image *image = &ctx->image[i];
+
+		image->iova = ICP_IMAGE_IOVA + SZ_32M + i * SZ_16M;
+		image->size = PAGE_ALIGN(128 * 96 * 3 / 2);
+		export.ops = &icp_process_test_image_ops;
+		export.size = image->size;
+		export.flags = O_RDWR;
+		export.priv = image;
+		image->caller = dma_buf_export(&export);
+		if (IS_ERR(image->caller)) {
+			image->caller = NULL;
+			KUNIT_FAIL(test, "could not export fake DMA image");
+			return NULL;
+		}
 	}
 	return ctx;
 }
@@ -874,6 +1165,210 @@ static void icp_dma_reservation_union_and_types(struct kunit *test)
 	KUNIT_EXPECT_FALSE(test, icp_reserved_range(&regions, U64_MAX - 1, U64_MAX));
 }
 
+static void icp_initialize_pc_policy_order(struct kunit *test)
+{
+	struct icp_session_test_context *ctx = icp_session_test_init(test);
+
+	KUNIT_ASSERT_NOT_NULL(test, ctx);
+	KUNIT_EXPECT_FALSE(test, ctx->icp.pc_disabled);
+	/* Fresh software fixture: no handles/jobs. The real ring initializer runs. */
+	KUNIT_ASSERT_EQ(test, icp_initialize(&ctx->icp), 0);
+	KUNIT_EXPECT_TRUE(test, ctx->icp.pc_disabled);
+	KUNIT_ASSERT_EQ(test, ctx->commands, 4);
+	KUNIT_EXPECT_EQ(test, ctx->types[0], ICP_HFI_CMD_SYS_INIT);
+	KUNIT_EXPECT_EQ(test, ctx->types[1], ICP_HFI_CMD_SYS_SET_PROPERTY);
+	KUNIT_EXPECT_EQ(test, ctx->opcodes[1], 2);
+	KUNIT_EXPECT_EQ(test, ctx->types[2], ICP_HFI_CMD_SYS_SET_PROPERTY);
+	KUNIT_EXPECT_EQ(test, ctx->opcodes[2], 5);
+	KUNIT_EXPECT_EQ(test, ctx->types[3], ICP_HFI_CMD_SYS_PING);
+	KUNIT_EXPECT_EQ(test, ctx->responder_error, 0);
+}
+
+static void icp_initialize_ping_failure_has_no_pc_proof(struct kunit *test)
+{
+	struct icp_session_test_context *ctx = icp_session_test_init(test);
+
+	KUNIT_ASSERT_NOT_NULL(test, ctx);
+	ctx->fail_opcode = ICP_HFI_CMD_SYS_PING;
+	ctx->failure = ICP_TEST_SHORT_REPLY;
+	KUNIT_EXPECT_EQ(test, icp_initialize(&ctx->icp), -EPROTO);
+	KUNIT_EXPECT_FALSE(test, ctx->icp.pc_disabled);
+	KUNIT_EXPECT_EQ(test, ctx->commands, 4);
+	KUNIT_EXPECT_EQ(test, ctx->responder_error, 0);
+}
+
+static const struct icp_ipe_config icp_process_test_config = {
+	.width = 128, .height = 96, .stride = 128,
+};
+
+static void icp_process_test_close_images(struct icp_session_test_context *ctx)
+{
+	unsigned int i;
+
+	for (i = 0; i < ARRAY_SIZE(ctx->image); i++)
+		if (ctx->image[i].caller) {
+			dma_buf_put(ctx->image[i].caller);
+			ctx->image[i].caller = NULL;
+		}
+	flush_delayed_fput();
+}
+
+static void icp_process_rejects_unqualified_pc_policy(struct kunit *test)
+{
+	struct icp_session_test_context *ctx = icp_process_test_init(test);
+	struct icp_ipe_requirements requirements;
+	struct icp_ipe_session *session;
+
+	if (!ctx)
+		return;
+	KUNIT_ASSERT_EQ(test, icp_ipe_session_create(ctx->icp.dev, &session), 0);
+	KUNIT_ASSERT_EQ(test, icp_ipe_session_configure(session, &icp_process_test_config,
+		&requirements), 0);
+	KUNIT_EXPECT_FALSE(test, ctx->icp.pc_disabled);
+	KUNIT_EXPECT_EQ(test, icp_ipe_session_process(session, ctx->image[0].caller,
+		ctx->image[1].caller, ctx->frame_request), -EOPNOTSUPP);
+	KUNIT_EXPECT_EQ(test, ctx->work_allocations, 0);
+	KUNIT_EXPECT_EQ(test, ctx->image[0].attached, 0);
+	KUNIT_EXPECT_EQ(test, ctx->frames, 0);
+	KUNIT_EXPECT_EQ(test, icp_ipe_session_destroy(session), 0);
+}
+
+static void icp_process_roundtrip_with_stale_frame(struct kunit *test)
+{
+	struct icp_session_test_context *ctx = icp_process_test_init(test);
+	struct icp_ipe_requirements requirements;
+	struct icp_ipe_session *session;
+	unsigned int i;
+
+	if (!ctx)
+		return;
+	KUNIT_ASSERT_EQ(test, icp_initialize(&ctx->icp), 0);
+	KUNIT_ASSERT_EQ(test, icp_ipe_session_create(ctx->icp.dev, &session), 0);
+	KUNIT_ASSERT_EQ(test, icp_ipe_session_configure(session, &icp_process_test_config,
+		&requirements), 0);
+	ctx->stale_frame = true;
+	KUNIT_ASSERT_EQ(test, icp_ipe_session_process(session, ctx->image[0].caller,
+		ctx->image[1].caller, ctx->frame_request), 0);
+	KUNIT_EXPECT_PTR_EQ(test, session->job, NULL);
+	KUNIT_EXPECT_FALSE(test, session->frame_submitted);
+	KUNIT_EXPECT_EQ(test, session->job_mapped, 0);
+	KUNIT_EXPECT_EQ(test, ctx->frames, 1);
+	KUNIT_EXPECT_EQ(test, ctx->stale_replies, 1);
+	KUNIT_EXPECT_EQ(test, ctx->maps, 8); /* CONFIG_IO plus seven job extents. */
+	KUNIT_EXPECT_EQ(test, ctx->unmaps, 7);
+	KUNIT_EXPECT_EQ(test, ctx->work_allocations, 5);
+	KUNIT_EXPECT_EQ(test, ctx->work_frees, 5);
+	KUNIT_EXPECT_EQ(test, ctx->commands, 22);
+	KUNIT_EXPECT_EQ(test, ctx->opcodes[14], ICP_HFI_OP_IPE_FRAME_PROCESS);
+	for (i = 0; i < 7; i++) {
+		KUNIT_EXPECT_EQ(test, ctx->opcodes[7 + i], ICP_HFI_OP_MEM_MAP);
+		KUNIT_EXPECT_EQ(test, ctx->opcodes[15 + i], ICP_HFI_OP_MEM_UNMAP);
+		KUNIT_EXPECT_EQ(test, ctx->unmap_iova[i], ctx->map_iova[7 - i]);
+		KUNIT_EXPECT_EQ(test, ctx->unmap_size[i], ctx->map_size[7 - i]);
+	}
+	for (i = 0; i < 2; i++) {
+		KUNIT_EXPECT_EQ(test, ctx->image[i].mapped, 1);
+		KUNIT_EXPECT_EQ(test, ctx->image[i].unmapped, 1);
+		KUNIT_EXPECT_EQ(test, ctx->image[i].detached, 1);
+	}
+	icp_process_test_close_images(ctx);
+	KUNIT_EXPECT_EQ(test, ctx->image[0].released, 1);
+	KUNIT_EXPECT_EQ(test, ctx->image[1].released, 1);
+	KUNIT_EXPECT_EQ(test, icp_ipe_session_destroy(session), 0);
+	KUNIT_EXPECT_EQ(test, ctx->unmaps, 8);
+	KUNIT_EXPECT_EQ(test, ctx->opcodes[22], ICP_HFI_OP_IPE_ABORT);
+	KUNIT_EXPECT_EQ(test, ctx->opcodes[23], ICP_HFI_OP_MEM_UNMAP);
+	KUNIT_EXPECT_EQ(test, ctx->opcodes[24], ICP_HFI_OP_IPE_DESTROY);
+	KUNIT_EXPECT_EQ(test, ctx->dma_error, 0);
+	KUNIT_EXPECT_EQ(test, ctx->responder_error, 0);
+}
+
+static void icp_process_failure_retains_images(struct kunit *test,
+					      enum icp_session_test_failure failure)
+{
+	struct icp_session_test_context *ctx = icp_process_test_init(test);
+	struct icp_ipe_requirements requirements;
+	struct icp_ipe_session *session;
+	int expected = failure == ICP_TEST_TIMEOUT ? -ETIMEDOUT : -EREMOTEIO;
+
+	if (!ctx)
+		return;
+	KUNIT_ASSERT_EQ(test, icp_initialize(&ctx->icp), 0);
+	KUNIT_ASSERT_EQ(test, icp_ipe_session_create(ctx->icp.dev, &session), 0);
+	KUNIT_ASSERT_EQ(test, icp_ipe_session_configure(session, &icp_process_test_config,
+		&requirements), 0);
+	ctx->fail_opcode = ICP_HFI_OP_IPE_FRAME_PROCESS;
+	ctx->failure = failure;
+	KUNIT_EXPECT_EQ(test, icp_ipe_session_process(session, ctx->image[0].caller,
+		ctx->image[1].caller, ctx->frame_request), expected);
+	KUNIT_ASSERT_NOT_NULL(test, session->job);
+	KUNIT_EXPECT_TRUE(test, session->frame_submitted);
+	KUNIT_EXPECT_TRUE(test, ctx->icp.wedged);
+	KUNIT_EXPECT_EQ(test, session->job_mapped, 7);
+	KUNIT_EXPECT_EQ(test, ctx->work_frees, 0);
+	icp_process_test_close_images(ctx);
+	KUNIT_EXPECT_EQ(test, ctx->image[0].released, 0);
+	KUNIT_EXPECT_EQ(test, ctx->image[1].released, 0);
+	KUNIT_EXPECT_EQ(test, icp_ipe_session_destroy(session), expected);
+	mutex_lock(&ctx->icp.session_lock);
+	KUNIT_EXPECT_EQ(test, icp_retire_sessions(&ctx->icp), -EBUSY);
+	KUNIT_EXPECT_EQ(test, ctx->work_frees, 0);
+	/* Explicit test-only independent engine STOP; no DMA or AXI was emulated. */
+	session->frame_submitted = false;
+	KUNIT_EXPECT_EQ(test, icp_retire_sessions(&ctx->icp), 0);
+	mutex_unlock(&ctx->icp.session_lock);
+	flush_delayed_fput();
+	KUNIT_EXPECT_EQ(test, ctx->work_frees, 5);
+	KUNIT_EXPECT_EQ(test, ctx->image[0].released, 1);
+	KUNIT_EXPECT_EQ(test, ctx->image[1].released, 1);
+	KUNIT_EXPECT_TRUE(test, list_empty(&ctx->icp.sessions));
+	KUNIT_EXPECT_EQ(test, ctx->responder_error, 0);
+}
+
+static void icp_process_nested_error_quarantines(struct kunit *test)
+{
+	icp_process_failure_retains_images(test, ICP_TEST_PAYLOAD_ERROR);
+}
+
+static void icp_process_timeout_quarantines(struct kunit *test)
+{
+	icp_process_failure_retains_images(test, ICP_TEST_TIMEOUT);
+}
+
+static void icp_process_full_ring_does_not_publish_frame(struct kunit *test)
+{
+	struct icp_session_test_context *ctx = icp_process_test_init(test);
+	struct icp_ipe_requirements requirements;
+	struct icp_ipe_session *session;
+
+	if (!ctx)
+		return;
+	KUNIT_ASSERT_EQ(test, icp_initialize(&ctx->icp), 0);
+	KUNIT_ASSERT_EQ(test, icp_ipe_session_create(ctx->icp.dev, &session), 0);
+	KUNIT_ASSERT_EQ(test, icp_ipe_session_configure(session, &icp_process_test_config,
+		&requirements), 0);
+	ctx->full_on_map = 8;
+	KUNIT_EXPECT_EQ(test, icp_ipe_session_process(session, ctx->image[0].caller,
+		ctx->image[1].caller, ctx->frame_request), -ENOSPC);
+	KUNIT_ASSERT_NOT_NULL(test, session->job);
+	KUNIT_EXPECT_FALSE(test, session->frame_submitted);
+	KUNIT_EXPECT_EQ(test, session->job_mapped, 7);
+	KUNIT_EXPECT_EQ(test, ctx->frames, 0);
+	KUNIT_EXPECT_EQ(test, ctx->work_frees, 0);
+	icp_process_test_close_images(ctx);
+	KUNIT_EXPECT_EQ(test, ctx->image[0].released, 0);
+	KUNIT_EXPECT_EQ(test, icp_ipe_session_destroy(session), -ENOSPC);
+	/* Model confirmed A5 halt: only MEM_MAP/config, no frame was published. */
+	mutex_lock(&ctx->icp.session_lock);
+	KUNIT_EXPECT_EQ(test, icp_retire_sessions(&ctx->icp), 0);
+	mutex_unlock(&ctx->icp.session_lock);
+	flush_delayed_fput();
+	KUNIT_EXPECT_EQ(test, ctx->work_frees, 5);
+	KUNIT_EXPECT_EQ(test, ctx->image[0].released, 1);
+	KUNIT_EXPECT_EQ(test, ctx->image[1].released, 1);
+	KUNIT_EXPECT_EQ(test, ctx->responder_error, 0);
+}
+
 static struct kunit_case icp_dispatch_cases[] = {
 	KUNIT_CASE(icp_dispatch_stale_cookie),
 	KUNIT_CASE(icp_dispatch_fault_cancels),
@@ -901,6 +1396,13 @@ static struct kunit_case icp_dispatch_cases[] = {
 	KUNIT_CASE(icp_session_failed_sleep_restores_refs),
 	KUNIT_CASE(icp_dma_fixed_window_reservations),
 	KUNIT_CASE(icp_dma_reservation_union_and_types),
+	KUNIT_CASE(icp_initialize_pc_policy_order),
+	KUNIT_CASE(icp_initialize_ping_failure_has_no_pc_proof),
+	KUNIT_CASE(icp_process_rejects_unqualified_pc_policy),
+	KUNIT_CASE(icp_process_roundtrip_with_stale_frame),
+	KUNIT_CASE(icp_process_nested_error_quarantines),
+	KUNIT_CASE(icp_process_timeout_quarantines),
+	KUNIT_CASE(icp_process_full_ring_does_not_publish_frame),
 	{}
 };
 
