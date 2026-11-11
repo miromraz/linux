@@ -19,48 +19,12 @@ properties:
     const: qcom,sm7150-camss
 
   reg:
-    items:
-      - description: Registers for CSIPHY 0
-      - description: Registers for CSIPHY 1
-      - description: Registers for CSIPHY 2
-      - description: Registers for CSIPHY 3
-      - description: Registers for VFE (Video Front End) 0
-      - description: Registers for VFE 1
-      - description: Registers for VFE Lite
-      - description: Registers for BPS (Bayer Processing Segment)
-      - description: Registers for CAMNOC
-      - description: Registers for CPAS CDM
-      - description: Registers for CPAS TOP
-      - description: Registers for ICP (Imaging Control Processor) CSR
-      - description: Registers for ICP QGIC
-      - description: Registers for ICP SIERRA
-      - description: Registers for IPE (Image Processing Engine) 0
-      - description: Registers for IPE 1
-      - description: Registers for JPEG DMA
-      - description: Registers for JPEG ENC
-      - description: Registers for LRME (Low Resolution Motion Estimation)
+    minItems: 17
+    maxItems: 19
 
   reg-names:
-    items:
-      - const: csiphy0
-      - const: csiphy1
-      - const: csiphy2
-      - const: csiphy3
-      - const: vfe0
-      - const: vfe1
-      - const: vfe_lite
-      - const: bps
-      - const: camnoc
-      - const: cpas_cdm
-      - const: cpas_top
-      - const: ipc_csr
-      - const: ipc_qgic
-      - const: ipc_sierra
-      - const: ipe0
-      - const: ipe1
-      - const: jpeg_dma
-      - const: jpeg_enc
-      - const: lrme
+    minItems: 17
+    maxItems: 19
 
   clocks:
     maxItems: 57
@@ -221,6 +185,95 @@ properties:
 
             required:
               - data-lanes
+
+oneOf:
+  # Current split ownership: IPE MMIO belongs to the ICP provider.
+  - properties:
+      reg:
+        items:
+          - description: Registers for CSIPHY 0
+          - description: Registers for CSIPHY 1
+          - description: Registers for CSIPHY 2
+          - description: Registers for CSIPHY 3
+          - description: Registers for VFE (Video Front End) 0
+          - description: Registers for VFE 1
+          - description: Registers for VFE Lite
+          - description: Registers for BPS (Bayer Processing Segment)
+          - description: Registers for CAMNOC
+          - description: Registers for CPAS CDM
+          - description: Registers for CPAS TOP
+          - description: Registers for ICP (Imaging Control Processor) CSR
+          - description: Registers for ICP QGIC
+          - description: Registers for ICP SIERRA
+          - description: Registers for JPEG DMA
+          - description: Registers for JPEG ENC
+          - description: Registers for LRME (Low Resolution Motion Estimation)
+
+      reg-names:
+        items:
+          - const: csiphy0
+          - const: csiphy1
+          - const: csiphy2
+          - const: csiphy3
+          - const: vfe0
+          - const: vfe1
+          - const: vfe_lite
+          - const: bps
+          - const: camnoc
+          - const: cpas_cdm
+          - const: cpas_top
+          - const: ipc_csr
+          - const: ipc_qgic
+          - const: ipc_sierra
+          - const: jpeg_dma
+          - const: jpeg_enc
+          - const: lrme
+
+  # Legacy DTs listed the unused IPE registers among CAMSS resources.
+  - properties:
+      reg:
+        items:
+          - description: Registers for CSIPHY 0
+          - description: Registers for CSIPHY 1
+          - description: Registers for CSIPHY 2
+          - description: Registers for CSIPHY 3
+          - description: Registers for VFE (Video Front End) 0
+          - description: Registers for VFE 1
+          - description: Registers for VFE Lite
+          - description: Registers for BPS (Bayer Processing Segment)
+          - description: Registers for CAMNOC
+          - description: Registers for CPAS CDM
+          - description: Registers for CPAS TOP
+          - description: Registers for ICP (Imaging Control Processor) CSR
+          - description: Registers for ICP QGIC
+          - description: Registers for ICP SIERRA
+          - description: Registers for IPE (Image Processing Engine) 0
+          - description: Registers for IPE 1
+          - description: Registers for JPEG DMA
+          - description: Registers for JPEG ENC
+          - description: Registers for LRME (Low Resolution Motion Estimation)
+
+      reg-names:
+        items:
+          - const: csiphy0
+          - const: csiphy1
+          - const: csiphy2
+          - const: csiphy3
+          - const: vfe0
+          - const: vfe1
+          - const: vfe_lite
+          - const: bps
+          - const: camnoc
+          - const: cpas_cdm
+          - const: cpas_top
+          - const: ipc_csr
+          - const: ipc_qgic
+          - const: ipc_sierra
+          - const: ipe0
+          - const: ipe1
+          - const: jpeg_dma
+          - const: jpeg_enc
+          - const: lrme
 
 required:
   - compatible
