@@ -35,7 +35,6 @@ static int icp_session_test_alloc(struct icp_a5 *icp, struct icp_config_buffer *
 		return -ENOMEM;
 	buffer->size = PAGE_SIZE;
 	buffer->iova = ICP_IMAGE_IOVA + ctx->allocations++ * PAGE_SIZE;
-	buffer->mapped = true;
 	return 0;
 }
 
@@ -830,6 +829,51 @@ static void icp_context_registered_before_runtime_resume(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, atomic_read(&ctx->icp.dev->power.usage_count), 0);
 }
 
+static void icp_dma_fixed_window_reservations(struct kunit *test)
+{
+	struct iommu_resv_region low = {
+		.start = 0, .length = 0x10c00000, .type = IOMMU_RESV_RESERVED,
+	};
+	struct iommu_resv_region high = {
+		.start = 0xba800000, .length = 0x45800000, .type = IOMMU_RESV_RESERVED,
+	};
+	LIST_HEAD(regions);
+
+	list_add_tail(&high.list, &regions);
+	list_add_tail(&low.list, &regions);
+	KUNIT_EXPECT_TRUE(test, icp_reserved_range(&regions, 0, 0x10c00000));
+	KUNIT_EXPECT_TRUE(test, icp_reserved_range(&regions, 0xba800000, 0x100000000ULL));
+	/* An image-aperture allocation must not be mistaken for a reservation. */
+	KUNIT_EXPECT_FALSE(test, icp_reserved_range(&regions, 0, 0x100000000ULL));
+	low.length--;
+	KUNIT_EXPECT_FALSE(test, icp_reserved_range(&regions, 0, 0x10c00000));
+}
+
+static void icp_dma_reservation_union_and_types(struct kunit *test)
+{
+	struct iommu_resv_region first = {
+		.start = 0, .length = 0x07400000, .type = IOMMU_RESV_RESERVED,
+	};
+	struct iommu_resv_region second = {
+		.start = 0x07400000, .length = 0x09800000, .type = IOMMU_RESV_RESERVED,
+	};
+	struct iommu_resv_region overflow = {
+		.start = U64_MAX - 1, .length = 4, .type = IOMMU_RESV_RESERVED,
+	};
+	LIST_HEAD(regions);
+
+	list_add_tail(&second.list, &regions);
+	list_add_tail(&overflow.list, &regions);
+	list_add_tail(&first.list, &regions);
+	KUNIT_EXPECT_TRUE(test, icp_reserved_range(&regions, 0, 0x10c00000));
+	second.type = IOMMU_RESV_DIRECT;
+	KUNIT_EXPECT_FALSE(test, icp_reserved_range(&regions, 0, 0x10c00000));
+	second.type = IOMMU_RESV_RESERVED;
+	second.start++;
+	KUNIT_EXPECT_FALSE(test, icp_reserved_range(&regions, 0, 0x10c00000));
+	KUNIT_EXPECT_FALSE(test, icp_reserved_range(&regions, U64_MAX - 1, U64_MAX));
+}
+
 static struct kunit_case icp_dispatch_cases[] = {
 	KUNIT_CASE(icp_dispatch_stale_cookie),
 	KUNIT_CASE(icp_dispatch_fault_cancels),
@@ -855,6 +899,8 @@ static struct kunit_case icp_dispatch_cases[] = {
 	KUNIT_CASE(icp_session_retire_failure_keeps_owner),
 	KUNIT_CASE(icp_session_force_sleep_retires_handles),
 	KUNIT_CASE(icp_session_failed_sleep_restores_refs),
+	KUNIT_CASE(icp_dma_fixed_window_reservations),
+	KUNIT_CASE(icp_dma_reservation_union_and_types),
 	{}
 };
 

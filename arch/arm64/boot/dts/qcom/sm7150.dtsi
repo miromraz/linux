@@ -764,6 +764,15 @@
 			no-map;
 		};
 
+		/* IOVA reservations only: these nodes reserve no physical memory. */
+		icp_iova_low: icp-iova-low {
+			iommu-addresses = <&icp_iommu 0 0 0 0x10c00000>;
+		};
+
+		icp_iova_high: icp-iova-high {
+			iommu-addresses = <&icp_iommu 0 0xba800000 0 0x45800000>;
+		};
+
 		mpss_mem: mpss@8b000000 {
 			reg = <0x0 0x8b000000 0x0 0x8400000>;
 			no-map;
@@ -3785,10 +3794,15 @@
 
 		icp: icp@ac00000 {
 			compatible = "qcom,sm7150-icp";
+			#address-cells = <2>;
+			#size-cells = <2>;
+			dma-ranges;
 			reg = <0 0x0ac00000 0 0x6000>,
 			      <0 0x0ac10000 0 0x8000>,
-			      <0 0x0ac18000 0 0x3000>;
-			reg-names = "qgic", "sierra", "csr";
+			      <0 0x0ac18000 0 0x3000>,
+			      <0 0x0ac87000 0 0x3000>,
+			      <0 0x0ac91000 0 0x3000>;
+			reg-names = "qgic", "sierra", "csr", "ipe0", "ipe1";
 			interrupts = <GIC_SPI 463 IRQ_TYPE_EDGE_RISING>;
 			clocks = <&gcc GCC_CAMERA_HF_AXI_CLK>,
 				 <&gcc GCC_CAMERA_SF_AXI_CLK>,
@@ -3830,8 +3844,9 @@
 			/* Opt in only after ICP and the existing IFE path are qualified. */
 			status = "disabled";
 
-			/* Direct host DMA and the A5's fixed-IOVA context are distinct. */
-			iommu {
+			/* The default DMA domain also contains reserved fixed windows. */
+			icp_iommu: iommu {
+				memory-region = <&icp_iova_low>, <&icp_iova_high>;
 				iommus = <&apps_smmu 0x1180 0>, <&apps_smmu 0x11e0 0>,
 					 <&apps_smmu 0x11a0 0>, <&apps_smmu 0x1200 0>,
 					 <&apps_smmu 0x1260 0>, <&apps_smmu 0x1220 0>,
@@ -3985,8 +4000,6 @@
 			      <0 0x0ac18000 0 0x3000>,
 			      <0 0x0ac00000 0 0x6000>,
 			      <0 0x0ac10000 0 0x8000>,
-			      <0 0x0ac87000 0 0x3000>,
-			      <0 0x0ac91000 0 0x3000>,
 			      <0 0x0ac52000 0 0x4000>,
 			      <0 0x0ac4e000 0 0x4000>,
 			      <0 0x0ac6b000 0 0x0a00>;
@@ -4004,8 +4017,6 @@
 				    "ipc_csr",
 				    "ipc_qgic",
 				    "ipc_sierra",
-				    "ipe0",
-				    "ipe1",
 				    "jpeg_dma",
 				    "jpeg_enc",
 				    "lrme";

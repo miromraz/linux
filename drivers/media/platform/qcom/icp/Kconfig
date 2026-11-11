@@ -3,7 +3,8 @@ config VIDEO_QCOM_ICP
 	tristate "Qualcomm SM7150 image control processor"
 	depends on (ARCH_QCOM && IOMMU_API) || COMPILE_TEST
 	depends on OF && PM
-	select GENERIC_ALLOCATOR
+	select REGMAP_MMIO
+	select DMA_SHARED_BUFFER
 	help
 	  Firmware and Host Firmware Interface support for the SM7150 A5 image
 	  control processor. This initial provider initializes the processor,

@@ -11,26 +11,39 @@ maintainers:
 
 description: |
   The A5 image control processor runs firmware that controls the BPS and IPE
-  engines. The host communicates through shared HFI queues. The host DMA
-  allocation domain is separate from the processor's fixed-IOVA address space,
-  described by the iommu child. Its stream IDs must not belong to CAMSS or
-  another enabled device simultaneously.
+  engines. The host communicates through shared HFI queues. The iommu child
+  owns the default DMA domain for coherent control memory and imported image
+  buffers. IOVA-only reservations exclude the firmware's fixed windows and
+  addresses outside its image aperture from the DMA allocator. Its stream IDs
+  must not belong to CAMSS or another enabled device simultaneously.
 
 properties:
   compatible:
     const: qcom,sm7150-icp
+
+  '#address-cells':
+    const: 2
+
+  '#size-cells':
+    const: 2
+
+  dma-ranges: true
 
   reg:
     items:
       - description: A5 QGIC registers
       - description: A5 Sierra registers
       - description: A5 CSR registers
+      - description: IPE 0 CDM and TOP registers
+      - description: IPE 1 CDM and TOP registers
 
   reg-names:
     items:
       - const: qgic
       - const: sierra
       - const: csr
+      - const: ipe0
+      - const: ipe1
 
   interrupts:
     maxItems: 1
@@ -94,14 +107,25 @@ properties:
     type: object
     additionalProperties: false
     properties:
+      memory-region:
+        minItems: 2
+        maxItems: 2
+        description: |
+          Reg-less reserved-memory nodes containing iommu-addresses carveouts
+          for the low fixed windows and the range above the image aperture.
+          They reserve IOVA space only and must not allocate or map RAM.
       iommus:
         minItems: 9
         maxItems: 9
     required:
+      - memory-region
       - iommus
 
 required:
   - compatible
+  - '#address-cells'
+  - '#size-cells'
+  - dma-ranges
   - reg
   - reg-names
   - interrupts
