@@ -602,6 +602,39 @@ static void imx363_test_idle_mode_changes_clamp_cached_controls(struct kunit *te
 	KUNIT_EXPECT_PTR_EQ(test, ctx->sensor.hblank->ops, NULL);
 }
 
+static void imx363_test_mode_change_refreshes_unchanged_vblank(struct kunit *test)
+{
+	struct imx363_test_context *ctx = test->priv;
+	struct v4l2_subdev_format format = {
+		.which = V4L2_SUBDEV_FORMAT_ACTIVE,
+		.format = { .width = 2016, .height = 1512 },
+	};
+	int ret;
+
+	ctx->sensor.streaming = false;
+	ret = v4l2_ctrl_s_ctrl(ctx->sensor.vblank, 1624);
+	KUNIT_ASSERT_EQ(test, ret, 0);
+	ret = v4l2_ctrl_s_ctrl(ctx->sensor.exposure, 4500);
+	KUNIT_ASSERT_EQ(test, ret, 0);
+	ret = v4l2_subdev_call(&ctx->sensor.sd, pad, set_fmt, NULL, &format);
+	KUNIT_ASSERT_EQ(test, ret, 0);
+	KUNIT_EXPECT_EQ(test, ctx->sensor.vblank->cur.val, 1624);
+	KUNIT_EXPECT_EQ(test, ctx->sensor.exposure->maximum, 3126);
+	KUNIT_EXPECT_EQ(test, ctx->sensor.exposure->cur.val, 3126);
+
+	ret = v4l2_ctrl_s_ctrl(ctx->sensor.vblank, 112);
+	KUNIT_ASSERT_EQ(test, ret, 0);
+	KUNIT_ASSERT_EQ(test, ctx->sensor.exposure->maximum, 1614);
+	format.format.width = 4032;
+	format.format.height = 3024;
+	ret = v4l2_subdev_call(&ctx->sensor.sd, pad, set_fmt, NULL, &format);
+	KUNIT_ASSERT_EQ(test, ret, 0);
+	KUNIT_EXPECT_EQ(test, ctx->sensor.vblank->cur.val, 112);
+	KUNIT_EXPECT_EQ(test, ctx->sensor.exposure->maximum, 3126);
+	KUNIT_EXPECT_EQ(test, ctx->sensor.exposure->cur.val, 1614);
+	KUNIT_EXPECT_EQ(test, ctx->num_writes, 0);
+}
+
 static void imx363_test_cached_controls_applied_before_stream_on(struct kunit *test)
 {
 	struct imx363_test_context *ctx = test->priv;
@@ -787,6 +820,7 @@ static struct kunit_case imx363_control_test_cases[] = {
 	KUNIT_CASE(imx363_test_initial_exposure_range_matches_frame),
 	KUNIT_CASE(imx363_test_idle_format_has_no_io_failure_window),
 	KUNIT_CASE(imx363_test_idle_mode_changes_clamp_cached_controls),
+	KUNIT_CASE(imx363_test_mode_change_refreshes_unchanged_vblank),
 	KUNIT_CASE(imx363_test_cached_controls_applied_before_stream_on),
 	KUNIT_CASE(imx363_test_live_active_format_rejected_try_allowed),
 	KUNIT_CASE(imx363_test_failed_start_clears_state_and_balances_pm),
