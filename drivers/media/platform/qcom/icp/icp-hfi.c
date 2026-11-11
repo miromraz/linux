@@ -223,31 +223,6 @@ int icp_a5_load_elf(void *dst, size_t dst_size, const u8 *elf, size_t size)
 }
 
 /*
- * Match the whole async transaction before a caller consumes result words.
- * user_data2 carries a frame's request id: a delayed ACK for another frame
- * must never report the current output as complete.
- */
-int icp_hfi_async_ack_result(const void *buf, size_t size, u32 type,
-			     u32 opcode, u64 user_data1, u64 user_data2,
-			     u32 result_words)
-{
-	const struct icp_hfi_async_ack *ack = buf;
-
-	if ((type != ICP_HFI_MSG_IPEBPS_ASYNC_DIRECT_ACK &&
-	     type != ICP_HFI_MSG_IPEBPS_ASYNC_INDIRECT_ACK) ||
-	    size < sizeof(*ack) || size % sizeof(__le32) ||
-	    result_words > (size - sizeof(*ack)) / sizeof(__le32) ||
-	    le32_to_cpu(ack->size) != size ||
-	    le32_to_cpu(ack->type) != type ||
-	    le32_to_cpu(ack->opcode) != opcode ||
-	    le64_to_cpu(ack->user_data1) != user_data1 ||
-	    le64_to_cpu(ack->user_data2) != user_data2)
-		return -EIO;
-
-	return le32_to_cpu(ack->err) ? -EREMOTEIO : 0;
-}
-
-/*
  * Match both opaque host arguments before accepting a session result. Pixel's
  * CONFIG_IO result is nested after a command status, not at the ACK payload's
  * first word. Its completion payload also differs from the packed MEM_MAP one.
@@ -319,6 +294,54 @@ int icp_hfi_match_session_response(const void *buf, size_t size, u32 type,
 			value.cdm_size = get_unaligned_le32(data + 8);
 		}
 	}
+	*result = value;
+	return 0;
+}
+
+/*
+ * Pixel OnDone_IpeFrameProcess emits exactly header32 + IpeFrameProcessDone40.
+ * Match the session generation and independent request cookie before consuming
+ * anything. Header error zero is insufficient: firmware status 0xa0005 is
+ * translated to zero by ReleaseCallbackData but remains a nonzero result.
+ *
+ * Return only device values. The job layer still owns bounds checks, DMA
+ * ownership and engine recovery; this parser cannot authorize an unmap/free.
+ */
+int icp_hfi_match_frame_response(const void *buf, size_t size, u64 session_cookie,
+				 u64 request_cookie, struct icp_hfi_frame_result *result)
+{
+	const struct icp_hfi_async_ack *ack = buf;
+	const struct icp_hfi_ipe_frame_done *done;
+	struct icp_hfi_frame_result value;
+
+	if (!buf || !result || !session_cookie || !request_cookie)
+		return -EINVAL;
+	if (size < sizeof(struct icp_hfi_pkt_hdr) || size > U32_MAX ||
+	    size % sizeof(__le32) || get_unaligned_le32(buf) != size)
+		return -EPROTO;
+	if (get_unaligned_le32(&ack->type) != ICP_HFI_MSG_IPEBPS_ASYNC_INDIRECT_ACK)
+		return -EAGAIN;
+	if (size < sizeof(*ack))
+		return -EPROTO;
+	if (get_unaligned_le32(&ack->opcode) != ICP_HFI_OP_IPE_FRAME_PROCESS ||
+	    get_unaligned_le64(&ack->user_data1) != session_cookie ||
+	    get_unaligned_le64(&ack->user_data2) != request_cookie)
+		return -EAGAIN;
+	if (size != sizeof(*ack) + sizeof(*done))
+		return -EPROTO;
+	done = (const void *)((const u8 *)buf + sizeof(*ack));
+	/* The callback clears user_arg, but copies its natural padding verbatim. */
+	if (get_unaligned_le64(&done->user_arg))
+		return -EPROTO;
+	if (get_unaligned_le32(&ack->err) || get_unaligned_le32(&done->status))
+		return -EREMOTEIO;
+
+	value.scratch_address = get_unaligned_le32(&done->scratch_address);
+	value.pdi_offset = get_unaligned_le32(&done->pdi_offset);
+	value.tfi_offset = get_unaligned_le32(&done->tfi_offset);
+	value.tfr_offset = get_unaligned_le32(&done->tfr_offset);
+	value.hang_dump_address = get_unaligned_le32(&done->hang_dump_address);
+	value.hang_dump_size = get_unaligned_le32(&done->hang_dump_size);
 	*result = value;
 	return 0;
 }
