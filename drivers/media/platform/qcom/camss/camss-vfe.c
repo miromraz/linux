@@ -7,7 +7,6 @@
  * Copyright (c) 2013-2015, The Linux Foundation. All rights reserved.
  * Copyright (C) 2015-2018 Linaro Ltd.
  */
-#define DEBUG
 #include <linux/clk.h>
 #include <linux/completion.h>
 #include <linux/interrupt.h>
@@ -304,6 +303,8 @@ static const u32 vfe_pix_170_sink_codes[] = {
 /* FULL output limit of the Titan 170 bus (cam_vfe170.h max_width/height) */
 #define VFE_PIX_170_MAX_WIDTH	4096
 #define VFE_PIX_170_MAX_HEIGHT	4096
+/* Single-IFE input line buffer (CamX MaxIFELineWidthTitan175, also 170) */
+#define VFE_PIX_170_MAX_IN_WIDTH	4920
 
 bool vfe_line_is_pix(struct vfe_line *line)
 {
@@ -578,6 +579,7 @@ int vfe_enable_output_v2(struct vfe_line *line)
 	output->state = VFE_OUTPUT_ON;
 
 	output->sequence = 0;
+	output->sof_ts = 0;
 	output->wait_reg_update = 0;
 	reinit_completion(&output->reg_update);
 
@@ -590,6 +592,36 @@ int vfe_enable_output_v2(struct vfe_line *line)
 		output->gen2.active_num++;
 		ops->vfe_wm_update(vfe, output->wm_idx[0],
 				   output->buf[i]->addr[0], line);
+		ops->reg_update(vfe, line->id);
+	}
+
+	/*
+	 * vfe_wm_start() armed the write master, but its image address is only
+	 * programmed by vfe_wm_update() once a buffer is pulled from the
+	 * pending list. If none was available, disarm the WM again instead of
+	 * leaving it enabled pointing at address 0 - that would fault the IFE
+	 * SMMU context bank on the first frame and wedge all further capture.
+	 */
+	if (!output->gen2.active_num) {
+		ops->vfe_wm_stop(vfe, output->wm_idx[0]);
+		output->state = VFE_OUTPUT_RESERVED;
+		spin_unlock_irqrestore(&vfe->output_lock, flags);
+		return -ENOBUFS;
+	}
+
+	/*
+	 * The write master double-buffers its image address into an internal
+	 * ping/pong pair and consumes one slot per frame. The loop above
+	 * programs one slot per queued buffer, so if only a single buffer was
+	 * available the second slot is left at its reset value of 0. The
+	 * hardware would then DMA a frame to IOVA 0, fault the IFE SMMU context
+	 * bank (TF, WNR) and wedge all further capture. Point the spare slot at
+	 * the same buffer so the master never targets address 0, mirroring the
+	 * gen1 path (vfe_output_init_addrs(): pong_addr = ping_addr).
+	 */
+	if (output->gen2.active_num == 1) {
+		ops->vfe_wm_update(vfe, output->wm_idx[0],
+				   output->buf[0]->addr[0], line);
 		ops->reg_update(vfe, line->id);
 	}
 
@@ -1155,9 +1187,8 @@ static int vfe_check_clock_rates(struct vfe_device *vfe)
 			camss_add_clock_margin(&min_rate);
 
 			rate = clk_get_rate(clock->clk);
-			if (rate < min_rate) {
+			if (rate < min_rate)
 				return -EBUSY;
-			}
 		}
 	}
 
@@ -1306,6 +1337,16 @@ int vfe_flush_buffers(struct camss_video *vid,
 		output->last_buffer = NULL;
 	}
 
+	/*
+	 * Fully reset the output state so no stale buffer pointer or active
+	 * count survives into the next stream-on (e.g. after an abnormal
+	 * teardown), which would otherwise be programmed into the write
+	 * master as a freed/zero DMA address.
+	 */
+	output->buf[0] = NULL;
+	output->buf[1] = NULL;
+	output->gen2.active_num = 0;
+
 	spin_unlock_irqrestore(&vfe->output_lock, flags);
 
 	return 0;
@@ -1439,7 +1480,9 @@ static void vfe_pix_try_format(struct vfe_line *line,
 			       struct v4l2_mbus_framefmt *fmt,
 			       enum v4l2_subdev_format_whence which)
 {
+	struct v4l2_mbus_framefmt *sink;
 	unsigned int i;
+	u32 width, height;
 
 	if (pad == MSM_VFE_PAD_SINK) {
 		for (i = 0; i < ARRAY_SIZE(vfe_pix_170_sink_codes); i++)
@@ -1449,7 +1492,7 @@ static void vfe_pix_try_format(struct vfe_line *line,
 			fmt->code = vfe_pix_170_sink_codes[0];
 
 		fmt->width = clamp_t(u32, fmt->width, 16,
-				     VFE_PIX_170_MAX_WIDTH) & ~0xf;
+				     VFE_PIX_170_MAX_IN_WIDTH) & ~0xf;
 		fmt->height = clamp_t(u32, fmt->height, 2,
 				      VFE_PIX_170_MAX_HEIGHT) & ~0x1;
 		fmt->field = V4L2_FIELD_NONE;
@@ -1460,7 +1503,15 @@ static void vfe_pix_try_format(struct vfe_line *line,
 		return;
 	}
 
-	*fmt = *__vfe_get_format(line, sd_state, MSM_VFE_PAD_SINK, which);
+	/* MN downscale only, at most 16:1; 1:1 is the default. */
+	sink = __vfe_get_format(line, sd_state, MSM_VFE_PAD_SINK, which);
+	width = clamp_t(u32, fmt->width, round_up(DIV_ROUND_UP(sink->width, 16), 16),
+			min_t(u32, sink->width, VFE_PIX_170_MAX_WIDTH));
+	height = clamp_t(u32, fmt->height, round_up(DIV_ROUND_UP(sink->height, 16), 2),
+			 sink->height);
+	*fmt = *sink;
+	fmt->width = round_down(width, 16);
+	fmt->height = round_down(height, 2);
 	fmt->code = MEDIA_BUS_FMT_YUYV8_1_5X8;
 	fmt->colorspace = V4L2_COLORSPACE_RAW;
 	fmt->ycbcr_enc = V4L2_YCBCR_ENC_601;
@@ -1550,7 +1601,7 @@ static void vfe_try_compose(struct vfe_line *line,
 
 	fmt = __vfe_get_format(line, sd_state, MSM_VFE_PAD_SINK, which);
 
-	/* ponytail: the PIX scaler is programmed 1:1 only; MNDS downscale is untested */
+	/* PIX downscales to its source pad format; compose stays the full sink. */
 	if (vfe_line_is_pix(line)) {
 		rect->left = 0;
 		rect->top = 0;
@@ -1645,6 +1696,13 @@ static int vfe_enum_mbus_code(struct v4l2_subdev *sd,
 {
 	struct vfe_line *line = v4l2_get_subdevdata(sd);
 
+	if (code->pad == MSM_VFE_PAD_STATS || code->pad == MSM_VFE_PAD_PARAMS) {
+		if (code->index)
+			return -EINVAL;
+		code->code = MEDIA_BUS_FMT_METADATA_FIXED;
+		return 0;
+	}
+
 	if (code->pad == MSM_VFE_PAD_SINK && vfe_line_is_pix(line)) {
 		if (code->index >= ARRAY_SIZE(vfe_pix_170_sink_codes))
 			return -EINVAL;
@@ -1685,6 +1743,15 @@ static int vfe_enum_frame_size(struct v4l2_subdev *sd,
 	struct vfe_line *line = v4l2_get_subdevdata(sd);
 	struct v4l2_mbus_framefmt format;
 
+	if (fse->pad == MSM_VFE_PAD_STATS || fse->pad == MSM_VFE_PAD_PARAMS) {
+		if (fse->index || fse->code != MEDIA_BUS_FMT_METADATA_FIXED)
+			return -EINVAL;
+		fse->min_width = fse->max_width = fse->pad == MSM_VFE_PAD_STATS ?
+			vfe_stats_payload_size() : VFE_PARAMS_SIZE;
+		fse->min_height = fse->max_height = 1;
+		return 0;
+	}
+
 	if (fse->index != 0)
 		return -EINVAL;
 
@@ -1723,6 +1790,17 @@ static int vfe_get_format(struct v4l2_subdev *sd,
 	struct vfe_line *line = v4l2_get_subdevdata(sd);
 	struct v4l2_mbus_framefmt *format;
 
+	if (fmt->pad == MSM_VFE_PAD_STATS || fmt->pad == MSM_VFE_PAD_PARAMS) {
+		fmt->format = (struct v4l2_mbus_framefmt) {
+			.code = MEDIA_BUS_FMT_METADATA_FIXED,
+			.width = fmt->pad == MSM_VFE_PAD_STATS ?
+				vfe_stats_payload_size() : VFE_PARAMS_SIZE,
+			.height = 1,
+			.field = V4L2_FIELD_NONE,
+		};
+		return 0;
+	}
+
 	format = __vfe_get_format(line, sd_state, fmt->pad, fmt->which);
 	if (format == NULL)
 		return -EINVAL;
@@ -1750,6 +1828,17 @@ static int vfe_set_format(struct v4l2_subdev *sd,
 {
 	struct vfe_line *line = v4l2_get_subdevdata(sd);
 	struct v4l2_mbus_framefmt *format;
+
+	if (fmt->pad == MSM_VFE_PAD_STATS || fmt->pad == MSM_VFE_PAD_PARAMS) {
+		fmt->format = (struct v4l2_mbus_framefmt) {
+			.code = MEDIA_BUS_FMT_METADATA_FIXED,
+			.width = fmt->pad == MSM_VFE_PAD_STATS ?
+				vfe_stats_payload_size() : VFE_PARAMS_SIZE,
+			.height = 1,
+			.field = V4L2_FIELD_NONE,
+		};
+		return 0;
+	}
 
 	format = __vfe_get_format(line, sd_state, fmt->pad, fmt->which);
 	if (format == NULL)
@@ -1996,6 +2085,7 @@ int msm_vfe_subdev_init(struct camss *camss, struct vfe_device *vfe,
 	}
 
 	/* Memory */
+
 	vfe->base = devm_platform_ioremap_resource_byname(pdev, res->reg[0]);
 	if (IS_ERR(vfe->base)) {
 		dev_err(dev, "could not map memory\n");
@@ -2133,9 +2223,8 @@ static int vfe_link_setup(struct media_entity *entity,
 			  const struct media_pad *remote, u32 flags)
 {
 	if (flags & MEDIA_LNK_FL_ENABLED)
-		if (media_pad_remote_pad_first(local)) {
+		if (media_pad_remote_pad_first(local))
 			return -EBUSY;
-		}
 
 	/* The IPP of CSIDn is wired to VFEn; other CSID ports carry no pixels */
 	if ((flags & MEDIA_LNK_FL_ENABLED) && (local->flags & MEDIA_PAD_FL_SINK)) {
@@ -2290,23 +2379,17 @@ int msm_vfe_register_entities(struct vfe_device *vfe,
 			goto error_init;
 		}
 
-		if (vfe_line_is_pix(&vfe->line[i])) {
-			ret = vfe_pix_ctrls_init(vfe);
-			if (ret < 0) {
-				dev_err(dev, "Failed to init controls: %d\n",
-					ret);
-				goto error_init;
-			}
-			sd->ctrl_handler = &vfe->pix_ctrls;
-			video_out->vdev.ctrl_handler = &vfe->pix_ctrls;
-		}
-
 		pads[MSM_VFE_PAD_SINK].flags = MEDIA_PAD_FL_SINK;
 		pads[MSM_VFE_PAD_SRC].flags = MEDIA_PAD_FL_SOURCE;
+		if (vfe_line_is_pix(&vfe->line[i]) && vfe170_bhist) {
+			pads[MSM_VFE_PAD_STATS].flags = MEDIA_PAD_FL_SOURCE;
+			pads[MSM_VFE_PAD_PARAMS].flags = MEDIA_PAD_FL_SINK;
+		}
 
 		sd->entity.function = MEDIA_ENT_F_PROC_VIDEO_PIXEL_FORMATTER;
 		sd->entity.ops = &vfe_media_ops;
-		ret = media_entity_pads_init(&sd->entity, MSM_VFE_PADS_NUM,
+		ret = media_entity_pads_init(&sd->entity,
+				(vfe_line_is_pix(&vfe->line[i]) && vfe170_bhist) ? 4 : 2,
 					     pads);
 		if (ret < 0) {
 			dev_err(dev, "Failed to init media entity: %d\n", ret);
@@ -2352,6 +2435,16 @@ int msm_vfe_register_entities(struct vfe_device *vfe,
 				ret);
 			goto error_link;
 		}
+		if (vfe_line_is_pix(&vfe->line[i]) && vfe170_bhist) {
+			ret = vfe_stats_register(&vfe->line[i], v4l2_dev);
+			if (ret)
+				goto error_link;
+			ret = vfe_params_register(&vfe->line[i], v4l2_dev);
+			if (ret) {
+				vfe_stats_unregister(&vfe->line[i]);
+				goto error_link;
+			}
+		}
 	}
 
 	return 0;
@@ -2371,10 +2464,11 @@ error_init:
 		video_out = &vfe->line[i].video_out;
 
 		msm_video_unregister(video_out);
+		vfe_params_unregister(&vfe->line[i]);
+		vfe_stats_unregister(&vfe->line[i]);
 		v4l2_device_unregister_subdev(sd);
 		media_entity_cleanup(&sd->entity);
 	}
-	v4l2_ctrl_handler_free(&vfe->pix_ctrls);
 
 	return ret;
 }
@@ -2392,10 +2486,11 @@ void msm_vfe_unregister_entities(struct vfe_device *vfe)
 		struct camss_video *video_out = &vfe->line[i].video_out;
 
 		msm_video_unregister(video_out);
+		vfe_params_unregister(&vfe->line[i]);
+		vfe_stats_unregister(&vfe->line[i]);
 		v4l2_device_unregister_subdev(sd);
 		media_entity_cleanup(&sd->entity);
 	}
-	v4l2_ctrl_handler_free(&vfe->pix_ctrls);
 
 	/* unregistering a queue can stop and power down the line */
 	mutex_destroy(&vfe->power_lock);

@@ -11,18 +11,22 @@
 #define QC_MSM_CAMSS_VFE_H
 
 #include <linux/clk.h>
+#include <linux/pm_qos.h>
 #include <linux/spinlock_types.h>
 #include <media/media-entity.h>
-#include <media/v4l2-ctrls.h>
 #include <media/v4l2-device.h>
 #include <media/v4l2-subdev.h>
 
 #include "camss-video.h"
+#include "camss-vfe-stats.h"
+#include "camss-vfe-params.h"
 #include "camss-vfe-gen1.h"
 
 #define MSM_VFE_PAD_SINK 0
 #define MSM_VFE_PAD_SRC 1
-#define MSM_VFE_PADS_NUM 2
+#define MSM_VFE_PAD_STATS 2
+#define MSM_VFE_PAD_PARAMS 3
+#define MSM_VFE_PADS_NUM 4
 
 #define MSM_VFE_IMAGE_MASTERS_NUM 7
 #define MSM_VFE_COMPOSITE_IRQ_NUM 4
@@ -60,15 +64,22 @@ enum vfe_line_id {
 	VFE_LINE_NUM_MAX = 4
 };
 
-/* Frames the PIX write masters may target; the last one is the drop frame */
+/* Frames a PIX ring's write masters may target; the last one is the drop frame */
 #define VFE_PIX_STAGING_NUM	3
 #define VFE_PIX_DROP		VFE_PIX_STAGING_NUM
 
+/* Staging rings of the PIX line */
+enum vfe_pix_ring_id {
+	VFE_PIX_RING_IMAGE,
+	VFE_PIX_RING_STATS,
+	VFE_PIX_RINGS,
+};
+
 /*
  * Identity of a frame: stream generation, PIX SOF sequence and host SOF
- * time. The SOF time is not an exposure start (rolling shutter, offset not
- * calibrated) and is not the vb2 timestamp; userspace gets it from the
- * FRAME_SYNC event of the same sequence.
+ * time. The SOF time is the vb2 timestamp; it is the end of the first row's
+ * exposure (CSI-2 frame start), not its start. FRAME_SYNC carries the same
+ * sequence with a later host notification timestamp.
  */
 struct vfe_pix_token {
 	u32 generation;
@@ -81,35 +92,71 @@ struct vfe_pix_frame {
 	void *cpu;
 	dma_addr_t dma;
 	struct vfe_pix_token token;
-	u64 done_ts;		/* composite done: vb2 timestamp, V4L2 EOF meaning */
 	bool error;
 };
 
+struct vfe_device;
+struct vfe_pix_ring;
+
 /*
- * Titan 170 PIX staging: the hardware writes only driver allocations; a
- * worker copies completed frames into vb2 buffers. A frame is handed back
- * to the hardware only after its copy finished. All fields but the frame
- * contents are protected by vfe->output_lock.
+ * What differs between the consumers of a staging ring. queue_addr runs
+ * under output_lock and programs a frame of the ring, possibly its drop
+ * frame, into the ring's write masters. stop disables its write masters
+ * under the same lock, but does not prove DMA idle. copy runs in the copy
+ * worker and fills a vb2 buffer from a completed frame. The worker syncs
+ * that frame for the CPU before copy and for the device afterwards.
  */
-struct vfe_pix_staging {
+struct vfe_pix_ring_ops {
+	void (*queue_addr)(struct vfe_device *vfe, struct vfe_pix_ring *ring, u8 idx);
+	void (*stop)(struct vfe_device *vfe, struct vfe_pix_ring *ring);
+	int (*copy)(struct vfe_device *vfe, struct vfe_pix_ring *ring,
+		    struct vfe_pix_frame *f, struct camss_buffer *buf);
+};
+
+/*
+ * Titan 170 PIX staging ring: the hardware writes only driver allocations;
+ * a worker copies completed frames into vb2 buffers. A frame is handed back
+ * to the hardware only after its copy finished. All fields but the frame
+ * contents are protected by vfe->output_lock. line, ops, bufs and size are
+ * fixed from start until stop has joined copy_work and reset the whole VFE.
+ * A frame popped from ready remains neither free nor in hw until its copy
+ * and device handoff finish. The drop frame is never queued for a copy.
+ */
+struct vfe_pix_ring {
 	struct vfe_pix_frame frame[VFE_PIX_STAGING_NUM + 1];
-	size_t size;		/* NV12 bytes per frame */
-	u32 c_offset;		/* CbCr plane offset */
+	size_t size;		/* bytes per frame */
 	u8 hw[2];		/* frames in the two programmed address slots */
-	struct vfe_pix_token tok;	/* frame started in hw[0], not retired */
-	u32 generation;		/* stream starts, never reset */
-	u32 sof_sequence;	/* next PIX SOF sequence of this generation */
 	unsigned long free;	/* staging frames the hardware may get */
 	u8 ready[VFE_PIX_STAGING_NUM];	/* completed, in order, to copy */
 	u8 nready;
+	u8 nheld;		/* newest ready frames awaiting their confirming SOF */
 	bool frame_error;	/* a bus or CAMIF error hit the frame in hw[0] */
-	bool faulted;		/* completions no longer trusted, see vfe_pix_error() */
 	struct work_struct copy_work;
+	struct vfe_line *line;
+	/* set from start until the frames are released, NULL otherwise */
+	const struct vfe_pix_ring_ops *ops;
+	struct list_head *bufs;	/* queued vb2 buffers it fills, oldest first */
+};
+
+/*
+ * Titan 170 PIX line: one frame identity for every ring, staging rings and
+ * the fail-closed state they share. Protected by vfe->output_lock.
+ */
+struct vfe_pix_staging {
+	struct vfe_pix_ring ring[VFE_PIX_RINGS];
+	u32 c_offset;		/* CbCr plane offset in an image frame */
+	u32 ds_offset[2];	/* DS4, DS16 PD10 offsets, 0 when disabled */
+	u32 pending_rings;	/* engines still to retire the current SOF */
+	struct vfe_pix_token tok;	/* frame started in image hw[0], not retired */
+	u32 generation;		/* stream starts, never reset */
+	u32 sof_sequence;	/* next PIX SOF sequence of this generation */
+	bool faulted;		/* completions no longer trusted, see vfe_pix_error() */
+	bool late_end;		/* retired after the next count: commit at its SOF */
 };
 
 struct vfe_output {
 	u8 wm_num;
-	u8 wm_idx[3];
+	u8 wm_idx[4];
 
 	struct camss_buffer *buf[2];
 	struct camss_buffer *last_buffer;
@@ -131,6 +178,7 @@ struct vfe_output {
 	};
 	enum vfe_output_state state;
 	unsigned int sequence;
+	u64 sof_ts;		/* Titan 170 RDI: host time of the latest SOF */
 
 	int wait_reg_update;
 	struct completion sof;
@@ -145,6 +193,8 @@ struct vfe_line {
 	struct v4l2_rect compose;
 	struct v4l2_rect crop;
 	struct camss_video video_out;
+	struct vfe_stats stats;
+	struct vfe_params params;
 	struct vfe_output output;
 	const struct camss_format_info *formats;
 	unsigned int nformats;
@@ -222,11 +272,8 @@ struct vfe_device {
 	bool wedged;
 	/* PIX DMA frames retained after an unconfirmed reset */
 	size_t quarantined;
-	/* PIX image controls, only written while !pix_active (titan170_pix) */
-	struct v4l2_ctrl_handler pix_ctrls;
-	u16 pix_wb_r;	/* U12Q7 */
-	u16 pix_wb_b;	/* U12Q7 */
-	u8 pix_gamma;	/* gamma * 10, 0 = linear */
+	/* CPU wakeup latency limit held while PIX streams (titan170_pix) */
+	struct pm_qos_request pix_qos;
 	spinlock_t output_lock;
 	enum vfe_line_id wm_output_map[MSM_VFE_IMAGE_MASTERS_NUM];
 	struct vfe_line line[VFE_LINE_NUM_MAX];
@@ -340,14 +387,6 @@ bool vfe_is_lite(struct vfe_device *vfe);
  * titan170_pix module parameter is set.
  */
 bool vfe_line_is_pix(struct vfe_line *line);
-
-/*
- * vfe_pix_ctrls_init - Create the PIX white balance and gamma controls
- * @vfe: VFE Device
- *
- * Return 0 on success or a negative error code otherwise
- */
-int vfe_pix_ctrls_init(struct vfe_device *vfe);
 
 /*
  * vfe_hw_version - Process write master done interrupt
