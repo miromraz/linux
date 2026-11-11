@@ -65,8 +65,11 @@ def main():
     if not re.fullmatch(r'[0-9a-f]{40}', baseline):
         raise ValueError('invalid debian/kernel-base')
     release = Path('include/config/kernel.release').read_text().strip()
-    if release != '7.2.8-sm7150':
-        raise ValueError(f'unexpected kernel release: {release}')
+    variables = Path('debian/rules.vars').read_text()
+    expected = re.search(r'^KERNELRELEASE\s*:=\s*(\S+)\s*$', variables,
+                         re.MULTILINE)
+    if not expected or release != expected.group(1):
+        raise ValueError(f'kernel release does not match debian/rules.vars: {release}')
     report = {
         'package_version': command('dpkg-parsechangelog', '-S', 'Version'),
         'kernel_release': release,
