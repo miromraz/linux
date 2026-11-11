@@ -82,6 +82,7 @@ struct vfe_stats {
 	bool registered;
 	/* Frozen at PIX start, never read mutable formats in the copy worker. */
 	u32 bg_mbus_code;
+	bool bg_scale_verified;
 	struct vfe_bg_geometry bg;
 };
 

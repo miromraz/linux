@@ -251,7 +251,7 @@ struct camss_stats_awb_bg {
 	__u16 low[4], high[4]; /* R, B, Gr, Gb in the hardware threshold domain */
 	__u16 sample_pattern;
 	__u8 shift;
-	__u8 sample_bits; /* 14 in measured GRBG10 mode; zero when SCALE_UNVERIFIED */
+	__u8 sample_bits; /* 14 only for measured SC7180 mode; otherwise zero */
 	struct camss_ife_bg_region_stats regions[];
 } __attribute__((aligned(8)));
 
