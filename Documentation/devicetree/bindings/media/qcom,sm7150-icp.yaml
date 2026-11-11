@@ -36,6 +36,7 @@ properties:
       - description: A5 CSR registers
       - description: IPE 0 CDM and TOP registers
       - description: IPE 1 CDM and TOP registers
+      - description: BPS registers initialized by the A5 firmware
 
   reg-names:
     items:
@@ -44,6 +45,7 @@ properties:
       - const: csr
       - const: ipe0
       - const: ipe1
+      - const: bps
 
   interrupts:
     maxItems: 1
