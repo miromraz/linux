@@ -241,6 +241,6 @@ int icp_hfi_async_ack_result(const void *buf, size_t size, u32 type,
 int icp_hfi_match_response(const void *buf, size_t size, u32 expected_type,
 			   u64 expected_cookie);
 int icp_hfi_set_property_pack(void *buf, size_t cap, const u32 *props,
-			     u32 count);
+			      u32 count);
 
 #endif
