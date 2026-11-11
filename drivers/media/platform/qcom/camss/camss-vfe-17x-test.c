@@ -2164,6 +2164,59 @@ static void pix_test_bg_pixel_geometry(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, vfe_bg_geometry(&bg, 2016, 94), -EINVAL);
 }
 
+static void pix_test_bg_source_qualification(struct kunit *test)
+{
+	static const struct camss_resources pixel_res = {
+		.version = CAMSS_7150, .csid_num = 1,
+	};
+	static const u32 codes[] = {
+		MEDIA_BUS_FMT_SRGGB10_1X10, MEDIA_BUS_FMT_SGRBG10_1X10,
+		MEDIA_BUS_FMT_SBGGR10_1X10, MEDIA_BUS_FMT_SGBRG10_1X10,
+	};
+	static const u32 sizes[][2] = {
+		{ 2016, 1512 }, { 4032, 3024 }, { 2000, 1128 },
+	};
+	struct pix_test *t = test->priv;
+	struct vfe_stats *stats = &pix_line(t)->stats;
+	struct camss_stats_awb_bg *dst;
+	u8 *raw;
+	unsigned int i, j;
+
+	dst = kunit_kzalloc(test, VFE_BG_BLOCK_SIZE, GFP_KERNEL);
+	raw = kunit_kzalloc(test, VFE_BG_DMA_SIZE, GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, dst);
+	KUNIT_ASSERT_NOT_NULL(test, raw);
+	t->camss.res = &pixel_res;
+	KUNIT_EXPECT_EQ(test, vfe_bg_source(&t->camss), VFE_BG_SOURCE_UNVERIFIED);
+	for (j = 0; j < ARRAY_SIZE(sizes); j++) {
+		for (i = 0; i < ARRAY_SIZE(codes); i++) {
+			vfe_bg_capture_snapshot(stats, vfe_bg_source(&t->camss),
+						codes[i], sizes[j][0], sizes[j][1]);
+			memset(dst, 0, VFE_BG_BLOCK_SIZE);
+			vfe_bg_serialize(dst, raw, stats, CAMSS_STATS_AWB_BG_EXPERIMENTAL);
+			KUNIT_EXPECT_EQ(test, dst->sample_bits, 0);
+			KUNIT_EXPECT_EQ(test, dst->config_flags, CAMSS_AWB_BG_SCALE_UNVERIFIED);
+			KUNIT_EXPECT_EQ(test, dst->mbus_code, codes[i]);
+		}
+	}
+
+	vfe_bg_capture_snapshot(stats, VFE_BG_SOURCE_SC7180,
+				MEDIA_BUS_FMT_SGRBG10_1X10, 2000, 1128);
+	/* A worker must use the stream snapshot, not later mutable formats. */
+	pix_line(t)->fmt[MSM_VFE_PAD_SINK].code = MEDIA_BUS_FMT_SRGGB10_1X10;
+	pix_line(t)->fmt[MSM_VFE_PAD_SINK].width = 4032;
+	memset(dst, 0, VFE_BG_BLOCK_SIZE);
+	vfe_bg_serialize(dst, raw, stats, CAMSS_STATS_AWB_BG_EXPERIMENTAL);
+	KUNIT_EXPECT_EQ(test, dst->sample_bits, 14);
+	KUNIT_EXPECT_EQ(test, dst->config_flags, 0);
+	vfe_bg_capture_snapshot(stats, VFE_BG_SOURCE_SC7180,
+				MEDIA_BUS_FMT_SGRBG10_1X10, 2016, 1512);
+	memset(dst, 0, VFE_BG_BLOCK_SIZE);
+	vfe_bg_serialize(dst, raw, stats, CAMSS_STATS_AWB_BG_EXPERIMENTAL);
+	KUNIT_EXPECT_EQ(test, dst->sample_bits, 0);
+	KUNIT_EXPECT_EQ(test, dst->config_flags, CAMSS_AWB_BG_SCALE_UNVERIFIED);
+}
+
 static void pix_test_bg_order(struct kunit *test)
 {
 	vfe170_awbbg = true;
@@ -2202,7 +2255,8 @@ static void pix_test_bg_serialization(struct kunit *test)
 		put_unaligned_le16(164, r + 22);
 	}
 	frame.cpu = src;
-	pix_line(t)->stats.bg_mbus_code = MEDIA_BUS_FMT_SGRBG10_1X10;
+	vfe_bg_capture_snapshot(&pix_line(t)->stats, VFE_BG_SOURCE_SC7180,
+				MEDIA_BUS_FMT_SGRBG10_1X10, PIX_TEST_W, PIX_TEST_H);
 	buf.vb.vb2_buf.vb2_queue = &queue;
 	buf.vb.vb2_buf.num_planes = 1;
 	buf.vb.vb2_buf.planes[0].mem_priv = dst;
@@ -2229,7 +2283,8 @@ static void pix_test_bg_serialization(struct kunit *test)
 		KUNIT_EXPECT_EQ(test, bg->regions[i].sat_r_sum, 0);
 		KUNIT_EXPECT_EQ(test, bg->regions[i].sat_gb_cnt, 0);
 	}
-	pix_line(t)->stats.bg_mbus_code = MEDIA_BUS_FMT_SRGGB10_1X10;
+	vfe_bg_capture_snapshot(&pix_line(t)->stats, VFE_BG_SOURCE_SC7180,
+				MEDIA_BUS_FMT_SRGGB10_1X10, PIX_TEST_W, PIX_TEST_H);
 	KUNIT_ASSERT_EQ(test, vfe_bhist_copy(NULL, &ring, &frame, &buf), 0);
 	KUNIT_EXPECT_EQ(test, bg->config_flags, CAMSS_AWB_BG_SCALE_UNVERIFIED);
 	KUNIT_EXPECT_EQ(test, bg->sample_bits, 0);
@@ -2916,6 +2971,7 @@ static struct kunit_case pix_test_cases[] = {
 	KUNIT_CASE(pix_test_bg_registers_and_lifetime),
 	KUNIT_CASE(pix_test_bg_mode_gate),
 	KUNIT_CASE(pix_test_bg_pixel_geometry),
+	KUNIT_CASE(pix_test_bg_source_qualification),
 	KUNIT_CASE(pix_test_bg_order),
 	KUNIT_CASE(pix_test_bg_serialization),
 	KUNIT_CASE(pix_test_bhist_serialization),

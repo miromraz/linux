@@ -15,6 +15,7 @@
 #include <linux/list.h>
 #include <linux/module.h>
 #include <linux/mutex.h>
+#include <linux/of.h>
 #include <linux/unaligned.h>
 #include <media/v4l2-event.h>
 
@@ -1122,6 +1123,32 @@ static int vfe_bg_geometry(struct vfe_bg_geometry *grid, u32 width, u32 height)
 	return 0;
 }
 
+enum vfe_bg_source {
+	VFE_BG_SOURCE_UNVERIFIED,
+	VFE_BG_SOURCE_SC7180,
+};
+
+static enum vfe_bg_source vfe_bg_source(const struct camss *camss)
+{
+	/* No Bayer phase of SM7150 has a measured statistics domain yet. */
+	if (camss->res->version == CAMSS_7150)
+		return VFE_BG_SOURCE_UNVERIFIED;
+	if (of_device_is_compatible(camss->dev->of_node, "qcom,sc7180-camss"))
+		return VFE_BG_SOURCE_SC7180;
+	return VFE_BG_SOURCE_UNVERIFIED;
+}
+
+static void vfe_bg_capture_snapshot(struct vfe_stats *stats,
+				    enum vfe_bg_source source,
+				    u32 code, u32 width, u32 height)
+{
+	stats->bg_mbus_code = code;
+	/* Only this exact A52 source/mode was measured with bars and fade. */
+	stats->bg_scale_verified = source == VFE_BG_SOURCE_SC7180 &&
+		!vfe170_3a && code == MEDIA_BUS_FMT_SGRBG10_1X10 &&
+		width == 2000 && height == 1128;
+}
+
 static void vfe_bg_serialize(struct camss_stats_awb_bg *dst, const u8 *src,
 			     const struct vfe_stats *stats, u16 type)
 {
@@ -1131,10 +1158,8 @@ static void vfe_bg_serialize(struct camss_stats_awb_bg *dst, const u8 *src,
 	/* The caller zeroes the entire container, including all saturated fields. */
 	dst->header.type = type;
 	dst->header.size = tl ? VFE_TL_BG_BLOCK_SIZE : VFE_BG_BLOCK_SIZE;
-	/* Fixed GRBG10 mode measured with bars/fade, including post-BLS sums.
-	 * Other input phases keep the explicit unverified-domain marker.
-	 */
-	if (!vfe170_3a && stats->bg_mbus_code == MEDIA_BUS_FMT_SGRBG10_1X10)
+	/* Use only the source/mode qualification frozen before DMA starts. */
+	if (stats->bg_scale_verified)
 		dst->sample_bits = 14;
 	else
 		dst->config_flags = CAMSS_AWB_BG_SCALE_UNVERIFIED;
@@ -1799,7 +1824,8 @@ static int vfe_pix_enable(struct vfe_line *line)
 
 
 	if (vfe170_bhist) {
-		line->stats.bg_mbus_code = sink->code;
+		vfe_bg_capture_snapshot(&line->stats, vfe_bg_source(vfe->camss),
+					sink->code, w, h);
 		vfe_bhist_config(vfe, w, h);
 		vfe_pix_ring_start(vfe, &st->ring[VFE_PIX_RING_STATS], &vfe_bhist_ops,
 				   &line->stats.pending, stats_frame, vfe_stats_dma_size());
