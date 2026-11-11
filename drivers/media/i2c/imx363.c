@@ -826,6 +826,10 @@ static int imx363_set_pad_format(struct v4l2_subdev *sd,
 		ret = __v4l2_ctrl_s_ctrl(imx363->vblank, vblank_def);
 		if (ret)
 			goto out_unlock;
+		/* The new mode height matters even if VBLANK did not change. */
+		ret = imx363_adjust_exposure_range(imx363);
+		if (ret)
+			goto out_unlock;
 		h_blank =
 			imx363->link_freq_configs[mode->link_freq_index].pixels_per_line
 			 - imx363->cur_mode->width;
