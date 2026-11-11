@@ -8,6 +8,7 @@
  */
 
 #include <linux/dma-mapping.h>
+#include <linux/highmem.h>
 #include <linux/interrupt.h>
 #include <linux/io.h>
 #include <linux/iopoll.h>
@@ -16,6 +17,7 @@
 #include <linux/module.h>
 #include <linux/mutex.h>
 #include <linux/of.h>
+#include <linux/scatterlist.h>
 #include <linux/unaligned.h>
 #include <media/v4l2-event.h>
 
@@ -1356,13 +1358,52 @@ static bool vfe_pix_delivering(struct vfe_output *output)
 	return output->state == VFE_OUTPUT_ON && !output->pix.faulted;
 }
 
-/* DMA frame lifetime, KUnit static stub points */
-static void *vfe_pix_frame_alloc(struct vfe_device *vfe, size_t size, dma_addr_t *dma)
+static void *vfe_pix_frame_vmap(struct device *dev, size_t size, struct sg_table *sgt)
 {
-	KUNIT_STATIC_STUB_REDIRECT(vfe_pix_frame_alloc, vfe, size, dma);
+	KUNIT_STATIC_STUB_REDIRECT(vfe_pix_frame_vmap, dev, size, sgt);
 
-	return dma_alloc_noncoherent(vfe->camss->dev, size, dma, DMA_FROM_DEVICE,
-				     GFP_KERNEL);
+	return dma_vmap_noncontiguous(dev, size, sgt);
+}
+
+/* DMA frame lifetime, KUnit static stub points */
+static int vfe_pix_frame_alloc(struct vfe_device *vfe, size_t size,
+			       struct vfe_pix_frame *f)
+{
+	struct device *dev = vfe->camss->dev;
+	struct sg_table *sgt;
+	dma_addr_t dma;
+	void *cpu;
+	int ret = -ENOMEM;
+
+	KUNIT_STATIC_STUB_REDIRECT(vfe_pix_frame_alloc, vfe, size, f);
+
+	if (!size)
+		return -EINVAL;
+
+	/* The SMMU supplies a contiguous DMA address without contiguous pages. */
+	sgt = dma_alloc_noncontiguous(dev, size, DMA_FROM_DEVICE, GFP_KERNEL, 0);
+	if (!sgt)
+		return -ENOMEM;
+
+	dma = sg_dma_address(sgt->sgl);
+	if (sgt->nents != 1 || sg_dma_len(sgt->sgl) < size ||
+	    dma > U32_MAX || size - 1 > U32_MAX - dma) {
+		ret = -EOVERFLOW;
+		goto free_sgt;
+	}
+
+	cpu = vfe_pix_frame_vmap(dev, size, sgt);
+	if (!cpu)
+		goto free_sgt;
+
+	f->cpu = cpu;
+	f->dma = dma;
+	f->sgt = sgt;
+	return 0;
+
+free_sgt:
+	dma_free_noncontiguous(dev, size, sgt, DMA_FROM_DEVICE);
+	return ret;
 }
 
 static void vfe_pix_frame_free(struct vfe_device *vfe, size_t size,
@@ -1370,7 +1411,8 @@ static void vfe_pix_frame_free(struct vfe_device *vfe, size_t size,
 {
 	KUNIT_STATIC_STUB_REDIRECT(vfe_pix_frame_free, vfe, size, f);
 
-	dma_free_noncoherent(vfe->camss->dev, size, f->cpu, f->dma, DMA_FROM_DEVICE);
+	dma_vunmap_noncontiguous(vfe->camss->dev, f->cpu);
+	dma_free_noncontiguous(vfe->camss->dev, size, f->sgt, DMA_FROM_DEVICE);
 }
 
 /*
@@ -1470,7 +1512,8 @@ static void vfe_pix_frame_to_cpu(struct vfe_device *vfe, size_t size,
 {
 	KUNIT_STATIC_STUB_REDIRECT(vfe_pix_frame_to_cpu, vfe, size, f);
 
-	dma_sync_single_for_cpu(vfe->camss->dev, f->dma, size, DMA_FROM_DEVICE);
+	dma_sync_sgtable_for_cpu(vfe->camss->dev, f->sgt, DMA_FROM_DEVICE);
+	invalidate_kernel_vmap_range(f->cpu, size);
 }
 
 /*
@@ -1483,7 +1526,8 @@ static void vfe_pix_frame_to_device(struct vfe_device *vfe, size_t size,
 {
 	KUNIT_STATIC_STUB_REDIRECT(vfe_pix_frame_to_device, vfe, size, f);
 
-	dma_sync_single_for_device(vfe->camss->dev, f->dma, size, DMA_FROM_DEVICE);
+	flush_kernel_vmap_range(f->cpu, size);
+	dma_sync_sgtable_for_device(vfe->camss->dev, f->sgt, DMA_FROM_DEVICE);
 }
 
 /* Fail the vb2 queue after a fault. A KUnit static stub point. */
@@ -1587,12 +1631,13 @@ static int vfe_pix_ring_alloc(struct vfe_device *vfe, struct vfe_pix_frame *fram
 			      size_t size)
 {
 	unsigned int i;
+	int ret;
 
 	for (i = 0; i < VFE_PIX_STAGING_NUM + 1; i++) {
-		frame[i].cpu = vfe_pix_frame_alloc(vfe, size, &frame[i].dma);
-		if (!frame[i].cpu) {
+		ret = vfe_pix_frame_alloc(vfe, size, &frame[i]);
+		if (ret) {
 			vfe_pix_frames_free(vfe, frame, size);
-			return -ENOMEM;
+			return ret;
 		}
 		/* clean the allocator's dirty lines before any address is published */
 		vfe_pix_frame_to_device(vfe, size, &frame[i]);
