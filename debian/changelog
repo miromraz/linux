@@ -1,3 +1,14 @@
+linux-sunfish (7.2.8-sm7150-camera2-20261111.5) trixie; urgency=medium
+
+  * Cluster main-sensor exposure and gains under the stock group-hold sequence,
+    preserving the dynamic exposure range and committed VBLANK snapshots.
+  * Propagate nested clamp/transfer errors and always attempt hold release.
+  * Bound the initial exposure control to the configured frame length.
+  * Add actual V4L2/CCI fault and range tests; retain the disabled ICP provider
+    and combined voice/modem/fingerprint baseline. Hardware remains unqualified.
+
+ -- Miroslav Mraz <mraz.miro@seznam.cz>  Wed, 11 Nov 2026 14:40:00 +0000
+
 linux-sunfish (7.2.8-sm7150-camera2-20261111.4) trixie; urgency=medium
 
   * Correct IMX363 analogue limits to the stock 512/(512-code), 0..448 model.
