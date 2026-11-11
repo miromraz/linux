@@ -38,7 +38,7 @@ static int imx363_test_bus_write(void *context, const void *data, size_t count)
 }
 
 static int imx363_test_bus_read(void *context, const void *reg, size_t reg_size,
-				 void *val, size_t val_size)
+				void *val, size_t val_size)
 {
 	return -EOPNOTSUPP;
 }
@@ -92,7 +92,7 @@ static int imx363_test_init(struct kunit *test)
 		return PTR_ERR(dev);
 
 	ctx->sensor.regmap = regmap_init(dev, &imx363_test_bus, ctx,
-					&imx363_test_regmap_config);
+					 &imx363_test_regmap_config);
 	if (IS_ERR(ctx->sensor.regmap))
 		return PTR_ERR(ctx->sensor.regmap);
 
