@@ -3801,8 +3801,9 @@
 			      <0 0x0ac10000 0 0x8000>,
 			      <0 0x0ac18000 0 0x3000>,
 			      <0 0x0ac87000 0 0x3000>,
-			      <0 0x0ac91000 0 0x3000>;
-			reg-names = "qgic", "sierra", "csr", "ipe0", "ipe1";
+			      <0 0x0ac91000 0 0x3000>,
+			      <0 0x0ac6f000 0 0x3000>;
+			reg-names = "qgic", "sierra", "csr", "ipe0", "ipe1", "bps";
 			interrupts = <GIC_SPI 463 IRQ_TYPE_EDGE_RISING>;
 			clocks = <&gcc GCC_CAMERA_HF_AXI_CLK>,
 				 <&gcc GCC_CAMERA_SF_AXI_CLK>,
@@ -3993,13 +3994,9 @@
 			      <0 0x0acaf000 0 0x5200>,
 			      <0 0x0acb6000 0 0x5200>,
 			      <0 0x0acc4000 0 0x4000>,
-			      <0 0x0ac6f000 0 0x3000>,
 			      <0 0x0ac42000 0 0x6000>,
 			      <0 0x0ac48000 0 0x1000>,
 			      <0 0x0ac40000 0 0x1000>,
-			      <0 0x0ac18000 0 0x3000>,
-			      <0 0x0ac00000 0 0x6000>,
-			      <0 0x0ac10000 0 0x8000>,
 			      <0 0x0ac52000 0 0x4000>,
 			      <0 0x0ac4e000 0 0x4000>,
 			      <0 0x0ac6b000 0 0x0a00>;
@@ -4010,13 +4007,9 @@
 				    "vfe0",
 				    "vfe1",
 				    "vfe_lite",
-				    "bps",
 				    "camnoc",
 				    "cpas_cdm",
 				    "cpas_top",
-				    "ipc_csr",
-				    "ipc_qgic",
-				    "ipc_sierra",
 				    "jpeg_dma",
 				    "jpeg_enc",
 				    "lrme";
