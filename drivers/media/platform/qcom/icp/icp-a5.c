@@ -667,7 +667,7 @@ static int icp_config_alloc(struct icp_a5 *icp, struct icp_config_buffer *buffer
 	return 0;
 }
 
-/* Called only after MEM_UNMAP/DESTROY ACKs or confirmed halt/domain detach. */
+/* Called after MEM_UNMAP/DESTROY ACKs, or stop with no outstanding image DMA. */
 static int icp_config_release(struct icp_a5 *icp, struct icp_config_buffer *buffer)
 {
 	if (!buffer->cpu)
@@ -738,17 +738,26 @@ static int icp_session_map(struct icp_ipe_session *session, bool map)
 }
 
 /* The caller holds session_lock. Called after confirmed hardware quiescence. */
+static bool icp_has_inflight_frame(struct icp_a5 *icp)
+{
+	struct icp_ipe_session *session;
+
+	list_for_each_entry(session, &icp->sessions, list)
+		if (session->frame_submitted)
+			return true;
+	return false;
+}
+
 static int icp_retire_sessions(struct icp_a5 *icp)
 {
 	struct icp_ipe_session *session, *next;
 	int ret, error = 0;
 
 	/* CPU halt and reset ACKs cannot retire an uncertain image-engine DMA. */
-	list_for_each_entry(session, &icp->sessions, list)
-		if (session->frame_submitted) {
-			icp->wedged = true;
-			return -EBUSY;
-		}
+	if (icp_has_inflight_frame(icp)) {
+		icp->wedged = true;
+		return -EBUSY;
+	}
 
 	list_for_each_entry_safe(session, next, &icp->sessions, list) {
 		if (!session->dead && !session->closed)
@@ -948,15 +957,19 @@ static int icp_session_job_map(struct icp_ipe_session *session, bool map)
 }
 
 int icp_ipe_session_process(struct icp_ipe_session *session, struct dma_buf *input,
-			    struct dma_buf *output, u32 request_id)
+			    struct dma_buf *output, u32 request_id,
+			    struct icp_ipe_process_status *status)
 {
 	struct icp_hfi_frame_result result;
-	struct icp_ipe_reset_result reset;
 	struct icp_a5 *icp;
 	__le32 packet[10], address;
 	u64 cookie;
+	bool completed = false;
 	int ret, bytes;
 
+	if (!status)
+		return -EINVAL;
+	memset(status, 0, sizeof(*status));
 	if (!session)
 		return -EINVAL;
 	icp = session->icp;
@@ -969,6 +982,8 @@ int icp_ipe_session_process(struct icp_ipe_session *session, struct dma_buf *inp
 		ret = -EBUSY;
 	else if (!session->configured)
 		ret = -EINVAL;
+	else if (!icp->hfi_ready)
+		ret = -EHOSTDOWN;
 	else if (!icp->pc_disabled)
 		ret = -EOPNOTSUPP;
 	if (ret)
@@ -999,17 +1014,19 @@ int icp_ipe_session_process(struct icp_ipe_session *session, struct dma_buf *inp
 		ret = icp_ipe_job_result_validate(session->job, &result);
 	if (ret && session->frame_submitted) {
 		icp_fail(icp, ret);
-		/* Contain further commands, but do not mistake reset for AXI drain. */
-		if (!icp_halt(icp) && icp->ipe_hw)
-			icp_ipe_hw_stop(icp->ipe_hw, &reset);
+		/* Stop the command producer. Do not reset an AXI master whose
+		 * transactions may still be outstanding in CAMNOC.
+		 */
+		icp_halt(icp);
 		icp->wedged = true;
-		dev_err(icp->dev, "IPE frame %u failed; retaining job DMA and power until reboot\n",
+		dev_err(icp->dev, "IPE frame %u failed; retaining DMA, clocks and CX vote; system sleep unavailable until reboot\n",
 			request_id);
 		goto unlock;
 	}
 	if (ret)
 		goto unlock;
 	/* The matched successful firmware completion follows engine idle events. */
+	completed = true;
 	session->frame_submitted = false;
 	ret = icp_session_job_map(session, false);
 	if (ret)
@@ -1017,6 +1034,9 @@ int icp_ipe_session_process(struct icp_ipe_session *session, struct dma_buf *inp
 	icp_ipe_job_release(session->job);
 	session->job = NULL;
 unlock:
+	status->frame_completed = completed;
+	status->dma_retained = !!session->job;
+	status->dma_uncertain = session->frame_submitted;
 	mutex_unlock(&icp->session_lock);
 	device_unlock(icp->dev);
 	return ret;
@@ -1273,6 +1293,10 @@ static int icp_runtime_suspend_locked(struct device *dev)
 	struct icp_ipe_reset_result reset;
 	int ret;
 
+	if (icp_has_inflight_frame(icp)) {
+		icp->wedged = true;
+		return -EBUSY;
+	}
 	if (icp->wedged)
 		return -EBUSY;
 	if (icp->active_sessions && !icp->removing && !icp->system_suspending)
@@ -1485,6 +1509,23 @@ static int icp_get_resources(struct icp_a5 *icp, struct platform_device *pdev)
 	return ret;
 }
 
+static int icp_require_cold_domains(struct device * const domains[3])
+{
+	unsigned int i;
+
+	/* These are the exclusive BPS/IPE domains, not shared TITAN_TOP. An ON
+	 * domain can be a retained initiator after a failed frame or kexec.
+	 * Refuse before our first power vote or any SID translation change.
+	 */
+	for (i = 0; i < 3; i++) {
+		if (!domains[i] || !domains[i]->pm_domain)
+			return -ENODEV;
+		if (dev_pm_genpd_is_on(domains[i]))
+			return -EBUSY;
+	}
+	return 0;
+}
+
 static int icp_probe(struct platform_device *pdev)
 {
 	struct icp_a5 *icp;
@@ -1506,6 +1547,11 @@ static int icp_probe(struct platform_device *pdev)
 	ret = icp_get_resources(icp, pdev);
 	if (ret)
 		goto free;
+	ret = icp_require_cold_domains(&icp->domains->pd_devs[1]);
+	if (ret) {
+		dev_err(icp->dev, "processing domains are not proven off; refusing warm-owner takeover\n");
+		goto free;
+	}
 	/* Registering an IOMMU client installs its default domain. First prove
 	 * that no prior A5 owner is running, before replacing its translations.
 	 * Keep device registration outside the runtime resume callback, because
