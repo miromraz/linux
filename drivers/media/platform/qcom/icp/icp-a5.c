@@ -5,7 +5,6 @@
 #include <linux/completion.h>
 #include <linux/dma-mapping.h>
 #include <linux/firmware.h>
-#include <linux/genalloc.h>
 #include <linux/interconnect.h>
 #include <linux/interrupt.h>
 #include <linux/io.h>
@@ -20,6 +19,7 @@
 #include <linux/of.h>
 #include <linux/of_address.h>
 #include <linux/of_device.h>
+#include <linux/overflow.h>
 #include <linux/platform_device.h>
 #include <linux/pm_domain.h>
 #include <linux/pm_runtime.h>
@@ -31,6 +31,7 @@
 
 #include "icp-hfi.h"
 #include "icp-ipe.h"
+#include "icp-ipe-hw.h"
 #include "icp.h"
 
 /* Stock SM7150 A5 address space, independent of the host DMA domain. */
@@ -39,8 +40,8 @@
 #define ICP_SHARED_SIZE		0x09600000
 #define ICP_SECHEAP_IOVA		0x10a00000
 #define ICP_QDSS_IOVA		0x10b00000
-#define ICP_IMAGE_IOVA		0x10c00000
-#define ICP_IMAGE_SIZE		0xa9c00000
+#define ICP_IMAGE_IOVA		ICP_IPE_IMAGE_IOVA
+#define ICP_IMAGE_SIZE		ICP_IPE_IMAGE_SIZE
 #define ICP_HFI_SIZE		SZ_256K
 #define ICP_HEAP_SIZE		SZ_1M
 #define ICP_TRACE_SIZE		SZ_1M
@@ -106,10 +107,8 @@ struct icp_a5;
 struct icp_config_buffer {
 	void *cpu;
 	dma_addr_t dma;
-	struct sg_table sgt;
 	u32 iova;
 	size_t size;
-	bool mapped;
 };
 
 struct icp_config_buffer_ops {
@@ -148,9 +147,9 @@ struct icp_a5 {
 	bool have_sgt;
 	struct platform_device *context;
 	struct iommu_domain *domain;
+	struct icp_ipe_hw *ipe_hw;
 	unsigned int mapped;
 	struct icp_hfi_qtbl *queues;
-	struct gen_pool *iova_pool;
 	const struct icp_config_buffer_ops *buffer_ops;
 	struct mutex session_lock;
 	struct list_head sessions;
@@ -202,16 +201,6 @@ static void icp_fail(struct icp_a5 *icp, int error)
 	spin_unlock_irqrestore(&icp->reply_lock, flags);
 	if (wake)
 		complete(&icp->reply);
-}
-
-static int icp_iommu_fault(struct iommu_domain *domain, struct device *dev,
-			   unsigned long iova, int flags, void *data)
-{
-	struct icp_a5 *icp = data;
-
-	dev_err_ratelimited(icp->dev, "ICP SMMU fault at %#lx, flags %#x\n", iova, flags);
-	icp_fail(icp, -EFAULT);
-	return -ENOSYS;
 }
 
 static void icp_receive(struct icp_a5 *icp, const void *packet, size_t size)
@@ -473,6 +462,21 @@ static void icp_power_off(struct icp_a5 *icp)
 	icp_voltage_off(icp);
 }
 
+/* A bound context pins the DMA default domain against a sysfs type change. */
+static int icp_context_probe(struct platform_device *pdev)
+{
+	return 0;
+}
+
+static struct platform_driver icp_context_driver = {
+	.probe = icp_context_probe,
+	.driver = {
+		.name = "qcom-icp-iommu",
+		.suppress_bind_attrs = true,
+		.probe_type = PROBE_FORCE_SYNCHRONOUS,
+	},
+};
+
 static int icp_register_context_device(struct icp_a5 *icp, struct fwnode_handle *fwnode)
 {
 	struct platform_device_info info = {
@@ -502,44 +506,74 @@ static int icp_register_context(struct icp_a5 *icp)
 	ret = icp_register_context_device(icp, of_fwnode_handle(node));
 	if (ret)
 		goto put_node;
-	ret = of_dma_configure(&icp->context->dev, node, true);
-	if (ret) {
-		platform_device_unregister(icp->context);
-		icp->context = NULL;
-	}
+	/* platform DMA configuration runs before the context driver's probe. */
+	if (!icp->context->dev.driver)
+		ret = -EPROBE_DEFER;
 put_node:
 	of_node_put(node);
 	return ret;
 }
 
-static int icp_attach_context(struct icp_a5 *icp)
+static bool icp_reserved_range(struct list_head *regions, u64 start, u64 end)
 {
-	int ret;
+	struct iommu_resv_region *region;
+	u64 cursor = start;
 
-	icp->domain = iommu_paging_domain_alloc(&icp->context->dev);
-	if (IS_ERR(icp->domain)) {
-		ret = PTR_ERR(icp->domain);
-		icp->domain = NULL;
-		return ret;
+	while (cursor < end) {
+		u64 next = cursor;
+
+		list_for_each_entry(region, regions, list) {
+			u64 limit;
+
+			if (region->type != IOMMU_RESV_RESERVED ||
+			    check_add_overflow((u64)region->start, (u64)region->length, &limit))
+				continue;
+			if (region->start <= cursor && limit > next)
+				next = limit;
+		}
+		if (next == cursor)
+			return false;
+		cursor = next;
 	}
-	ret = iommu_attach_device(icp->domain, &icp->context->dev);
-	if (ret)
-		goto free_domain;
-	iommu_set_fault_handler(icp->domain, icp_iommu_fault, icp);
-	return 0;
-free_domain:
-	iommu_domain_free(icp->domain);
-	icp->domain = NULL;
-	return ret;
+	return true;
 }
 
-static void icp_detach_context(struct icp_a5 *icp)
+static int icp_context_group_member(struct device *dev, void *data)
 {
-	if (!icp->domain)
-		return;
-	iommu_detach_device(icp->domain, &icp->context->dev);
-	iommu_domain_free(icp->domain);
-	icp->domain = NULL;
+	return dev == data ? 0 : -EBUSY;
+}
+
+static int icp_configure_dma_context(struct icp_a5 *icp)
+{
+	struct device *dev = &icp->context->dev;
+	struct iommu_group *group;
+	LIST_HEAD(regions);
+	int ret;
+
+	ret = dma_set_mask_and_coherent(dev, DMA_BIT_MASK(32));
+	if (ret)
+		return ret;
+	dma_set_max_seg_size(dev, U32_MAX);
+	/* DMA-BUF attachments must use the domain actually attached to the SIDs.
+	 * A separately attached paging domain leaves DMA-IOMMU mappings behind
+	 * in the inactive default domain, and imported SG pages are not public.
+	 */
+	icp->domain = iommu_get_domain_for_dev(dev);
+	if (!icp->domain || !iommu_is_dma_domain(icp->domain))
+		return -ENODEV;
+	group = iommu_group_get(dev);
+	if (!group)
+		return -ENODEV;
+	ret = iommu_group_for_each_dev(group, dev, icp_context_group_member);
+	iommu_group_put(group);
+	if (ret)
+		return ret;
+	iommu_get_resv_regions(dev, &regions);
+	ret = icp_reserved_range(&regions, 0, ICP_IMAGE_IOVA) &&
+	      icp_reserved_range(&regions, (u64)ICP_IMAGE_IOVA + ICP_IMAGE_SIZE,
+				  (u64)U32_MAX + 1) ? 0 : -EINVAL;
+	iommu_put_resv_regions(dev, &regions);
+	return ret;
 }
 
 static void icp_mapping(struct icp_a5 *icp, unsigned int i,
@@ -589,41 +623,21 @@ static int icp_map(struct icp_a5 *icp)
 
 static int icp_config_alloc(struct icp_a5 *icp, struct icp_config_buffer *buffer)
 {
-	int ret;
+	u64 end;
 
 	buffer->size = PAGE_ALIGN(sizeof(struct icp_ipe_config_io));
-	buffer->iova = gen_pool_alloc(icp->iova_pool, buffer->size);
-	if (!buffer->iova)
+	buffer->cpu = dma_alloc_coherent(&icp->context->dev, buffer->size,
+					 &buffer->dma, GFP_KERNEL);
+	if (!buffer->cpu)
 		return -ENOMEM;
-	buffer->cpu = dma_alloc_coherent(icp->dev, buffer->size, &buffer->dma, GFP_KERNEL);
-	if (!buffer->cpu) {
-		ret = -ENOMEM;
-		goto free_iova;
+	if (check_add_overflow((u64)buffer->dma, (u64)buffer->size, &end) ||
+	    buffer->dma < ICP_IMAGE_IOVA || end > (u64)ICP_IMAGE_IOVA + ICP_IMAGE_SIZE) {
+		dma_free_coherent(&icp->context->dev, buffer->size, buffer->cpu, buffer->dma);
+		memset(buffer, 0, sizeof(*buffer));
+		return -ERANGE;
 	}
-	ret = dma_get_sgtable(icp->dev, &buffer->sgt, buffer->cpu,
-			      buffer->dma, buffer->size);
-	if (ret)
-		goto free_dma;
-	if (buffer->sgt.orig_nents != 1 || buffer->sgt.sgl->length < buffer->size) {
-		ret = -EINVAL;
-		goto free_sgt;
-	}
-	ret = iommu_map(icp->domain, buffer->iova, sg_phys(buffer->sgt.sgl),
-			buffer->size, IOMMU_READ | IOMMU_WRITE, GFP_KERNEL);
-	if (ret)
-		goto free_sgt;
-	buffer->mapped = true;
+	buffer->iova = buffer->dma;
 	return 0;
-
-free_sgt:
-	sg_free_table(&buffer->sgt);
-free_dma:
-	dma_free_coherent(icp->dev, buffer->size, buffer->cpu, buffer->dma);
-	buffer->cpu = NULL;
-free_iova:
-	gen_pool_free(icp->iova_pool, buffer->iova, buffer->size);
-	buffer->iova = 0;
-	return ret;
 }
 
 /* Called only after MEM_UNMAP/DESTROY ACKs or confirmed halt/domain detach. */
@@ -631,13 +645,7 @@ static int icp_config_release(struct icp_a5 *icp, struct icp_config_buffer *buff
 {
 	if (!buffer->cpu)
 		return 0;
-	if (buffer->mapped && icp->domain &&
-	    iommu_unmap(icp->domain, buffer->iova, buffer->size) != buffer->size)
-		return -EIO;
-	buffer->mapped = false;
-	sg_free_table(&buffer->sgt);
-	dma_free_coherent(icp->dev, buffer->size, buffer->cpu, buffer->dma);
-	gen_pool_free(icp->iova_pool, buffer->iova, buffer->size);
+	dma_free_coherent(&icp->context->dev, buffer->size, buffer->cpu, buffer->dma);
 	memset(buffer, 0, sizeof(*buffer));
 	return 0;
 }
@@ -702,7 +710,7 @@ static int icp_session_map(struct icp_ipe_session *session, bool map)
 	return ret;
 }
 
-/* The caller holds session_lock. Called after A5 halt and domain destruction. */
+/* The caller holds session_lock. Called after confirmed hardware quiescence. */
 static int icp_retire_sessions(struct icp_a5 *icp)
 {
 	struct icp_ipe_session *session, *next;
@@ -1048,6 +1056,7 @@ static int icp_halt(struct icp_a5 *icp)
 static int icp_runtime_resume_locked(struct device *dev)
 {
 	struct icp_a5 *icp = dev_get_drvdata(dev);
+	struct icp_ipe_reset_result reset;
 	const struct firmware *firmware;
 	int ret;
 
@@ -1069,12 +1078,9 @@ static int icp_runtime_resume_locked(struct device *dev)
 	release_firmware(firmware);
 	if (ret < 0)
 		goto power_off;
-	ret = icp_attach_context(icp);
+	ret = icp_ipe_hw_start(icp->ipe_hw, &reset);
 	if (ret)
 		goto power_off;
-	ret = icp_map(icp);
-	if (ret)
-		goto detach;
 	atomic_set(&icp->fault, 0);
 	ret = icp_boot(icp);
 	if (!ret)
@@ -1085,15 +1091,9 @@ static int icp_runtime_resume_locked(struct device *dev)
 		return ret;
 	/* A5 is disabled and no BPS/IPE image job was ever submitted. */
 	icp_power_off(icp);
-	icp_unmap(icp);
-	icp_detach_context(icp);
 	if (icp_retire_sessions(icp))
 		return ret ?: -EIO;
 	goto put_module;
-detach:
-	icp_detach_context(icp);
-	if (icp_retire_sessions(icp))
-		return ret ?: -EIO;
 power_off:
 	icp_power_off(icp);
 put_module:
@@ -1105,6 +1105,7 @@ put_module:
 static int icp_runtime_suspend_locked(struct device *dev)
 {
 	struct icp_a5 *icp = dev_get_drvdata(dev);
+	struct icp_ipe_reset_result reset;
 	int ret;
 
 	if (icp->wedged)
@@ -1114,9 +1115,14 @@ static int icp_runtime_suspend_locked(struct device *dev)
 	ret = icp_halt(icp);
 	if (ret)
 		return ret;
+	if (icp->ipe_hw) {
+		ret = icp_ipe_hw_stop(icp->ipe_hw, &reset);
+		if (ret) {
+			icp->wedged = true;
+			return ret;
+		}
+	}
 	icp_power_off(icp);
-	icp_unmap(icp);
-	icp_detach_context(icp);
 	ret = icp_retire_sessions(icp);
 	if (ret)
 		return ret;
@@ -1178,6 +1184,10 @@ static int icp_system_suspend(struct device *dev)
 static void icp_keep_resources(struct icp_a5 *icp)
 {
 	icp->removing = true;
+	if (!icp->module_held) {
+		__module_get(THIS_MODULE);
+		icp->module_held = true;
+	}
 	dev_crit(icp->dev, "A5 halt unconfirmed; retaining DMA, mappings, IRQ and power until reboot\n");
 	mutex_lock(&icp_quarantine_lock);
 	list_add_tail(&icp->quarantine, &icp_quarantine);
@@ -1186,6 +1196,8 @@ static void icp_keep_resources(struct icp_a5 *icp)
 
 static void icp_free_resources(struct icp_a5 *icp)
 {
+	if (icp->mapped)
+		icp_unmap(icp);
 	if (icp->context)
 		platform_device_unregister(icp->context);
 	if (icp->irq_requested)
@@ -1196,8 +1208,7 @@ static void icp_free_resources(struct icp_a5 *icp)
 		dma_free_coherent(icp->dev, ICP_DMA_SIZE, icp->shared, icp->shared_dma);
 	if (icp->firmware)
 		memunmap(icp->firmware);
-	if (icp->iova_pool)
-		gen_pool_destroy(icp->iova_pool);
+	icp_ipe_hw_put(icp->ipe_hw);
 	if (icp->domains)
 		dev_pm_domain_detach_list(icp->domains);
 	icc_put(icp->memory);
@@ -1225,6 +1236,7 @@ static int icp_get_resources(struct icp_a5 *icp, struct platform_device *pdev)
 	struct device *dev = &pdev->dev;
 	struct device_node *node;
 	struct resource region, *sierra;
+	struct device *ipe_domains[ICP_IPE_NUM_CORES];
 	unsigned int i;
 	int ret;
 
@@ -1267,6 +1279,11 @@ static int icp_get_resources(struct icp_a5 *icp, struct platform_device *pdev)
 		return ret;
 	if (!icp->domains || icp->domains->num_pds != ARRAY_SIZE(icp_domain_names))
 		return -ENODEV;
+	for (i = 0; i < ARRAY_SIZE(ipe_domains); i++)
+		ipe_domains[i] = icp->domains->pd_devs[2 + i];
+	ret = icp_ipe_hw_get(pdev, ipe_domains, &icp->ipe_hw);
+	if (ret)
+		return ret;
 	node = of_parse_phandle(dev->of_node, "memory-region", 0);
 	if (!node)
 		return -EINVAL;
@@ -1293,12 +1310,6 @@ static int icp_get_resources(struct icp_a5 *icp, struct platform_device *pdev)
 	if (icp->shared_sgt.orig_nents != 1 || icp->shared_sgt.sgl->length < ICP_DMA_SIZE)
 		return -EINVAL;
 	icp->queues = icp->shared;
-	icp->iova_pool = gen_pool_create(PAGE_SHIFT, -1);
-	if (!icp->iova_pool)
-		return -ENOMEM;
-	ret = gen_pool_add(icp->iova_pool, ICP_IMAGE_IOVA, ICP_IMAGE_SIZE, -1);
-	if (ret)
-		return ret;
 	icp->irq = platform_get_irq(pdev, 0);
 	if (icp->irq < 0)
 		return icp->irq;
@@ -1330,7 +1341,31 @@ static int icp_probe(struct platform_device *pdev)
 	ret = icp_get_resources(icp, pdev);
 	if (ret)
 		goto free;
-	ret = icp_register_context(icp);
+	/* Registering an IOMMU client installs its default domain. First prove
+	 * that no prior A5 owner is running, before replacing its translations.
+	 * Keep device registration outside the runtime resume callback, because
+	 * driver-core attachment may synchronously resume the child's parent.
+	 */
+	if (!try_module_get(THIS_MODULE)) {
+		ret = -ENODEV;
+		goto free;
+	}
+	icp->module_held = true;
+	ret = icp_power_on(icp);
+	if (ret && icp->wedged) {
+		icp_keep_resources(icp);
+		return ret;
+	}
+	if (!ret)
+		ret = icp_register_context(icp);
+	if (!ret)
+		ret = icp_configure_dma_context(icp);
+	if (!ret)
+		ret = icp_map(icp);
+	if (icp->powered)
+		icp_power_off(icp);
+	icp->module_held = false;
+	module_put(THIS_MODULE);
 	if (ret)
 		goto free;
 	pm_runtime_set_autosuspend_delay(icp->dev, 1000);
@@ -1402,7 +1437,26 @@ static struct platform_driver icp_driver = {
 	.driver = { .name = "qcom-sm7150-icp", .of_match_table = icp_match,
 		.pm = pm_ptr(&icp_pm_ops) },
 };
-module_platform_driver(icp_driver);
+static int __init icp_init(void)
+{
+	int ret;
+
+	ret = platform_driver_register(&icp_context_driver);
+	if (ret)
+		return ret;
+	ret = platform_driver_register(&icp_driver);
+	if (ret)
+		platform_driver_unregister(&icp_context_driver);
+	return ret;
+}
+module_init(icp_init);
+
+static void __exit icp_exit(void)
+{
+	platform_driver_unregister(&icp_driver);
+	platform_driver_unregister(&icp_context_driver);
+}
+module_exit(icp_exit);
 
 MODULE_DESCRIPTION("Qualcomm SM7150 A5 image control processor HFI provider");
 MODULE_LICENSE("GPL");

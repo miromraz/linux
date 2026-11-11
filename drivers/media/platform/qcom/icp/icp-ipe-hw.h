@@ -1,0 +1,42 @@
+/* SPDX-License-Identifier: GPL-2.0-only */
+#ifndef QCOM_ICP_IPE_HW_H
+#define QCOM_ICP_IPE_HW_H
+
+#include <linux/bits.h>
+#include <linux/types.h>
+
+#define ICP_IPE_NUM_CORES	2
+#define ICP_IPE_ALL_CORES	GENMASK(ICP_IPE_NUM_CORES - 1, 0)
+
+struct device;
+struct platform_device;
+struct icp_ipe_hw;
+
+/* Fresh reset acknowledgments, not a bus-drain or image-buffer lifetime fence. */
+struct icp_ipe_reset_result {
+	u32 cdm_done;
+	u32 top_done;
+};
+
+int icp_ipe_hw_get(struct platform_device *pdev,
+		   struct device * const domains[ICP_IPE_NUM_CORES],
+		   struct icp_ipe_hw **out);
+void icp_ipe_hw_put(struct icp_ipe_hw *hw);
+
+/*
+ * The caller holds the existing parent-owned domains, clocks, CX and ICC votes
+ * and stops A5 register access before any of these calls. The helper requests
+ * software GDSC control through genpd and keeps it until the parent powers off.
+ * Start and stop reset both cores, even for a single-core image request.
+ *
+ * A zero return establishes only fresh CDM/TOP reset acknowledgments. It does
+ * not establish AXI drain or authorize releasing a failed/outstanding job's DMA
+ * mappings. Such jobs and the complete owner must remain retained when no
+ * independent DMA-stop proof exists. The result is valid even on partial error.
+ */
+int icp_ipe_hw_start(struct icp_ipe_hw *hw, struct icp_ipe_reset_result *result);
+int icp_ipe_hw_reset(struct icp_ipe_hw *hw, u32 cores,
+		     struct icp_ipe_reset_result *result);
+int icp_ipe_hw_stop(struct icp_ipe_hw *hw, struct icp_ipe_reset_result *result);
+
+#endif
