@@ -1,3 +1,14 @@
+linux-sunfish (7.2.8-sm7150-camera1-20261111.1) trixie; urgency=medium
+
+  * Add the experimental Titan 170 typed ISP parameters and statistics path,
+    preserving the combined voice, modem and fingerprint fixes.
+  * Match the stock IMX363 test-pattern preparation sequence.
+  * Use a separate camera1 kernel/module namespace so staging this experiment
+    cannot overwrite the retained working kernel's modules.
+  * Validate packaged release identity against the declared packaging release.
+
+ -- Miroslav Mraz <mraz.miro@seznam.cz>  Wed, 11 Nov 2026 12:30:00 +0000
+
 linux-sunfish (7.2.8-sm7150-20261107.2+combined1) trixie; urgency=medium
 
   * Combine tested q6voice APR services, sunfish routing and CVD 2.3 support
