@@ -635,9 +635,10 @@ static int imx363_set_ctrl(struct v4l2_ctrl *ctrl)
 	case V4L2_CID_EXPOSURE:
 		/* VBLANK may retain a pending value from TRY or a failed SET. */
 		ret = imx363_update_exposure(imx363,
-			imx363->cur_mode->height + imx363->vblank->cur.val,
-			imx363->exposure->val, imx363->analogue_gain->val,
-			imx363->digital_gain->val);
+					     imx363->cur_mode->height + imx363->vblank->cur.val,
+					     imx363->exposure->val,
+					     imx363->analogue_gain->val,
+					     imx363->digital_gain->val);
 		break;
 	case V4L2_CID_TEST_PATTERN:
 		/* Stock IMX363 sequences clear this companion register first. */
@@ -660,9 +661,10 @@ static int imx363_set_ctrl(struct v4l2_ctrl *ctrl)
 	case V4L2_CID_VBLANK:
 		/* Range adjustment above may have committed a shorter exposure. */
 		ret = imx363_update_exposure(imx363,
-			imx363->cur_mode->height + ctrl->val,
-			imx363->exposure->cur.val, imx363->analogue_gain->cur.val,
-			imx363->digital_gain->cur.val);
+					     imx363->cur_mode->height + ctrl->val,
+					     imx363->exposure->cur.val,
+					     imx363->analogue_gain->cur.val,
+					     imx363->digital_gain->cur.val);
 		break;
 	case V4L2_CID_VFLIP:
 	case V4L2_CID_HFLIP:
@@ -1156,16 +1158,17 @@ static int imx363_init_controls(struct imx363 *imx363)
 				IMX363_EXPOSURE_STEP,
 				IMX363_EXPOSURE_DEFAULT);
 
-	imx363->analogue_gain = v4l2_ctrl_new_std(
-				ctrl_hdlr, &imx363_ctrl_ops, V4L2_CID_ANALOGUE_GAIN,
-				IMX363_ANA_GAIN_MIN, IMX363_ANA_GAIN_MAX,
-				IMX363_ANA_GAIN_STEP, IMX363_ANA_GAIN_DEFAULT);
+	imx363->analogue_gain = v4l2_ctrl_new_std(ctrl_hdlr, &imx363_ctrl_ops,
+						  V4L2_CID_ANALOGUE_GAIN,
+						  IMX363_ANA_GAIN_MIN, IMX363_ANA_GAIN_MAX,
+						  IMX363_ANA_GAIN_STEP,
+						  IMX363_ANA_GAIN_DEFAULT);
 
-	imx363->digital_gain = v4l2_ctrl_new_std(
-				ctrl_hdlr, &imx363_ctrl_ops, V4L2_CID_DIGITAL_GAIN,
-				IMX363_DGTL_GAIN_MIN, IMX363_DGTL_GAIN_MAX,
-				IMX363_DGTL_GAIN_STEP,
-				IMX363_DGTL_GAIN_DEFAULT);
+	imx363->digital_gain = v4l2_ctrl_new_std(ctrl_hdlr, &imx363_ctrl_ops,
+						 V4L2_CID_DIGITAL_GAIN,
+						 IMX363_DGTL_GAIN_MIN, IMX363_DGTL_GAIN_MAX,
+						 IMX363_DGTL_GAIN_STEP,
+						 IMX363_DGTL_GAIN_DEFAULT);
 
 	v4l2_ctrl_new_std(ctrl_hdlr, &imx363_ctrl_ops, V4L2_CID_WIDE_DYNAMIC_RANGE,
 				0, 1, 1, IMX363_HDR_RATIO_DEFAULT);
@@ -1178,7 +1181,7 @@ static int imx363_init_controls(struct imx363 *imx363)
 	if (ctrl_hdlr->error) {
 		ret = ctrl_hdlr->error;
 		dev_err(dev, "%s control init failed (%d)\n",
-				__func__, ret);
+			__func__, ret);
 		goto error;
 	}
 

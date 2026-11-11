@@ -274,6 +274,7 @@ config VIDEO_IMX363_KUNIT_TEST
 	help
 	  Test IMX363 exposure control transactions through the CCI and regmap
 	  helpers, including group hold ordering and transfer failures.
+	  Exercise V4L2 clustering, exposure ranges and runtime PM references.
 	  No sensor hardware is required.
 
 config VIDEO_IMX355
