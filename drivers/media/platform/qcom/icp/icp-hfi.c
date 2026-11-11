@@ -280,7 +280,7 @@ int icp_hfi_async_pack(void *buf, size_t cap, u32 type, u32 opcode,
 
 /* A SET_PROPERTY command has one property ID followed by its value words. */
 int icp_hfi_set_property_pack(void *buf, size_t cap, const u32 *props,
-			     u32 count)
+			      u32 count)
 {
 	u32 bytes, i;
 

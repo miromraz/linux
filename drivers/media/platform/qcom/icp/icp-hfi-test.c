@@ -80,10 +80,11 @@ static void icp_hfi_test_async_pack(struct kunit *test)
 
 	memset(buf, 0xee, sizeof(buf));
 	/* Single-handle INDIRECT command: 40 bytes, payload at 36. */
-	KUNIT_ASSERT_EQ(test, icp_hfi_async_pack(buf, sizeof(buf),
-			ICP_HFI_CMD_IPEBPS_ASYNC_INDIRECT,
-			ICP_HFI_OP_IPE_CONFIG_IO, 0x1122334455667788ULL, 7,
-			0xabcd, &iova, sizeof(iova)), 40);
+	KUNIT_ASSERT_EQ(test,
+		icp_hfi_async_pack(buf, sizeof(buf),
+				   ICP_HFI_CMD_IPEBPS_ASYNC_INDIRECT,
+				   ICP_HFI_OP_IPE_CONFIG_IO, 0x1122334455667788ULL, 7,
+				   0xabcd, &iova, sizeof(iova)), 40);
 	KUNIT_EXPECT_EQ(test, get_unaligned_le32(buf), 40);
 	KUNIT_EXPECT_EQ(test, get_unaligned_le32(buf + 4), 0x0101000e);
 	KUNIT_EXPECT_EQ(test, get_unaligned_le32(buf + 8), 5);
@@ -95,17 +96,20 @@ static void icp_hfi_test_async_pack(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, buf[40], 0xee);
 
 	/* Downstream DESTROY: 8-byte direct payload, 44 bytes in all. */
-	KUNIT_EXPECT_EQ(test, icp_hfi_async_pack(buf, sizeof(buf),
-			ICP_HFI_CMD_IPEBPS_ASYNC_DIRECT, ICP_HFI_OP_IPE_DESTROY,
-			0, 0, 1, direct, 8), 44);
+	KUNIT_EXPECT_EQ(test,
+		icp_hfi_async_pack(buf, sizeof(buf),
+				   ICP_HFI_CMD_IPEBPS_ASYNC_DIRECT, ICP_HFI_OP_IPE_DESTROY,
+				   0, 0, 1, direct, 8), 44);
 	KUNIT_EXPECT_MEMEQ(test, buf + 36, direct, 8);
 
-	KUNIT_EXPECT_EQ(test, icp_hfi_async_pack(buf, 43,
-			ICP_HFI_CMD_IPEBPS_ASYNC_DIRECT, ICP_HFI_OP_IPE_DESTROY,
-			0, 0, 1, direct, 8), -EINVAL);
-	KUNIT_EXPECT_EQ(test, icp_hfi_async_pack(buf, sizeof(buf),
-			ICP_HFI_CMD_IPEBPS_ASYNC_DIRECT, ICP_HFI_OP_IPE_DESTROY,
-			0, 0, 1, direct, 6), -EINVAL);
+	KUNIT_EXPECT_EQ(test,
+		icp_hfi_async_pack(buf, 43,
+				   ICP_HFI_CMD_IPEBPS_ASYNC_DIRECT, ICP_HFI_OP_IPE_DESTROY,
+				   0, 0, 1, direct, 8), -EINVAL);
+	KUNIT_EXPECT_EQ(test,
+		icp_hfi_async_pack(buf, sizeof(buf),
+				   ICP_HFI_CMD_IPEBPS_ASYNC_DIRECT, ICP_HFI_OP_IPE_DESTROY,
+				   0, 0, 1, direct, 6), -EINVAL);
 }
 
 static void icp_hfi_test_async_ack(struct kunit *test)
@@ -522,39 +526,51 @@ static void icp_hfi_test_control_reply_matching(struct kunit *test)
 	};
 	u64 cookie = 0x1234567800000001ULL;
 
-	KUNIT_EXPECT_EQ(test, icp_hfi_match_response(data, sizeof(data),
-					ICP_HFI_MSG_SYS_INIT_DONE, 0), 0);
+	KUNIT_EXPECT_EQ(test,
+		icp_hfi_match_response(data, sizeof(data),
+				       ICP_HFI_MSG_SYS_INIT_DONE, 0), 0);
 	data[3] = cpu_to_le32(2);
-	KUNIT_EXPECT_EQ(test, icp_hfi_match_response(data, sizeof(data),
-					ICP_HFI_MSG_SYS_INIT_DONE, 0), -EPROTO);
+	KUNIT_EXPECT_EQ(test,
+		icp_hfi_match_response(data, sizeof(data),
+				       ICP_HFI_MSG_SYS_INIT_DONE, 0), -EPROTO);
 	data[3] = cpu_to_le32(1);
 	data[5] = cpu_to_le32(ICP_HFI_API_VERSION + 1);
-	KUNIT_EXPECT_EQ(test, icp_hfi_match_response(data, sizeof(data),
-					ICP_HFI_MSG_SYS_INIT_DONE, 0), -EPROTO);
+	KUNIT_EXPECT_EQ(test,
+		icp_hfi_match_response(data, sizeof(data),
+				       ICP_HFI_MSG_SYS_INIT_DONE, 0), -EPROTO);
 	data[2] = cpu_to_le32(1);
-	KUNIT_EXPECT_EQ(test, icp_hfi_match_response(data, sizeof(data),
-					ICP_HFI_MSG_SYS_INIT_DONE, 0), -EREMOTEIO);
-	KUNIT_EXPECT_EQ(test, icp_hfi_match_response(&ping, sizeof(ping),
-					ICP_HFI_MSG_SYS_PING_ACK, cookie), 0);
+	KUNIT_EXPECT_EQ(test,
+		icp_hfi_match_response(data, sizeof(data),
+				       ICP_HFI_MSG_SYS_INIT_DONE, 0), -EREMOTEIO);
+	KUNIT_EXPECT_EQ(test,
+		icp_hfi_match_response(&ping, sizeof(ping),
+				       ICP_HFI_MSG_SYS_PING_ACK, cookie), 0);
 	/* Previous request, previous boot generation, or a foreign cookie. */
-	KUNIT_EXPECT_EQ(test, icp_hfi_match_response(&ping, sizeof(ping),
-					ICP_HFI_MSG_SYS_PING_ACK, cookie - 1), -EAGAIN);
-	KUNIT_EXPECT_EQ(test, icp_hfi_match_response(&ping, sizeof(ping),
-					ICP_HFI_MSG_SYS_PING_ACK, cookie ^ BIT_ULL(32)), -EAGAIN);
-	KUNIT_EXPECT_EQ(test, icp_hfi_match_response(&ping, sizeof(ping),
-					ICP_HFI_MSG_SYS_INIT_DONE, 0), -EAGAIN);
+	KUNIT_EXPECT_EQ(test,
+		icp_hfi_match_response(&ping, sizeof(ping),
+				       ICP_HFI_MSG_SYS_PING_ACK, cookie - 1), -EAGAIN);
+	KUNIT_EXPECT_EQ(test,
+		icp_hfi_match_response(&ping, sizeof(ping),
+				       ICP_HFI_MSG_SYS_PING_ACK, cookie ^ BIT_ULL(32)), -EAGAIN);
+	KUNIT_EXPECT_EQ(test,
+		icp_hfi_match_response(&ping, sizeof(ping),
+				       ICP_HFI_MSG_SYS_INIT_DONE, 0), -EAGAIN);
 	ping.type = cpu_to_le32(0xdeadbeef);
-	KUNIT_EXPECT_EQ(test, icp_hfi_match_response(&ping, sizeof(ping),
-					ICP_HFI_MSG_SYS_PING_ACK, cookie), -EAGAIN);
+	KUNIT_EXPECT_EQ(test,
+		icp_hfi_match_response(&ping, sizeof(ping),
+				       ICP_HFI_MSG_SYS_PING_ACK, cookie), -EAGAIN);
 	ping.type = cpu_to_le32(ICP_HFI_MSG_SYS_PING_ACK);
 	ping.size = cpu_to_le32(sizeof(ping) - 1);
-	KUNIT_EXPECT_EQ(test, icp_hfi_match_response(&ping, sizeof(ping),
-					ICP_HFI_MSG_SYS_PING_ACK, cookie), -EPROTO);
-	KUNIT_EXPECT_EQ(test, icp_hfi_match_response(&pc, sizeof(pc),
-					ICP_HFI_MSG_SYS_PC_PREP_DONE, 0), 0);
+	KUNIT_EXPECT_EQ(test,
+		icp_hfi_match_response(&ping, sizeof(ping),
+				       ICP_HFI_MSG_SYS_PING_ACK, cookie), -EPROTO);
+	KUNIT_EXPECT_EQ(test,
+		icp_hfi_match_response(&pc, sizeof(pc),
+				       ICP_HFI_MSG_SYS_PC_PREP_DONE, 0), 0);
 	pc.err = cpu_to_le32(U32_MAX);
-	KUNIT_EXPECT_EQ(test, icp_hfi_match_response(&pc, sizeof(pc),
-					ICP_HFI_MSG_SYS_PC_PREP_DONE, 0), -EREMOTEIO);
+	KUNIT_EXPECT_EQ(test,
+		icp_hfi_match_response(&pc, sizeof(pc),
+				       ICP_HFI_MSG_SYS_PC_PREP_DONE, 0), -EREMOTEIO);
 }
 
 static void icp_hfi_test_property_packet(struct kunit *test)
@@ -571,7 +587,8 @@ static void icp_hfi_test_property_packet(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, get_unaligned_le32(data + 20), 0x33);
 	KUNIT_EXPECT_EQ(test, data[24], 0xa5);
 	KUNIT_EXPECT_EQ(test, icp_hfi_set_property_pack(data, 23, props, 3), -EINVAL);
-	KUNIT_EXPECT_EQ(test, icp_hfi_set_property_pack(data, sizeof(data), props, U32_MAX), -EINVAL);
+	KUNIT_EXPECT_EQ(test,
+		icp_hfi_set_property_pack(data, sizeof(data), props, U32_MAX), -EINVAL);
 	KUNIT_EXPECT_EQ(test, icp_hfi_set_property_pack(data, sizeof(data), props, 0), -EINVAL);
 }
 
@@ -598,5 +615,6 @@ static struct kunit_suite icp_hfi_test_suite = {
 	.name = "qcom-icp-hfi",
 	.test_cases = icp_hfi_test_cases,
 };
+
 kunit_test_suite(icp_hfi_test_suite);
 
