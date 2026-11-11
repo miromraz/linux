@@ -1,3 +1,14 @@
+linux-sunfish (7.2.8-sm7150-camera2-20261111.7) trixie; urgency=medium
+
+  * Allocate Titan 170 PIX staging as noncontiguous pages with a contiguous
+    device address, avoiding the full-resolution dependency on the CMA pool.
+  * Synchronize each CPU scatterlist entry and its kernel mapping, preserving
+    the original allocation table through completion, cleanup and quarantine.
+  * Exercise allocation failures, DMA address bounds and merged scatterlists
+    through the DMA framework; retain unverified statistics and the IFE path.
+
+ -- Miroslav Mraz <mraz.miro@seznam.cz>  Wed, 11 Nov 2026 23:20:00 +0000
+
 linux-sunfish (7.2.8-sm7150-camera2-20261111.6) trixie; urgency=medium
 
   * Reject active sensor-format changes while streaming, preserving TRY state.
