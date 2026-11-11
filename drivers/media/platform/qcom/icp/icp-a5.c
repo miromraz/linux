@@ -298,6 +298,30 @@ static void icp_voltage_off(struct icp_a5 *icp)
 	icp->cx_on = false;
 }
 
+static int icp_enable_core(struct icp_a5 *icp, unsigned int i)
+{
+	int ret;
+
+	ret = pm_runtime_resume_and_get(icp->domains->pd_devs[i]);
+	if (ret < 0)
+		return ret;
+	if (i) {
+		/* No processing-domain handoff until a real IPE client exists. */
+		ret = dev_pm_genpd_set_hwmode(icp->domains->pd_devs[i], false);
+		if (ret)
+			goto put_domain;
+	}
+	ret = clk_bulk_prepare_enable(icp_cores[i].num_clocks,
+				      &icp->clocks[icp_cores[i].first_clock]);
+	if (ret)
+		goto put_domain;
+	icp->powered++;
+	return 0;
+put_domain:
+	pm_runtime_put_sync(icp->domains->pd_devs[i]);
+	return ret;
+}
+
 static int icp_power_on(struct icp_a5 *icp)
 {
 	static const struct { unsigned int clock; unsigned long rate; } rates[] = {
@@ -321,37 +345,34 @@ static int icp_power_on(struct icp_a5 *icp)
 		return ret;
 	}
 	icp->cx_on = true;
-	for (i = 0; i < ARRAY_SIZE(rates); i++) {
-		ret = clk_set_rate(icp->clocks[rates[i].clock].clk, rates[i].rate);
-		if (ret)
-			goto clear_voltage;
-	}
 	ret = icc_set_bw(icp->ahb, 125000, 250000);
 	if (ret)
 		goto clear_voltage;
 	ret = icc_set_bw(icp->memory, 40000, 40000);
 	if (ret)
 		goto clear_ahb;
-	for (i = 0; i < ARRAY_SIZE(icp_cores); i++) {
-		ret = pm_runtime_resume_and_get(icp->domains->pd_devs[i]);
-		if (ret < 0)
-			goto unwind;
-		if (i) {
-			/* Firmware does not own idle/collapse until a real IPE client exists. */
-			ret = dev_pm_genpd_set_hwmode(icp->domains->pd_devs[i], false);
-			if (ret)
-				goto put_current;
-		}
-		ret = clk_bulk_prepare_enable(icp_cores[i].num_clocks,
-					      &icp->clocks[icp_cores[i].first_clock]);
+	/* Obtain only top/shared access before inspecting a possible prior owner.
+	 * Do not retune its CPU or touch BPS/IPE until A5_ENABLE is clear.
+	 */
+	ret = icp_enable_core(icp, 0);
+	if (ret)
+		goto unwind;
+	if (readl(icp->sierra + A5_CONTROL) & A5_ENABLE) {
+		icp->wedged = true;
+		return -EBUSY;
+	}
+	for (i = 0; i < ARRAY_SIZE(rates); i++) {
+		ret = clk_set_rate(icp->clocks[rates[i].clock].clk, rates[i].rate);
 		if (ret)
-			goto put_current;
-		icp->powered++;
+			goto unwind;
+	}
+	for (i = 1; i < ARRAY_SIZE(icp_cores); i++) {
+		ret = icp_enable_core(icp, i);
+		if (ret)
+			goto unwind;
 	}
 	return 0;
 
-put_current:
-	pm_runtime_put_sync(icp->domains->pd_devs[i]);
 unwind:
 	while (icp->powered) {
 		i = --icp->powered;
@@ -609,12 +630,10 @@ static int icp_runtime_resume(struct device *dev)
 		return -ENODEV;
 	icp->module_held = true;
 	ret = icp_power_on(icp);
-	if (ret)
+	if (ret) {
+		if (icp->wedged)
+			return ret;
 		goto put_module;
-	/* Refuse a foreign running processor before firmware or mappings change. */
-	if (readl(icp->sierra + A5_CONTROL) & A5_ENABLE) {
-		icp->wedged = true;
-		return -EBUSY;
 	}
 	ret = request_firmware(&firmware, icp->firmware_name, dev);
 	if (ret)
@@ -707,6 +726,7 @@ static int icp_get_resources(struct icp_a5 *icp, struct platform_device *pdev)
 {
 	static const struct dev_pm_domain_attach_data domains = {
 		.pd_names = icp_domain_names, .num_pd_names = ARRAY_SIZE(icp_domain_names),
+		.pd_flags = PD_FLAG_NO_DEV_LINK,
 	};
 	struct device *dev = &pdev->dev;
 	struct device_node *node;
