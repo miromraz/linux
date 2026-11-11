@@ -660,6 +660,87 @@ static void icp_session_cookie_exhaustion_is_terminal(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, kref_read(&ctx->icp.reference), 1);
 }
 
+struct icp_context_pm_test {
+	struct icp_a5 icp;
+	unsigned int resumes, suspends;
+	int self_resume;
+	bool resuming, child_present;
+};
+
+static int icp_context_test_resume(struct device *dev)
+{
+	struct icp_context_pm_test *ctx = dev_get_drvdata(dev);
+
+	ctx->resumes++;
+	ctx->resuming = dev->power.runtime_status == RPM_RESUMING;
+	ctx->child_present = ctx->icp.context && device_is_registered(&ctx->icp.context->dev);
+	/* The synchronous form used by device_add() would wait for this callback. */
+	ctx->self_resume = __pm_runtime_resume(dev, RPM_NOWAIT);
+	return 0;
+}
+
+static int icp_context_test_suspend(struct device *dev)
+{
+	struct icp_context_pm_test *ctx = dev_get_drvdata(dev);
+
+	ctx->suspends++;
+	return 0;
+}
+
+static const struct dev_pm_ops icp_context_test_pm_ops = {
+	.runtime_resume = icp_context_test_resume,
+	.runtime_suspend = icp_context_test_suspend,
+};
+
+static void icp_context_test_exit(void *data)
+{
+	struct icp_context_pm_test *ctx = data;
+
+	pm_runtime_disable(ctx->icp.dev);
+	while (atomic_read(&ctx->icp.dev->power.usage_count) > 0)
+		pm_runtime_put_noidle(ctx->icp.dev);
+	if (ctx->icp.context)
+		platform_device_unregister(ctx->icp.context);
+	pm_runtime_set_suspended(ctx->icp.dev);
+}
+
+static void icp_context_registered_before_runtime_resume(struct kunit *test)
+{
+	struct icp_context_pm_test *ctx;
+	struct device_driver *driver;
+	struct platform_device *context;
+	unsigned int i;
+	int ret;
+
+	ctx = kunit_kzalloc(test, sizeof(*ctx), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, ctx);
+	driver = kunit_driver_create(test, "icp-context-pm");
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, driver);
+	driver->pm = &icp_context_test_pm_ops;
+	ctx->icp.dev = kunit_device_register_with_driver(test, "icp-context", driver);
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, ctx->icp.dev);
+	dev_set_drvdata(ctx->icp.dev, ctx);
+	ret = kunit_add_action_or_reset(test, icp_context_test_exit, ctx);
+	KUNIT_ASSERT_EQ(test, ret, 0);
+	KUNIT_ASSERT_FALSE(test, pm_runtime_enabled(ctx->icp.dev));
+	ret = icp_register_context_device(&ctx->icp, NULL);
+	KUNIT_ASSERT_EQ(test, ret, 0);
+	context = ctx->icp.context;
+	KUNIT_EXPECT_EQ(test, atomic_read(&ctx->icp.dev->power.usage_count), 0);
+	pm_runtime_enable(ctx->icp.dev);
+	for (i = 0; i < 2; i++) {
+		KUNIT_ASSERT_EQ(test, pm_runtime_resume_and_get(ctx->icp.dev), 0);
+		KUNIT_EXPECT_TRUE(test, ctx->resuming);
+		KUNIT_EXPECT_TRUE(test, ctx->child_present);
+		KUNIT_EXPECT_EQ(test, ctx->self_resume, -EINPROGRESS);
+		KUNIT_EXPECT_PTR_EQ(test, ctx->icp.context, context);
+		KUNIT_ASSERT_EQ(test, pm_runtime_put_sync_suspend(ctx->icp.dev), 0);
+	}
+	KUNIT_EXPECT_EQ(test, ctx->resumes, 2);
+	KUNIT_EXPECT_EQ(test, ctx->suspends, 2);
+	KUNIT_EXPECT_EQ(test, atomic_read(&ctx->icp.dev->power.usage_count), 0);
+}
+
 static struct kunit_case icp_dispatch_cases[] = {
 	KUNIT_CASE(icp_dispatch_stale_cookie),
 	KUNIT_CASE(icp_dispatch_fault_cancels),
@@ -681,6 +762,7 @@ static struct kunit_case icp_dispatch_cases[] = {
 	KUNIT_CASE(icp_session_resume_failure_has_no_command),
 	KUNIT_CASE(icp_session_full_ring_retains_owner),
 	KUNIT_CASE(icp_session_cookie_exhaustion_is_terminal),
+	KUNIT_CASE(icp_context_registered_before_runtime_resume),
 	{}
 };
 
