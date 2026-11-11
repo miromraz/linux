@@ -8,7 +8,6 @@
 #include <linux/minmax.h>
 #include <linux/overflow.h>
 #include <linux/string.h>
-#include <linux/unaligned.h>
 
 #include <asm/byteorder.h>
 
@@ -70,21 +69,6 @@ int icp_ipe_config_build(struct icp_ipe_config_io *dst,
 	icp_ipe_image_init(&dst->data.image[ICP_IPE_OUTPUT_DISPLAY], config);
 	dst->data.max_batch = cpu_to_le32(1);
 	dst->user_arg = cpu_to_le64(user_arg);
-
-	return 0;
-}
-
-int icp_ipe_config_result_parse(const void *payload, size_t size,
-				struct icp_ipe_requirements *requirements)
-{
-	const u8 *data = payload;
-
-	/* The session checks the HFI envelope, command rc and cookies first. */
-	if (!payload || !requirements || size != 8)
-		return -EINVAL;
-
-	requirements->scratch_bytes = get_unaligned_le32(data);
-	requirements->cdm_bytes = get_unaligned_le32(data + 4);
 
 	return 0;
 }
