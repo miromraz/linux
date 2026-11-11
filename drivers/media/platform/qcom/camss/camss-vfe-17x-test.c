@@ -1062,8 +1062,9 @@ static void pix_test_reset_unconfirmed(struct kunit *test)
 }
 
 /*
- * Each delivered buffer carries its own SOF sequence and SOF time, not the
- * done time. Each restart is a new generation counting from 0.
+ * Each delivered buffer carries its own SOF sequence and the done time;
+ * the token keeps the SOF time. Each restart is a new generation counting
+ * from 0.
  */
 static void pix_test_token_and_generation(struct kunit *test)
 {
@@ -1091,7 +1092,7 @@ static void pix_test_token_and_generation(struct kunit *test)
 		KUNIT_ASSERT_EQ(test, t->nreturned, 3);
 		for (n = 0; n < 3; n++) {
 			KUNIT_EXPECT_EQ(test, t->seq[n], n);
-			KUNIT_EXPECT_EQ(test, t->ts[n], 1000 + 100 * n);
+			KUNIT_EXPECT_EQ(test, t->ts[n], 1050 + 100 * n);
 			KUNIT_EXPECT_EQ(test, t->state[n], VB2_BUF_STATE_DONE);
 		}
 		KUNIT_EXPECT_EQ(test, t->faults, 0);
@@ -1571,12 +1572,12 @@ static void pix_queue2(struct pix_test *t, unsigned int i)
  * Synthetic validated completion supplied by a second consumer, independent
  * of image DONE. This does not model BHIST's token/IRQ association.
  */
-static void pix_ring2_done(struct pix_test *t, const struct vfe_pix_token *tok)
+static void pix_ring2_done(struct pix_test *t, const struct vfe_pix_token *tok, u64 ts)
 {
 	unsigned long flags;
 
 	spin_lock_irqsave(&t->vfe.output_lock, flags);
-	vfe_pix_ring_retire(pix_ring2(t), tok, false);
+	vfe_pix_ring_retire(pix_ring2(t), tok, ts, false);
 	vfe_pix_ring_advance(&t->vfe, pix_ring2(t));
 	spin_unlock_irqrestore(&t->vfe.output_lock, flags);
 }
@@ -1584,7 +1585,7 @@ static void pix_ring2_done(struct pix_test *t, const struct vfe_pix_token *tok)
 static void pix_two_frame(struct pix_test *t, u64 ts)
 {
 	pix_snap(t, true, false, ts);
-	pix_ring2_done(t, &pix_st(t)->tok);
+	pix_ring2_done(t, &pix_st(t)->tok, ts + 20);
 	pix_snap(t, false, true, ts + 10);
 	flush_work(&pix_img(t)->copy_work);
 	flush_work(&pix_ring2(t)->copy_work);
@@ -1607,7 +1608,7 @@ static void pix_expect_return(struct kunit *test, struct pix_test *t,
 	KUNIT_EXPECT_EQ(test, matches, 1);
 }
 
-/* Each consumer has its own FIFO and vb2 starvation; both stamp the SOF. */
+/* Each consumer has its own FIFO, vb2 starvation and completion timestamp. */
 static void pix_test_two_ring_consumers(struct kunit *test)
 {
 	struct pix_test *t = test->priv;
@@ -1638,12 +1639,12 @@ static void pix_test_two_ring_consumers(struct kunit *test)
 	pix_two_frame(t, 400);
 
 	KUNIT_ASSERT_EQ(test, t->nreturned, 6);
-	pix_expect_return(test, t, &t->buf[0], 0, 100, VB2_BUF_STATE_DONE);
-	pix_expect_return(test, t, &t->buf[1], 1, 200, VB2_BUF_STATE_DONE);
-	pix_expect_return(test, t, &t->buf[2], 3, 400, VB2_BUF_STATE_DONE);
-	pix_expect_return(test, t, &t->buf2[0], 1, 200, VB2_BUF_STATE_DONE);
-	pix_expect_return(test, t, &t->buf2[1], 2, 300, VB2_BUF_STATE_DONE);
-	pix_expect_return(test, t, &t->buf2[2], 3, 400, VB2_BUF_STATE_DONE);
+	pix_expect_return(test, t, &t->buf[0], 0, 110, VB2_BUF_STATE_DONE);
+	pix_expect_return(test, t, &t->buf[1], 1, 210, VB2_BUF_STATE_DONE);
+	pix_expect_return(test, t, &t->buf[2], 3, 410, VB2_BUF_STATE_DONE);
+	pix_expect_return(test, t, &t->buf2[0], 1, 220, VB2_BUF_STATE_DONE);
+	pix_expect_return(test, t, &t->buf2[1], 2, 320, VB2_BUF_STATE_DONE);
+	pix_expect_return(test, t, &t->buf2[2], 3, 420, VB2_BUF_STATE_DONE);
 	KUNIT_EXPECT_EQ(test, t->copied2[0], PIX_TEST_RING2_DMA(1));
 	KUNIT_EXPECT_EQ(test, t->copied2[1], PIX_TEST_RING2_DMA(2));
 	KUNIT_EXPECT_EQ(test, t->copied2[2], PIX_TEST_RING2_DMA(0));
@@ -1670,7 +1671,7 @@ static void pix_test_two_ring_stats_copy_stalls(struct kunit *test)
 	KUNIT_ASSERT_EQ(test, pix_ring2_start(t), 0);
 	t->block_copy2 = true;
 	pix_sof(t);
-	pix_ring2_done(t, &pix_st(t)->tok);
+	pix_ring2_done(t, &pix_st(t)->tok, 1);
 	pix_done(t);
 	flush_work(&pix_img(t)->copy_work);
 	KUNIT_ASSERT_TRUE(test, wait_for_completion_timeout(&t->copy2_entered, HZ));
@@ -1678,7 +1679,7 @@ static void pix_test_two_ring_stats_copy_stalls(struct kunit *test)
 	for (i = 0; i < 6; i++) {
 		pix_queue(t, 0);
 		pix_sof(t);
-		pix_ring2_done(t, &pix_st(t)->tok);
+		pix_ring2_done(t, &pix_st(t)->tok, 2 + i);
 		pix_done(t);
 		flush_work(&pix_img(t)->copy_work);
 		KUNIT_EXPECT_NE(test, ring->hw[0], 0);
@@ -1703,7 +1704,7 @@ static void pix_test_two_ring_stats_copy_stalls(struct kunit *test)
 	/* Two in-flight drop slots must pass before a normal frame returns. */
 	for (i = 0; i < 3; i++)
 		pix_two_frame(t, 100 + i);
-	pix_expect_return(test, t, &t->buf2[1], 9, 102, VB2_BUF_STATE_DONE);
+	pix_expect_return(test, t, &t->buf2[1], 9, 122, VB2_BUF_STATE_DONE);
 	KUNIT_EXPECT_EQ(test, t->bad_handoff, 0);
 	KUNIT_EXPECT_EQ(test, t->faults, 0);
 	KUNIT_EXPECT_EQ(test, pix_stop(t, pix_line(t)), 0);
@@ -1724,14 +1725,14 @@ static void pix_test_two_ring_image_copy_stalls(struct kunit *test)
 	KUNIT_ASSERT_EQ(test, pix_ring2_start(t), 0);
 	t->block_copy = true;
 	pix_sof(t);
-	pix_ring2_done(t, &pix_st(t)->tok);
+	pix_ring2_done(t, &pix_st(t)->tok, 1);
 	pix_done(t);
 	flush_work(&pix_ring2(t)->copy_work);
 	KUNIT_ASSERT_TRUE(test, wait_for_completion_timeout(&t->copy_entered, HZ));
 	for (i = 0; i < 6; i++) {
 		pix_queue2(t, 0);
 		pix_sof(t);
-		pix_ring2_done(t, &pix_st(t)->tok);
+		pix_ring2_done(t, &pix_st(t)->tok, 2 + i);
 		pix_done(t);
 		flush_work(&pix_ring2(t)->copy_work);
 		KUNIT_EXPECT_NE(test, pix_img(t)->hw[0], 0);
@@ -1768,12 +1769,12 @@ static void pix_two_ring_stop_copy(struct kunit *test, bool reset_ack)
 	t->block_copy = true;
 	t->block_copy2 = true;
 	pix_sof(t);
-	pix_ring2_done(t, &pix_st(t)->tok);
+	pix_ring2_done(t, &pix_st(t)->tok, 20);
 	pix_done(t);
 	KUNIT_ASSERT_TRUE(test, wait_for_completion_timeout(&t->copy_entered, HZ));
 	KUNIT_ASSERT_TRUE(test, wait_for_completion_timeout(&t->copy2_entered, HZ));
 	pix_sof(t);
-	pix_ring2_done(t, &pix_st(t)->tok);
+	pix_ring2_done(t, &pix_st(t)->tok, 30);
 	pix_done(t); /* one more ready in each ring, no copy may start at stop */
 
 	t->ack_reset = reset_ack;
@@ -1877,10 +1878,10 @@ static void pix_test_two_ring_frame_error(struct kunit *test)
 	vfe_pix_error(&t->vfe, 0, STATUS_1_CAMIF_ERROR, 0);
 	pix_two_frame(t, 100);
 	pix_two_frame(t, 200);
-	pix_expect_return(test, t, &t->buf[0], 0, 100, VB2_BUF_STATE_ERROR);
-	pix_expect_return(test, t, &t->buf2[0], 0, 100, VB2_BUF_STATE_ERROR);
-	pix_expect_return(test, t, &t->buf[1], 1, 200, VB2_BUF_STATE_DONE);
-	pix_expect_return(test, t, &t->buf2[1], 1, 200, VB2_BUF_STATE_DONE);
+	pix_expect_return(test, t, &t->buf[0], 0, 110, VB2_BUF_STATE_ERROR);
+	pix_expect_return(test, t, &t->buf2[0], 0, 120, VB2_BUF_STATE_ERROR);
+	pix_expect_return(test, t, &t->buf[1], 1, 210, VB2_BUF_STATE_DONE);
+	pix_expect_return(test, t, &t->buf2[1], 1, 220, VB2_BUF_STATE_DONE);
 	KUNIT_EXPECT_EQ(test, pix_stop(t, pix_line(t)), 0);
 }
 
@@ -1900,12 +1901,12 @@ static void pix_test_two_ring_fault_fails_closed(struct kunit *test)
 	t->block_copy = true;
 	t->block_copy2 = true;
 	pix_sof(t);
-	pix_ring2_done(t, &pix_st(t)->tok);
+	pix_ring2_done(t, &pix_st(t)->tok, 1);
 	pix_done(t);
 	KUNIT_ASSERT_TRUE(test, wait_for_completion_timeout(&t->copy_entered, HZ));
 	KUNIT_ASSERT_TRUE(test, wait_for_completion_timeout(&t->copy2_entered, HZ));
 	pix_sof(t);
-	pix_ring2_done(t, &pix_st(t)->tok);
+	pix_ring2_done(t, &pix_st(t)->tok, 2);
 	pix_done(t);
 	KUNIT_EXPECT_EQ(test, pix_img(t)->nready, 1);
 	KUNIT_EXPECT_EQ(test, pix_ring2(t)->nready, 1);
@@ -2543,7 +2544,7 @@ static void pix_test_abf_registers_and_lut(struct kunit *test)
 	line->output.pix.sof_sequence = 1;
 	writel(1, vfe->base + VFE_DIAG_SENSOR_FRM_CNT_STATUS);
 	writel(siblings, vfe->base + VFE_MODULE_LENS_EN);
-	config->mask |= VFE_PARAMS_BPC | BIT(CAMSS_PARAMS_WB_GAIN);
+	config->mask |= VFE_PARAMS_BPC | VFE_PARAMS_WB;
 	config->bpc[0] = 8;
 	config->wb[0] = 256;
 	KUNIT_ASSERT_EQ(test, vfe170_params_commit(line, config, BIT(VFE_BANK_ABF)), 0);
@@ -2594,7 +2595,7 @@ static void pix_test_bpc_registers(struct kunit *test)
 	writel(1, vfe->base + VFE_DIAG_SENSOR_FRM_CNT_STATUS);
 	writel(siblings, vfe->base + VFE_MODULE_LENS_EN);
 	config->bpc[0] = 8;
-	config->mask |= BIT(CAMSS_PARAMS_WB_GAIN);
+	config->mask |= VFE_PARAMS_WB;
 	config->wb[0] = 256;
 	KUNIT_ASSERT_EQ(test, vfe170_params_commit(line, config, 0), 0);
 	KUNIT_EXPECT_EQ(test, readl(vfe->base + VFE_BPC_CFG), 8u);
@@ -2643,7 +2644,7 @@ static void pix_test_demux_registers(struct kunit *test)
 	writel(0x9c, vfe->base + VFE_DEMUX_EVEN_CFG);
 	writel(0xca, vfe->base + VFE_DEMUX_ODD_CFG);
 	config->demux[0] = 1;
-	config->mask |= BIT(CAMSS_PARAMS_WB_GAIN);
+	config->mask |= VFE_PARAMS_WB;
 	config->wb[0] = 256;
 	KUNIT_ASSERT_EQ(test, vfe170_params_commit(line, config, 0), 0);
 	KUNIT_EXPECT_EQ(test, readl(vfe->base + VFE_DEMUX_CFG), 1u);

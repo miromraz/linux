@@ -2,7 +2,7 @@
 #ifndef CAMSS_VFE_PARAMS_H
 #define CAMSS_VFE_PARAMS_H
 
-#include <linux/qcom-camss-config.h>
+#include "camss-vfe-config.h"
 #include <linux/wait.h>
 #include <linux/workqueue.h>
 #include "camss-video.h"
@@ -20,7 +20,10 @@
 	CAMSS_IQ_REPLAY_MAX_LUTS * sizeof(struct camss_iq_lut) + \
 	CAMSS_IQ_REPLAY_LUT_WORDS * 4)
 
-/* Internal trace/update mask bit, not the private QCIP wire identifier. */
+/* Internal trace/update bits, independent of private wire identifiers. */
+#define VFE_PARAMS_WB BIT(1)
+#define VFE_PARAMS_CCM BIT(3)
+#define VFE_PARAMS_GAMMA BIT(9)
 #define VFE_PARAMS_BLS BIT(10)
 #define VFE_PARAMS_LINEARIZATION BIT(11)
 #define VFE_PARAMS_LSC BIT(12)
@@ -29,7 +32,7 @@
 #define VFE_PARAMS_BPC BIT(15)
 #define VFE_PARAMS_ABF BIT(16)
 #define VFE_PARAMS_GTM BIT(17)
-#define VFE_PARAMS_DMI (BIT(CAMSS_IFE_PARAMS_GAMMA_64) | VFE_PARAMS_LINEARIZATION | \
+#define VFE_PARAMS_DMI (VFE_PARAMS_GAMMA | VFE_PARAMS_LINEARIZATION | \
 	VFE_PARAMS_LSC | VFE_PARAMS_ABF | VFE_PARAMS_GTM)
 
 /* Bank ownership bits, shared by typed blocks and the IQ replay. */

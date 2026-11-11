@@ -1,24 +1,20 @@
-/* SPDX-License-Identifier: GPL-2.0-only WITH Linux-syscall-note */
+/* SPDX-License-Identifier: GPL-2.0-only */
 /*
- * Qualcomm CAMSS ISP parameters, experimental October 2026 proposal subset.
- * WB/CCM layouts: Loic Poulain's October 5 CAMSS/OPE proposal.
- * GAMMA_64 layout/identifier: October 7 IFE proposal.
- * These proposals are not a stable upstream ABI. Type 5 is reserved for the
- * October 5 BHIST ROI; do not import the conflicting October 7 WB type 5.
+ * Private Titan170 bring-up protocol shared with the experimental userspace.
+ * This is not an exported Linux UAPI or an upstream ABI assignment.
+ * WB/CCM/GAMMA64 payloads follow the October 2026 CAMSS proposals, but use
+ * private identifiers to avoid claiming their conflicting proposed IDs.
  */
-#ifndef _UAPI_LINUX_QCOM_CAMSS_CONFIG_H
-#define _UAPI_LINUX_QCOM_CAMSS_CONFIG_H
+#ifndef CAMSS_VFE_CONFIG_H
+#define CAMSS_VFE_CONFIG_H
 
 #include <linux/types.h>
 #include <linux/media/v4l2-isp.h>
 
 enum camss_params_block_type {
-	CAMSS_PARAMS_WB_GAIN = 1,
-	CAMSS_PARAMS_CHROMA_ENHAN = 2,
-	CAMSS_PARAMS_COLOR_CORRECT = 3,
-	CAMSS_PARAMS_GAMMA = 4,
-	CAMSS_PARAMS_AEC_BHIST = 5,
-	CAMSS_IFE_PARAMS_GAMMA_64 = 9,
+	CAMSS_PARAMS_WB_GAIN = 0x8101,
+	CAMSS_PARAMS_COLOR_CORRECT = 0x8103,
+	CAMSS_IFE_PARAMS_GAMMA_64 = 0x8109,
 };
 
 /* Gains U15Q10, offsets normalized U16. Titan170 currently accepts zero
@@ -47,7 +43,7 @@ struct camss_params_color_correct {
 #define CAMSS_IFE_GAMMA_64_SIZE 64
 /* Each word: unsigned 10-bit base, signed 10-bit delta in bits 19:10;
  * upper bits zero. Base+delta is the next knot (0..1024); adjacent knots
- * must agree. This is not the 256-entry OPE CAMSS_PARAMS_GAMMA layout.
+ * must agree. This is not the proposed 256-entry OPE gamma layout.
  */
 struct camss_ife_params_gamma_64 {
 	struct v4l2_isp_params_block_header header;

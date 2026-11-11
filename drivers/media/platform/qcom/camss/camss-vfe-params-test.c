@@ -170,6 +170,23 @@ static void params_test_layout_and_channels(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, t->result.gamma[0][63], 1008u | 15u << 10);
 }
 
+/* Proposed upstream identifiers must not address private bring-up blocks. */
+static void params_test_reject_proposal_ids(struct kunit *test)
+{
+	struct params_test *t = test->priv;
+
+	t->input.wb.header.type = 1;
+	KUNIT_EXPECT_EQ(test, params_test_parse(t), -EINVAL);
+	t->input.wb.header.type = CAMSS_PARAMS_WB_GAIN;
+	t->input.ccm.header.type = 3;
+	KUNIT_EXPECT_EQ(test, params_test_parse(t), -EINVAL);
+	t->input.ccm.header.type = CAMSS_PARAMS_COLOR_CORRECT;
+	t->input.gamma.header.type = 9;
+	KUNIT_EXPECT_EQ(test, params_test_parse(t), -EINVAL);
+	t->input.gamma.header.type = CAMSS_IFE_PARAMS_GAMMA_64;
+	KUNIT_EXPECT_EQ(test, params_test_parse(t), 0);
+}
+
 static void params_test_lengths(struct kunit *test)
 {
 	struct params_test *t = test->priv;
@@ -451,7 +468,7 @@ static void params_test_live_fifo_partial(struct kunit *test)
 
 	params_test_live_begin(test);
 	t->second.config = t->result;
-	t->second.config.mask = BIT(CAMSS_PARAMS_WB_GAIN);
+	t->second.config.mask = VFE_PARAMS_WB;
 	t->second.config.wb[0] = 77;
 	memset(t->second.config.gamma, 0, sizeof(t->second.config.gamma));
 	list_add_tail(&t->second.list, &line->params.pending);
@@ -641,7 +658,7 @@ static void params_test_bls_merge_and_duplicate(struct kunit *test)
 	params_merge(active, update);
 	KUNIT_EXPECT_TRUE(test, active->bls_enabled);
 	KUNIT_EXPECT_EQ(test, active->wb[0], 128);
-	update->mask = BIT(CAMSS_PARAMS_WB_GAIN);
+	update->mask = VFE_PARAMS_WB;
 	update->wb[0] = 192;
 	update->bls_enabled = false;
 	params_merge(active, update);
@@ -881,7 +898,7 @@ static void params_test_demux_fields_and_merge(struct kunit *test)
 	input.size *= 2;
 	KUNIT_EXPECT_EQ(test, vfe_params_parse(&t->result, &input, sizeof(input)), -EINVAL);
 	vfe_params_defaults(&t->second.config);
-	t->second.config.mask = BIT(CAMSS_PARAMS_WB_GAIN);
+	t->second.config.mask = VFE_PARAMS_WB;
 	t->second.config.wb[0] = 192;
 	params_merge(&t->result, &t->second.config);
 	KUNIT_EXPECT_EQ(test, t->result.demux[0], 0xfff0fff1u);
@@ -948,7 +965,7 @@ static void params_test_independent_lut_banks(struct kunit *test)
 	struct vfe_line *line = params_test_line(t);
 	unsigned int i;
 	const u32 masks[] = { VFE_PARAMS_LINEARIZATION,
-		BIT(CAMSS_IFE_PARAMS_GAMMA_64), VFE_PARAMS_LSC, VFE_PARAMS_ABF, VFE_PARAMS_GTM, VFE_PARAMS_DMI };
+		VFE_PARAMS_GAMMA, VFE_PARAMS_LSC, VFE_PARAMS_ABF, VFE_PARAMS_GTM, VFE_PARAMS_DMI };
 	const u8 banks[] = { 3, 2, 6, 14, 30, 1 };
 
 	params_test_live_begin(test);
@@ -1298,8 +1315,8 @@ static void params_test_abf_replay_to_typed_banks(struct kunit *test)
 	struct vfe_line *line = params_test_line(t);
 	struct params_test_iq *in = kunit_kzalloc(test, sizeof(*in), GFP_KERNEL);
 	const u32 regs[][2] = { { 0x5e8, 0x06363007 } };
-	const u32 masks[] = { VFE_PARAMS_ABF | BIT(CAMSS_PARAMS_WB_GAIN),
-		BIT(CAMSS_PARAMS_WB_GAIN), VFE_PARAMS_ABF };
+	const u32 masks[] = { VFE_PARAMS_ABF | VFE_PARAMS_WB,
+		VFE_PARAMS_WB, VFE_PARAMS_ABF };
 	const u8 banks[] = { 0, 0, BIT(VFE_BANK_ABF) };
 	unsigned int i;
 	size_t size;
@@ -1378,8 +1395,8 @@ static void params_test_gtm_replay_to_typed_banks(struct kunit *test)
 	struct vfe_line *line = params_test_line(t);
 	struct params_test_iq *in = kunit_kzalloc(test, sizeof(*in), GFP_KERNEL);
 	const u32 regs[][2] = { { 0x794, 1 } };
-	const u32 masks[] = { VFE_PARAMS_GTM | BIT(CAMSS_PARAMS_WB_GAIN),
-		BIT(CAMSS_PARAMS_WB_GAIN), VFE_PARAMS_GTM };
+	const u32 masks[] = { VFE_PARAMS_GTM | VFE_PARAMS_WB,
+		VFE_PARAMS_WB, VFE_PARAMS_GTM };
 	const u8 banks[] = { 0, 0, BIT(VFE_BANK_GTM) };
 	unsigned int i;
 	size_t size;
@@ -1463,6 +1480,7 @@ static struct kunit_case params_tests[] = {
 	KUNIT_CASE(params_test_bls_fields),
 	KUNIT_CASE(params_test_bls_merge_and_duplicate),
 	KUNIT_CASE(params_test_layout_and_channels),
+	KUNIT_CASE(params_test_reject_proposal_ids),
 	KUNIT_CASE(params_test_lengths),
 	KUNIT_CASE(params_test_headers),
 	KUNIT_CASE(params_test_wb_rejects_offsets_and_overflow),
