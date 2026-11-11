@@ -10,6 +10,12 @@ struct icp_ipe_config;
 struct icp_ipe_requirements;
 struct icp_ipe_session;
 
+struct icp_ipe_process_status {
+	bool frame_completed;
+	bool dma_retained;
+	bool dma_uncertain;
+};
+
 /*
  * Private to this driver. There is no userspace or exported module ABI here.
  * A session pins the provider and its runtime-PM state until destroy. Calls
@@ -19,8 +25,10 @@ struct icp_ipe_session;
  *
  * Frame processing imports separate linear NV12 DMA-BUFs. The client must keep
  * both images exclusively queued until this synchronous operation completes.
- * On an uncertain frame error their references/mappings remain quarantined;
- * callers must not report those buffers ready or reuse them for another job.
+ * On an uncertain frame error their references/mappings remain quarantined.
+ * A future vb2 client must make its queue fatal. Returning ERROR buffers at
+ * STREAMOFF cannot prevent userspace reusing them elsewhere: retained pages
+ * stay pinned, but may still be modified by the failed engine.
  */
 int icp_ipe_session_create(struct device *provider,
 			   struct icp_ipe_session **session);
@@ -28,7 +36,8 @@ int icp_ipe_session_configure(struct icp_ipe_session *session,
 			      const struct icp_ipe_config *config,
 			      struct icp_ipe_requirements *requirements);
 int icp_ipe_session_process(struct icp_ipe_session *session, struct dma_buf *input,
-			    struct dma_buf *output, u32 request_id);
+			    struct dma_buf *output, u32 request_id,
+			    struct icp_ipe_process_status *status);
 /* Consumes session even on error; uncertain firmware ownership is retained. */
 int icp_ipe_session_destroy(struct icp_ipe_session *session);
 
