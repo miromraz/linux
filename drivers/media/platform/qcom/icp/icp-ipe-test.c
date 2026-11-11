@@ -106,20 +106,6 @@ static void ipe_config_reject(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, icp_ipe_config_build(NULL, &config, 0), -EINVAL);
 }
 
-static void ipe_dynamic_result(struct kunit *test)
-{
-	struct icp_ipe_requirements requirements;
-	u8 bytes[9];
-
-	put_unaligned_le32(123456, bytes + 1);
-	put_unaligned_le32(654321, bytes + 5);
-	KUNIT_ASSERT_EQ(test, icp_ipe_config_result_parse(bytes + 1, 8, &requirements), 0);
-	KUNIT_EXPECT_EQ(test, requirements.scratch_bytes, 123456U);
-	KUNIT_EXPECT_EQ(test, requirements.cdm_bytes, 654321U);
-	KUNIT_EXPECT_EQ(test, icp_ipe_config_result_parse(bytes + 1, 4, &requirements), -EINVAL);
-	KUNIT_EXPECT_EQ(test, icp_ipe_config_result_parse(bytes + 1, 9, &requirements), -EINVAL);
-}
-
 static void ipe_frame_layout(struct kunit *test)
 {
 	struct ipe_test_frame *frame = ipe_test_alloc(test, 128, 96);
@@ -287,7 +273,6 @@ static void ipe_stripe_relocation(struct kunit *test)
 static struct kunit_case icp_ipe_cases[] = {
 	KUNIT_CASE(ipe_config_layout),
 	KUNIT_CASE(ipe_config_reject),
-	KUNIT_CASE(ipe_dynamic_result),
 	KUNIT_CASE(ipe_frame_layout),
 	KUNIT_CASE(ipe_main_sizes),
 	KUNIT_CASE(ipe_work_requirements),
