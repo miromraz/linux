@@ -135,6 +135,7 @@ struct icp_a5 {
 	struct device *dev;
 	void __iomem *sierra;
 	struct resource *mmio;
+	struct resource *firmware_mmio[3];
 	struct clk_bulk_data clocks[ARRAY_SIZE(icp_clock_names)];
 	struct dev_pm_domain_list *domains;
 	struct icc_path *ahb, *memory;
@@ -1385,6 +1386,8 @@ static void icp_keep_resources(struct icp_a5 *icp)
 
 static void icp_free_resources(struct icp_a5 *icp)
 {
+	unsigned int i;
+
 	if (icp->mapped)
 		icp_unmap(icp);
 	if (icp->context)
@@ -1405,6 +1408,10 @@ static void icp_free_resources(struct icp_a5 *icp)
 	clk_bulk_put(ARRAY_SIZE(icp->clocks), icp->clocks);
 	if (icp->sierra)
 		iounmap(icp->sierra);
+	for (i = ARRAY_SIZE(icp->firmware_mmio); i-- > 0;)
+		if (icp->firmware_mmio[i])
+			release_mem_region(icp->firmware_mmio[i]->start,
+					   resource_size(icp->firmware_mmio[i]));
 	if (icp->mmio)
 		release_mem_region(icp->mmio->start, resource_size(icp->mmio));
 	put_device(icp->dev);
@@ -1418,13 +1425,20 @@ static void icp_release(struct kref *reference)
 
 static int icp_get_resources(struct icp_a5 *icp, struct platform_device *pdev)
 {
+	static const struct {
+		const char *name;
+		resource_size_t size;
+	} firmware_regions[] = {
+		{ "qgic", 0x6000 }, { "csr", 0x3000 }, { "bps", 0x3000 },
+	};
+	static_assert(ARRAY_SIZE(firmware_regions) == ARRAY_SIZE(icp->firmware_mmio));
 	static const struct dev_pm_domain_attach_data domains = {
 		.pd_names = icp_domain_names, .num_pd_names = ARRAY_SIZE(icp_domain_names),
 		.pd_flags = PD_FLAG_NO_DEV_LINK,
 	};
 	struct device *dev = &pdev->dev;
 	struct device_node *node;
-	struct resource region, *sierra;
+	struct resource region, *sierra, *fw_region;
 	struct device *ipe_domains[ICP_IPE_NUM_CORES];
 	unsigned int i;
 	int ret;
@@ -1446,6 +1460,19 @@ static int icp_get_resources(struct icp_a5 *icp, struct platform_device *pdev)
 	icp->sierra = ioremap(sierra->start, resource_size(sierra));
 	if (!icp->sierra)
 		return -ENOMEM;
+	/* Firmware owns these registers even when the host never maps them.
+	 * In particular, the fresh-boot PC policy initializes BPS as well as IPE.
+	 */
+	for (i = 0; i < ARRAY_SIZE(firmware_regions); i++) {
+		fw_region = platform_get_resource_byname(pdev, IORESOURCE_MEM,
+						 firmware_regions[i].name);
+		if (!fw_region || resource_size(fw_region) < firmware_regions[i].size)
+			return -EINVAL;
+		icp->firmware_mmio[i] = request_mem_region(fw_region->start,
+				resource_size(fw_region), dev_name(dev));
+		if (!icp->firmware_mmio[i])
+			return -EBUSY;
+	}
 	for (i = 0; i < ARRAY_SIZE(icp->clocks); i++)
 		icp->clocks[i].id = icp_clock_names[i];
 	ret = clk_bulk_get(dev, ARRAY_SIZE(icp->clocks), icp->clocks);
