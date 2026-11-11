@@ -71,6 +71,7 @@
 
 /* Test Pattern Control */
 #define IMX363_REG_TEST_PATTERN		CCI_REG16(0x0600)
+#define IMX363_REG_TEST_PATTERN_PREPARE	CCI_REG8(0x780f)
 
 #define IMX363_CLK_BLANK_STOP		CCI_REG8(0x4040)
 
@@ -715,8 +716,9 @@ static int imx363_set_ctrl(struct v4l2_ctrl *ctrl)
 		ret = imx363_update_digital_gain(imx363, ctrl->val);
 		break;
 	case V4L2_CID_TEST_PATTERN:
-		ret = cci_write(imx363->regmap, IMX363_REG_TEST_PATTERN,
-				ctrl->val, NULL);
+		/* Stock IMX363 sequences clear this companion register first. */
+		cci_write(imx363->regmap, IMX363_REG_TEST_PATTERN_PREPARE, 0, &ret);
+		cci_write(imx363->regmap, IMX363_REG_TEST_PATTERN, ctrl->val, &ret);
 		break;
 	case V4L2_CID_WIDE_DYNAMIC_RANGE:
 		if (!ctrl->val) {
