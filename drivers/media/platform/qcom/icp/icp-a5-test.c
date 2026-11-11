@@ -185,7 +185,7 @@ static void icp_session_test_exit(void *data)
 	ctx->fail_release = false;
 	while (!list_empty(&icp->sessions)) {
 		session = list_first_entry(&icp->sessions, struct icp_ipe_session, list);
-		if (!session->closed)
+		if (session->pm_held)
 			pm_runtime_put_noidle(icp->dev);
 		icp_session_test_release(icp, &session->config);
 		icp_session_free(session);
@@ -562,12 +562,19 @@ static void icp_session_removed_provider_rejects_calls(struct kunit *test)
 	commands = ctx->commands;
 	mutex_lock(&ctx->icp.session_lock);
 	ctx->icp.removing = true;
+	icp_drop_session_pm(&ctx->icp);
 	icp_retire_sessions(&ctx->icp);
 	mutex_unlock(&ctx->icp.session_lock);
+	KUNIT_EXPECT_FALSE(test, session->pm_held);
+	KUNIT_EXPECT_EQ(test, atomic_read(&ctx->icp.dev->power.usage_count), 1);
+	/* A future binding's PM reference must not be put by this old handle. */
+	pm_runtime_get_noresume(ctx->icp.dev);
 	KUNIT_EXPECT_EQ(test, icp_ipe_session_create(ctx->icp.dev, &other), -ENODEV);
 	KUNIT_EXPECT_EQ(test,
 		icp_ipe_session_configure(session, &icp_session_test_config, &requirements), -ENODEV);
 	KUNIT_EXPECT_EQ(test, icp_ipe_session_destroy(session), 0);
+	KUNIT_EXPECT_EQ(test, atomic_read(&ctx->icp.dev->power.usage_count), 2);
+	pm_runtime_put_noidle(ctx->icp.dev);
 	KUNIT_EXPECT_EQ(test, ctx->commands, commands);
 	KUNIT_EXPECT_EQ(test, ctx->releases, 1);
 	KUNIT_EXPECT_EQ(test, kref_read(&ctx->icp.reference), 1);
@@ -658,6 +665,88 @@ static void icp_session_cookie_exhaustion_is_terminal(struct kunit *test)
 	icp_retire_sessions(&ctx->icp);
 	mutex_unlock(&ctx->icp.session_lock);
 	KUNIT_EXPECT_EQ(test, kref_read(&ctx->icp.reference), 1);
+}
+
+static void icp_session_retire_failure_keeps_owner(struct kunit *test)
+{
+	struct icp_session_test_context *ctx = icp_session_test_init(test);
+	struct icp_ipe_requirements requirements;
+	struct icp_ipe_session *session;
+	void *cpu;
+
+	KUNIT_ASSERT_NOT_NULL(test, ctx);
+	KUNIT_ASSERT_EQ(test, icp_ipe_session_create(ctx->icp.dev, &session), 0);
+	KUNIT_ASSERT_EQ(test,
+		icp_ipe_session_configure(session, &icp_session_test_config, &requirements), 0);
+	cpu = session->config.cpu;
+	ctx->fail_opcode = ICP_HFI_OP_IPE_ABORT;
+	ctx->failure = ICP_TEST_REMOTE_ERROR;
+	KUNIT_EXPECT_EQ(test, icp_ipe_session_destroy(session), -EREMOTEIO);
+	ctx->fail_release = true;
+	mutex_lock(&ctx->icp.session_lock);
+	KUNIT_EXPECT_EQ(test, icp_retire_sessions(&ctx->icp), -EIO);
+	mutex_unlock(&ctx->icp.session_lock);
+	KUNIT_EXPECT_TRUE(test, ctx->icp.wedged);
+	KUNIT_EXPECT_FALSE(test, list_empty(&ctx->icp.sessions));
+	KUNIT_EXPECT_PTR_EQ(test, session->config.cpu, cpu);
+	KUNIT_EXPECT_EQ(test, kref_read(&ctx->icp.reference), 2);
+	KUNIT_EXPECT_EQ(test, ctx->releases, 0);
+}
+
+static void icp_session_force_sleep_retires_handles(struct kunit *test)
+{
+	struct icp_session_test_context *ctx = icp_session_test_init(test);
+	struct icp_ipe_requirements requirements;
+	struct icp_ipe_session *session;
+
+	KUNIT_ASSERT_NOT_NULL(test, ctx);
+	KUNIT_ASSERT_EQ(test, icp_ipe_session_create(ctx->icp.dev, &session), 0);
+	KUNIT_ASSERT_EQ(test,
+		icp_ipe_session_configure(session, &icp_session_test_config, &requirements), 0);
+	/* Run real force-PM callbacks; the fixture's A5 is already stopped. */
+	ctx->icp.dev->driver->pm = &icp_pm_ops;
+	pm_runtime_put_noidle(ctx->icp.dev);
+	KUNIT_ASSERT_EQ(test, icp_system_suspend(ctx->icp.dev), 0);
+	KUNIT_EXPECT_TRUE(test, session->dead);
+	KUNIT_EXPECT_EQ(test, ctx->icp.active_sessions, 0);
+	KUNIT_EXPECT_FALSE(test, session->pm_held);
+	KUNIT_EXPECT_EQ(test, ctx->releases, 1);
+	KUNIT_EXPECT_EQ(test, atomic_read(&ctx->icp.dev->power.usage_count), 0);
+	KUNIT_EXPECT_TRUE(test, pm_runtime_status_suspended(ctx->icp.dev));
+	KUNIT_ASSERT_EQ(test, pm_runtime_force_resume(ctx->icp.dev), 0);
+	KUNIT_EXPECT_TRUE(test, pm_runtime_enabled(ctx->icp.dev));
+	KUNIT_EXPECT_EQ(test,
+		icp_ipe_session_configure(session, &icp_session_test_config, &requirements), -ENODEV);
+	KUNIT_EXPECT_EQ(test, icp_ipe_session_destroy(session), 0);
+	KUNIT_EXPECT_EQ(test, atomic_read(&ctx->icp.dev->power.usage_count), 0);
+}
+
+static void icp_session_failed_sleep_restores_refs(struct kunit *test)
+{
+	struct icp_session_test_context *ctx = icp_session_test_init(test);
+	struct icp_ipe_requirements requirements;
+	struct icp_ipe_session *session;
+
+	KUNIT_ASSERT_NOT_NULL(test, ctx);
+	KUNIT_ASSERT_EQ(test, icp_ipe_session_create(ctx->icp.dev, &session), 0);
+	KUNIT_ASSERT_EQ(test,
+		icp_ipe_session_configure(session, &icp_session_test_config, &requirements), 0);
+	ctx->icp.dev->driver->pm = &icp_pm_ops;
+	pm_runtime_put_noidle(ctx->icp.dev);
+	ctx->icp.started = true;
+	atomic_set(&ctx->icp.fault, -EIO);
+	/* Mock WFI stays clear: real bounded halt polling must refuse release. */
+	KUNIT_EXPECT_EQ(test, icp_system_suspend(ctx->icp.dev), -EBUSY);
+	KUNIT_EXPECT_TRUE(test, ctx->icp.wedged);
+	KUNIT_EXPECT_FALSE(test, session->dead);
+	KUNIT_EXPECT_TRUE(test, session->pm_held);
+	KUNIT_EXPECT_EQ(test, ctx->releases, 0);
+	KUNIT_EXPECT_EQ(test, atomic_read(&ctx->icp.dev->power.usage_count), 1);
+	KUNIT_EXPECT_TRUE(test, pm_runtime_enabled(ctx->icp.dev));
+	ctx->icp.dev->driver->pm = NULL;
+	KUNIT_EXPECT_EQ(test, icp_ipe_session_destroy(session), -EIO);
+	KUNIT_EXPECT_EQ(test, ctx->releases, 0);
+	KUNIT_EXPECT_EQ(test, atomic_read(&ctx->icp.dev->power.usage_count), 0);
 }
 
 struct icp_context_pm_test {
@@ -763,6 +852,9 @@ static struct kunit_case icp_dispatch_cases[] = {
 	KUNIT_CASE(icp_session_full_ring_retains_owner),
 	KUNIT_CASE(icp_session_cookie_exhaustion_is_terminal),
 	KUNIT_CASE(icp_context_registered_before_runtime_resume),
+	KUNIT_CASE(icp_session_retire_failure_keeps_owner),
+	KUNIT_CASE(icp_session_force_sleep_retires_handles),
+	KUNIT_CASE(icp_session_failed_sleep_restores_refs),
 	{}
 };
 
