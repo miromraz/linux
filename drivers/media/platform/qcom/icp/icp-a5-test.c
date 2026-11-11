@@ -3,6 +3,7 @@
 #include <kunit/test.h>
 #include <kunit/device.h>
 #include <linux/kthread.h>
+#include <linux/unaligned.h>
 
 enum icp_session_test_failure {
 	ICP_TEST_NONE,
@@ -381,6 +382,8 @@ static void icp_session_config_failure(struct kunit *test, u32 opcode,
 	struct icp_session_test_context *ctx = icp_session_test_init(test);
 	struct icp_ipe_requirements requirements = { 111, 222 };
 	struct icp_ipe_session *session, *other;
+	void *owned_cpu;
+	u32 owned_iova;
 	unsigned int commands;
 	int ret;
 
@@ -395,7 +398,14 @@ static void icp_session_config_failure(struct kunit *test, u32 opcode,
 	KUNIT_EXPECT_EQ(test, requirements.cdm_bytes, 222);
 	KUNIT_EXPECT_EQ(test, ctx->releases, 0);
 	KUNIT_EXPECT_NOT_NULL(test, session->config.cpu);
+	owned_cpu = session->config.cpu;
+	owned_iova = session->config.iova;
 	commands = ctx->commands;
+	KUNIT_EXPECT_EQ(test,
+		icp_ipe_session_configure(session, &icp_session_test_config, &requirements), expected);
+	KUNIT_EXPECT_PTR_EQ(test, session->config.cpu, owned_cpu);
+	KUNIT_EXPECT_EQ(test, session->config.iova, owned_iova);
+	KUNIT_EXPECT_EQ(test, ctx->allocations, 1);
 	KUNIT_EXPECT_EQ(test, icp_ipe_session_create(ctx->icp.dev, &other), expected);
 	KUNIT_EXPECT_PTR_EQ(test, other, NULL);
 	KUNIT_EXPECT_EQ(test, icp_ipe_session_destroy(session), expected);
