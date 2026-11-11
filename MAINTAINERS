@@ -22143,6 +22143,8 @@ S:	Maintained
 F:	Documentation/admin-guide/media/qcom_camss.rst
 F:	Documentation/devicetree/bindings/media/qcom,*camss*
 F:	drivers/media/platform/qcom/camss/
+F:	Documentation/devicetree/bindings/media/qcom,sm7150-icp.yaml
+F:	drivers/media/platform/qcom/icp/
 
 QUALCOMM CLOCK DRIVERS
 M:	Bjorn Andersson <andersson@kernel.org>

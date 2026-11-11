@@ -3702,6 +3702,63 @@
 			#power-domain-cells = <1>;
 		};
 
+		icp: icp@ac00000 {
+			compatible = "qcom,sm7150-icp";
+			reg = <0 0x0ac00000 0 0x6000>,
+			      <0 0x0ac10000 0 0x8000>,
+			      <0 0x0ac18000 0 0x3000>;
+			reg-names = "qgic", "sierra", "csr";
+			interrupts = <GIC_SPI 463 IRQ_TYPE_EDGE_RISING>;
+			clocks = <&gcc GCC_CAMERA_HF_AXI_CLK>,
+				 <&gcc GCC_CAMERA_SF_AXI_CLK>,
+				 <&camcc CAMCC_SLOW_AHB_CLK_SRC>,
+				 <&camcc CAMCC_CPAS_AHB_CLK>,
+				 <&camcc CAMCC_CAMNOC_AXI_CLK>,
+				 <&camcc CAMCC_FAST_AHB_CLK_SRC>,
+				 <&camcc CAMCC_ICP_AHB_CLK>,
+				 <&camcc CAMCC_ICP_CLK>,
+				 <&camcc CAMCC_BPS_AHB_CLK>,
+				 <&camcc CAMCC_BPS_AREG_CLK>,
+				 <&camcc CAMCC_BPS_AXI_CLK>,
+				 <&camcc CAMCC_BPS_CLK>,
+				 <&camcc CAMCC_IPE_0_AHB_CLK>,
+				 <&camcc CAMCC_IPE_0_AREG_CLK>,
+				 <&camcc CAMCC_IPE_0_AXI_CLK>,
+				 <&camcc CAMCC_IPE_0_CLK>,
+				 <&camcc CAMCC_IPE_1_AHB_CLK>,
+				 <&camcc CAMCC_IPE_1_AREG_CLK>,
+				 <&camcc CAMCC_IPE_1_AXI_CLK>,
+				 <&camcc CAMCC_IPE_1_CLK>;
+			clock-names = "gcc_hf_axi", "gcc_sf_axi", "soc_ahb", "cpas_ahb",
+				      "camnoc_axi", "fast_ahb", "icp_ahb", "icp",
+				      "bps_ahb", "bps_areg", "bps_axi", "bps",
+				      "ipe0_ahb", "ipe0_areg", "ipe0_axi", "ipe0",
+				      "ipe1_ahb", "ipe1_areg", "ipe1_axi", "ipe1";
+			power-domains = <&camcc TITAN_TOP_GDSC>, <&camcc BPS_GDSC>,
+					<&camcc IPE_0_GDSC>, <&camcc IPE_1_GDSC>,
+					<&rpmhpd RPMHPD_CX>;
+			power-domain-names = "top", "bps", "ipe0", "ipe1", "cx";
+			interconnects = <&gem_noc MASTER_AMPSS_M0 QCOM_ICC_TAG_ACTIVE_ONLY
+					 &config_noc SLAVE_CAMERA_CFG QCOM_ICC_TAG_ACTIVE_ONLY>,
+					<&mmss_noc MASTER_CAMNOC_SF QCOM_ICC_TAG_ALWAYS
+					 &mc_virt SLAVE_EBI_CH0 QCOM_ICC_TAG_ALWAYS>;
+			interconnect-names = "ahb", "memory";
+			memory-region = <&camera_mem>;
+			firmware-name = "qcom/sm7150/CAMERA_ICP.elf";
+
+			/* Opt in only after ICP and the existing IFE path are qualified. */
+			status = "disabled";
+
+			/* Direct host DMA and the A5's fixed-IOVA context are distinct. */
+			iommu {
+				iommus = <&apps_smmu 0x1180 0>, <&apps_smmu 0x11e0 0>,
+					 <&apps_smmu 0x11a0 0>, <&apps_smmu 0x1200 0>,
+					 <&apps_smmu 0x1260 0>, <&apps_smmu 0x1220 0>,
+					 <&apps_smmu 0x1042 0>, <&apps_smmu 0x1300 0x60>,
+					 <&apps_smmu 0x1320 0x60>;
+			};
+		};
+
 		camss: camss@ace0000 {
 			compatible = "qcom,sm7150-camss";
 			reg = <0 0x0ace0000 0 0x2000>,
@@ -3919,21 +3976,12 @@
 				 <&apps_smmu 0xd20 0x460>,
 				 <&apps_smmu 0xd40 0x460>,
 				 <&apps_smmu 0x1000 0x0>,
-				 <&apps_smmu 0x1042 0x0>,
-				 <&apps_smmu 0x1180 0x0>,
-				 <&apps_smmu 0x11a0 0x0>,
 				 <&apps_smmu 0x11c0 0x0>,
-				 <&apps_smmu 0x11e0 0x0>,
-				 <&apps_smmu 0x1200 0x0>,
-				 <&apps_smmu 0x1220 0x0>,
 				 <&apps_smmu 0x1240 0x0>,
-				 <&apps_smmu 0x1260 0x0>,
 				 <&apps_smmu 0x1280 0x20>,
 				 <&apps_smmu 0x12a0 0x20>,
 				 <&apps_smmu 0x12c0 0x20>,
-				 <&apps_smmu 0x12e0 0x20>,
-				 <&apps_smmu 0x1300 0x60>,
-				 <&apps_smmu 0x1320 0x60>;
+				 <&apps_smmu 0x12e0 0x20>;
 
 			interconnects = <&gem_noc MASTER_AMPSS_M0 QCOM_ICC_TAG_ACTIVE_ONLY
 					 &config_noc SLAVE_CAMERA_CFG QCOM_ICC_TAG_ACTIVE_ONLY>,
