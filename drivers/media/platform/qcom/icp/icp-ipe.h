@@ -14,6 +14,8 @@
 #define ICP_IPE_FORMAT_LINEAR_NV12	20
 #define ICP_IPE_NUM_PROGRAM_ARRAYS	12
 #define ICP_IPE_PROGRAM_SKIP		255
+#define ICP_IPE_IMAGE_IOVA		0x10c00000U
+#define ICP_IPE_IMAGE_SIZE		0xa9c00000U
 
 /* Host configuration. The initial subset is unscaled, linear NV12. */
 struct icp_ipe_config {
