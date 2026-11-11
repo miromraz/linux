@@ -123,7 +123,7 @@ struct icp_ipe_session {
 	struct icp_config_buffer config;
 	u64 cookie;
 	u32 handle;
-	bool configured, closed, dead, firmware_mapped;
+	bool configured, closed, dead, firmware_mapped, pm_held;
 };
 
 struct icp_a5 {
@@ -155,7 +155,7 @@ struct icp_a5 {
 	struct mutex session_lock;
 	struct list_head sessions;
 	unsigned int active_sessions;
-	bool removing;
+	bool removing, system_suspending;
 
 	struct mutex command_lock;
 	spinlock_t reply_lock;
@@ -358,10 +358,11 @@ static int icp_transaction(struct icp_a5 *icp, const void *packet, size_t bytes,
 
 static void icp_voltage_off(struct icp_a5 *icp)
 {
-	struct device *cx = icp->domains->pd_devs[ARRAY_SIZE(icp_cores)];
+	struct device *cx;
 
 	if (!icp->cx_on)
 		return;
+	cx = icp->domains->pd_devs[ARRAY_SIZE(icp_cores)];
 	dev_pm_domain_set_performance_state(cx, 0);
 	pm_runtime_put_sync(cx);
 	icp->cx_on = false;
@@ -702,16 +703,40 @@ static int icp_session_map(struct icp_ipe_session *session, bool map)
 }
 
 /* The caller holds session_lock. Called after A5 halt and domain destruction. */
-static void icp_retire_sessions(struct icp_a5 *icp)
+static int icp_retire_sessions(struct icp_a5 *icp)
 {
 	struct icp_ipe_session *session, *next;
+	int ret, error = 0;
 
 	list_for_each_entry_safe(session, next, &icp->sessions, list) {
+		if (!session->dead && !session->closed)
+			icp->active_sessions--;
 		session->dead = true;
 		session->firmware_mapped = false;
-		icp->buffer_ops->release(icp, &session->config);
+		ret = icp->buffer_ops->release(icp, &session->config);
+		if (ret) {
+			dev_warn(icp->dev, "retaining ICP configuration after release failure: %d\n", ret);
+			icp->wedged = true;
+			icp_fail(icp, ret);
+			error = error ?: ret;
+			continue;
+		}
 		if (session->closed)
 			icp_session_free(session);
+	}
+	return error;
+}
+
+/* Called while session_lock is held; removal must not leave refs for a rebind. */
+static void icp_drop_session_pm(struct icp_a5 *icp)
+{
+	struct icp_ipe_session *session;
+
+	list_for_each_entry(session, &icp->sessions, list) {
+		if (!session->pm_held)
+			continue;
+		session->pm_held = false;
+		pm_runtime_put_noidle(icp->dev);
 	}
 }
 
@@ -745,8 +770,8 @@ int icp_ipe_session_create(struct device *provider, struct icp_ipe_session **out
 		goto free;
 	mutex_lock(&icp->session_lock);
 	ret = atomic_read(&icp->fault);
-	if (ret || !icp->hfi_ready) {
-		ret = ret ?: -EIO;
+	if (ret || !icp->hfi_ready || icp->system_suspending) {
+		ret = ret ?: (icp->system_suspending ? -EBUSY : -EIO);
 		goto put_pm;
 	}
 	if (!try_module_get(THIS_MODULE)) {
@@ -755,6 +780,7 @@ int icp_ipe_session_create(struct device *provider, struct icp_ipe_session **out
 	}
 	kref_get(&icp->reference);
 	session->icp = icp;
+	session->pm_held = true;
 	list_add_tail(&session->list, &icp->sessions);
 	icp->active_sessions++;
 	ret = icp_session_cookie(icp, &session->cookie);
@@ -784,6 +810,7 @@ int icp_ipe_session_create(struct device *provider, struct icp_ipe_session **out
 retire:
 	session->closed = true;
 	session->dead = true;
+	session->pm_held = false;
 	icp->active_sessions--;
 	mutex_unlock(&icp->session_lock);
 	/* A failed create may have allocated an unknown firmware handle. */
@@ -820,6 +847,8 @@ int icp_ipe_session_configure(struct icp_ipe_session *session,
 	ret = atomic_read(&icp->fault);
 	if (icp->removing || session->dead)
 		ret = -ENODEV;
+	else if (icp->system_suspending)
+		ret = -EBUSY;
 	else if (!ret && (session->configured || session->config.cpu))
 		ret = -EBUSY;
 	if (ret)
@@ -854,7 +883,7 @@ int icp_ipe_session_destroy(struct icp_ipe_session *session)
 	struct icp_a5 *icp;
 	struct device *dev;
 	int ret = 0;
-	bool retired;
+	bool retired, put_pm;
 
 	if (!session)
 		return -EINVAL;
@@ -877,15 +906,21 @@ int icp_ipe_session_destroy(struct icp_ipe_session *session)
 			ret = icp->buffer_ops->release(icp, &session->config);
 		if (ret)
 			icp_fail(icp, ret);
+	} else if (session->config.cpu && icp->wedged) {
+		ret = -EIO;
 	}
 	session->closed = true;
-	icp->active_sessions--;
+	put_pm = session->pm_held;
+	session->pm_held = false;
+	if (!session->dead)
+		icp->active_sessions--;
 	retired = !ret && !session->config.cpu;
 	if (retired)
 		icp_session_free(session);
 	mutex_unlock(&icp->session_lock);
 	/* Last reference attempts halt; uncertain mappings remain owned until then. */
-	pm_runtime_put_sync_suspend(dev);
+	if (put_pm)
+		pm_runtime_put_sync_suspend(dev);
 	device_unlock(dev);
 	kref_put(&icp->reference, icp_release);
 	module_put(THIS_MODULE);
@@ -1052,11 +1087,13 @@ static int icp_runtime_resume_locked(struct device *dev)
 	icp_power_off(icp);
 	icp_unmap(icp);
 	icp_detach_context(icp);
-	icp_retire_sessions(icp);
+	if (icp_retire_sessions(icp))
+		return ret ?: -EIO;
 	goto put_module;
 detach:
 	icp_detach_context(icp);
-	icp_retire_sessions(icp);
+	if (icp_retire_sessions(icp))
+		return ret ?: -EIO;
 power_off:
 	icp_power_off(icp);
 put_module:
@@ -1072,7 +1109,7 @@ static int icp_runtime_suspend_locked(struct device *dev)
 
 	if (icp->wedged)
 		return -EBUSY;
-	if (icp->active_sessions && !icp->removing)
+	if (icp->active_sessions && !icp->removing && !icp->system_suspending)
 		return -EBUSY;
 	ret = icp_halt(icp);
 	if (ret)
@@ -1080,7 +1117,9 @@ static int icp_runtime_suspend_locked(struct device *dev)
 	icp_power_off(icp);
 	icp_unmap(icp);
 	icp_detach_context(icp);
-	icp_retire_sessions(icp);
+	ret = icp_retire_sessions(icp);
+	if (ret)
+		return ret;
 	if (icp->module_held) {
 		icp->module_held = false;
 		module_put(THIS_MODULE);
@@ -1106,6 +1145,32 @@ static int icp_runtime_suspend(struct device *dev)
 
 	mutex_lock(&icp->session_lock);
 	ret = icp_runtime_suspend_locked(dev);
+	mutex_unlock(&icp->session_lock);
+	return ret;
+}
+
+static int icp_system_suspend(struct device *dev)
+{
+	struct icp_a5 *icp = dev_get_drvdata(dev);
+	struct icp_ipe_session *session;
+	int ret;
+
+	mutex_lock(&icp->session_lock);
+	icp->system_suspending = true;
+	icp_drop_session_pm(icp);
+	mutex_unlock(&icp->session_lock);
+	ret = pm_runtime_force_suspend(dev);
+	mutex_lock(&icp->session_lock);
+	if (ret) {
+		/* A failed halt leaves live owners and their runtime references. */
+		list_for_each_entry(session, &icp->sessions, list) {
+			if (session->closed || session->dead || session->pm_held)
+				continue;
+			pm_runtime_get_noresume(dev);
+			session->pm_held = true;
+		}
+	}
+	icp->system_suspending = false;
 	mutex_unlock(&icp->session_lock);
 	return ret;
 }
@@ -1295,10 +1360,11 @@ static void icp_remove(struct platform_device *pdev)
 
 	mutex_lock(&icp->session_lock);
 	icp->removing = true;
+	icp_drop_session_pm(icp);
 	mutex_unlock(&icp->session_lock);
 	pm_runtime_barrier(icp->dev);
 	pm_runtime_disable(icp->dev);
-	if (icp->powered && icp_runtime_suspend(icp->dev)) {
+	if (icp->wedged || (icp->powered && icp_runtime_suspend(icp->dev))) {
 		icp_keep_resources(icp);
 		return;
 	}
@@ -1312,6 +1378,7 @@ static void icp_shutdown(struct platform_device *pdev)
 
 	mutex_lock(&icp->session_lock);
 	icp->removing = true;
+	icp_drop_session_pm(icp);
 	mutex_unlock(&icp->session_lock);
 	pm_runtime_barrier(icp->dev);
 	pm_runtime_disable(icp->dev);
@@ -1321,7 +1388,7 @@ static void icp_shutdown(struct platform_device *pdev)
 
 static const struct dev_pm_ops icp_pm_ops = {
 	RUNTIME_PM_OPS(icp_runtime_suspend, icp_runtime_resume, NULL)
-	SYSTEM_SLEEP_PM_OPS(pm_runtime_force_suspend, pm_runtime_force_resume)
+	SYSTEM_SLEEP_PM_OPS(icp_system_suspend, pm_runtime_force_resume)
 };
 
 static const struct of_device_id icp_match[] = {
