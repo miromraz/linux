@@ -805,7 +805,7 @@ int icp_ipe_session_configure(struct icp_ipe_session *session,
 	ret = atomic_read(&icp->fault);
 	if (icp->removing || session->dead)
 		ret = -ENODEV;
-	else if (session->configured)
+	else if (!ret && (session->configured || session->config.cpu))
 		ret = -EBUSY;
 	if (ret)
 		goto unlock;
