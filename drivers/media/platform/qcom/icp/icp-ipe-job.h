@@ -30,10 +30,13 @@ struct icp_ipe_job_region {
  * one-second budget before mapping. Exporter attach/map operations may sleep.
  *
  * No reservation fence is published. As with a serialized V4L2 queue, callers
- * must not reuse/share the images until safe completion. In particular they
- * must never expose quarantined buffers as ready, even after a caller closes
- * its file handles. Preparation does not submit a frame or transfer ownership
- * of the caller's references. Failure leaves *out unchanged.
+ * serialize image access until completion. CPU-written inputs must end their
+ * DMA-BUF CPU-access interval before queuing. A future vb2 client must make an
+ * uncertain-failure queue fatal; returning ERROR buffers at STREAMOFF cannot
+ * prevent userspace reusing them elsewhere. Independent job references prevent
+ * page reuse by the allocator, but cannot prevent writes to a reused image.
+ * Preparation submits no frame and does not consume the caller's references.
+ * Failure leaves *out unchanged.
  */
 int icp_ipe_job_prepare(struct device *dma_dev,
 			const struct icp_ipe_config *config,
