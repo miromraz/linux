@@ -1,3 +1,14 @@
+linux-sunfish (7.2.8-sm7150-camera2-20261111.3) trixie; urgency=medium
+
+  * Package the SM7150 A5 firmware/HFI provider as a module, with the device
+    tree node disabled until boot, shutdown and IFE coexistence are measured.
+  * Split ICP stream ownership from CAMSS and hold clock, power and voltage
+    resources coherently across firmware boot and bounded shutdown.
+  * Keep this experiment in a camera2 module namespace, separate from the
+    staged camera1 main-sensor candidate and working voice/fingerprint fallback.
+
+ -- Miroslav Mraz <mraz.miro@seznam.cz>  Wed, 11 Nov 2026 13:30:00 +0000
+
 linux-sunfish (7.2.8-sm7150-camera1-20261111.2) trixie; urgency=medium
 
   * Report the accessible sensor array and distinguish its VT timing clock
