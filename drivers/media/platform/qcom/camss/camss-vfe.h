@@ -91,6 +91,7 @@ struct vfe_pix_token {
 struct vfe_pix_frame {
 	void *cpu;
 	dma_addr_t dma;
+	struct sg_table *sgt;
 	struct vfe_pix_token token;
 	u64 done_ts;		/* composite done: vb2 timestamp, V4L2 EOF meaning */
 	bool error;

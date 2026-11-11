@@ -12,6 +12,8 @@
 #include <kunit/static_stub.h>
 #include <kunit/test.h>
 #include <linux/delay.h>
+#include <linux/dma-map-ops.h>
+#include <linux/vmalloc.h>
 #include <linux/workqueue.h>
 
 #define PIX_TEST_W	2000
@@ -53,6 +55,18 @@ struct pix_test {
 	unsigned int handoff_unpublished;
 	dma_addr_t handoff[VFE_PIX_STAGING_NUM + 1];
 	unsigned int faults;
+	/* Real DMA API calls use these fake architecture operations. */
+	struct {
+		struct page *page;
+		size_t size;
+		dma_addr_t dma;
+		bool cpu_owned;
+	} dma_alloc[8];
+	unsigned int dma_attempts, dma_frees, dma_fail_at, dma_errors;
+	unsigned int dma_cpu_syncs, dma_device_syncs, dma_vmaps;
+	unsigned int dma_sync_nents, dma_unmaps;
+	dma_addr_t dma_next;
+	size_t dma_vmap_size;
 	/* Independent fake sensor phase; no relation to the driver's sequence. */
 	u8 camif_count;
 
@@ -132,19 +146,21 @@ static void pix_test_signal_fault(struct vfe_line *line)
 	pix_test_ctx()->faults++;
 }
 
-static void *pix_test_frame_alloc(struct vfe_device *vfe, size_t size, dma_addr_t *dma)
+static int pix_test_frame_alloc(struct vfe_device *vfe, size_t size,
+				struct vfe_pix_frame *f)
 {
 	struct pix_test *t = pix_test_ctx();
 
 	if (t->fail_alloc_at && t->allocs + 1 == t->fail_alloc_at)
-		return NULL;
+		return -ENOMEM;
 	if (t->allocs >= PIX_TEST_MAX_ALLOCS)
-		return NULL;
-	*dma = PIX_TEST_DMA(t->allocs);
+		return -ENOMEM;
+	f->dma = PIX_TEST_DMA(t->allocs);
 	t->dma_size[t->allocs] = size;
 	t->allocs++;
 	/* nothing reads it: copies are faked */
-	return kunit_kzalloc(kunit_get_current_test(), 16, GFP_KERNEL);
+	f->cpu = kunit_kzalloc(kunit_get_current_test(), 16, GFP_KERNEL);
+	return f->cpu ? 0 : -ENOMEM;
 }
 
 static void pix_test_frame_free(struct vfe_device *vfe, size_t size,
@@ -441,6 +457,7 @@ static void pix_test_exit(struct kunit *test)
 		put_device(q->dev);
 		kfree(q);
 	}
+	set_dma_ops(t->camss.dev, NULL);
 	camss_titan170_pix = false;
 	vfe170_bhist = false;
 	vfe170_awbbg = false;
@@ -2953,7 +2970,363 @@ static void pix_test_top_error_stops_clients(struct kunit *test)
 	}
 }
 
+static struct page *pix_test_dma_alloc_pages(struct device *dev, size_t size,
+					   dma_addr_t *dma,
+					   enum dma_data_direction dir, gfp_t gfp)
+{
+	struct pix_test *t = dev_get_drvdata(dev);
+	unsigned int i;
+	struct page *page;
+
+	if (dir != DMA_FROM_DEVICE)
+		t->dma_errors++;
+	if (++t->dma_attempts == t->dma_fail_at)
+		return NULL;
+	for (i = 0; i < ARRAY_SIZE(t->dma_alloc); i++)
+		if (!t->dma_alloc[i].page)
+			break;
+	if (i == ARRAY_SIZE(t->dma_alloc))
+		return NULL;
+	page = alloc_pages(gfp | __GFP_ZERO, get_order(size));
+	if (!page)
+		return NULL;
+	*dma = t->dma_next;
+	t->dma_next += size;
+	t->dma_alloc[i].page = page;
+	t->dma_alloc[i].size = size;
+	t->dma_alloc[i].dma = *dma;
+	t->dma_alloc[i].cpu_owned = true;
+	return page;
+}
+
+static void pix_test_dma_free_pages(struct device *dev, size_t size,
+				    struct page *page, dma_addr_t dma,
+				    enum dma_data_direction dir)
+{
+	struct pix_test *t = dev_get_drvdata(dev);
+	unsigned int i;
+
+	for (i = 0; i < ARRAY_SIZE(t->dma_alloc); i++)
+		if (t->dma_alloc[i].page == page)
+			break;
+	if (i == ARRAY_SIZE(t->dma_alloc)) {
+		t->dma_errors++;
+		return;
+	}
+	if (dir != DMA_FROM_DEVICE || t->dma_alloc[i].size != size ||
+	    t->dma_alloc[i].dma != dma)
+		t->dma_errors++;
+	t->dma_alloc[i].page = NULL;
+	t->dma_frees++;
+	__free_pages(page, get_order(size));
+}
+
+static void pix_test_dma_sync(struct device *dev, struct scatterlist *sg,
+			      int nents, enum dma_data_direction dir, bool cpu)
+{
+	struct pix_test *t = dev_get_drvdata(dev);
+	struct scatterlist *entry;
+	unsigned int i, j, total = 0;
+
+	if (dir != DMA_FROM_DEVICE || nents != t->dma_sync_nents)
+		t->dma_errors++;
+	for_each_sg(sg, entry, nents, j) {
+		for (i = 0; i < ARRAY_SIZE(t->dma_alloc); i++)
+			if (t->dma_alloc[i].page == sg_page(entry))
+				break;
+		if (i == ARRAY_SIZE(t->dma_alloc)) {
+			t->dma_errors++;
+			continue;
+		}
+		if (entry->offset || entry->length != t->dma_alloc[i].size ||
+		    (!j && sg_dma_address(sg) != t->dma_alloc[i].dma) ||
+		    t->dma_alloc[i].cpu_owned == cpu)
+			t->dma_errors++;
+		t->dma_alloc[i].cpu_owned = cpu;
+		total += entry->length;
+	}
+	if (sg_dma_len(sg) != total)
+		t->dma_errors++;
+	if (cpu)
+		t->dma_cpu_syncs++;
+	else
+		t->dma_device_syncs++;
+}
+
+static void pix_test_dma_sync_cpu(struct device *dev, struct scatterlist *sg,
+				 int nents, enum dma_data_direction dir)
+{
+	pix_test_dma_sync(dev, sg, nents, dir, true);
+}
+
+static void pix_test_dma_sync_device(struct device *dev, struct scatterlist *sg,
+				    int nents, enum dma_data_direction dir)
+{
+	pix_test_dma_sync(dev, sg, nents, dir, false);
+}
+
+static int pix_test_dma_map_sg(struct device *dev, struct scatterlist *sg,
+			       int nents, enum dma_data_direction dir,
+			       unsigned long attrs)
+{
+	struct pix_test *t = dev_get_drvdata(dev);
+	struct scatterlist *entry;
+	unsigned int i, size = 0;
+
+	if (dir != DMA_FROM_DEVICE || nents != 2 || attrs)
+		t->dma_errors++;
+	for_each_sg(sg, entry, nents, i)
+		size += entry->length;
+	sg_dma_address(sg) = t->dma_alloc[0].dma;
+	sg_dma_len(sg) = size;
+	return 1;
+}
+
+static void pix_test_dma_unmap_sg(struct device *dev, struct scatterlist *sg,
+				 int nents, enum dma_data_direction dir,
+				 unsigned long attrs)
+{
+	struct pix_test *t = dev_get_drvdata(dev);
+
+	if (dir != DMA_FROM_DEVICE || nents != 2 || attrs)
+		t->dma_errors++;
+	t->dma_unmaps++;
+}
+
+static const struct dma_map_ops pix_test_dma_ops = {
+	.alloc_pages_op = pix_test_dma_alloc_pages,
+	.free_pages = pix_test_dma_free_pages,
+	.map_sg = pix_test_dma_map_sg,
+	.unmap_sg = pix_test_dma_unmap_sg,
+	.sync_sg_for_cpu = pix_test_dma_sync_cpu,
+	.sync_sg_for_device = pix_test_dma_sync_device,
+};
+
+static void pix_test_real_dma(struct kunit *test)
+{
+	struct pix_test *t = test->priv;
+	struct device *dev = t->camss.dev;
+
+	if (!IS_ENABLED(CONFIG_ARCH_HAS_DMA_OPS))
+		kunit_skip(test, "fake architecture DMA operations unavailable");
+
+	kunit_deactivate_static_stub(test, vfe_pix_frame_alloc);
+	kunit_deactivate_static_stub(test, vfe_pix_frame_free);
+	kunit_deactivate_static_stub(test, vfe_pix_frame_to_cpu);
+	kunit_deactivate_static_stub(test, vfe_pix_frame_to_device);
+	dev_set_drvdata(dev, t);
+	dev->coherent_dma_mask = DMA_BIT_MASK(64);
+	dev->dma_mask = &dev->coherent_dma_mask;
+	set_dma_ops(dev, &pix_test_dma_ops);
+	t->dma_next = PIX_TEST_DMA(0);
+	t->dma_sync_nents = 1;
+}
+
+static void *pix_test_dma_vmap_fail(struct device *dev, size_t size,
+				  struct sg_table *sgt)
+{
+	struct pix_test *t = dev_get_drvdata(dev);
+
+	t->dma_vmaps++;
+	t->dma_vmap_size = size;
+	if (sgt->nents != 1 || sg_page(sgt->sgl) != t->dma_alloc[0].page)
+		t->dma_errors++;
+	return NULL;
+}
+
+/* Exercises the production allocation/sync/free and the real DMA API. */
+static void pix_test_dma_frame_lifetime(struct kunit *test)
+{
+	struct pix_test *t = test->priv;
+	struct vfe_pix_frame frame = {};
+	size_t size = PAGE_SIZE + 17;
+	int ret;
+
+	pix_test_real_dma(test);
+	ret = vfe_pix_frame_alloc(&t->vfe, size, &frame);
+	KUNIT_ASSERT_EQ(test, ret, 0);
+	KUNIT_EXPECT_PTR_EQ(test, frame.cpu, page_address(t->dma_alloc[0].page));
+	KUNIT_EXPECT_NOT_NULL(test, frame.sgt);
+	KUNIT_EXPECT_EQ(test, sg_dma_address(frame.sgt->sgl), frame.dma);
+	KUNIT_EXPECT_EQ(test, sg_dma_len(frame.sgt->sgl), PAGE_ALIGN(size));
+	vfe_pix_frame_to_device(&t->vfe, size, &frame);
+	vfe_pix_frame_to_cpu(&t->vfe, size, &frame);
+	vfe_pix_frame_to_device(&t->vfe, size, &frame);
+	vfe_pix_frame_free(&t->vfe, size, &frame);
+	KUNIT_EXPECT_EQ(test, t->dma_attempts, 1);
+	KUNIT_EXPECT_EQ(test, t->dma_frees, 1);
+	KUNIT_EXPECT_EQ(test, t->dma_cpu_syncs, 1);
+	KUNIT_EXPECT_EQ(test, t->dma_device_syncs, 2);
+	KUNIT_EXPECT_EQ(test, t->dma_errors, 0);
+}
+
+static void pix_test_dma_alloc_failure(struct kunit *test)
+{
+	struct pix_test *t = test->priv;
+	struct vfe_pix_frame frame = {};
+
+	pix_test_real_dma(test);
+	KUNIT_EXPECT_EQ(test, vfe_pix_frame_alloc(&t->vfe, 0, &frame), -EINVAL);
+	KUNIT_EXPECT_EQ(test, t->dma_attempts, 0);
+	t->dma_fail_at = 1;
+	KUNIT_EXPECT_EQ(test, vfe_pix_frame_alloc(&t->vfe, PAGE_SIZE, &frame), -ENOMEM);
+	KUNIT_EXPECT_NULL(test, frame.cpu);
+	KUNIT_EXPECT_NULL(test, frame.sgt);
+	KUNIT_EXPECT_EQ(test, t->dma_frees, 0);
+	KUNIT_EXPECT_EQ(test, t->dma_device_syncs, 0);
+}
+
+static void pix_test_dma_sync_original_segments(struct kunit *test)
+{
+	struct pix_test *t = test->priv;
+	struct device *dev = t->camss.dev;
+	struct scatterlist sg[2];
+	struct sg_table sgt = { .sgl = sg, .orig_nents = 2, .nents = 2 };
+	struct vfe_pix_frame frame = { .sgt = &sgt };
+	struct page *pages[2] = {};
+	dma_addr_t dma[2];
+	unsigned int i;
+	int ret;
+
+	pix_test_real_dma(test);
+	t->dma_sync_nents = 2;
+	sg_init_table(sg, ARRAY_SIZE(sg));
+	for (i = 0; i < ARRAY_SIZE(pages); i++) {
+		pages[i] = pix_test_dma_alloc_pages(dev, PAGE_SIZE, &dma[i],
+						  DMA_FROM_DEVICE, GFP_KERNEL);
+		KUNIT_EXPECT_NOT_NULL(test, pages[i]);
+		if (!pages[i])
+			goto free_pages;
+		sg_set_page(&sg[i], pages[i], PAGE_SIZE, 0);
+	}
+	ret = dma_map_sgtable(dev, &sgt, DMA_FROM_DEVICE, 0);
+	KUNIT_EXPECT_EQ(test, ret, 0);
+	if (ret)
+		goto free_pages;
+	KUNIT_EXPECT_EQ(test, sgt.nents, 1);
+	KUNIT_EXPECT_EQ(test, sgt.orig_nents, 2);
+	frame.cpu = vmap(pages, ARRAY_SIZE(pages), VM_MAP, PAGE_KERNEL);
+	KUNIT_EXPECT_NOT_NULL(test, frame.cpu);
+	if (!frame.cpu)
+		goto unmap;
+	/* Only the first entry describes the merged device-visible segment. */
+	vfe_pix_frame_to_device(&t->vfe, 2 * PAGE_SIZE, &frame);
+	vfe_pix_frame_to_cpu(&t->vfe, 2 * PAGE_SIZE, &frame);
+	vfe_pix_frame_to_device(&t->vfe, 2 * PAGE_SIZE, &frame);
+	KUNIT_EXPECT_EQ(test, t->dma_cpu_syncs, 1);
+	KUNIT_EXPECT_EQ(test, t->dma_device_syncs, 2);
+	vunmap(frame.cpu);
+unmap:
+	dma_unmap_sgtable(dev, &sgt, DMA_FROM_DEVICE, 0);
+	KUNIT_EXPECT_EQ(test, t->dma_unmaps, 1);
+free_pages:
+	for (i = 0; i < ARRAY_SIZE(pages); i++)
+		if (pages[i])
+			pix_test_dma_free_pages(dev, PAGE_SIZE, pages[i], dma[i], DMA_FROM_DEVICE);
+	KUNIT_EXPECT_EQ(test, t->dma_errors, 0);
+}
+
+static void pix_test_dma_vmap_failure(struct kunit *test)
+{
+	struct pix_test *t = test->priv;
+	struct vfe_pix_frame frame = {};
+	size_t size = PAGE_SIZE + 17;
+
+	pix_test_real_dma(test);
+	kunit_activate_static_stub(test, vfe_pix_frame_vmap, pix_test_dma_vmap_fail);
+	KUNIT_EXPECT_EQ(test, vfe_pix_frame_alloc(&t->vfe, size, &frame), -ENOMEM);
+	KUNIT_EXPECT_NULL(test, frame.cpu);
+	KUNIT_EXPECT_NULL(test, frame.sgt);
+	KUNIT_EXPECT_EQ(test, t->dma_vmaps, 1);
+	KUNIT_EXPECT_EQ(test, t->dma_vmap_size, size);
+	KUNIT_EXPECT_EQ(test, t->dma_frees, 1);
+	KUNIT_EXPECT_EQ(test, t->dma_device_syncs, 0);
+	KUNIT_EXPECT_EQ(test, t->dma_errors, 0);
+}
+
+static void pix_test_dma_ring_unwind(struct kunit *test)
+{
+	struct pix_test *t = test->priv;
+	struct vfe_pix_frame frame[VFE_PIX_STAGING_NUM + 1] = {};
+	unsigned int i;
+
+	pix_test_real_dma(test);
+	t->dma_fail_at = 3;
+	KUNIT_EXPECT_EQ(test, vfe_pix_ring_alloc(&t->vfe, frame, PAGE_SIZE + 17), -ENOMEM);
+	KUNIT_EXPECT_EQ(test, t->dma_attempts, 3);
+	KUNIT_EXPECT_EQ(test, t->dma_frees, 2);
+	KUNIT_EXPECT_EQ(test, t->dma_device_syncs, 2);
+	KUNIT_EXPECT_EQ(test, t->dma_errors, 0);
+	for (i = 0; i < ARRAY_SIZE(frame); i++) {
+		KUNIT_EXPECT_NULL(test, frame[i].cpu);
+		KUNIT_EXPECT_NULL(test, frame[i].sgt);
+	}
+}
+
+static void pix_test_dma_address_range(struct kunit *test)
+{
+	struct pix_test *t = test->priv;
+	struct vfe_pix_frame frame = {};
+
+	pix_test_real_dma(test);
+	if (sizeof(dma_addr_t) < sizeof(u64))
+		kunit_skip(test, "64-bit DMA addresses unavailable");
+	t->dma_next = (dma_addr_t)BIT_ULL(32);
+	KUNIT_EXPECT_EQ(test, vfe_pix_frame_alloc(&t->vfe, PAGE_SIZE, &frame), -EOVERFLOW);
+	t->dma_next = U32_MAX - PAGE_SIZE / 2;
+	KUNIT_EXPECT_EQ(test, vfe_pix_frame_alloc(&t->vfe, PAGE_SIZE, &frame), -EOVERFLOW);
+	KUNIT_EXPECT_NULL(test, frame.cpu);
+	KUNIT_EXPECT_NULL(test, frame.sgt);
+	KUNIT_EXPECT_EQ(test, t->dma_frees, 2);
+	t->dma_next = BIT_ULL(32) - PAGE_SIZE;
+	KUNIT_ASSERT_EQ(test, vfe_pix_frame_alloc(&t->vfe, PAGE_SIZE, &frame), 0);
+	KUNIT_EXPECT_EQ(test, (u64)frame.dma, BIT_ULL(32) - PAGE_SIZE);
+	vfe_pix_frame_free(&t->vfe, PAGE_SIZE, &frame);
+	KUNIT_EXPECT_EQ(test, t->dma_frees, 3);
+	KUNIT_EXPECT_EQ(test, t->dma_errors, 0);
+}
+
+static void pix_test_dma_quarantine_owns_tables(struct kunit *test)
+{
+	struct pix_test *t = test->priv;
+	struct vfe_pix_frame frame[VFE_PIX_STAGING_NUM + 1] = {};
+	struct vfe_pix_ring *ring = pix_img(t);
+	struct vfe_pix_quarantine *q;
+	unsigned int i;
+	int ret;
+
+	pix_test_real_dma(test);
+	ret = vfe_pix_ring_alloc(&t->vfe, frame, PAGE_SIZE + 17);
+	KUNIT_ASSERT_EQ(test, ret, 0);
+	vfe_pix_ring_start(&t->vfe, ring, &vfe_pix_image_ops,
+			   &pix_line(t)->output.pending_bufs, frame, PAGE_SIZE + 17);
+	vfe_pix_release_frames(&t->vfe, ring, true);
+	q = pix_test_quarantine(t);
+	KUNIT_EXPECT_NOT_NULL(test, q);
+	KUNIT_EXPECT_EQ(test, t->dma_frees, 0);
+	if (q) {
+		KUNIT_EXPECT_EQ(test, q->size, PAGE_SIZE + 17);
+		for (i = 0; i < ARRAY_SIZE(frame); i++) {
+			KUNIT_EXPECT_PTR_EQ(test, q->frame[i].sgt, frame[i].sgt);
+			KUNIT_EXPECT_PTR_EQ(test, q->frame[i].cpu, frame[i].cpu);
+			KUNIT_EXPECT_EQ(test, q->frame[i].dma, frame[i].dma);
+			KUNIT_EXPECT_NULL(test, ring->frame[i].sgt);
+		}
+	}
+	/* Test-only cleanup: these fake DMA operations have no hardware writer. */
+	vfe_pix_frames_free(&t->vfe, frame, PAGE_SIZE + 17);
+	KUNIT_EXPECT_EQ(test, t->dma_frees, VFE_PIX_STAGING_NUM + 1);
+	KUNIT_EXPECT_EQ(test, t->dma_errors, 0);
+}
+
 static struct kunit_case pix_test_cases[] = {
+	KUNIT_CASE(pix_test_dma_frame_lifetime),
+	KUNIT_CASE(pix_test_dma_sync_original_segments),
+	KUNIT_CASE(pix_test_dma_alloc_failure),
+	KUNIT_CASE(pix_test_dma_vmap_failure),
+	KUNIT_CASE(pix_test_dma_ring_unwind),
+	KUNIT_CASE(pix_test_dma_address_range),
+	KUNIT_CASE(pix_test_dma_quarantine_owns_tables),
 	KUNIT_CASE(pix_test_stock_stats_lifetime),
 	KUNIT_CASE(pix_test_stock_stats_gate),
 	KUNIT_CASE(pix_test_stock_tlbg_lifetime),
