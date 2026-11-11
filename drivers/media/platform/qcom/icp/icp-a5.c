@@ -32,6 +32,7 @@
 #include "icp-hfi.h"
 #include "icp-ipe.h"
 #include "icp-ipe-hw.h"
+#include "icp-ipe-job.h"
 #include "icp.h"
 
 /* Stock SM7150 A5 address space, independent of the host DMA domain. */
@@ -120,9 +121,13 @@ struct icp_ipe_session {
 	struct icp_a5 *icp;
 	struct list_head list;
 	struct icp_config_buffer config;
+	struct icp_ipe_config format;
+	struct icp_ipe_requirements requirements;
+	struct icp_ipe_job *job;
+	unsigned int job_mapped;
 	u64 cookie;
 	u32 handle;
-	bool configured, closed, dead, firmware_mapped, pm_held;
+	bool configured, closed, dead, firmware_mapped, pm_held, frame_submitted;
 };
 
 struct icp_a5 {
@@ -136,7 +141,7 @@ struct icp_a5 {
 	unsigned int powered;
 	int irq;
 	bool irq_requested, irq_enabled;
-	bool started, hfi_ready, wedged, module_held, cx_on;
+	bool started, hfi_ready, wedged, module_held, cx_on, pc_disabled;
 
 	const char *firmware_name;
 	void *firmware;
@@ -165,6 +170,7 @@ struct icp_a5 {
 	u64 expected_cookie2;
 	u32 expected_opcode;
 	struct icp_hfi_session_result session_result;
+	struct icp_hfi_frame_result frame_result;
 	int result;
 	atomic_t fault;
 	struct list_head quarantine;
@@ -175,6 +181,7 @@ static LIST_HEAD(icp_quarantine);
 static DEFINE_MUTEX(icp_quarantine_lock);
 
 static void icp_release(struct kref *reference);
+static int icp_halt(struct icp_a5 *icp);
 
 static void icp_session_free(struct icp_ipe_session *session)
 {
@@ -216,7 +223,10 @@ static void icp_receive(struct icp_a5 *icp, const void *packet, size_t size)
 	}
 	spin_lock_irqsave(&icp->reply_lock, flags);
 	if (icp->waiting) {
-		if (icp->expected_cookie2)
+		if (icp->expected_opcode == ICP_HFI_OP_IPE_FRAME_PROCESS)
+			ret = icp_hfi_match_frame_response(packet, size, icp->expected_cookie,
+						      icp->expected_cookie2, &icp->frame_result);
+		else if (icp->expected_cookie2)
 			ret = icp_hfi_match_session_response(packet, size, icp->expected_type,
 							icp->expected_opcode, icp->expected_cookie,
 							icp->expected_cookie2, &icp->session_result);
@@ -302,13 +312,16 @@ static void icp_expire(struct icp_a5 *icp)
 	spin_unlock_irqrestore(&icp->reply_lock, flags);
 }
 
-static int icp_transaction_result(struct icp_a5 *icp, const void *packet, size_t bytes,
-				  u32 reply_type, u32 opcode, u64 cookie1, u64 cookie2,
-				  struct icp_hfi_session_result *result)
+static int icp_transaction_reply(struct icp_a5 *icp, const void *packet, size_t bytes,
+				 u32 reply_type, u32 opcode, u64 cookie1, u64 cookie2,
+				 struct icp_hfi_session_result *result,
+				 struct icp_hfi_frame_result *frame_result, bool *published)
 {
 	unsigned long flags;
 	int ret;
 
+	if (published)
+		*published = false;
 	mutex_lock(&icp->command_lock);
 	ret = atomic_read(&icp->fault);
 	if (ret)
@@ -325,8 +338,12 @@ static int icp_transaction_result(struct icp_a5 *icp, const void *packet, size_t
 	ret = icp_send(icp, packet, bytes);
 	if (ret)
 		icp_fail(icp, ret);
-	else if (!wait_for_completion_timeout(&icp->reply, msecs_to_jiffies(1000)))
-		icp_expire(icp);
+	else {
+		if (published)
+			*published = true;
+		if (!wait_for_completion_timeout(&icp->reply, msecs_to_jiffies(1000)))
+			icp_expire(icp);
+	}
 	spin_lock_irqsave(&icp->reply_lock, flags);
 	ret = icp->result;
 	spin_unlock_irqrestore(&icp->reply_lock, flags);
@@ -334,9 +351,19 @@ static int icp_transaction_result(struct icp_a5 *icp, const void *packet, size_t
 		ret = atomic_read(&icp->fault);
 	if (!ret && result)
 		*result = icp->session_result;
+	if (!ret && frame_result)
+		*frame_result = icp->frame_result;
 unlock:
 	mutex_unlock(&icp->command_lock);
 	return ret;
+}
+
+static int icp_transaction_result(struct icp_a5 *icp, const void *packet, size_t bytes,
+				  u32 reply_type, u32 opcode, u64 cookie1, u64 cookie2,
+				  struct icp_hfi_session_result *result)
+{
+	return icp_transaction_reply(icp, packet, bytes, reply_type, opcode, cookie1,
+				     cookie2, result, NULL, NULL);
 }
 
 static int icp_transaction(struct icp_a5 *icp, const void *packet, size_t bytes,
@@ -559,7 +586,7 @@ static int icp_configure_dma_context(struct icp_a5 *icp)
 	 * in the inactive default domain, and imported SG pages are not public.
 	 */
 	icp->domain = iommu_get_domain_for_dev(dev);
-	if (!icp->domain || !iommu_is_dma_domain(icp->domain))
+	if (!icp->domain || !iommu_is_dma_domain(icp->domain) || !dev_dma_iommu(dev))
 		return -ENODEV;
 	group = iommu_group_get(dev);
 	if (!group)
@@ -716,11 +743,21 @@ static int icp_retire_sessions(struct icp_a5 *icp)
 	struct icp_ipe_session *session, *next;
 	int ret, error = 0;
 
+	/* CPU halt and reset ACKs cannot retire an uncertain image-engine DMA. */
+	list_for_each_entry(session, &icp->sessions, list)
+		if (session->frame_submitted) {
+			icp->wedged = true;
+			return -EBUSY;
+		}
+
 	list_for_each_entry_safe(session, next, &icp->sessions, list) {
 		if (!session->dead && !session->closed)
 			icp->active_sessions--;
 		session->dead = true;
 		session->firmware_mapped = false;
+		icp_ipe_job_release(session->job);
+		session->job = NULL;
+		session->job_mapped = 0;
 		ret = icp->buffer_ops->release(icp, &session->config);
 		if (ret) {
 			dev_warn(icp->dev, "retaining ICP configuration after release failure: %d\n", ret);
@@ -877,7 +914,108 @@ int icp_ipe_session_configure(struct icp_ipe_session *session,
 		goto unlock;
 	requirements->scratch_bytes = result.scratch_size;
 	requirements->cdm_bytes = result.cdm_size;
+	session->format = *config;
+	session->requirements = *requirements;
 	session->configured = true;
+unlock:
+	mutex_unlock(&icp->session_lock);
+	device_unlock(icp->dev);
+	return ret;
+}
+
+static int icp_session_job_map(struct icp_ipe_session *session, bool map)
+{
+	const struct icp_ipe_job_region *regions;
+	unsigned int count, index;
+	int ret;
+
+	regions = icp_ipe_job_regions(session->job, &count);
+	while (map ? session->job_mapped < count : session->job_mapped) {
+		struct icp_hfi_mem_map region = { .count = cpu_to_le32(1) };
+
+		index = map ? session->job_mapped++ : session->job_mapped - 1;
+		region.start = cpu_to_le32(regions[index].iova);
+		region.length = cpu_to_le32(regions[index].size);
+		/* A lost MAP reply still leaves this extent potentially FW-owned. */
+		ret = icp_session_command(session, map ? ICP_HFI_OP_MEM_MAP : ICP_HFI_OP_MEM_UNMAP,
+					   &region, sizeof(region), NULL);
+		if (ret)
+			return ret;
+		if (!map)
+			session->job_mapped--;
+	}
+	return 0;
+}
+
+int icp_ipe_session_process(struct icp_ipe_session *session, struct dma_buf *input,
+			    struct dma_buf *output, u32 request_id)
+{
+	struct icp_hfi_frame_result result;
+	struct icp_ipe_reset_result reset;
+	struct icp_a5 *icp;
+	__le32 packet[10], address;
+	u64 cookie;
+	int ret, bytes;
+
+	if (!session)
+		return -EINVAL;
+	icp = session->icp;
+	device_lock(icp->dev);
+	mutex_lock(&icp->session_lock);
+	ret = atomic_read(&icp->fault);
+	if (icp->removing || session->dead)
+		ret = -ENODEV;
+	else if (icp->system_suspending || session->job)
+		ret = -EBUSY;
+	else if (!session->configured)
+		ret = -EINVAL;
+	else if (!icp->pc_disabled)
+		ret = -EOPNOTSUPP;
+	if (ret)
+		goto unlock;
+	ret = icp_ipe_job_prepare(&icp->context->dev, &session->format,
+				  &session->requirements, input, output, request_id, 0, &session->job);
+	if (ret)
+		goto unlock;
+	ret = icp_session_job_map(session, true);
+	if (ret)
+		goto unlock;
+	ret = icp_session_cookie(icp, &cookie);
+	if (ret)
+		goto unlock;
+	address = cpu_to_le32(icp_ipe_job_frame_iova(session->job));
+	bytes = icp_hfi_async_pack(packet, sizeof(packet), ICP_HFI_CMD_IPEBPS_ASYNC_INDIRECT,
+				   ICP_HFI_OP_IPE_FRAME_PROCESS, session->cookie, cookie,
+				   session->handle, &address, sizeof(address));
+	if (bytes < 0) {
+		ret = bytes;
+		goto unlock;
+	}
+	dma_wmb();
+	ret = icp_transaction_reply(icp, packet, bytes, ICP_HFI_MSG_IPEBPS_ASYNC_INDIRECT_ACK,
+				     ICP_HFI_OP_IPE_FRAME_PROCESS, session->cookie, cookie,
+				     NULL, &result, &session->frame_submitted);
+	if (!ret)
+		ret = icp_ipe_job_result_validate(session->job, &result);
+	if (ret && session->frame_submitted) {
+		icp_fail(icp, ret);
+		/* Contain further commands, but do not mistake reset for AXI drain. */
+		if (!icp_halt(icp) && icp->ipe_hw)
+			icp_ipe_hw_stop(icp->ipe_hw, &reset);
+		icp->wedged = true;
+		dev_err(icp->dev, "IPE frame %u failed; retaining job DMA and power until reboot\n",
+			request_id);
+		goto unlock;
+	}
+	if (ret)
+		goto unlock;
+	/* The matched successful firmware completion follows engine idle events. */
+	session->frame_submitted = false;
+	ret = icp_session_job_map(session, false);
+	if (ret)
+		goto unlock;
+	icp_ipe_job_release(session->job);
+	session->job = NULL;
 unlock:
 	mutex_unlock(&icp->session_lock);
 	device_unlock(icp->dev);
@@ -905,6 +1043,8 @@ int icp_ipe_session_destroy(struct icp_ipe_session *session)
 	if (!icp->removing && !session->dead) {
 		ret = icp_session_command(session, ICP_HFI_OP_IPE_ABORT,
 					   abort, sizeof(abort), NULL);
+		if (!ret && session->job)
+			ret = icp_session_job_map(session, false);
 		if (!ret && session->firmware_mapped)
 			ret = icp_session_map(session, false);
 		if (!ret)
@@ -912,6 +1052,10 @@ int icp_ipe_session_destroy(struct icp_ipe_session *session)
 						   &destroy, sizeof(destroy), NULL);
 		if (!ret)
 			ret = icp->buffer_ops->release(icp, &session->config);
+		if (!ret) {
+			icp_ipe_job_release(session->job);
+			session->job = NULL;
+		}
 		if (ret)
 			icp_fail(icp, ret);
 	} else if (session->config.cpu && icp->wedged) {
@@ -922,7 +1066,7 @@ int icp_ipe_session_destroy(struct icp_ipe_session *session)
 	session->pm_held = false;
 	if (!session->dead)
 		icp->active_sessions--;
-	retired = !ret && !session->config.cpu;
+	retired = !ret && !session->config.cpu && !session->job;
 	if (retired)
 		icp_session_free(session);
 	mutex_unlock(&icp->session_lock);
@@ -946,6 +1090,7 @@ static int icp_boot(struct icp_a5 *icp)
 	int ret;
 
 	writel(0, icp->sierra + A5_INT_ENABLE);
+	icp->pc_disabled = false;
 	writel(~0U, icp->sierra + A5_INT_CLEAR);
 	writel(0, icp->sierra + HFI_INIT_REQUEST);
 	writel(0, icp->sierra + HFI_INIT_RESPONSE);
@@ -987,10 +1132,13 @@ static int icp_initialize(struct icp_a5 *icp)
 		.size = cpu_to_le32(sizeof(init)), .type = cpu_to_le32(ICP_HFI_CMD_SYS_INIT),
 	};
 	const u32 properties[] = { ICP_HFI_PROP_UBWC_CFG, 0x73, 0x1cf };
+	const u32 pc_policy[] = { ICP_HFI_PROP_IPE_BPS_PC, 0, ICP_HFI_PC_ALL_CORES };
 	__le32 ubwc[6];
+	__le32 pc[6];
 	struct icp_hfi_ping ping = {
 		.size = cpu_to_le32(sizeof(ping)), .type = cpu_to_le32(ICP_HFI_CMD_SYS_PING),
 	};
+	u64 cookie;
 	int ret;
 
 	ret = icp_transaction(icp, &init, sizeof(init), ICP_HFI_MSG_SYS_INIT_DONE, 0);
@@ -1006,14 +1154,30 @@ static int icp_initialize(struct icp_a5 *icp)
 	mutex_unlock(&icp->command_lock);
 	if (ret)
 		return ret;
-	ping.user_data = cpu_to_le64(++icp->serial);
-	ret = icp_transaction(icp, &ping, sizeof(ping), ICP_HFI_MSG_SYS_PING_ACK, icp->serial);
-	if (!ret)
-		dev_info(icp->dev, "A5 HFI initialized; PING cookie %llu acknowledged\n", icp->serial);
+	/* This handler must run with zero outstanding jobs on a fresh boot.
+	 * A later disable while jobs exist can leave IPE collapse enabled.
+	 */
+	ret = icp_hfi_set_property_pack(pc, sizeof(pc), pc_policy, ARRAY_SIZE(pc_policy));
+	if (ret < 0)
+		return ret;
+	mutex_lock(&icp->command_lock);
+	ret = icp_send(icp, pc, ret);
+	mutex_unlock(&icp->command_lock);
+	if (ret)
+		return ret;
+	ret = icp_session_cookie(icp, &cookie);
+	if (ret)
+		return ret;
+	ping.user_data = cpu_to_le64(cookie);
+	ret = icp_transaction(icp, &ping, sizeof(ping), ICP_HFI_MSG_SYS_PING_ACK, cookie);
+	if (!ret) {
+		icp->pc_disabled = true;
+		dev_info(icp->dev, "A5 HFI initialized; PING cookie %llu acknowledged\n", cookie);
+	}
 	return ret;
 }
 
-/* No image jobs exist yet. WFI plus disable readback gates release of all DMA. */
+/* CPU stop only: image-engine DMA has its own completion/quarantine contract. */
 static int icp_halt(struct icp_a5 *icp)
 {
 	const struct icp_hfi_pkt_hdr prep = {
@@ -1048,6 +1212,7 @@ static int icp_halt(struct icp_a5 *icp)
 	}
 	icp->started = false;
 	icp->hfi_ready = false;
+	icp->pc_disabled = false;
 	if (prep_ret)
 		dev_warn(icp->dev, "PC_PREP failed (%d); WFI and CPU disable confirmed\n", prep_ret);
 	return 0;
@@ -1188,7 +1353,7 @@ static void icp_keep_resources(struct icp_a5 *icp)
 		__module_get(THIS_MODULE);
 		icp->module_held = true;
 	}
-	dev_crit(icp->dev, "A5 halt unconfirmed; retaining DMA, mappings, IRQ and power until reboot\n");
+	dev_crit(icp->dev, "ICP/IPE quiescence unconfirmed; retaining DMA, mappings, IRQ and power until reboot\n");
 	mutex_lock(&icp_quarantine_lock);
 	list_add_tail(&icp->quarantine, &icp_quarantine);
 	mutex_unlock(&icp_quarantine_lock);
