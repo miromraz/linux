@@ -506,6 +506,7 @@ struct imx363 {
 
 	/* Current mode */
 	const struct imx363_mode *cur_mode;
+	bool streaming;
 
 	unsigned long link_freq_bitmap;
 	const struct imx363_link_freq_config *link_freq_configs;
@@ -619,6 +620,9 @@ static int imx363_set_ctrl(struct v4l2_ctrl *ctrl)
 		if (ret)
 			return ret;
 	}
+	/* Keep idle control changes cached even while runtime PM is active. */
+	if (!imx363->streaming)
+		return 0;
 
 	/*
 	 * Applying V4L2 control value only happens
@@ -780,8 +784,13 @@ static int imx363_set_pad_format(struct v4l2_subdev *sd,
 	s32 vblank_min;
 	s64 h_blank;
 	s64 pixel_rate;
+	int ret = 0;
 
 	mutex_lock(&imx363->mutex);
+	if (fmt->which == V4L2_SUBDEV_FORMAT_ACTIVE && imx363->streaming) {
+		ret = -EBUSY;
+		goto out_unlock;
+	}
 
 	fmt->format.code = imx363_get_format_code(imx363);
 
@@ -794,31 +803,40 @@ static int imx363_set_pad_format(struct v4l2_subdev *sd,
 		*framefmt = fmt->format;
 	} else {
 		imx363->cur_mode = mode;
-		__v4l2_ctrl_s_ctrl(imx363->link_freq, mode->link_freq_index);
+		ret = __v4l2_ctrl_s_ctrl(imx363->link_freq, mode->link_freq_index);
+		if (ret)
+			goto out_unlock;
 
 		pixel_rate = mode->pixel_rate;
-		__v4l2_ctrl_modify_range(imx363->pixel_rate, pixel_rate,
-					 pixel_rate, 1, pixel_rate);
+		ret = __v4l2_ctrl_modify_range(imx363->pixel_rate, pixel_rate,
+					      pixel_rate, 1, pixel_rate);
+		if (ret)
+			goto out_unlock;
 		/* Update limits and set FPS to default */
 		vblank_def = imx363->cur_mode->vts_def -
 			     imx363->cur_mode->height;
 		vblank_min = imx363->cur_mode->vts_min -
 			     imx363->cur_mode->height;
-		__v4l2_ctrl_modify_range(
+		ret = __v4l2_ctrl_modify_range(
 			imx363->vblank, vblank_min,
 			IMX363_VTS_MAX - imx363->cur_mode->height, 1,
 			vblank_def);
-		__v4l2_ctrl_s_ctrl(imx363->vblank, vblank_def);
+		if (ret)
+			goto out_unlock;
+		ret = __v4l2_ctrl_s_ctrl(imx363->vblank, vblank_def);
+		if (ret)
+			goto out_unlock;
 		h_blank =
 			imx363->link_freq_configs[mode->link_freq_index].pixels_per_line
 			 - imx363->cur_mode->width;
-		__v4l2_ctrl_modify_range(imx363->hblank, h_blank,
-					 h_blank, 1, h_blank);
+		ret = __v4l2_ctrl_modify_range(imx363->hblank, h_blank,
+					      h_blank, 1, h_blank);
 	}
 
+out_unlock:
 	mutex_unlock(&imx363->mutex);
 
-	return 0;
+	return ret;
 }
 
 static const struct v4l2_rect *
@@ -876,14 +894,14 @@ static int imx363_get_selection(struct v4l2_subdev *sd,
 /* Start streaming */
 static int imx363_start_streaming(struct imx363 *imx363)
 {
-	struct i2c_client *client = v4l2_get_subdevdata(&imx363->sd);
+	struct device *dev = imx363->sd.dev;
 	const struct imx363_reg_list *reg_list;
 	const struct imx363_link_freq_config *link_freq_cfg;
 	int ret, link_freq_index;
 
 	ret = cci_write(imx363->regmap, IMX363_REG_RESET, 0x01, NULL);
 	if (ret) {
-		dev_err(&client->dev, "%s failed to reset sensor\n", __func__);
+		dev_err(dev, "%s failed to reset sensor\n", __func__);
 		return ret;
 	}
 
@@ -897,14 +915,14 @@ static int imx363_start_streaming(struct imx363 *imx363)
 	reg_list = &link_freq_cfg->reg_list;
 	ret = cci_multi_reg_write(imx363->regmap, reg_list->regs, reg_list->num_of_regs, NULL);
 	if (ret) {
-		dev_err(&client->dev, "%s failed to set plls\n", __func__);
+		dev_err(dev, "%s failed to set plls\n", __func__);
 		return ret;
 	}
 
 	ret = cci_multi_reg_write(imx363->regmap, mode_common_regs,
 				  ARRAY_SIZE(mode_common_regs), NULL);
 	if (ret) {
-		dev_err(&client->dev, "%s failed to set common regs\n", __func__);
+		dev_err(dev, "%s failed to set common regs\n", __func__);
 		return ret;
 	}
 
@@ -912,7 +930,7 @@ static int imx363_start_streaming(struct imx363 *imx363)
 			!!(imx363->csi2_flags & V4L2_MBUS_CSI2_NONCONTINUOUS_CLOCK),
 			NULL);
 	if (ret) {
-		dev_err(&client->dev, "%s failed to set clock lane mode\n", __func__);
+		dev_err(dev, "%s failed to set clock lane mode\n", __func__);
 		return ret;
 	}
 
@@ -920,7 +938,7 @@ static int imx363_start_streaming(struct imx363 *imx363)
 	reg_list = &imx363->cur_mode->reg_list;
 	ret = cci_multi_reg_write(imx363->regmap, reg_list->regs, reg_list->num_of_regs, NULL);
 	if (ret) {
-		dev_err(&client->dev, "%s failed to set mode\n", __func__);
+		dev_err(dev, "%s failed to set mode\n", __func__);
 		return ret;
 	}
 
@@ -937,14 +955,14 @@ static int imx363_start_streaming(struct imx363 *imx363)
 /* Stop streaming */
 static int imx363_stop_streaming(struct imx363 *imx363)
 {
-	struct i2c_client *client = v4l2_get_subdevdata(&imx363->sd);
+	struct device *dev = imx363->sd.dev;
 	int ret;
 
 	/* set stream off register */
 	ret = cci_write(imx363->regmap, IMX363_REG_MODE_SELECT,
 			IMX363_MODE_STANDBY, NULL);
 	if (ret)
-		dev_err(&client->dev, "%s failed to set stream\n", __func__);
+		dev_err(dev, "%s failed to set stream\n", __func__);
 
 	/*
 	 * Return success even if it was an error, as there is nothing the
@@ -1001,26 +1019,30 @@ static int imx363_power_off(struct device *dev)
 static int imx363_set_stream(struct v4l2_subdev *sd, int enable)
 {
 	struct imx363 *imx363 = to_imx363(sd);
-	struct i2c_client *client = v4l2_get_subdevdata(sd);
+	struct device *dev = sd->dev;
 	int ret = 0;
 
 	mutex_lock(&imx363->mutex);
+	if (imx363->streaming == !!enable)
+		goto err_unlock;
 
 	if (enable) {
-		ret = pm_runtime_resume_and_get(&client->dev);
+		ret = pm_runtime_resume_and_get(dev);
 		if (ret < 0)
 			goto err_unlock;
 
 		/*
-		 * Apply default & customized values
-		 * and then start streaming.
+		 * Apply defaults and cached controls, then start streaming. Controls
+		 * must be writable during handler_setup() under this same lock.
 		 */
+		imx363->streaming = true;
 		ret = imx363_start_streaming(imx363);
 		if (ret)
 			goto err_rpm_put;
 	} else {
 		imx363_stop_streaming(imx363);
-		pm_runtime_put(&client->dev);
+		imx363->streaming = false;
+		pm_runtime_put(dev);
 	}
 
 	/*
@@ -1035,7 +1057,8 @@ static int imx363_set_stream(struct v4l2_subdev *sd, int enable)
 	return ret;
 
 err_rpm_put:
-	pm_runtime_put(&client->dev);
+	imx363->streaming = false;
+	pm_runtime_put(dev);
 err_unlock:
 	mutex_unlock(&imx363->mutex);
 
@@ -1106,7 +1129,7 @@ static int imx363_init_controls(struct imx363 *imx363)
 	mutex_init(&imx363->mutex);
 	ctrl_hdlr->lock = &imx363->mutex;
 	imx363->link_freq = v4l2_ctrl_new_int_menu(ctrl_hdlr,
-				&imx363_ctrl_ops,
+				NULL,
 				V4L2_CID_LINK_FREQ,
 				__fls(imx363->link_freq_bitmap),
 				__ffs(imx363->link_freq_bitmap),
@@ -1128,7 +1151,7 @@ static int imx363_init_controls(struct imx363 *imx363)
 	pixel_rate = imx363->cur_mode->pixel_rate;
 
 	/* By default, PIXEL_RATE is read only */
-	imx363->pixel_rate = v4l2_ctrl_new_std(ctrl_hdlr, &imx363_ctrl_ops,
+	imx363->pixel_rate = v4l2_ctrl_new_std(ctrl_hdlr, NULL,
 				V4L2_CID_PIXEL_RATE,
 				pixel_rate, pixel_rate,
 				1, pixel_rate);
@@ -1142,7 +1165,7 @@ static int imx363_init_controls(struct imx363 *imx363)
 				vblank_def);
 
 	imx363->hblank = v4l2_ctrl_new_std(
-				ctrl_hdlr, &imx363_ctrl_ops, V4L2_CID_HBLANK,
+				ctrl_hdlr, NULL, V4L2_CID_HBLANK,
 				IMX363_PPL_DEFAULT - imx363->cur_mode->width,
 				IMX363_PPL_DEFAULT - imx363->cur_mode->width,
 				1,
