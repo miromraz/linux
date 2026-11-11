@@ -139,7 +139,6 @@ struct imx363_reg_list {
 };
 
 struct imx363_link_cfg {
-	unsigned int lf_to_pix_rate_factor;
 	struct imx363_reg_list reg_list;
 };
 
@@ -163,6 +162,9 @@ struct imx363_mode {
 	u32 width;
 	/* Frame height */
 	u32 height;
+
+	/* Pixel-array VT clock, independent of the CSI-2 serializer clock. */
+	u64 pixel_rate;
 
 	/* V-timing */
 	u32 vts_def;
@@ -477,30 +479,15 @@ enum {
 };
 
 /*
- * Pixel rate does not necessarily relate to link frequency on this sensor as
- * there is a FIFO between the pixel array pipeline and the MIPI serializer.
- * The recommendation from Sony is that the pixel array is always run with a
- * line length of 8832 pixels, which means that there is a large amount of
- * blanking time for the binned mode. There is no need to replicate this
- * blanking on the CSI2 bus, and the configuration of register 0x0301 allows the
- * divider to be altered.
- *
- * The actual factor between link frequency and pixel rate is in the
- * imx363_link_cfg, so use this to convert between the two.
- * bits per pixel being 10, and D-PHY being DDR is assumed by this function, so
- * the value is only the combination of number of lanes and pixel clock divider.
+ * The mode tables run the four internal VT pixel paths at
+ * 24 MHz / pre-VT(4) / VT-system(2) / VT-pixel(3) * multiplier(210).
+ * Their combined pixel-array rate is 840 MHz in both supported modes.
+ * The independent output PLL runs at multiplier 223 and produces a
+ * 669 MHz DDR link on four lanes. FIFO buffering decouples these clocks.
  */
-static u64 link_freq_to_pixel_rate(u64 f, const struct imx363_link_cfg *link_cfg)
-{
-	f *= 2 * link_cfg->lf_to_pix_rate_factor;
-	do_div(f, 10);
-
-	return f;
-}
-
 /* Menu items for LINK_FREQ V4L2 control, for a 24 MHz external clock */
 static const s64 link_freq_menu_items_24[] = {
-	636000000ULL,
+	669000000ULL,
 	321000000ULL,
 };
 
@@ -511,11 +498,9 @@ static const struct imx363_link_freq_config link_freq_configs_24[] = {
 		.pixels_per_line = IMX363_PPL_DEFAULT,
 		.link_cfg = {
 			[IMX363_2_LANE_MODE] = {
-				.lf_to_pix_rate_factor = 2,
 				.reg_list = REGS(mipi_2300mbps_24mhz_2l),
 			},
 			[IMX363_4_LANE_MODE] = {
-				.lf_to_pix_rate_factor = 4,
 				.reg_list = REGS(mipi_2300mbps_24mhz_4l),
 			},
 		}
@@ -524,11 +509,9 @@ static const struct imx363_link_freq_config link_freq_configs_24[] = {
 		.pixels_per_line = IMX363_PPL_DEFAULT,
 		.link_cfg = {
 			[IMX363_2_LANE_MODE] = {
-				.lf_to_pix_rate_factor = 2 * 2,
 				.reg_list = REGS(mipi_642mbps_24mhz_2l),
 			},
 			[IMX363_4_LANE_MODE] = {
-				.lf_to_pix_rate_factor = 4,
 				.reg_list = REGS(mipi_642mbps_24mhz_4l),
 			},
 		}
@@ -540,6 +523,7 @@ static const struct imx363_mode supported_modes[] = {
 	{
 		.width = 4032,
 		.height = 3024,
+		.pixel_rate = 840000000,
 		.vts_def = IMX363_VTS_30FPS,
 		.vts_min = IMX363_VTS_30FPS,
 		.reg_list = {
@@ -557,11 +541,12 @@ static const struct imx363_mode supported_modes[] = {
 	{
 		.width = 2016,
 		.height = 1512,
+		.pixel_rate = 840000000,
 		/*
 		 * Default to the same frame length as full resolution, so a
 		 * quarter of the pixels arrive at the same 30fps rather than
 		 * twice as many frames at the same cost. Userspace can still
-		 * shorten VBLANK down to vts_min for ~56fps.
+		 * shorten VBLANK down to vts_min for ~61fps.
 		 */
 		.vts_def = IMX363_VTS_30FPS,
 		.vts_min = IMX363_VTS_MIN_BINNED,
@@ -849,15 +834,12 @@ static int imx363_set_pad_format(struct v4l2_subdev *sd,
 				 struct v4l2_subdev_format *fmt)
 {
 	struct imx363 *imx363 = to_imx363(sd);
-	const struct imx363_link_freq_config *link_freq_cfgs;
-	const struct imx363_link_cfg *link_cfg;
 	struct v4l2_mbus_framefmt *framefmt;
 	const struct imx363_mode *mode;
 	s32 vblank_def;
 	s32 vblank_min;
 	s64 h_blank;
 	s64 pixel_rate;
-	s64 link_freq;
 
 	mutex_lock(&imx363->mutex);
 
@@ -874,12 +856,7 @@ static int imx363_set_pad_format(struct v4l2_subdev *sd,
 		imx363->cur_mode = mode;
 		__v4l2_ctrl_s_ctrl(imx363->link_freq, mode->link_freq_index);
 
-		link_freq = imx363->link_freq_menu_items[mode->link_freq_index];
-		link_freq_cfgs =
-			&imx363->link_freq_configs[mode->link_freq_index];
-
-		link_cfg = &link_freq_cfgs->link_cfg[imx363->lane_mode_idx];
-		pixel_rate = link_freq_to_pixel_rate(link_freq, link_cfg);
+		pixel_rate = mode->pixel_rate;
 		__v4l2_ctrl_modify_range(imx363->pixel_rate, pixel_rate,
 					 pixel_rate, 1, pixel_rate);
 		/* Update limits and set FPS to default */
@@ -1174,10 +1151,8 @@ static const struct v4l2_subdev_internal_ops imx363_internal_ops = {
 static int imx363_init_controls(struct imx363 *imx363)
 {
 	struct i2c_client *client = v4l2_get_subdevdata(&imx363->sd);
-	const struct imx363_link_freq_config *link_freq_cfgs;
 	struct v4l2_fwnode_device_properties props;
 	struct v4l2_ctrl_handler *ctrl_hdlr;
-	const struct imx363_link_cfg *link_cfg;
 	s64 vblank_def;
 	s64 vblank_min;
 	s64 pixel_rate;
@@ -1210,10 +1185,7 @@ static int imx363_init_controls(struct imx363 *imx363)
 	if (imx363->vflip)
 		imx363->vflip->flags |= V4L2_CTRL_FLAG_MODIFY_LAYOUT;
 
-	link_freq_cfgs = &imx363->link_freq_configs[0];
-	link_cfg = &link_freq_cfgs->link_cfg[imx363->lane_mode_idx];
-	pixel_rate = link_freq_to_pixel_rate(imx363->link_freq_menu_items[0],
-					     link_cfg);
+	pixel_rate = imx363->cur_mode->pixel_rate;
 
 	/* By default, PIXEL_RATE is read only */
 	imx363->pixel_rate = v4l2_ctrl_new_std(ctrl_hdlr, &imx363_ctrl_ops,
