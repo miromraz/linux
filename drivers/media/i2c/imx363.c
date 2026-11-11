@@ -138,22 +138,12 @@ struct imx363_reg_list {
 	const struct cci_reg_sequence *regs;
 };
 
-struct imx363_link_cfg {
-	struct imx363_reg_list reg_list;
-};
-
-enum {
-	IMX363_2_LANE_MODE,
-	IMX363_4_LANE_MODE,
-	IMX363_LANE_CONFIGS,
-};
-
 /* Link frequency config */
 struct imx363_link_freq_config {
 	u32 pixels_per_line;
 
-	/* Configuration for this link frequency / num lanes selection */
-	struct imx363_link_cfg link_cfg[IMX363_LANE_CONFIGS];
+	/* Four-lane configuration for this link frequency. */
+	struct imx363_reg_list reg_list;
 };
 
 /* Mode : resolution and related config&values */
@@ -179,22 +169,8 @@ struct imx363_mode {
 	struct v4l2_rect crop;
 };
 
-static const struct cci_reg_sequence mipi_2300mbps_24mhz_2l[] = {
-	{ IMX363_REG_EXCK_FREQ, 0x1800 },
-	{ IMX363_REG_IVTPXCK_DIV, 10 },
-	{ IMX363_REG_IVTSYCK_DIV, 2 },
-	{ IMX363_REG_PREPLLCK_VT_DIV, 4 },
-	{ IMX363_REG_PLL_IVT_MPY, 212 },
-	{ IMX363_REG_IOPPXCK_DIV, 10 },
-	{ IMX363_REG_IOPSYCK_DIV, 1 },
-	{ IMX363_REG_PREPLLCK_OP_DIV, 2 },
-	{ IMX363_REG_PLL_IOP_MPY, 216 },
-	{ IMX363_REG_PLL_MULT_DRIV, 0 },
-
-	{ IMX363_REG_CSI_LANE_MODE, 1 },
-};
-
-static const struct cci_reg_sequence mipi_2300mbps_24mhz_4l[] = {
+/* Preserve the pre-mode initialization; mode tables set the final PLLs. */
+static const struct cci_reg_sequence mode_4lane_24mhz_init_regs[] = {
 	{ IMX363_REG_EXCK_FREQ, 0x1800 },
 	{ IMX363_REG_IVTPXCK_DIV, 3 },
 	{ IMX363_REG_IVTSYCK_DIV, 2 },
@@ -207,40 +183,6 @@ static const struct cci_reg_sequence mipi_2300mbps_24mhz_4l[] = {
 	{ IMX363_REG_PLL_MULT_DRIV, 1 },
 
 	{ IMX363_REG_CSI_LANE_MODE, 3 },
-};
-
-static const struct cci_reg_sequence mipi_642mbps_24mhz_2l[] = {
-	{ IMX363_REG_EXCK_FREQ, 0x1800 },
-	{ IMX363_REG_IVTPXCK_DIV, 5 },
-	{ IMX363_REG_IVTSYCK_DIV, 2 },
-	{ IMX363_REG_PREPLLCK_VT_DIV, 4 },
-	{ IMX363_REG_PLL_IVT_MPY, 107 },
-	{ IMX363_REG_IOPPXCK_DIV, 10 },
-	{ IMX363_REG_IOPSYCK_DIV, 1 },
-	{ IMX363_REG_PREPLLCK_OP_DIV, 2 },
-	{ IMX363_REG_PLL_IOP_MPY, 216 },
-	{ IMX363_REG_PLL_MULT_DRIV, 0 },
-
-	{ IMX363_REG_CSI_LANE_MODE, 1 },
-	{ IMX363_REG_REQ_LINK_BIT_RATE_MBPS_H, 642 * 2 },
-	{ IMX363_REG_REQ_LINK_BIT_RATE_MBPS_L, 0 },
-};
-
-static const struct cci_reg_sequence mipi_642mbps_24mhz_4l[] = {
-	{ IMX363_REG_EXCK_FREQ, 0x1800 },
-	{ IMX363_REG_IVTPXCK_DIV, 5 },
-	{ IMX363_REG_IVTSYCK_DIV, 2 },
-	{ IMX363_REG_PREPLLCK_VT_DIV, 4 },
-	{ IMX363_REG_PLL_IVT_MPY, 107 },
-	{ IMX363_REG_IOPPXCK_DIV, 10 },
-	{ IMX363_REG_IOPSYCK_DIV, 1 },
-	{ IMX363_REG_PREPLLCK_OP_DIV, 2 },
-	{ IMX363_REG_PLL_IOP_MPY, 216 },
-	{ IMX363_REG_PLL_MULT_DRIV, 0 },
-
-	{ IMX363_REG_CSI_LANE_MODE, 3 },
-	{ IMX363_REG_REQ_LINK_BIT_RATE_MBPS_H, 642 * 4 },
-	{ IMX363_REG_REQ_LINK_BIT_RATE_MBPS_L, 0 },
 };
 
 static const struct cci_reg_sequence mode_common_regs[] = {
@@ -474,8 +416,7 @@ static const char * const imx363_supply_name[] = {
 #define IMX363_NUM_SUPPLIES ARRAY_SIZE(imx363_supply_name)
 
 enum {
-	IMX363_LINK_FREQ_2300MBPS,
-	IMX363_LINK_FREQ_640MBPS,
+	IMX363_LINK_FREQ_669MHZ,
 };
 
 /*
@@ -488,33 +429,14 @@ enum {
 /* Menu items for LINK_FREQ V4L2 control, for a 24 MHz external clock */
 static const s64 link_freq_menu_items_24[] = {
 	669000000ULL,
-	321000000ULL,
 };
 
 #define REGS(_list) { .num_of_regs = ARRAY_SIZE(_list), .regs = _list, }
 
 static const struct imx363_link_freq_config link_freq_configs_24[] = {
-	[IMX363_LINK_FREQ_2300MBPS] = {
+	[IMX363_LINK_FREQ_669MHZ] = {
 		.pixels_per_line = IMX363_PPL_DEFAULT,
-		.link_cfg = {
-			[IMX363_2_LANE_MODE] = {
-				.reg_list = REGS(mipi_2300mbps_24mhz_2l),
-			},
-			[IMX363_4_LANE_MODE] = {
-				.reg_list = REGS(mipi_2300mbps_24mhz_4l),
-			},
-		}
-	},
-	[IMX363_LINK_FREQ_640MBPS] = {
-		.pixels_per_line = IMX363_PPL_DEFAULT,
-		.link_cfg = {
-			[IMX363_2_LANE_MODE] = {
-				.reg_list = REGS(mipi_642mbps_24mhz_2l),
-			},
-			[IMX363_4_LANE_MODE] = {
-				.reg_list = REGS(mipi_642mbps_24mhz_4l),
-			},
-		}
+		.reg_list = REGS(mode_4lane_24mhz_init_regs),
 	},
 };
 
@@ -530,7 +452,7 @@ static const struct imx363_mode supported_modes[] = {
 			.num_of_regs = ARRAY_SIZE(mode_4032x3024_regs),
 			.regs = mode_4032x3024_regs,
 		},
-		.link_freq_index = IMX363_LINK_FREQ_2300MBPS,
+		.link_freq_index = IMX363_LINK_FREQ_669MHZ,
 		.crop = {
 			.left = IMX363_PIXEL_ARRAY_LEFT,
 			.top = IMX363_PIXEL_ARRAY_TOP,
@@ -554,7 +476,7 @@ static const struct imx363_mode supported_modes[] = {
 			.num_of_regs = ARRAY_SIZE(mode_2016x1512_regs),
 			.regs = mode_2016x1512_regs,
 		},
-		.link_freq_index = IMX363_LINK_FREQ_2300MBPS,
+		.link_freq_index = IMX363_LINK_FREQ_669MHZ,
 		.crop = {
 			.left = IMX363_PIXEL_ARRAY_LEFT,
 			.top = IMX363_PIXEL_ARRAY_TOP,
@@ -585,7 +507,6 @@ struct imx363 {
 	unsigned long link_freq_bitmap;
 	const struct imx363_link_freq_config *link_freq_configs;
 	const s64 *link_freq_menu_items;
-	unsigned int lane_mode_idx;
 	unsigned int csi2_flags;
 
 	struct gpio_desc *reset_gpio;
@@ -954,7 +875,7 @@ static int imx363_start_streaming(struct imx363 *imx363)
 	link_freq_index = imx363->cur_mode->link_freq_index;
 	link_freq_cfg = &imx363->link_freq_configs[link_freq_index];
 
-	reg_list = &link_freq_cfg->link_cfg[imx363->lane_mode_idx].reg_list;
+	reg_list = &link_freq_cfg->reg_list;
 	ret = cci_multi_reg_write(imx363->regmap, reg_list->regs, reg_list->num_of_regs, NULL);
 	if (ret) {
 		dev_err(&client->dev, "%s failed to set plls\n", __func__);
@@ -1351,17 +1272,9 @@ static int imx363_probe(struct i2c_client *client)
 		goto error_endpoint_free;
 	}
 
-	/* Get number of data lanes */
-	switch (ep.bus.mipi_csi2.num_data_lanes) {
-	case 2:
-		imx363->lane_mode_idx = IMX363_2_LANE_MODE;
-		break;
-	case 4:
-		imx363->lane_mode_idx = IMX363_4_LANE_MODE;
-		break;
-	default:
-		dev_err(&client->dev, "Invalid data lanes: %u\n",
-			ep.bus.mipi_csi2.num_data_lanes);
+	/* Both supported mode tables program a four-lane CSI-2 output. */
+	if (ep.bus.mipi_csi2.num_data_lanes != 4) {
+		dev_err(&client->dev, "Only four CSI-2 data lanes are supported\n");
 		ret = -EINVAL;
 		goto error_endpoint_free;
 	}
