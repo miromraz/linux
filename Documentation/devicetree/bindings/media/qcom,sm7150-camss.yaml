@@ -158,7 +158,12 @@ properties:
       - const: cam_sf_icp_mnoc
 
   iommus:
+    minItems: 21
     maxItems: 30
+    description: |
+      The aggregate CAMSS context has 30 stream IDs in legacy device trees.
+      With a separate ICP context, its nine stream IDs belong exclusively to
+      that context and CAMSS retains the other 21.
 
   power-domains:
     items:
