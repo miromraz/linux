@@ -195,6 +195,19 @@ struct icp_hfi_ipe_config_done {
 	__le64 user_arg;
 } __packed;
 
+/* Pixel's IpeFrameProcessDone payload; padding reflects natural u64 alignment. */
+struct icp_hfi_ipe_frame_done {
+	__le32 status;
+	__le32 scratch_address;
+	__le32 pdi_offset;
+	__le32 tfi_offset;
+	__le32 tfr_offset;
+	__le32 hang_dump_size;
+	__le32 hang_dump_address;
+	__le32 padding;
+	__le64 user_arg;
+} __packed;
+
 /* Abort/destroy use natural u64 alignment; MEM_MAP's payload is packed. */
 struct icp_hfi_ipe_done {
 	__le32 status;
@@ -218,6 +231,20 @@ struct icp_hfi_session_result {
 	u32 handle;
 	u32 scratch_size;
 	u32 cdm_size;
+};
+
+/*
+ * Decoded device values only, not validated DMA ranges or CPU pointers.
+ * The job owner must check them against its still-mapped owned buffers before
+ * use. A matched ACK does not prove that an engine has stopped after a fault.
+ */
+struct icp_hfi_frame_result {
+	u32 scratch_address;
+	u32 pdi_offset;
+	u32 tfi_offset;
+	u32 tfr_offset;
+	u32 hang_dump_address;
+	u32 hang_dump_size;
 };
 
 static_assert(sizeof(struct icp_hfi_qtbl_hdr) == 24);
@@ -258,6 +285,14 @@ static_assert(sizeof(struct icp_hfi_async_ack) == 32);
 static_assert(offsetof(struct icp_hfi_async_ack, err) == 28);
 static_assert(sizeof(struct icp_hfi_ipe_config_done) == 24);
 static_assert(offsetof(struct icp_hfi_ipe_config_done, user_arg) == 16);
+static_assert(sizeof(struct icp_hfi_ipe_frame_done) == 40);
+static_assert(offsetof(struct icp_hfi_ipe_frame_done, scratch_address) == 4);
+static_assert(offsetof(struct icp_hfi_ipe_frame_done, pdi_offset) == 8);
+static_assert(offsetof(struct icp_hfi_ipe_frame_done, tfi_offset) == 12);
+static_assert(offsetof(struct icp_hfi_ipe_frame_done, tfr_offset) == 16);
+static_assert(offsetof(struct icp_hfi_ipe_frame_done, hang_dump_size) == 20);
+static_assert(offsetof(struct icp_hfi_ipe_frame_done, hang_dump_address) == 24);
+static_assert(offsetof(struct icp_hfi_ipe_frame_done, user_arg) == 32);
 static_assert(sizeof(struct icp_hfi_ipe_done) == 16);
 static_assert(sizeof(struct icp_hfi_mem_map) == 20);
 static_assert(sizeof(struct icp_hfi_mem_map_done) == 12);
@@ -273,10 +308,6 @@ int icp_a5_load_elf(void *dst, size_t dst_size, const u8 *elf, size_t size);
 int icp_hfi_async_pack(void *buf, size_t cap, u32 type, u32 opcode,
 		       u64 user_data1, u64 user_data2, u32 handle,
 		       const void *payload, u32 payload_len);
-int icp_hfi_async_ack_result(const void *buf, size_t size, u32 type,
-			     u32 opcode, u64 user_data1, u64 user_data2,
-			     u32 result_words);
-
 int icp_hfi_match_response(const void *buf, size_t size, u32 expected_type,
 			   u64 expected_cookie);
 int icp_hfi_set_property_pack(void *buf, size_t cap, const u32 *props,
@@ -284,5 +315,8 @@ int icp_hfi_set_property_pack(void *buf, size_t cap, const u32 *props,
 int icp_hfi_match_session_response(const void *buf, size_t size, u32 type,
 				   u32 opcode, u64 cookie1, u64 cookie2,
 				   struct icp_hfi_session_result *result);
+/* Leaves result untouched unless the complete frame reply is successful. */
+int icp_hfi_match_frame_response(const void *buf, size_t size, u64 session_cookie,
+				 u64 request_cookie, struct icp_hfi_frame_result *result);
 
 #endif
