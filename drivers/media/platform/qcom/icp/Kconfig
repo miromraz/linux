@@ -19,4 +19,5 @@ config VIDEO_QCOM_ICP
 config VIDEO_QCOM_ICP_KUNIT_TEST
 	bool "KUnit tests for the Qualcomm ICP transport" if !KUNIT_ALL_TESTS
 	depends on VIDEO_QCOM_ICP=y && KUNIT=y
+	select PM_GENERIC_DOMAINS
 	default KUNIT_ALL_TESTS
