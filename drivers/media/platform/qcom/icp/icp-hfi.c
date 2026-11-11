@@ -248,6 +248,82 @@ int icp_hfi_async_ack_result(const void *buf, size_t size, u32 type,
 }
 
 /*
+ * Match both opaque host arguments before accepting a session result. Pixel's
+ * CONFIG_IO result is nested after a command status, not at the ACK payload's
+ * first word. Its completion payload also differs from the packed MEM_MAP one.
+ * Leave the caller's result untouched for stale, failed or malformed replies.
+ */
+int icp_hfi_match_session_response(const void *buf, size_t size, u32 type,
+				   u32 opcode, u64 cookie1, u64 cookie2,
+				   struct icp_hfi_session_result *result)
+{
+	const u8 *data = buf;
+	struct icp_hfi_session_result value = {};
+	size_t payload_size, user_arg_offset;
+
+	if (!result || !cookie1 || !cookie2)
+		return -EINVAL;
+	if (type == ICP_HFI_MSG_IPEBPS_CREATE_HANDLE_ACK) {
+		if (opcode)
+			return -EINVAL;
+	} else if (type == ICP_HFI_MSG_IPEBPS_ASYNC_INDIRECT_ACK &&
+		   opcode == ICP_HFI_OP_IPE_CONFIG_IO) {
+		payload_size = sizeof(struct icp_hfi_ipe_config_done);
+		user_arg_offset = offsetof(struct icp_hfi_ipe_config_done, user_arg);
+	} else if (type == ICP_HFI_MSG_IPEBPS_ASYNC_DIRECT_ACK &&
+		   (opcode == ICP_HFI_OP_IPE_ABORT || opcode == ICP_HFI_OP_IPE_DESTROY)) {
+		payload_size = sizeof(struct icp_hfi_ipe_done);
+		user_arg_offset = offsetof(struct icp_hfi_ipe_done, user_arg);
+	} else if (type == ICP_HFI_MSG_IPEBPS_ASYNC_DIRECT_ACK &&
+		   (opcode == ICP_HFI_OP_MEM_MAP || opcode == ICP_HFI_OP_MEM_UNMAP)) {
+		payload_size = sizeof(struct icp_hfi_mem_map_done);
+		user_arg_offset = offsetof(struct icp_hfi_mem_map_done, user_arg);
+	} else {
+		return -EINVAL;
+	}
+	if (size < sizeof(struct icp_hfi_pkt_hdr) || size > U32_MAX ||
+	    size % 4 || get_unaligned_le32(data) != size)
+		return -EPROTO;
+	if (get_unaligned_le32(data + 4) != type)
+		return -EAGAIN;
+	if (size < sizeof(struct icp_hfi_async_ack))
+		return -EPROTO;
+	if (type == ICP_HFI_MSG_IPEBPS_CREATE_HANDLE_ACK) {
+		if (get_unaligned_le64(data + 16) != cookie1 ||
+		    get_unaligned_le64(data + 24) != cookie2)
+			return -EAGAIN;
+		if (size != sizeof(struct icp_hfi_create_handle_ack))
+			return -EPROTO;
+		if (get_unaligned_le32(data + 8))
+			return -EREMOTEIO;
+		value.handle = get_unaligned_le32(data + 12);
+		if (!value.handle)
+			return -EPROTO;
+	} else {
+		if (get_unaligned_le32(data + 8) != opcode ||
+		    get_unaligned_le64(data + 12) != cookie1 ||
+		    get_unaligned_le64(data + 20) != cookie2)
+			return -EAGAIN;
+		/* A firmware error may have no command-specific result payload. */
+		if (get_unaligned_le32(data + 28))
+			return -EREMOTEIO;
+		if (size != sizeof(struct icp_hfi_async_ack) + payload_size)
+			return -EPROTO;
+		data += sizeof(struct icp_hfi_async_ack);
+		if (get_unaligned_le32(data))
+			return -EREMOTEIO;
+		if (get_unaligned_le64(data + user_arg_offset))
+			return -EPROTO;
+		if (opcode == ICP_HFI_OP_IPE_CONFIG_IO) {
+			value.scratch_size = get_unaligned_le32(data + 4);
+			value.cdm_size = get_unaligned_le32(data + 8);
+		}
+	}
+	*result = value;
+	return 0;
+}
+
+/*
  * Serialize an IPE/BPS async command for one firmware handle. payload is
  * the direct payload, or for the INDIRECT type one little-endian IOVA.
  * Returns the packet size in bytes.
