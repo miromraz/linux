@@ -1,3 +1,13 @@
+linux-sunfish (7.2.8-sm7150-camera2-20261111.4) trixie; urgency=medium
+
+  * Correct IMX363 analogue limits to the stock 512/(512-code), 0..448 model.
+  * Use stock Q8.8 digital gain: 256..4096, with unity 256 at startup rather
+    than the inherited 1024 default that applied an unreported 4x gain.
+  * Pair with the corrected IMX363 libcamera helper and startup gain contract;
+    the earlier experimental camera packages are superseded for deployment.
+
+ -- Miroslav Mraz <mraz.miro@seznam.cz>  Wed, 11 Nov 2026 14:00:00 +0000
+
 linux-sunfish (7.2.8-sm7150-camera2-20261111.3) trixie; urgency=medium
 
   * Package the SM7150 A5 firmware/HFI provider as a module, with the device
