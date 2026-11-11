@@ -3,7 +3,7 @@
 #define CAMSS_VFE_STATS_H
 
 #include <linux/wait.h>
-#include <linux/qcom-camss-config.h>
+#include "camss-vfe-config.h"
 #include <linux/media/v4l2-isp.h>
 #include "camss-video.h"
 

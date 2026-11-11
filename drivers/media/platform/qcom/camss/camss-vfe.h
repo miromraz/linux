@@ -24,8 +24,8 @@
 
 #define MSM_VFE_PAD_SINK 0
 #define MSM_VFE_PAD_SRC 1
-#define MSM_VFE_PAD_STATS 2
-#define MSM_VFE_PAD_PARAMS 3
+#define MSM_VFE_PAD_PARAMS 2
+#define MSM_VFE_PAD_STATS 3
 #define MSM_VFE_PADS_NUM 4
 
 #define MSM_VFE_IMAGE_MASTERS_NUM 7
@@ -77,8 +77,8 @@ enum vfe_pix_ring_id {
 
 /*
  * Identity of a frame: stream generation, PIX SOF sequence and host SOF
- * time. The SOF time is the vb2 timestamp; it is the end of the first row's
- * exposure (CSI-2 frame start), not its start. FRAME_SYNC carries the same
+ * time. The SOF time is not an exposure start (rolling shutter, offset not
+ * calibrated) and is not the vb2 timestamp. FRAME_SYNC carries the same
  * sequence with a later host notification timestamp.
  */
 struct vfe_pix_token {
@@ -92,6 +92,7 @@ struct vfe_pix_frame {
 	void *cpu;
 	dma_addr_t dma;
 	struct vfe_pix_token token;
+	u64 done_ts;		/* composite done: vb2 timestamp, V4L2 EOF meaning */
 	bool error;
 };
 
@@ -178,7 +179,6 @@ struct vfe_output {
 	};
 	enum vfe_output_state state;
 	unsigned int sequence;
-	u64 sof_ts;		/* Titan 170 RDI: host time of the latest SOF */
 
 	int wait_reg_update;
 	struct completion sof;

@@ -1519,7 +1519,7 @@ static void vfe_pix_copy_work(struct work_struct *work)
 		if (buf) {
 			vfe_pix_frame_to_cpu(vfe, ring->size, f);
 			ret = ring->ops->copy(vfe, ring, f, buf);
-			buf->vb.vb2_buf.timestamp = f->token.timestamp;
+			buf->vb.vb2_buf.timestamp = f->done_ts;
 			buf->vb.sequence = f->token.sequence;
 			vfe_pix_return_buf(buf, ret || f->error ? VB2_BUF_STATE_ERROR :
 							   VB2_BUF_STATE_DONE);
@@ -1610,13 +1610,13 @@ static void vfe_pix_ring_start(struct vfe_device *vfe, struct vfe_pix_ring *ring
 /*
  * vfe_pix_ring_retire - The frame in hw[0] completed. Locked.
  *
- * Queue it for its copy with @tok, unless it is the drop
+ * Queue it for its copy with @tok and done time @ts, unless it is the drop
  * frame or delivery stopped. Return whether it was queued. The caller must
  * validate the consumer's completion/token association first and advance
  * once afterwards. This helper establishes no hardware frame identity.
  */
 static bool vfe_pix_ring_retire(struct vfe_pix_ring *ring,
-				const struct vfe_pix_token *tok, bool hold)
+				const struct vfe_pix_token *tok, u64 ts, bool hold)
 {
 	u8 head = ring->hw[0];
 
@@ -1624,6 +1624,7 @@ static bool vfe_pix_ring_retire(struct vfe_pix_ring *ring,
 		return false;
 
 	ring->frame[head].token = *tok;
+	ring->frame[head].done_ts = ts;
 	ring->frame[head].error = ring->frame_error;
 	ring->ready[ring->nready++] = head;
 	/* Held until the next SOF proves the count belonged to this frame. */
@@ -1889,7 +1890,7 @@ void vfe170_params_upload(struct vfe_line *line, const struct vfe_pix_params *co
 			 u8 bank)
 {
 	KUNIT_STATIC_STUB_REDIRECT(vfe170_params_upload, line, config, bank);
-	if (config->mask & BIT(CAMSS_IFE_PARAMS_GAMMA_64))
+	if (config->mask & VFE_PARAMS_GAMMA)
 		vfe_pix_rgb_lut(to_vfe(line), config->gamma, bank & 1);
 	if (config->mask & VFE_PARAMS_LINEARIZATION)
 		vfe_pix_linear_lut(to_vfe(line), config, (bank >> 1) & 1);
@@ -2020,12 +2021,12 @@ int vfe170_params_commit(struct vfe_line *line, const struct vfe_pix_params *con
 			lens |= LENS_EN_BLS;
 		writel_relaxed(lens, vfe->base + VFE_MODULE_LENS_EN);
 	}
-	if (config->mask & BIT(CAMSS_PARAMS_WB_GAIN)) {
+	if (config->mask & VFE_PARAMS_WB) {
 		writel_relaxed(config->wb[0] | config->wb[1] << 16,
 			       vfe->base + VFE_DEMO_WB_LEFT_CFG_0);
 		writel_relaxed(config->wb[2], vfe->base + VFE_DEMO_WB_LEFT_CFG_1);
 	}
-	if (config->mask & BIT(CAMSS_PARAMS_COLOR_CORRECT)) {
+	if (config->mask & VFE_PARAMS_CCM) {
 		for (i = 0; i < 9; i++)
 			writel_relaxed(config->ccm[i], vfe->base + 0x760 + 4 * i);
 		writel_relaxed(config->qfactor, vfe->base + 0x790);
@@ -2035,7 +2036,7 @@ int vfe170_params_commit(struct vfe_line *line, const struct vfe_pix_params *con
 			color |= COLOR_EN_CCM;
 		writel_relaxed(color, vfe->base + VFE_MODULE_COLOR_EN);
 	}
-	if (config->mask & BIT(CAMSS_IFE_PARAMS_GAMMA_64))
+	if (config->mask & VFE_PARAMS_GAMMA)
 		writel_relaxed(bank & 1 ? 7 : 0, vfe->base + VFE_RGB_LUT_CFG);
 	if (config->mask & VFE_PARAMS_IQ)
 		vfe_pix_iq_registers(vfe, &config->iq);
@@ -2060,9 +2061,9 @@ int vfe170_params_commit(struct vfe_line *line, const struct vfe_pix_params *con
  * Every SOF gets the next sequence of the stream generation and a
  * FRAME_SYNC event, and its token goes to the frame starting in hw[0].
  * The composite done retires hw[0] with that token: the delivered buffer
- * gets the token's sequence and SOF snapshot time as its timestamp. That is
- * the CSI-2 frame start, sent as the first row's readout begins, i.e. the
- * end of its exposure; FRAME_SYNC gets a later host notification timestamp.
+ * gets the token's sequence and the done snapshot time as its timestamp
+ * (the queue's default V4L2 end-of-frame meaning). The token's SOF time
+ * stays internal; FRAME_SYNC gets a later host notification timestamp.
  *
  * Strict alternation, fail closed otherwise: at most one frame is started
  * and not retired. A SOF while the previous frame is unretired (its done
@@ -2139,7 +2140,7 @@ static void vfe_pix_frame_irq(struct vfe_device *vfe, bool sof, bool done,
 		st->tok.valid = st->pending_rings != 0;
 
 		head = img->hw[0];
-		deliver = vfe_pix_ring_retire(img, &tok, next && !sof);
+		deliver = vfe_pix_ring_retire(img, &tok, ts, next && !sof);
 		if (trace_camss_pix_done_enabled())
 			trace_camss_pix_done(vfe->id, tok.generation, tok.sequence,
 					     tok.valid, head, img->frame[head].dma,
@@ -2163,7 +2164,7 @@ static void vfe_pix_frame_irq(struct vfe_device *vfe, bool sof, bool done,
 		st->tok.valid = st->pending_rings != 0;
 		if (stats->ops) {
 			head = stats->hw[0];
-			deliver = vfe_pix_ring_retire(stats, &tok, next && !sof);
+			deliver = vfe_pix_ring_retire(stats, &tok, ts, next && !sof);
 			trace_camss_bhist_done(vfe->id, tok.generation, tok.sequence,
 					      tok.valid, stats->frame[head].dma,
 					      vfe_pix_wm_last(vfe, VFE_STATS_WM),
@@ -2342,6 +2343,10 @@ static irqreturn_t vfe_isr(int irq, void *dev)
 		if (status0 & STATUS_0_RDI_REG_UPDATE(i))
 			vfe->isr_ops.reg_update(vfe, i);
 
+	for (i = VFE_LINE_RDI0; i < rdi_num; i++)
+		if (status0 & STATUS_1_RDI_SOF(i))
+			vfe->isr_ops.sof(vfe, i);
+
 	if (pix) {
 		if (status0 & STATUS_0_PIX_REG_UPDATE)
 			vfe->isr_ops.reg_update(vfe, VFE_LINE_PIX);
@@ -2381,19 +2386,6 @@ static irqreturn_t vfe_isr(int irq, void *dev)
 		if (vfe_bus_status[1] & STATUS1_WM_CLIENT_BUF_DONE(wm))
 			vfe->isr_ops.wm_done(vfe, wm);
 	}
-
-	/*
-	 * RDI SOF (STATUS_0 bit 27 + n, as the downstream rdi sof_irq_mask),
-	 * the time stamped on the line's next buffer done. After the dones: a
-	 * frame's done precedes the next SOF by as little as 0.03 ms at full
-	 * resolution and can share its snapshot, never its own SOF's (readout
-	 * takes most of the frame).
-	 */
-	for (i = VFE_LINE_RDI0; i < rdi_num; i++)
-		if (status0 & STATUS_1_RDI_SOF(i)) {
-			vfe->line[i].output.sof_ts = ts;
-			vfe->isr_ops.sof(vfe, i);
-		}
 
 	return IRQ_HANDLED;
 }
@@ -2605,8 +2597,7 @@ static void vfe_isr_wm_done(struct vfe_device *vfe, u8 wm)
 		goto out_unlock;
 	}
 
-	/* The frame's SOF, as on the PIX line; done time if none was seen */
-	ready_buf->vb.vb2_buf.timestamp = output->sof_ts ?: ts;
+	ready_buf->vb.vb2_buf.timestamp = ts;
 	ready_buf->vb.sequence = output->sequence++;
 
 	index = 0;

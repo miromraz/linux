@@ -238,6 +238,36 @@ static int params_parse_iq(struct vfe_iq_replay *iq,
 	return 0;
 }
 
+static u32 params_block_mask(u16 type)
+{
+	switch (type) {
+	case CAMSS_PARAMS_WB_GAIN:
+		return VFE_PARAMS_WB;
+	case CAMSS_PARAMS_COLOR_CORRECT:
+		return VFE_PARAMS_CCM;
+	case CAMSS_IFE_PARAMS_GAMMA_64:
+		return VFE_PARAMS_GAMMA;
+	case CAMSS_PARAMS_BLS_EXPERIMENTAL:
+		return VFE_PARAMS_BLS;
+	case CAMSS_PARAMS_LINEARIZATION_EXPERIMENTAL:
+		return VFE_PARAMS_LINEARIZATION;
+	case CAMSS_PARAMS_LSC_EXPERIMENTAL:
+		return VFE_PARAMS_LSC;
+	case CAMSS_PARAMS_IQ_REPLAY_EXPERIMENTAL:
+		return VFE_PARAMS_IQ;
+	case CAMSS_PARAMS_DEMUX_EXPERIMENTAL:
+		return VFE_PARAMS_DEMUX;
+	case CAMSS_PARAMS_BPC_EXPERIMENTAL:
+		return VFE_PARAMS_BPC;
+	case CAMSS_PARAMS_ABF_EXPERIMENTAL:
+		return VFE_PARAMS_ABF;
+	case CAMSS_PARAMS_GTM_EXPERIMENTAL:
+		return VFE_PARAMS_GTM;
+	default:
+		return 0;
+	}
+}
+
 static int params_parse_into(struct vfe_pix_params *parsed, const void *data, size_t size)
 {
 	const struct v4l2_isp_params_buffer *input = data;
@@ -259,16 +289,7 @@ static int params_parse_into(struct vfe_pix_params *parsed, const void *data, si
 
 		if (remaining < sizeof(*h))
 			return -EINVAL;
-		mask = h->type == CAMSS_PARAMS_BLS_EXPERIMENTAL ? VFE_PARAMS_BLS :
-			h->type == CAMSS_PARAMS_LINEARIZATION_EXPERIMENTAL ?
-			VFE_PARAMS_LINEARIZATION :
-			h->type == CAMSS_PARAMS_LSC_EXPERIMENTAL ? VFE_PARAMS_LSC :
-			h->type == CAMSS_PARAMS_IQ_REPLAY_EXPERIMENTAL ? VFE_PARAMS_IQ :
-			h->type == CAMSS_PARAMS_DEMUX_EXPERIMENTAL ? VFE_PARAMS_DEMUX :
-			h->type == CAMSS_PARAMS_BPC_EXPERIMENTAL ? VFE_PARAMS_BPC :
-			h->type == CAMSS_PARAMS_ABF_EXPERIMENTAL ? VFE_PARAMS_ABF :
-			h->type == CAMSS_PARAMS_GTM_EXPERIMENTAL ? VFE_PARAMS_GTM :
-			h->type < 32 ? BIT(h->type) : 0;
+		mask = params_block_mask(h->type);
 		if (h->size < sizeof(*h) ||
 		    h->size > remaining || h->size % 8 || !mask ||
 		    (parsed->mask & mask) ||
@@ -631,14 +652,14 @@ static void params_merge(struct vfe_pix_params *dst,
 		memcpy(dst->bls, update->bls, sizeof(dst->bls));
 		dst->bls_enabled = update->bls_enabled;
 	}
-	if (update->mask & BIT(CAMSS_PARAMS_WB_GAIN))
+	if (update->mask & VFE_PARAMS_WB)
 		memcpy(dst->wb, update->wb, sizeof(dst->wb));
-	if (update->mask & BIT(CAMSS_PARAMS_COLOR_CORRECT)) {
+	if (update->mask & VFE_PARAMS_CCM) {
 		memcpy(dst->ccm, update->ccm, sizeof(dst->ccm));
 		dst->qfactor = update->qfactor;
 		dst->ccm_enabled = update->ccm_enabled;
 	}
-	if (update->mask & BIT(CAMSS_IFE_PARAMS_GAMMA_64))
+	if (update->mask & VFE_PARAMS_GAMMA)
 		memcpy(dst->gamma, update->gamma, sizeof(dst->gamma));
 	if (update->mask & VFE_PARAMS_IQ)
 		dst->iq = update->iq;
@@ -685,7 +706,7 @@ static void params_upload_work(struct work_struct *work)
 	p->phase = VFE_PARAMS_UPLOAD;
 	p->cancelled = false;
 	/* Independent double buffers: gamma/linear/LSC/ABF/GTM have distinct ownership bits. */
-	banks = !!(p->staged.mask & BIT(CAMSS_IFE_PARAMS_GAMMA_64));
+	banks = !!(p->staged.mask & VFE_PARAMS_GAMMA);
 	banks |= !!(p->staged.mask & VFE_PARAMS_LINEARIZATION) << 1;
 	banks |= !!(p->staged.mask & VFE_PARAMS_LSC) << 2;
 	banks |= !!(p->staged.mask & VFE_PARAMS_ABF) << VFE_BANK_ABF;

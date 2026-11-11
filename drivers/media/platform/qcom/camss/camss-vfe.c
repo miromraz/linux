@@ -579,7 +579,6 @@ int vfe_enable_output_v2(struct vfe_line *line)
 	output->state = VFE_OUTPUT_ON;
 
 	output->sequence = 0;
-	output->sof_ts = 0;
 	output->wait_reg_update = 0;
 	reinit_completion(&output->reg_update);
 
@@ -2378,15 +2377,17 @@ int msm_vfe_register_entities(struct vfe_device *vfe,
 
 		pads[MSM_VFE_PAD_SINK].flags = MEDIA_PAD_FL_SINK;
 		pads[MSM_VFE_PAD_SRC].flags = MEDIA_PAD_FL_SOURCE;
-		if (vfe_line_is_pix(&vfe->line[i]) && vfe170_bhist) {
-			pads[MSM_VFE_PAD_STATS].flags = MEDIA_PAD_FL_SOURCE;
+		if (vfe_line_is_pix(&vfe->line[i])) {
 			pads[MSM_VFE_PAD_PARAMS].flags = MEDIA_PAD_FL_SINK;
+			if (vfe170_bhist)
+				pads[MSM_VFE_PAD_STATS].flags = MEDIA_PAD_FL_SOURCE;
 		}
 
 		sd->entity.function = MEDIA_ENT_F_PROC_VIDEO_PIXEL_FORMATTER;
 		sd->entity.ops = &vfe_media_ops;
 		ret = media_entity_pads_init(&sd->entity,
-				(vfe_line_is_pix(&vfe->line[i]) && vfe170_bhist) ? 4 : 2,
+				vfe_line_is_pix(&vfe->line[i]) ?
+				(vfe170_bhist ? MSM_VFE_PADS_NUM : MSM_VFE_PAD_STATS) : 2,
 					     pads);
 		if (ret < 0) {
 			dev_err(dev, "Failed to init media entity: %d\n", ret);
@@ -2432,14 +2433,16 @@ int msm_vfe_register_entities(struct vfe_device *vfe,
 				ret);
 			goto error_link;
 		}
-		if (vfe_line_is_pix(&vfe->line[i]) && vfe170_bhist) {
-			ret = vfe_stats_register(&vfe->line[i], v4l2_dev);
+		if (vfe_line_is_pix(&vfe->line[i])) {
+			ret = vfe_params_register(&vfe->line[i], v4l2_dev);
 			if (ret)
 				goto error_link;
-			ret = vfe_params_register(&vfe->line[i], v4l2_dev);
-			if (ret) {
-				vfe_stats_unregister(&vfe->line[i]);
-				goto error_link;
+			if (vfe170_bhist) {
+				ret = vfe_stats_register(&vfe->line[i], v4l2_dev);
+				if (ret) {
+					vfe_params_unregister(&vfe->line[i]);
+					goto error_link;
+				}
 			}
 		}
 	}
