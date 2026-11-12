@@ -21,3 +21,17 @@ config VIDEO_QCOM_ICP_KUNIT_TEST
 	depends on VIDEO_QCOM_ICP=y && KUNIT=y
 	select PM_GENERIC_DOMAINS
 	default KUNIT_ALL_TESTS
+
+config VIDEO_QCOM_ICP_HW_TEST
+	bool "Private Qualcomm ICP/IPE hardware smoke test"
+	depends on VIDEO_QCOM_ICP && DEBUG_KERNEL && MMU && HAS_DMA
+	select CRC32
+	help
+	  Build a private, synthetic 128x96 NV12 IPE smoke client. It runs once
+	  only when the qcom-icp hw_test module parameter is explicitly enabled.
+	  No DMA-BUF file descriptors, image node or reusable userspace buffers
+	  are exposed. A failed transaction can retain its buffers and power
+	  until a cold reset; this is not an image-engine recovery mechanism.
+	  Neither this option nor the parameter enables the disabled ICP DT node.
+
+	  If unsure, say N.
