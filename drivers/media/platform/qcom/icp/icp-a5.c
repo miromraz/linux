@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /* Qualcomm SM7150 A5 image control processor, firmware/HFI provider. */
 
+#include <kunit/static_stub.h>
+
 #include <linux/clk.h>
 #include <linux/completion.h>
 #include <linux/dma-mapping.h>
@@ -1150,6 +1152,16 @@ static void icp_boot_error(struct icp_a5 *icp, const char *stage,
 		readl(icp->sierra + HFI_IMAGE_LEN));
 }
 
+static void icp_boot_start_cpu(struct icp_a5 *icp)
+{
+	KUNIT_STATIC_STUB_REDIRECT(icp_boot_start_cpu, icp);
+
+	icp->started = true;
+	writel(A5_ENABLE, icp->sierra + A5_CONTROL);
+	writel(0x10, icp->sierra + A5_RESET);
+	writel(A5_ENABLE | A5_WAKE | A5_CLOCK_GATE_WFI, icp->sierra + A5_CONTROL);
+}
+
 static int icp_boot(struct icp_a5 *icp)
 {
 	static const u32 addresses[] = {
@@ -1170,6 +1182,8 @@ static int icp_boot(struct icp_a5 *icp)
 		icp_boot_error(icp, "response clear", response, -EPROTO);
 		return -EPROTO;
 	}
+	/* Follow the A5 startup sequence before publishing the HFI GP values. */
+	icp_boot_start_cpu(icp);
 	memset(icp->shared, 0, ICP_DMA_SIZE);
 	icp_hfi_qtbl_init(icp->queues, addresses, words);
 	*(__le32 *)(icp->shared + ICP_SFR_OFF) = cpu_to_le32(SZ_4K);
@@ -1185,10 +1199,6 @@ static int icp_boot(struct icp_a5 *icp)
 	writel(ICP_IMAGE_IOVA, icp->sierra + HFI_IMAGE_PTR);
 	writel(ICP_IMAGE_SIZE, icp->sierra + HFI_IMAGE_LEN);
 	wmb();
-	icp->started = true;
-	writel(A5_ENABLE, icp->sierra + A5_CONTROL);
-	writel(0x10, icp->sierra + A5_RESET);
-	writel(A5_ENABLE | A5_WAKE | A5_CLOCK_GATE_WFI, icp->sierra + A5_CONTROL);
 	writel(1, icp->sierra + HFI_INIT_REQUEST);
 	ret = readl_poll_timeout(icp->sierra + HFI_INIT_RESPONSE, response,
 				 response, 100, 500000);
