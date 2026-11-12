@@ -71,6 +71,8 @@
 #define A5_WFI			BIT(7)
 #define A5_HOST_IRQ		BIT(0)
 #define A5_WATCHDOG_IRQS		(BIT(1) | BIT(2))
+/* Firmware/host general-purpose Sierra registers. */
+#define HFI_FW_VERSION		0x044
 #define HFI_INIT_REQUEST		0x048
 #define HFI_INIT_RESPONSE	0x04c
 #define HFI_SHARED_PTR		0x050
@@ -78,6 +80,7 @@
 #define HFI_QUEUE_PTR		0x058
 #define HFI_HEAP_PTR		0x05c
 #define HFI_HEAP_LEN		0x060
+#define HFI_API_VERSION		0x064
 #define HFI_SFR_PTR		0x068
 #define HFI_TRACE_PTR		0x06c
 #define HFI_TRACE_LEN		0x070
@@ -1119,6 +1122,34 @@ int icp_ipe_session_destroy(struct icp_ipe_session *session)
 	return ret;
 }
 
+/*
+ * Called only from the powered, exclusively owned boot path, before halt.
+ * These are HFI general-purpose registers, not interrupt status/clear ports.
+ * Read the programmed addresses/sizes and the firmware's version checkpoints;
+ * the response argument is the failing read/poll result, not a later sample.
+ * The remaining reads are sequential observations, not a latched snapshot.
+ */
+static void icp_boot_error(struct icp_a5 *icp, const char *stage,
+			   u32 response, int error)
+{
+	dev_err(icp->dev, "HFI %s failed: %d, response=%#x fw=%#x api=%#x request=%#x\n",
+		stage, error, response, readl(icp->sierra + HFI_FW_VERSION),
+		readl(icp->sierra + HFI_API_VERSION),
+		readl(icp->sierra + HFI_INIT_REQUEST));
+	dev_err(icp->dev, "HFI shared=%#x/%#x queues=%#x sfr=%#x\n",
+		readl(icp->sierra + HFI_SHARED_PTR),
+		readl(icp->sierra + HFI_SHARED_LEN),
+		readl(icp->sierra + HFI_QUEUE_PTR),
+		readl(icp->sierra + HFI_SFR_PTR));
+	dev_err(icp->dev, "HFI heap=%#x/%#x trace=%#x/%#x image=%#x/%#x\n",
+		readl(icp->sierra + HFI_HEAP_PTR),
+		readl(icp->sierra + HFI_HEAP_LEN),
+		readl(icp->sierra + HFI_TRACE_PTR),
+		readl(icp->sierra + HFI_TRACE_LEN),
+		readl(icp->sierra + HFI_IMAGE_PTR),
+		readl(icp->sierra + HFI_IMAGE_LEN));
+}
+
 static int icp_boot(struct icp_a5 *icp)
 {
 	static const u32 addresses[] = {
@@ -1134,8 +1165,11 @@ static int icp_boot(struct icp_a5 *icp)
 	writel(~0U, icp->sierra + A5_INT_CLEAR);
 	writel(0, icp->sierra + HFI_INIT_REQUEST);
 	writel(0, icp->sierra + HFI_INIT_RESPONSE);
-	if (readl(icp->sierra + HFI_INIT_RESPONSE))
+	response = readl(icp->sierra + HFI_INIT_RESPONSE);
+	if (response) {
+		icp_boot_error(icp, "response clear", response, -EPROTO);
 		return -EPROTO;
+	}
 	memset(icp->shared, 0, ICP_DMA_SIZE);
 	icp_hfi_qtbl_init(icp->queues, addresses, words);
 	*(__le32 *)(icp->shared + ICP_SFR_OFF) = cpu_to_le32(SZ_4K);
@@ -1158,8 +1192,10 @@ static int icp_boot(struct icp_a5 *icp)
 	writel(1, icp->sierra + HFI_INIT_REQUEST);
 	ret = readl_poll_timeout(icp->sierra + HFI_INIT_RESPONSE, response,
 				 response, 100, 500000);
-	if (ret || response != 1)
+	if (ret || response != 1) {
+		icp_boot_error(icp, "initialization", response, ret ?: -EPROTO);
 		return ret ?: -EPROTO;
+	}
 	enable_irq(icp->irq);
 	icp->irq_enabled = true;
 	writel(A5_HOST_IRQ | A5_WATCHDOG_IRQS, icp->sierra + A5_INT_ENABLE);
