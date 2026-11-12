@@ -225,7 +225,8 @@ int icp_a5_load_elf(void *dst, size_t dst_size, const u8 *elf, size_t size)
 /*
  * Match both opaque host arguments before accepting a session result. Pixel's
  * CONFIG_IO result is nested after a command status, not at the ACK payload's
- * first word. Its completion payload also differs from the packed MEM_MAP one.
+ * first word. MEM_MAP and MEM_UNMAP allocate a payload without writing it;
+ * only their ACK header carries a result.
  * Leave the caller's result untouched for stale, failed or malformed replies.
  */
 int icp_hfi_match_session_response(const void *buf, size_t size, u32 type,
@@ -235,6 +236,7 @@ int icp_hfi_match_session_response(const void *buf, size_t size, u32 type,
 	const u8 *data = buf;
 	struct icp_hfi_session_result value = {};
 	size_t payload_size, user_arg_offset;
+	bool opaque_payload = false;
 
 	if (!result || !cookie1 || !cookie2)
 		return -EINVAL;
@@ -252,7 +254,7 @@ int icp_hfi_match_session_response(const void *buf, size_t size, u32 type,
 	} else if (type == ICP_HFI_MSG_IPEBPS_ASYNC_DIRECT_ACK &&
 		   (opcode == ICP_HFI_OP_MEM_MAP || opcode == ICP_HFI_OP_MEM_UNMAP)) {
 		payload_size = sizeof(struct icp_hfi_mem_map_done);
-		user_arg_offset = offsetof(struct icp_hfi_mem_map_done, user_arg);
+		opaque_payload = true;
 	} else {
 		return -EINVAL;
 	}
@@ -279,19 +281,23 @@ int icp_hfi_match_session_response(const void *buf, size_t size, u32 type,
 		    get_unaligned_le64(data + 12) != cookie1 ||
 		    get_unaligned_le64(data + 20) != cookie2)
 			return -EAGAIN;
+		if (opaque_payload && size != sizeof(struct icp_hfi_async_ack) + payload_size)
+			return -EPROTO;
 		/* A firmware error may have no command-specific result payload. */
 		if (get_unaligned_le32(data + 28))
 			return -EREMOTEIO;
 		if (size != sizeof(struct icp_hfi_async_ack) + payload_size)
 			return -EPROTO;
-		data += sizeof(struct icp_hfi_async_ack);
-		if (get_unaligned_le32(data))
-			return -EREMOTEIO;
-		if (get_unaligned_le64(data + user_arg_offset))
-			return -EPROTO;
-		if (opcode == ICP_HFI_OP_IPE_CONFIG_IO) {
-			value.scratch_size = get_unaligned_le32(data + 4);
-			value.cdm_size = get_unaligned_le32(data + 8);
+		if (!opaque_payload) {
+			data += sizeof(struct icp_hfi_async_ack);
+			if (get_unaligned_le32(data))
+				return -EREMOTEIO;
+			if (get_unaligned_le64(data + user_arg_offset))
+				return -EPROTO;
+			if (opcode == ICP_HFI_OP_IPE_CONFIG_IO) {
+				value.scratch_size = get_unaligned_le32(data + 4);
+				value.cdm_size = get_unaligned_le32(data + 8);
+			}
 		}
 	}
 	*result = value;
