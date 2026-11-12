@@ -330,6 +330,33 @@ static void ipe_ccm_original_words(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, le32_to_cpu(package->frame.data.cdm), 0x15000000);
 }
 
+static void ipe_ccm_striping_unchanged(struct kunit *test)
+{
+	static const u32 dimensions[][2] = {
+		{ 128, 96 }, { 2016, 1512 }, { 4032, 3024 },
+	};
+	struct ipe_test_frame *frame;
+	void *baseline;
+	unsigned int i;
+
+	for (i = 0; i < ARRAY_SIZE(dimensions); i++) {
+		frame = ipe_test_alloc(test, dimensions[i][0], dimensions[i][1]);
+		KUNIT_ASSERT_NOT_NULL(test, frame);
+		KUNIT_ASSERT_EQ(test, ipe_test_build(frame), 0);
+		baseline = kunit_kmalloc(test, frame->buffers.stripes.size, GFP_KERNEL);
+		KUNIT_ASSERT_NOT_NULL(test, baseline);
+		memcpy(baseline, frame->buffers.stripes.vaddr, frame->buffers.stripes.size);
+		frame->buffers.ccm_program = (struct icp_ipe_buffer) {
+			kunit_kzalloc(test, 44, GFP_KERNEL), 0x16000000, 44,
+		};
+		KUNIT_ASSERT_NOT_NULL(test, frame->buffers.ccm_program.vaddr);
+		KUNIT_ASSERT_EQ(test, ipe_test_ccm_build(frame, &ipe_test_ccm), 0);
+		KUNIT_EXPECT_EQ(test, ipe_test_ccm_validate(frame, &ipe_test_ccm), 0);
+		KUNIT_EXPECT_MEMEQ(test, frame->buffers.stripes.vaddr, baseline,
+				   frame->buffers.stripes.size);
+	}
+}
+
 static void ipe_ccm_signed_boundaries(struct kunit *test)
 {
 	static const u32 expected[] = { 128, 2047, 8388608, 0, 0, 2048, 1023, 1024, 0 };
@@ -443,6 +470,7 @@ static void ipe_ccm_owned_extent(struct kunit *test)
 
 static struct kunit_case icp_ipe_cases[] = {
 	KUNIT_CASE(ipe_ccm_original_words),
+	KUNIT_CASE(ipe_ccm_striping_unchanged),
 	KUNIT_CASE(ipe_ccm_signed_boundaries),
 	KUNIT_CASE(ipe_ccm_reject_unrepresentable),
 	KUNIT_CASE(ipe_ccm_reject_inconsistent_program),
