@@ -10,6 +10,31 @@
 
 #include <linux/tracepoint.h>
 
+#if IS_ENABLED(CONFIG_VIDEO_QCOM_CAMSS_SM7150_IRQ_DIAG)
+/* RDI completion identity; no correspondence to a CSID SOF ordinal implied. */
+TRACE_EVENT(camss_rdi_wm_done,
+	TP_PROTO(u8 vfe, u8 line, u32 sequence, u32 index, u64 timestamp_ns),
+	TP_ARGS(vfe, line, sequence, index, timestamp_ns),
+	TP_STRUCT__entry(
+		__field(u8, vfe)
+		__field(u8, line)
+		__field(u32, sequence)
+		__field(u32, index)
+		__field(u64, timestamp_ns)
+	),
+	TP_fast_assign(
+		__entry->vfe = vfe;
+		__entry->line = line;
+		__entry->sequence = sequence;
+		__entry->index = index;
+		__entry->timestamp_ns = timestamp_ns;
+	),
+	TP_printk("vfe%u line=%u seq=%u index=%u ns=%llu",
+		  __entry->vfe, __entry->line, __entry->sequence,
+		  __entry->index, __entry->timestamp_ns)
+);
+#endif
+
 /* Same composite completion as BHIST; addresses are observations, not drain. */
 TRACE_EVENT(camss_awbbg_done,
 	TP_PROTO(u8 vfe, u32 generation, u32 sequence, u32 addr, u32 last, u32 counter),

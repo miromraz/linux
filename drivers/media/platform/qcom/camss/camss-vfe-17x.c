@@ -2672,6 +2672,15 @@ static void vfe_isr_wm_done(struct vfe_device *vfe, u8 wm)
 	ready_buf->vb.vb2_buf.timestamp = ts;
 	ready_buf->vb.sequence = output->sequence++;
 
+#if IS_ENABLED(CONFIG_VIDEO_QCOM_CAMSS_SM7150_IRQ_DIAG)
+	if (trace_camss_rdi_wm_done_enabled() &&
+	    vfe->camss->res->version == CAMSS_7150 && !vfe->id &&
+	    line->id == VFE_LINE_RDI0)
+		trace_camss_rdi_wm_done(vfe->id, line->id,
+				      ready_buf->vb.sequence,
+				      ready_buf->vb.vb2_buf.index, ts);
+#endif
+
 	index = 0;
 	output->buf[0] = output->buf[1];
 	if (output->buf[0])

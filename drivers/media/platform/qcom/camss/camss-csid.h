@@ -88,6 +88,9 @@ struct csid_hw_ops {
 	 */
 	void (*trace_stream_state)(struct csid_device *csid, bool enable);
 
+	/* Optional diagnostic mask ownership, separate from read-only tracing. */
+	void (*set_stream_irq_diag)(struct csid_device *csid, bool enable);
+
 	/*
 	 * configure_testgen_pattern - Validates and configures output pattern mode
 	 * of test pattern generator
@@ -176,7 +179,24 @@ struct csid_device {
 	struct v4l2_ctrl_handler ctrls;
 	struct v4l2_ctrl *testgen_mode;
 	const struct csid_subdev_resources *res;
+#if IS_ENABLED(CONFIG_VIDEO_QCOM_CAMSS_SM7150_IRQ_DIAG)
+	/* Start/stop serialize with the ISR by disabling this device's IRQ. */
+	struct {
+		bool active;
+		bool armed;
+		bool exhausted;
+		u32 rx_mask;
+		u32 rdi_mask;
+		u32 generation;
+		u32 sof;
+		u32 irqs;
+	} irq_diag;
+#endif
 };
+
+#if IS_ENABLED(CONFIG_VIDEO_QCOM_CAMSS_SM7150_IRQ_DIAG)
+extern bool camss_sm7150_irq_diag;
+#endif
 
 struct camss_subdev_resources;
 

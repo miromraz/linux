@@ -23,6 +23,37 @@ struct csid_gen2_rx_snapshot {
 	u32 rdi_bytes[6];
 };
 
+#if IS_ENABLED(CONFIG_VIDEO_QCOM_CAMSS_SM7150_IRQ_DIAG)
+enum csid_gen2_irq_reason {
+	CSID_IRQ_DIAG_START,
+	CSID_IRQ_DIAG_IRQ,
+	CSID_IRQ_DIAG_STOP,
+	CSID_IRQ_DIAG_BUDGET,
+};
+
+struct csid_gen2_irq_snapshot {
+	u64 timestamp_ns;
+	u32 generation;
+	u32 sof;
+	u32 irqs;
+	u8 csid;
+	u8 reason;
+	bool exhausted;
+	u32 top;
+	u32 rx;
+	u32 rdi;
+	u32 top_mask;
+	u32 rx_mask;
+	u32 rdi_mask;
+	u32 packets;
+	u32 ecc;
+	u32 crc;
+	u32 cfg0;
+	u32 cfg1;
+	u32 timestamps[8];
+};
+#endif
+
 #endif
 
 #undef TRACE_SYSTEM
@@ -89,6 +120,72 @@ TRACE_EVENT(camss_csid_rx_snapshot,
 		  __print_array(__entry->rdi_format, 9, sizeof(u32)),
 		  __print_array(__entry->rdi_bytes, 6, sizeof(u32)))
 );
+
+#if IS_ENABLED(CONFIG_VIDEO_QCOM_CAMSS_SM7150_IRQ_DIAG)
+/*
+ * reason: 0 start, 1 IRQ, 2 stop, 3 exhausted budget. Status is sampled
+ * before clear; sof counts observed INPUT_SOF bits, not delivered buffers.
+ * Raw RDI0 timestamp words: current SOF lo/hi, previous SOF lo/hi, current
+ * EOF lo/hi, previous EOF lo/hi. Reads are unlatched and may cross updates.
+ * No conversion, packet VC/DT attribution or CRC timestamp is implied.
+ */
+TRACE_EVENT(camss_csid_irq,
+	TP_PROTO(const struct csid_gen2_irq_snapshot *s),
+	TP_ARGS(s),
+	TP_STRUCT__entry(
+		__field(u64, timestamp_ns)
+		__field(u32, generation)
+		__field(u32, sof)
+		__field(u32, irqs)
+		__field(u8, csid)
+		__field(u8, reason)
+		__field(bool, exhausted)
+		__field(u32, top)
+		__field(u32, rx)
+		__field(u32, rdi)
+		__field(u32, top_mask)
+		__field(u32, rx_mask)
+		__field(u32, rdi_mask)
+		__field(u32, packets)
+		__field(u32, ecc)
+		__field(u32, crc)
+		__field(u32, cfg0)
+		__field(u32, cfg1)
+		__array(u32, timestamps, 8)
+	),
+	TP_fast_assign(
+		__entry->timestamp_ns = s->timestamp_ns;
+		__entry->generation = s->generation;
+		__entry->sof = s->sof;
+		__entry->irqs = s->irqs;
+		__entry->csid = s->csid;
+		__entry->reason = s->reason;
+		__entry->exhausted = s->exhausted;
+		__entry->top = s->top;
+		__entry->rx = s->rx;
+		__entry->rdi = s->rdi;
+		__entry->top_mask = s->top_mask;
+		__entry->rx_mask = s->rx_mask;
+		__entry->rdi_mask = s->rdi_mask;
+		__entry->packets = s->packets;
+		__entry->ecc = s->ecc;
+		__entry->crc = s->crc;
+		__entry->cfg0 = s->cfg0;
+		__entry->cfg1 = s->cfg1;
+		memcpy(__entry->timestamps, s->timestamps, sizeof(s->timestamps));
+	),
+	TP_printk("csid%u gen=%u reason=%u ns=%llu sof=%u irqs=%u exhausted=%u "
+		  "top=0x%08x rx=0x%08x rdi=0x%08x masks=0x%x,0x%x,0x%x "
+		  "packets=%u ecc=0x%x crc=%u cfg=0x%x,0x%x timestamps=%s",
+		  __entry->csid, __entry->generation, __entry->reason,
+		  __entry->timestamp_ns, __entry->sof, __entry->irqs,
+		  __entry->exhausted, __entry->top, __entry->rx, __entry->rdi,
+		  __entry->top_mask, __entry->rx_mask, __entry->rdi_mask,
+		  __entry->packets, __entry->ecc, __entry->crc,
+		  __entry->cfg0, __entry->cfg1,
+		  __print_array(__entry->timestamps, 8, sizeof(u32)))
+);
+#endif
 
 #endif /* _CAMSS_CSID_GEN2_TRACE_H */
 

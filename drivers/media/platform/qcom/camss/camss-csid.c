@@ -747,6 +747,9 @@ static int csid_set_power(struct v4l2_subdev *sd, int on)
 
 		csid->res->hw_ops->hw_version(csid);
 	} else {
+		/* Restore a diagnostic left active by an incomplete stream unwind. */
+		if (csid->res->hw_ops->set_stream_irq_diag)
+			csid->res->hw_ops->set_stream_irq_diag(csid, false);
 		disable_irq(csid->irq);
 		camss_disable_clocks(csid->nclocks, csid->clock);
 		regulator_bulk_disable(csid->num_supplies,
@@ -789,6 +792,8 @@ static int csid_set_stream(struct v4l2_subdev *sd, int enable)
 
 	if (!enable && csid->res->hw_ops->trace_stream_state)
 		csid->res->hw_ops->trace_stream_state(csid, false);
+	if (!enable && csid->res->hw_ops->set_stream_irq_diag)
+		csid->res->hw_ops->set_stream_irq_diag(csid, false);
 
 	/*
 	 * A PIX stop or start unwind must halt the IPP; configure again on
@@ -806,6 +811,8 @@ static int csid_set_stream(struct v4l2_subdev *sd, int enable)
 		csid->phy.need_vc_update = false;
 	}
 
+	if (enable && csid->res->hw_ops->set_stream_irq_diag)
+		csid->res->hw_ops->set_stream_irq_diag(csid, true);
 	if (enable && csid->res->hw_ops->trace_stream_state)
 		csid->res->hw_ops->trace_stream_state(csid, true);
 
@@ -1494,4 +1501,7 @@ inline bool csid_is_lite(struct csid_device *csid)
 
 #if IS_ENABLED(CONFIG_VIDEO_QCOM_CAMSS_KUNIT_TEST)
 #include "camss-csid-test.c"
+#if IS_ENABLED(CONFIG_VIDEO_QCOM_CAMSS_SM7150_IRQ_DIAG)
+#include "camss-csid-irq-test.c"
+#endif
 #endif
