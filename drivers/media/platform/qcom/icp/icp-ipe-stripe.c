@@ -5,8 +5,9 @@
  * These are firmware structures, not a userspace interface. The layout comes
  * from the Pixel firmware's DWARF and its consumers. Geometry and module
  * defaults are checked against execution of the original Pixel host routine.
- * Enabling IQ modules, scaling, temporal references or more passes requires a
- * different generator; changing an enable bit in this profile is not enough.
+ * A CCM-only enable has been checked not to change this stripe profile; its
+ * register program is constructed separately. Other IQ modules, scaling,
+ * temporal references or more passes require their own generator contract.
  */
 #include <linux/build_bug.h>
 #include <linux/errno.h>
