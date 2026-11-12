@@ -3,6 +3,7 @@
 
 # Local trace event headers
 CFLAGS_camss-csid-gen2.o := -I$(src)
+CFLAGS_camss-csiphy-3ph-1-0.o := -I$(src)
 CFLAGS_camss-vfe-17x.o := -I$(src)
 
 qcom-camss-objs += \
