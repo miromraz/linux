@@ -720,6 +720,149 @@ static void icp_hfi_test_session_create_and_direct_layouts(struct kunit *test)
 	}
 }
 
+#define TEST_MAP_COOKIE1	0x123456789abcdef0ULL
+#define TEST_MAP_COOKIE2	0xfedcba9876543210ULL
+
+static void icp_hfi_test_map_packet(u8 *packet, u32 opcode)
+{
+	memset(packet, 0xa5, 44);
+	put_unaligned_le32(44, packet);
+	put_unaligned_le32(ICP_HFI_MSG_IPEBPS_ASYNC_DIRECT_ACK, packet + 4);
+	put_unaligned_le32(opcode, packet + 8);
+	put_unaligned_le64(TEST_MAP_COOKIE1, packet + 12);
+	put_unaligned_le64(TEST_MAP_COOKIE2, packet + 20);
+	put_unaligned_le32(0, packet + 28);
+}
+
+static int icp_hfi_test_direct(const u8 *packet, size_t size, u32 opcode,
+			       struct icp_hfi_session_result *result)
+{
+	return icp_hfi_match_session_response(packet, size,
+					      ICP_HFI_MSG_IPEBPS_ASYNC_DIRECT_ACK, opcode,
+					      TEST_MAP_COOKIE1, TEST_MAP_COOKIE2, result);
+}
+
+static void icp_hfi_test_map_opaque_payload(struct kunit *test)
+{
+	static const u32 opcodes[] = { ICP_HFI_OP_MEM_MAP, ICP_HFI_OP_MEM_UNMAP };
+	static const u32 payloads[][3] = {
+		{ 0, 0, 0 },
+		{ 0xa5a5a5a5, 0xa5a5a5a5, 0xa5a5a5a5 },
+		{ U32_MAX, U32_MAX, U32_MAX },
+		/* Synthetic CONFIG_IO prefix reused by the callback allocator. */
+		{ 0, 0x30, 0x80000 },
+	};
+	const struct icp_hfi_session_result empty = {};
+	struct icp_hfi_session_result result;
+	u8 storage[44 + 7], *packet;
+	unsigned int i, j, k, alignment;
+	int ret;
+
+	/* The original MAP/UNMAP sender never writes the allocated 12 bytes. */
+	for (i = 0; i < ARRAY_SIZE(opcodes); i++)
+		for (j = 0; j < ARRAY_SIZE(payloads); j++)
+			for (alignment = 0; alignment < 8; alignment++) {
+				packet = storage + alignment;
+				icp_hfi_test_map_packet(packet, opcodes[i]);
+				for (k = 0; k < ARRAY_SIZE(payloads[j]); k++)
+					put_unaligned_le32(payloads[j][k], packet + 32 + k * 4);
+				memset(&result, 0xa5, sizeof(result));
+				ret = icp_hfi_test_direct(packet, 44, opcodes[i], &result);
+				KUNIT_ASSERT_EQ(test, ret, 0);
+				KUNIT_EXPECT_MEMEQ(test, &result, &empty, sizeof(result));
+			}
+}
+
+static void icp_hfi_test_map_identity(struct kunit *test)
+{
+	static const u32 opcodes[] = { ICP_HFI_OP_MEM_MAP, ICP_HFI_OP_MEM_UNMAP };
+	struct icp_hfi_session_result before, result;
+	u8 packet[44];
+	unsigned int i, offset;
+	int ret;
+
+	memset(&before, 0x5a, sizeof(before));
+	for (i = 0; i < ARRAY_SIZE(opcodes); i++) {
+		icp_hfi_test_map_packet(packet, opcodes[i]);
+		/* Type, opcode and both halves of each opaque transaction cookie. */
+		for (offset = 4; offset <= 24; offset += 4) {
+			result = before;
+			packet[offset] ^= 1;
+			ret = icp_hfi_test_direct(packet, sizeof(packet), opcodes[i], &result);
+			KUNIT_EXPECT_EQ_MSG(test, ret, -EAGAIN,
+					    "opcode %#x offset %u", opcodes[i], offset);
+			KUNIT_EXPECT_MEMEQ(test, &result, &before, sizeof(result));
+			packet[offset] ^= 1;
+		}
+	}
+}
+
+static void icp_hfi_test_map_lengths_and_errors(struct kunit *test)
+{
+	static const u32 opcodes[] = { ICP_HFI_OP_MEM_MAP, ICP_HFI_OP_MEM_UNMAP };
+	static const u32 errors[] = { 0, 1, U32_MAX };
+	struct icp_hfi_session_result before, result;
+	u8 packet[52];
+	unsigned int i, j, bytes;
+	int expected, ret;
+
+	memset(&before, 0x5a, sizeof(before));
+	for (i = 0; i < ARRAY_SIZE(opcodes); i++) {
+		icp_hfi_test_map_packet(packet, opcodes[i]);
+		for (j = 0; j < ARRAY_SIZE(errors); j++) {
+			put_unaligned_le32(errors[j], packet + 28);
+			for (bytes = 0; bytes <= sizeof(packet); bytes++) {
+				if (bytes == 44 && !errors[j])
+					continue;
+				expected = bytes == 44 ? -EREMOTEIO : -EPROTO;
+				result = before;
+				put_unaligned_le32(bytes, packet);
+				ret = icp_hfi_test_direct(packet, bytes, opcodes[i], &result);
+				KUNIT_EXPECT_EQ_MSG(test, ret, expected,
+						    "opcode %#x size %u error %#x",
+						    opcodes[i], bytes, errors[j]);
+				KUNIT_EXPECT_MEMEQ(test, &result, &before, sizeof(result));
+			}
+		}
+		/* An otherwise valid extent cannot hide a different declared size. */
+		put_unaligned_le32(0, packet + 28);
+		put_unaligned_le32(48, packet);
+		result = before;
+		ret = icp_hfi_test_direct(packet, 44, opcodes[i], &result);
+		KUNIT_EXPECT_EQ(test, ret, -EPROTO);
+		KUNIT_EXPECT_MEMEQ(test, &result, &before, sizeof(result));
+	}
+}
+
+static void icp_hfi_test_direct_result_payloads(struct kunit *test)
+{
+	static const u32 opcodes[] = { ICP_HFI_OP_IPE_ABORT, ICP_HFI_OP_IPE_DESTROY };
+	struct icp_hfi_session_result before, result;
+	u8 packet[48] = {};
+	unsigned int i;
+	int ret;
+
+	memset(&before, 0x5a, sizeof(before));
+	put_unaligned_le32(sizeof(packet), packet);
+	put_unaligned_le32(ICP_HFI_MSG_IPEBPS_ASYNC_DIRECT_ACK, packet + 4);
+	put_unaligned_le64(TEST_MAP_COOKIE1, packet + 12);
+	put_unaligned_le64(TEST_MAP_COOKIE2, packet + 20);
+	for (i = 0; i < ARRAY_SIZE(opcodes); i++) {
+		put_unaligned_le32(opcodes[i], packet + 8);
+		result = before;
+		put_unaligned_le32(1, packet + 32);
+		ret = icp_hfi_test_direct(packet, sizeof(packet), opcodes[i], &result);
+		KUNIT_EXPECT_EQ(test, ret, -EREMOTEIO);
+		KUNIT_EXPECT_MEMEQ(test, &result, &before, sizeof(result));
+		put_unaligned_le32(0, packet + 32);
+		put_unaligned_le64(1, packet + 40);
+		ret = icp_hfi_test_direct(packet, sizeof(packet), opcodes[i], &result);
+		KUNIT_EXPECT_EQ(test, ret, -EPROTO);
+		KUNIT_EXPECT_MEMEQ(test, &result, &before, sizeof(result));
+		put_unaligned_le64(0, packet + 40);
+	}
+}
+
 #define TEST_FRAME_SESSION_COOKIE	0x123456789abcdef0ULL
 #define TEST_FRAME_REQUEST_COOKIE	0xfedcba9876543210ULL
 
@@ -929,6 +1072,10 @@ static struct kunit_case icp_hfi_test_cases[] = {
 	KUNIT_CASE(icp_hfi_test_session_replies),
 	KUNIT_CASE(icp_hfi_test_session_cookies_and_errors),
 	KUNIT_CASE(icp_hfi_test_session_create_and_direct_layouts),
+	KUNIT_CASE(icp_hfi_test_map_opaque_payload),
+	KUNIT_CASE(icp_hfi_test_map_identity),
+	KUNIT_CASE(icp_hfi_test_map_lengths_and_errors),
+	KUNIT_CASE(icp_hfi_test_direct_result_payloads),
 	KUNIT_CASE(icp_hfi_test_frame_result),
 	KUNIT_CASE(icp_hfi_test_frame_identity),
 	KUNIT_CASE(icp_hfi_test_frame_lengths),
