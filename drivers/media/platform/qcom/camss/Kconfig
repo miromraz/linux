@@ -25,6 +25,21 @@ config VIDEO_QCOM_CAMSS_SM7150_PHY_DIAG
 	  only. Stop all camera routes before changing it and use one exclusive
 	  capture owner. An optional trace records final configuration readback.
 
+config VIDEO_QCOM_CAMSS_SM7150_IRQ_DIAG
+	bool "Private SM7150 receive IRQ diagnostic"
+	depends on VIDEO_QCOM_CAMSS && DEBUG_KERNEL
+	default n
+	help
+	  Allow a next-start, exclusive CSID0/RDI0 diagnostic to temporarily
+	  enable CRC and input SOF/EOF interrupts. Original masks are restored
+	  at stop or after 2048 interrupts. TOP routing, packet capture and
+	  receiver configuration are unchanged.
+
+	  Enable the camss_csid_irq trace event before setting the root-writable
+	  sm7150_irq_diag module parameter. Stop the camera before changing it.
+	  Raw status/counter/timestamp reads are sequential and unlatched; CRC
+	  events do not identify the affected packet's virtual channel or row.
+
 config VIDEO_QCOM_CAMSS_KUNIT_TEST
 	bool "KUnit tests for the Qualcomm CAMSS lifecycle" if !KUNIT_ALL_TESTS
 	depends on VIDEO_QCOM_CAMSS=y && KUNIT=y

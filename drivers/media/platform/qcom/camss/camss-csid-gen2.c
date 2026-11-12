@@ -10,6 +10,8 @@
 #include <linux/interrupt.h>
 #include <linux/io.h>
 #include <linux/kernel.h>
+#include <linux/ktime.h>
+#include <linux/moduleparam.h>
 #include <linux/of.h>
 
 #include "camss-csid.h"
@@ -97,6 +99,11 @@
 #define CSID_RDI_MISR(rdi, index)		(0x354 + 0x100 * (rdi) + 4 * (index))
 #define CSID_RDI_FORMAT_MEASURE(rdi, index)	(0x378 + 0x100 * (rdi) + 4 * (index))
 #define CSID_RDI_BYTE_COUNTER(rdi, index)	(0x3e0 + 0x100 * (rdi) + 4 * (index))
+
+#define CSID_RX_IRQ_CRC		BIT(19)
+#define CSID_RDI_IRQ_INPUT_SOF	BIT(12)
+#define CSID_RDI_IRQ_INPUT_EOF	BIT(9)
+#define CSID_RDI_TIMESTAMP(index)	(0x390 + 4 * (index))
 
 #define CSID_RDI_CFG0(rdi)			((csid_is_lite(csid) ? 0x200 : 0x300) \
 						 + 0x100 * (rdi))
@@ -228,6 +235,132 @@ static bool csid_port_is_ipp(struct csid_device *csid, u8 port)
 	return port == CSID_IPP_PORT && csid->res->has_ipp &&
 	       camss_titan170_pix;
 }
+
+#if IS_ENABLED(CONFIG_VIDEO_QCOM_CAMSS_SM7150_IRQ_DIAG)
+#define CSID_IRQ_DIAG_BUDGET_MAX 2048
+
+bool camss_sm7150_irq_diag;
+module_param_named(sm7150_irq_diag, camss_sm7150_irq_diag, bool, 0644);
+MODULE_PARM_DESC(sm7150_irq_diag,
+		 "Observe CRC/SOF/EOF IRQs on the next exclusive SM7150 CSID0 RDI0 stream");
+
+static void csid_irq_diag_trace(struct csid_device *csid, u8 reason,
+			       u64 ts, u32 top, u32 rx, u32 rdi)
+{
+	struct csid_gen2_irq_snapshot s = {
+		.timestamp_ns = ts,
+		.generation = csid->irq_diag.generation,
+		.sof = csid->irq_diag.sof,
+		.irqs = csid->irq_diag.irqs,
+		.csid = csid->id,
+		.reason = reason,
+		.exhausted = csid->irq_diag.exhausted,
+		.top = top,
+		.rx = rx,
+		.rdi = rdi,
+	};
+	unsigned int i;
+
+	if (!trace_camss_csid_irq_enabled())
+		return;
+	s.top_mask = readl_relaxed(csid->base + CSID_TOP_IRQ_MASK);
+	s.rx_mask = readl_relaxed(csid->base + CSID_CSI2_RX_IRQ_MASK);
+	s.rdi_mask = readl_relaxed(csid->base + CSID_CSI2_RDIN_IRQ_MASK(0));
+	s.packets = readl_relaxed(csid->base + CSID_CSI2_RX_TOTAL_PACKETS);
+	s.ecc = readl_relaxed(csid->base + CSID_CSI2_RX_STATS_ECC);
+	s.crc = readl_relaxed(csid->base + CSID_CSI2_RX_TOTAL_CRC_ERRORS);
+	s.cfg0 = readl_relaxed(csid->base + CSID_RDI_CFG0(0));
+	s.cfg1 = readl_relaxed(csid->base + CSID_RDI_CFG1(0));
+	/* Match the stock high-then-low reads; the array stays in lo/hi order. */
+	for (i = 0; i < ARRAY_SIZE(s.timestamps); i += 2) {
+		s.timestamps[i + 1] = readl_relaxed(csid->base + CSID_RDI_TIMESTAMP(i + 1));
+		s.timestamps[i] = readl_relaxed(csid->base + CSID_RDI_TIMESTAMP(i));
+	}
+	trace_camss_csid_irq(&s);
+}
+
+static void csid_irq_diag_pending(struct csid_device *csid, u8 reason)
+{
+	u64 ts = ktime_get_ns();
+	u32 top, rx, rdi;
+
+	if (!trace_camss_csid_irq_enabled())
+		return;
+	top = readl_relaxed(csid->base + CSID_TOP_IRQ_STATUS);
+	rx = readl_relaxed(csid->base + CSID_CSI2_RX_IRQ_STATUS);
+	rdi = readl_relaxed(csid->base + CSID_CSI2_RDIN_IRQ_STATUS(0));
+	csid_irq_diag_trace(csid, reason, ts, top, rx, rdi);
+}
+
+/* Caller owns the disabled IRQ, or is the ISR itself. */
+static void csid_irq_diag_restore(struct csid_device *csid)
+{
+	if (!csid->irq_diag.armed)
+		return;
+	writel_relaxed(csid->irq_diag.rx_mask,
+		       csid->base + CSID_CSI2_RX_IRQ_MASK);
+	writel_relaxed(csid->irq_diag.rdi_mask,
+		       csid->base + CSID_CSI2_RDIN_IRQ_MASK(0));
+	/* Complete mask restoration before releasing IRQ serialization. */
+	readl(csid->base + CSID_CSI2_RX_IRQ_MASK);
+	csid->irq_diag.armed = false;
+}
+
+static void csid_set_stream_irq_diag(struct csid_device *csid, bool enable)
+{
+	if (enable) {
+		if (csid->irq_diag.active || !READ_ONCE(camss_sm7150_irq_diag) ||
+		    !trace_camss_csid_irq_enabled() ||
+		    csid->camss->res->version != CAMSS_7150 ||
+		    csid_is_lite(csid) || csid->id || csid->testgen.enabled ||
+		    csid->phy.en_vc != BIT(0))
+			return;
+	} else if (!csid->irq_diag.active) {
+		return;
+	}
+
+	/* Start/stop occur while powered; never change masks from the trace hook. */
+	disable_irq(csid->irq);
+	if (enable) {
+		csid->irq_diag.rx_mask = readl_relaxed(csid->base + CSID_CSI2_RX_IRQ_MASK);
+		csid->irq_diag.rdi_mask = readl_relaxed(csid->base + CSID_CSI2_RDIN_IRQ_MASK(0));
+		csid->irq_diag.generation++;
+		csid->irq_diag.sof = 0;
+		csid->irq_diag.irqs = 0;
+		csid->irq_diag.exhausted = false;
+		csid->irq_diag.active = true;
+		csid_irq_diag_pending(csid, CSID_IRQ_DIAG_START);
+		csid->irq_diag.armed = true;
+		writel_relaxed(csid->irq_diag.rx_mask | CSID_RX_IRQ_CRC,
+			       csid->base + CSID_CSI2_RX_IRQ_MASK);
+		writel_relaxed(csid->irq_diag.rdi_mask | CSID_RDI_IRQ_INPUT_SOF |
+			       CSID_RDI_IRQ_INPUT_EOF,
+			       csid->base + CSID_CSI2_RDIN_IRQ_MASK(0));
+		readl(csid->base + CSID_CSI2_RX_IRQ_MASK);
+	} else {
+		csid_irq_diag_pending(csid, CSID_IRQ_DIAG_STOP);
+		csid_irq_diag_restore(csid);
+		csid->irq_diag.active = false;
+	}
+	enable_irq(csid->irq);
+}
+
+static void csid_irq_diag_observe(struct csid_device *csid, u64 ts,
+				  u32 top, u32 rx, u32 rdi)
+{
+	if (!csid->irq_diag.active || !csid->irq_diag.armed)
+		return;
+	csid->irq_diag.irqs++;
+	if (rdi & CSID_RDI_IRQ_INPUT_SOF)
+		csid->irq_diag.sof++;
+	csid_irq_diag_trace(csid, CSID_IRQ_DIAG_IRQ, ts, top, rx, rdi);
+	if (csid->irq_diag.irqs == CSID_IRQ_DIAG_BUDGET_MAX) {
+		csid->irq_diag.exhausted = true;
+		csid_irq_diag_trace(csid, CSID_IRQ_DIAG_BUDGET, ts, top, rx, rdi);
+		csid_irq_diag_restore(csid);
+	}
+}
+#endif
 
 static void csid_trace_rx_snapshot(struct csid_device *csid, bool enable)
 {
@@ -495,33 +628,39 @@ static int csid_configure_testgen_pattern(struct csid_device *csid, s32 val)
 static irqreturn_t csid_isr(int irq, void *dev)
 {
 	struct csid_device *csid = dev;
-	u32 val;
-	u8 reset_done;
+	u32 top, rx, status[MSM_CSID_MAX_SRC_STREAMS] = {};
+#if IS_ENABLED(CONFIG_VIDEO_QCOM_CAMSS_SM7150_IRQ_DIAG)
+	u64 ts = csid->irq_diag.active ? ktime_get_ns() : 0;
+#endif
 	int i;
 
-	val = readl_relaxed(csid->base + CSID_TOP_IRQ_STATUS);
-	writel_relaxed(val, csid->base + CSID_TOP_IRQ_CLEAR);
-	reset_done = val & BIT(TOP_IRQ_STATUS_RESET_DONE);
-
-	val = readl_relaxed(csid->base + CSID_CSI2_RX_IRQ_STATUS);
-	writel_relaxed(val, csid->base + CSID_CSI2_RX_IRQ_CLEAR);
-
-	/* Read and clear IRQ status for each enabled RDI channel */
+	top = readl_relaxed(csid->base + CSID_TOP_IRQ_STATUS);
+	rx = readl_relaxed(csid->base + CSID_CSI2_RX_IRQ_STATUS);
 	for (i = 0; i < MSM_CSID_MAX_SRC_STREAMS; i++)
 		if (csid->phy.en_vc & BIT(i)) {
-			if (csid_port_is_ipp(csid, i)) {
-				val = readl_relaxed(csid->base + CSID_IPP_IRQ_STATUS);
-				writel_relaxed(val, csid->base + CSID_IPP_IRQ_CLEAR);
-				continue;
-			}
-			val = readl_relaxed(csid->base + CSID_CSI2_RDIN_IRQ_STATUS(i));
-			writel_relaxed(val, csid->base + CSID_CSI2_RDIN_IRQ_CLEAR(i));
+			if (csid_port_is_ipp(csid, i))
+				status[i] = readl_relaxed(csid->base + CSID_IPP_IRQ_STATUS);
+			else
+				status[i] = readl_relaxed(csid->base +
+							CSID_CSI2_RDIN_IRQ_STATUS(i));
 		}
 
-	val = 1 << IRQ_CMD_CLEAR;
-	writel_relaxed(val, csid->base + CSID_IRQ_CMD);
+#if IS_ENABLED(CONFIG_VIDEO_QCOM_CAMSS_SM7150_IRQ_DIAG)
+	csid_irq_diag_observe(csid, ts, top, rx, status[0]);
+#endif
+	/* Acknowledge exactly the captured values, in the existing bank order. */
+	writel_relaxed(top, csid->base + CSID_TOP_IRQ_CLEAR);
+	writel_relaxed(rx, csid->base + CSID_CSI2_RX_IRQ_CLEAR);
+	for (i = 0; i < MSM_CSID_MAX_SRC_STREAMS; i++)
+		if (csid->phy.en_vc & BIT(i)) {
+			if (csid_port_is_ipp(csid, i))
+				writel_relaxed(status[i], csid->base + CSID_IPP_IRQ_CLEAR);
+			else
+				writel_relaxed(status[i], csid->base + CSID_CSI2_RDIN_IRQ_CLEAR(i));
+		}
+	writel_relaxed(1 << IRQ_CMD_CLEAR, csid->base + CSID_IRQ_CMD);
 
-	if (reset_done)
+	if (top & BIT(TOP_IRQ_STATUS_RESET_DONE))
 		complete(&csid->reset_complete);
 
 	return IRQ_HANDLED;
@@ -568,6 +707,9 @@ static void csid_subdev_init(struct csid_device *csid)
 const struct csid_hw_ops csid_ops_gen2 = {
 	.configure_stream = csid_configure_stream,
 	.trace_stream_state = csid_trace_rx_snapshot,
+#if IS_ENABLED(CONFIG_VIDEO_QCOM_CAMSS_SM7150_IRQ_DIAG)
+	.set_stream_irq_diag = csid_set_stream_irq_diag,
+#endif
 	.configure_testgen_pattern = csid_configure_testgen_pattern,
 	.hw_version = csid_hw_version,
 	.isr = csid_isr,
