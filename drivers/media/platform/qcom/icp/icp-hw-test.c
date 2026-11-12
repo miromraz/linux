@@ -10,7 +10,10 @@
 #include <linux/highmem.h>
 #include <linux/kthread.h>
 #include <linux/list.h>
+#include <linux/limits.h>
+#include <linux/math.h>
 #include <linux/mm.h>
+#include <linux/minmax.h>
 #include <linux/module.h>
 #include <linux/mutex.h>
 #include <linux/scatterlist.h>
@@ -29,6 +32,17 @@
 static bool hw_test;
 module_param(hw_test, bool, 0444);
 MODULE_PARM_DESC(hw_test, "Run one private synthetic 128x96 IPE transaction after probe");
+
+struct icp_hw_plane_evidence {
+	u32 crc, changed, unwritten_rows;
+	u64 absolute_difference, swapped_difference;
+	u8 minimum, maximum;
+};
+
+struct icp_hw_output_evidence {
+	struct icp_hw_plane_evidence plane[2];
+	bool valid;
+};
 
 struct icp_hw_buffer {
 	struct page **pages;
@@ -243,6 +257,13 @@ nomem:
 	return ERR_PTR(-ENOMEM);
 }
 
+static u8 icp_hw_pattern(unsigned int plane, unsigned int y, unsigned int x)
+{
+	if (!plane)
+		return 16 + (x + 3 * y) % 220;
+	return x & 1 ? 208 - y : 48 + y;
+}
+
 static int icp_hw_fill(struct dma_buf *dmabuf, bool input, u32 *checksum)
 {
 	struct icp_hw_buffer *buffer = dmabuf->priv;
@@ -257,19 +278,63 @@ static int icp_hw_fill(struct dma_buf *dmabuf, bool input, u32 *checksum)
 	if (input) {
 		for (y = 0; y < ICP_HW_TEST_HEIGHT; y++)
 			for (x = 0; x < ICP_HW_TEST_WIDTH; x++)
-				pixels[y * ICP_HW_TEST_WIDTH + x] = 16 + (x + 3 * y) % 220;
+				pixels[y * ICP_HW_TEST_WIDTH + x] = icp_hw_pattern(0, y, x);
 		pixels += ICP_HW_TEST_WIDTH * ICP_HW_TEST_HEIGHT;
 		for (y = 0; y < ICP_HW_TEST_HEIGHT / 2; y++)
-			for (x = 0; x < ICP_HW_TEST_WIDTH; x += 2) {
-				pixels[y * ICP_HW_TEST_WIDTH + x] = 48 + y;
-				pixels[y * ICP_HW_TEST_WIDTH + x + 1] = 208 - y;
-			}
+			for (x = 0; x < ICP_HW_TEST_WIDTH; x++)
+				pixels[y * ICP_HW_TEST_WIDTH + x] = icp_hw_pattern(1, y, x);
 	}
 	*checksum = crc32_le(0, buffer->vaddr, buffer->image_bytes);
 	return dma_buf_end_cpu_access(dmabuf, DMA_TO_DEVICE);
 }
 
-static int icp_hw_check(struct dma_buf *dmabuf, bool input, u32 expected, u32 *checksum)
+/* Called only inside a synchronized CPU interval after a successful frame. */
+static int icp_hw_output_check(const struct icp_hw_buffer *buffer,
+			       struct icp_hw_output_evidence *evidence)
+{
+	const u8 *pixels = buffer->vaddr;
+	unsigned int plane, y, x, rows;
+	int ret = 0;
+
+	memset(evidence, 0, sizeof(*evidence));
+	for (plane = 0; plane < ARRAY_SIZE(evidence->plane); plane++) {
+		struct icp_hw_plane_evidence *stats = &evidence->plane[plane];
+
+		rows = ICP_HW_TEST_HEIGHT / (plane ? 2 : 1);
+		stats->crc = crc32_le(0, pixels, ICP_HW_TEST_WIDTH * rows);
+		stats->minimum = U8_MAX;
+		for (y = 0; y < rows; y++) {
+			bool written = false;
+
+			for (x = 0; x < ICP_HW_TEST_WIDTH; x++) {
+				u8 value = pixels[y * ICP_HW_TEST_WIDTH + x];
+
+				if (value != ICP_HW_TEST_GUARD) {
+					stats->changed++;
+					written = true;
+				}
+				stats->minimum = min(stats->minimum, value);
+				stats->maximum = max(stats->maximum, value);
+				stats->absolute_difference +=
+					abs((int)value - icp_hw_pattern(plane, y, x));
+				if (plane)
+					stats->swapped_difference +=
+						abs((int)value - icp_hw_pattern(plane, y, x ^ 1));
+			}
+			if (!written) {
+				stats->unwritten_rows++;
+				ret = -ENODATA;
+			}
+		}
+		pixels += ICP_HW_TEST_WIDTH * rows;
+	}
+	evidence->valid = true;
+	/* Differences are evidence, not an assumed bit-exact bypass oracle. */
+	return ret;
+}
+
+static int icp_hw_check(struct dma_buf *dmabuf, bool input, u32 expected, u32 *checksum,
+			struct icp_hw_output_evidence *evidence)
 {
 	struct icp_hw_buffer *buffer = dmabuf->priv;
 	int ret, end_ret;
@@ -281,10 +346,15 @@ static int icp_hw_check(struct dma_buf *dmabuf, bool input, u32 expected, u32 *c
 	if (memchr_inv(buffer->vaddr + buffer->image_bytes, ICP_HW_TEST_GUARD,
 		       buffer->size - buffer->image_bytes))
 		ret = -EOVERFLOW;
-	else if (input && *checksum != expected)
-		ret = -EILSEQ;
-	else if (!input && !memchr_inv(buffer->vaddr, ICP_HW_TEST_GUARD, buffer->image_bytes))
-		ret = -ENODATA;
+	else if (input) {
+		/* This checks the CPU view under the DMA_TO_DEVICE input contract.
+		 * It cannot prove absence of illegal writes hidden by CPU caches.
+		 */
+		if (*checksum != expected)
+			ret = -EILSEQ;
+	} else {
+		ret = icp_hw_output_check(buffer, evidence);
+	}
 	end_ret = dma_buf_end_cpu_access(dmabuf, DMA_FROM_DEVICE);
 	return ret ?: end_ret;
 }
@@ -314,6 +384,7 @@ struct icp_hw_test {
 	struct icp_ipe_process_status status;
 	int error, destroy_error;
 	u32 checksum[2];
+	struct icp_hw_output_evidence output;
 };
 
 static DEFINE_MUTEX(icp_hw_test_lock);
@@ -383,7 +454,8 @@ static bool icp_hw_test_run(struct icp_hw_test *test)
 	test->error = process_error;
 	if (icp_hw_can_inspect(&test->status, process_error) && !atomic_read(&test->cancelled)) {
 		for (i = 0; i < ARRAY_SIZE(test->image); i++) {
-			ret = icp_hw_check(test->image[i], !i, before[i], &test->checksum[i]);
+			ret = icp_hw_check(test->image[i], !i, before[i], &test->checksum[i],
+					  i ? &test->output : NULL);
 			test->error = test->error ?: ret;
 		}
 	} else if (!process_error) {
@@ -416,10 +488,22 @@ static int icp_hw_test_thread(void *data)
 		dev_crit(test->provider, "private IPE smoke failed (%d, destroy %d); retaining private images until cold reset\n",
 			 test->error, test->destroy_error);
 	} else {
+		unsigned int i;
+
 		dev_info(test->provider,
-			 "private IPE 128x96 smoke: error %d, destroy %d, completed %u, CRC32 input %08x output %08x; image quality unqualified\n",
+			 "private IPE 128x96 smoke: error %d, destroy %d, completed %u, CPU-view CRC32 input %08x output %08x; image quality unqualified\n",
 			 test->error, test->destroy_error, test->status.frame_completed,
 			 test->checksum[0], test->checksum[1]);
+		if (test->output.valid)
+			for (i = 0; i < ARRAY_SIZE(test->output.plane); i++) {
+				const struct icp_hw_plane_evidence *p = &test->output.plane[i];
+
+				dev_info(test->provider,
+					 "IPE %s: changed %u, unwritten rows %u, range %u..%u, CRC32 %08x, absolute difference %llu, swapped difference %llu\n",
+					 i ? "UV" : "Y", p->changed, p->unwritten_rows,
+					 p->minimum, p->maximum, p->crc,
+					 p->absolute_difference, p->swapped_difference);
+			}
 		mutex_lock(&icp_hw_test_lock);
 		icp_hw_test_owner = NULL;
 		mutex_unlock(&icp_hw_test_lock);
