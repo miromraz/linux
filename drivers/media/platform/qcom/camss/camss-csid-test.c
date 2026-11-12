@@ -1,6 +1,14 @@
 // SPDX-License-Identifier: GPL-2.0
 /* Real tracepoint callbacks over RAM-backed registers; no CSI hardware. */
 #include <kunit/test.h>
+#include "camss-csid-gen2-trace.h"
+
+/* Full Titan 170 fixture offsets, independent of the implementation macros. */
+#define SNAPSHOT_RX_CFG1		0x104
+#define SNAPSHOT_IPP_CTRL	0x208
+#define SNAPSHOT_RDI_CFG0		0x300
+#define SNAPSHOT_RDI_CTRL		0x308
+#define SNAPSHOT_TPG_CFG0		0x604
 
 struct csid_snapshot_test {
 	struct camss camss;
@@ -10,6 +18,7 @@ struct csid_snapshot_test {
 	struct csid_gen2_rx_snapshot seen[2];
 	u32 tpg_cfg0[2];
 	u32 rdi_ctrl[2];
+	u32 ipp_ctrl[2];
 	unsigned int count;
 };
 
@@ -39,6 +48,7 @@ static int csid_snapshot_test_init(struct kunit *test)
 	t->camss.res = &t->resources;
 	t->subdev[1].csid.has_ipp = true;
 	t->subdev[1].csid.formats = &csid_snapshot_formats;
+	t->subdev[1].csid.hw_ops = &csid_ops_gen2;
 	t->csid.camss = &t->camss;
 	t->csid.id = 1;
 	t->csid.res = &t->subdev[1].csid;
@@ -47,6 +57,9 @@ static int csid_snapshot_test_init(struct kunit *test)
 	t->csid.phy.lane_cnt = 4;
 	t->csid.phy.lane_assign = 0x3210;
 	t->csid.phy.csiphy_id = 2;
+	v4l2_set_subdevdata(&t->csid.subdev, &t->csid);
+	INIT_LIST_HEAD(&t->csid.subdev.entity.links);
+	t->csid.pads[MSM_CSID_PAD_SINK].entity = &t->csid.subdev.entity;
 	for (i = 0; i < MSM_CSID_PADS_NUM; i++) {
 		t->csid.fmt[i].code = csid_snapshot_format.code;
 		t->csid.fmt[i].width = 32;
@@ -58,13 +71,13 @@ static int csid_snapshot_test_init(struct kunit *test)
 static void csid_snapshot_probe(void *data, const struct csid_gen2_rx_snapshot *s)
 {
 	struct csid_snapshot_test *t = data;
-	struct csid_device *csid = &t->csid;
 	unsigned int i = t->count++;
 
 	if (i < ARRAY_SIZE(t->seen)) {
 		t->seen[i] = *s;
-		t->tpg_cfg0[i] = readl_relaxed(t->csid.base + CSID_TPG_VC_CFG0);
-		t->rdi_ctrl[i] = readl_relaxed(t->csid.base + CSID_RDI_CTRL(0));
+		t->tpg_cfg0[i] = readl_relaxed(t->csid.base + SNAPSHOT_TPG_CFG0);
+		t->rdi_ctrl[i] = readl_relaxed(t->csid.base + SNAPSHOT_RDI_CTRL);
+		t->ipp_ctrl[i] = readl_relaxed(t->csid.base + SNAPSHOT_IPP_CTRL);
 	}
 }
 
@@ -102,7 +115,7 @@ static void csid_snapshot_test_read_only(struct kunit *test)
 	KUNIT_ASSERT_NOT_NULL(test, before);
 	memcpy(before, (void *)t->csid.base, 0x800);
 	t->csid.phy.en_vc = BIT(0) | BIT(2) | BIT(3);
-	csid_trace_rx_snapshot(&t->csid, false);
+	csid_ops_gen2.trace_stream_state(&t->csid, false);
 	KUNIT_ASSERT_EQ(test, t->count, 1);
 	KUNIT_EXPECT_MEMEQ(test, before, (void *)t->csid.base, 0x800);
 	KUNIT_EXPECT_EQ(test, s->csid, 1);
@@ -136,34 +149,117 @@ static void csid_snapshot_test_read_only(struct kunit *test)
 	}
 }
 
-static void csid_snapshot_test_stream_order(struct kunit *test)
+static void csid_snapshot_test_configured_stop_order(struct kunit *test)
 {
 	struct csid_snapshot_test *t = test->priv;
-	struct csid_device *csid = &t->csid;
 
 	csid_snapshot_register(test);
 	t->csid.phy.en_vc = BIT(0);
 	t->csid.testgen.enabled = true;
 	t->csid.testgen.mode = CSID_PAYLOAD_MODE_INCREMENTING;
-	csid_configure_stream(&t->csid, true);
+	t->csid.phy.need_vc_update = true;
+	KUNIT_ASSERT_EQ(test, csid_set_stream(&t->csid.subdev, true), 0);
 	KUNIT_ASSERT_EQ(test, t->count, 1);
 	KUNIT_EXPECT_TRUE(test, t->seen[0].enable);
 	KUNIT_EXPECT_EQ(test, t->seen[0].rx_cfg1, BIT(0) | BIT(6));
 	KUNIT_EXPECT_TRUE(test, t->seen[0].rdi_cfg0[0] & BIT(31));
 	KUNIT_EXPECT_EQ(test, t->rdi_ctrl[0], 1);
-	writel_relaxed(0x13579bdf, t->csid.base + CSID_CSI2_RX_CFG1);
-	writel_relaxed(0xabcdef00, t->csid.base + CSID_RDI_CFG0(0));
-	writel_relaxed(0x13572468, t->csid.base + CSID_TPG_VC_CFG0);
-	writel_relaxed(0x76543210, t->csid.base + CSID_RDI_CTRL(0));
-	csid_configure_stream(&t->csid, false);
+	writel_relaxed(0x13579bdf, t->csid.base + SNAPSHOT_RX_CFG1);
+	writel_relaxed(0xabcdef00, t->csid.base + SNAPSHOT_RDI_CFG0);
+	writel_relaxed(0x13572468, t->csid.base + SNAPSHOT_TPG_CFG0);
+	writel_relaxed(0x76543210, t->csid.base + SNAPSHOT_RDI_CTRL);
+	t->csid.phy.need_vc_update = true;
+	KUNIT_ASSERT_EQ(test, csid_set_stream(&t->csid.subdev, false), 0);
 	KUNIT_ASSERT_EQ(test, t->count, 2);
 	KUNIT_EXPECT_FALSE(test, t->seen[1].enable);
 	KUNIT_EXPECT_EQ(test, t->seen[1].rx_cfg1, 0x13579bdf);
 	KUNIT_EXPECT_EQ(test, t->seen[1].rdi_cfg0[0], 0xabcdef00);
 	KUNIT_EXPECT_EQ(test, t->tpg_cfg0[1], 0x13572468);
 	KUNIT_EXPECT_EQ(test, t->rdi_ctrl[1], 0x76543210);
-	KUNIT_EXPECT_EQ(test, readl_relaxed(t->csid.base + CSID_CSI2_RX_CFG1), BIT(0) | BIT(6));
-	KUNIT_EXPECT_EQ(test, readl_relaxed(t->csid.base + CSID_RDI_CTRL(0)), 0);
+	KUNIT_EXPECT_EQ(test, readl_relaxed(t->csid.base + SNAPSHOT_RX_CFG1), BIT(0) | BIT(6));
+	KUNIT_EXPECT_EQ(test, readl_relaxed(t->csid.base + SNAPSHOT_RDI_CTRL), 0);
+}
+
+static void csid_snapshot_test_cached_rdi_stop(struct kunit *test)
+{
+	struct csid_snapshot_test *t = test->priv;
+	void *before;
+
+	csid_snapshot_register(test);
+	t->csid.phy.en_vc = BIT(0);
+	t->csid.phy.need_vc_update = true;
+	t->csid.testgen.enabled = true;
+	t->csid.testgen.mode = CSID_PAYLOAD_MODE_INCREMENTING;
+	KUNIT_ASSERT_EQ(test, csid_set_stream(&t->csid.subdev, true), 0);
+	KUNIT_ASSERT_FALSE(test, t->csid.phy.need_vc_update);
+	KUNIT_ASSERT_EQ(test, t->count, 1);
+	writel_relaxed(0x12345678, t->csid.base + 0x160);
+	before = kunit_kmalloc(test, 0x800, GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, before);
+	memcpy(before, (void *)t->csid.base, 0x800);
+
+	/* Normal RDI stop skips configure_stream after the first start. */
+	KUNIT_ASSERT_EQ(test, csid_set_stream(&t->csid.subdev, false), 0);
+	KUNIT_ASSERT_EQ(test, t->count, 2);
+	KUNIT_EXPECT_FALSE(test, t->seen[1].enable);
+	KUNIT_EXPECT_EQ(test, t->seen[1].rdi_mask, BIT(0));
+	KUNIT_EXPECT_EQ(test, t->seen[1].packets, 0x12345678);
+	KUNIT_EXPECT_MEMEQ(test, before, (void *)t->csid.base, 0x800);
+}
+
+static void csid_snapshot_restore_pix(void *data)
+{
+	camss_titan170_pix = *(bool *)data;
+}
+
+static void csid_snapshot_test_pix_stop_order(struct kunit *test)
+{
+	struct csid_snapshot_test *t = test->priv;
+	bool *saved;
+
+	saved = kunit_kmalloc(test, sizeof(*saved), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, saved);
+	*saved = camss_titan170_pix;
+	KUNIT_ASSERT_EQ(test, kunit_add_action_or_reset(test, csid_snapshot_restore_pix,
+						     saved), 0);
+	camss_titan170_pix = true;
+	csid_snapshot_register(test);
+	t->csid.phy.en_vc = BIT(3);
+	t->csid.phy.need_vc_update = true;
+	t->csid.testgen.enabled = true;
+	t->csid.testgen.mode = CSID_PAYLOAD_MODE_INCREMENTING;
+	KUNIT_ASSERT_EQ(test, csid_set_stream(&t->csid.subdev, true), 0);
+	KUNIT_ASSERT_EQ(test, t->count, 1);
+	KUNIT_EXPECT_TRUE(test, t->seen[0].enable);
+	KUNIT_EXPECT_EQ(test, t->seen[0].rdi_mask, 0);
+	KUNIT_EXPECT_EQ(test, t->ipp_ctrl[0], 1);
+	KUNIT_ASSERT_FALSE(test, t->csid.phy.need_vc_update);
+	writel_relaxed(0x12345678, t->csid.base + SNAPSHOT_IPP_CTRL);
+	writel_relaxed(0xabcdef00, t->csid.base + SNAPSHOT_TPG_CFG0);
+
+	/* PIX stop takes an early return after the hardware halt. */
+	KUNIT_ASSERT_EQ(test, csid_set_stream(&t->csid.subdev, false), 0);
+	KUNIT_ASSERT_EQ(test, t->count, 2);
+	KUNIT_EXPECT_FALSE(test, t->seen[1].enable);
+	KUNIT_EXPECT_EQ(test, t->seen[1].ports, BIT(3));
+	KUNIT_EXPECT_EQ(test, t->seen[1].rdi_mask, 0);
+	KUNIT_EXPECT_EQ(test, t->ipp_ctrl[1], 0x12345678);
+	KUNIT_EXPECT_EQ(test, t->tpg_cfg0[1], 0xabcdef00);
+	KUNIT_EXPECT_EQ(test, readl_relaxed(t->csid.base + SNAPSHOT_IPP_CTRL), 0);
+	KUNIT_EXPECT_TRUE(test, t->csid.phy.need_vc_update);
+}
+
+static void csid_snapshot_test_failed_start(struct kunit *test)
+{
+	struct csid_snapshot_test *t = test->priv;
+
+	csid_snapshot_register(test);
+	t->csid.phy.need_vc_update = true;
+	t->csid.phy.en_vc = BIT(0);
+	t->csid.base = NULL;
+	KUNIT_EXPECT_EQ(test, csid_set_stream(&t->csid.subdev, true), -ENOLINK);
+	KUNIT_EXPECT_TRUE(test, t->csid.phy.need_vc_update);
+	KUNIT_EXPECT_EQ(test, t->count, 0);
 }
 
 static void csid_snapshot_test_gates(struct kunit *test)
@@ -173,19 +269,22 @@ static void csid_snapshot_test_gates(struct kunit *test)
 	/* Any MMIO access would fault; disabled tracing must perform no reads. */
 	t->csid.base = NULL;
 	KUNIT_ASSERT_FALSE(test, trace_camss_csid_rx_snapshot_enabled());
-	csid_trace_rx_snapshot(&t->csid, false);
+	KUNIT_ASSERT_EQ(test, csid_set_stream(&t->csid.subdev, false), 0);
 	csid_snapshot_register(test);
 	t->resources.version = CAMSS_845;
-	csid_trace_rx_snapshot(&t->csid, false);
+	KUNIT_ASSERT_EQ(test, csid_set_stream(&t->csid.subdev, false), 0);
 	t->resources.version = CAMSS_7150;
 	t->subdev[1].csid.is_lite = true;
-	csid_trace_rx_snapshot(&t->csid, false);
+	KUNIT_ASSERT_EQ(test, csid_set_stream(&t->csid.subdev, false), 0);
 	KUNIT_EXPECT_EQ(test, t->count, 0);
 }
 
 static struct kunit_case csid_snapshot_test_cases[] = {
 	KUNIT_CASE(csid_snapshot_test_read_only),
-	KUNIT_CASE(csid_snapshot_test_stream_order),
+	KUNIT_CASE(csid_snapshot_test_configured_stop_order),
+	KUNIT_CASE(csid_snapshot_test_cached_rdi_stop),
+	KUNIT_CASE(csid_snapshot_test_pix_stop_order),
+	KUNIT_CASE(csid_snapshot_test_failed_start),
 	KUNIT_CASE(csid_snapshot_test_gates),
 	{}
 };

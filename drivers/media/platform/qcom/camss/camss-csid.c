@@ -787,6 +787,9 @@ static int csid_set_stream(struct v4l2_subdev *sd, int enable)
 			return -ENOLINK;
 	}
 
+	if (!enable && csid->res->hw_ops->trace_stream_state)
+		csid->res->hw_ops->trace_stream_state(csid, false);
+
 	/*
 	 * A PIX stop or start unwind must halt the IPP; configure again on
 	 * the next start.
@@ -802,6 +805,9 @@ static int csid_set_stream(struct v4l2_subdev *sd, int enable)
 		csid->res->hw_ops->configure_stream(csid, enable);
 		csid->phy.need_vc_update = false;
 	}
+
+	if (enable && csid->res->hw_ops->trace_stream_state)
+		csid->res->hw_ops->trace_stream_state(csid, true);
 
 	return 0;
 }
@@ -1483,3 +1489,7 @@ inline bool csid_is_lite(struct csid_device *csid)
 {
 	return csid->camss->res->csid_res[csid->id].csid.is_lite;
 }
+
+#if IS_ENABLED(CONFIG_VIDEO_QCOM_CAMSS_KUNIT_TEST)
+#include "camss-csid-test.c"
+#endif

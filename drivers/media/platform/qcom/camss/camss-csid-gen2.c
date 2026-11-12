@@ -458,9 +458,6 @@ static void csid_configure_stream(struct csid_device *csid, u8 enable)
 	struct csid_testgen_config *tg = &csid->testgen;
 	u8 i;
 
-	if (!enable)
-		csid_trace_rx_snapshot(csid, false);
-
 	/* Loop through all enabled ports and configure a stream for each */
 	for (i = 0; i < MSM_CSID_MAX_SRC_STREAMS; i++)
 		if (csid->phy.en_vc & BIT(i)) {
@@ -478,9 +475,6 @@ static void csid_configure_stream(struct csid_device *csid, u8 enable)
 			__csid_configure_rx(csid, &csid->phy, 0);
 			__csid_ctrl_rdi(csid, enable, i);
 		}
-
-	if (enable)
-		csid_trace_rx_snapshot(csid, true);
 }
 
 static int csid_configure_testgen_pattern(struct csid_device *csid, s32 val)
@@ -573,6 +567,7 @@ static void csid_subdev_init(struct csid_device *csid)
 
 const struct csid_hw_ops csid_ops_gen2 = {
 	.configure_stream = csid_configure_stream,
+	.trace_stream_state = csid_trace_rx_snapshot,
 	.configure_testgen_pattern = csid_configure_testgen_pattern,
 	.hw_version = csid_hw_version,
 	.isr = csid_isr,
@@ -580,7 +575,3 @@ const struct csid_hw_ops csid_ops_gen2 = {
 	.src_pad_code = csid_src_pad_code,
 	.subdev_init = csid_subdev_init,
 };
-
-#if IS_ENABLED(CONFIG_VIDEO_QCOM_CAMSS_KUNIT_TEST)
-#include "camss-csid-gen2-test.c"
-#endif
