@@ -38,7 +38,12 @@ int icp_ipe_session_configure(struct icp_ipe_session *session,
 int icp_ipe_session_process(struct icp_ipe_session *session, struct dma_buf *input,
 			    struct dma_buf *output, u32 request_id,
 			    struct icp_ipe_process_status *status);
-/* Consumes session even on error; uncertain firmware ownership is retained. */
+/*
+ * Consumes session even on error. Return the first cleanup error, otherwise a
+ * negative runtime-suspend result; nonnegative PM results count as success.
+ * A suspend error does not undo completed unmaps or restore the consumed session;
+ * uncertain firmware ownership remains retained independently.
+ */
 int icp_ipe_session_destroy(struct icp_ipe_session *session);
 
 #endif

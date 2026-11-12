@@ -1073,7 +1073,7 @@ int icp_ipe_session_destroy(struct icp_ipe_session *session)
 	const __le64 destroy = 0;
 	struct icp_a5 *icp;
 	struct device *dev;
-	int ret = 0;
+	int ret = 0, pm_ret;
 	bool retired, put_pm;
 
 	if (!session)
@@ -1116,8 +1116,11 @@ int icp_ipe_session_destroy(struct icp_ipe_session *session)
 		icp_session_free(session);
 	mutex_unlock(&icp->session_lock);
 	/* Last reference attempts halt; uncertain mappings remain owned until then. */
-	if (put_pm)
-		pm_runtime_put_sync_suspend(dev);
+	if (put_pm) {
+		pm_ret = pm_runtime_put_sync_suspend(dev);
+		if (!ret && pm_ret < 0)
+			ret = pm_ret;
+	}
 	device_unlock(dev);
 	kref_put(&icp->reference, icp_release);
 	module_put(THIS_MODULE);
