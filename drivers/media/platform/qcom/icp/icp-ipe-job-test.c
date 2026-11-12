@@ -4,6 +4,8 @@
 #include <kunit/device.h>
 #include <kunit/test.h>
 #include <linux/file.h>
+#include <linux/dma-map-ops.h>
+#include <linux/sizes.h>
 
 struct icp_ipe_job_test_export {
 	struct dma_buf *caller;
@@ -156,9 +158,11 @@ static void icp_ipe_job_test_layout(struct kunit *test)
 	struct icp_ipe_requirements requirements = {};
 	struct icp_ipe_job_sizes sizes;
 	unsigned int i;
+	int ret;
 
 	for (i = 0; i < ARRAY_SIZE(configs); i++) {
-		KUNIT_ASSERT_EQ(test, icp_ipe_job_layout(&configs[i], &requirements, &sizes), 0);
+		ret = icp_ipe_job_layout(&configs[i], &requirements, NULL, &sizes);
+		KUNIT_ASSERT_EQ(test, ret, 0);
 		KUNIT_EXPECT_EQ(test, sizes.image,
 			(size_t)configs[i].stride * configs[i].height * 3 / 2);
 		KUNIT_EXPECT_EQ(test, sizes.work[ICP_IPE_JOB_PACKAGE], PAGE_ALIGN(4200));
@@ -167,9 +171,10 @@ static void icp_ipe_job_test_layout(struct kunit *test)
 		KUNIT_EXPECT_GT(test, sizes.work[ICP_IPE_JOB_CDM], 0);
 	}
 	requirements.scratch_bytes = ICP_IPE_JOB_WORK_LIMIT;
-	KUNIT_EXPECT_EQ(test, icp_ipe_job_layout(&configs[0], &requirements, &sizes), -E2BIG);
+	KUNIT_EXPECT_EQ(test, icp_ipe_job_layout(&configs[0], &requirements, NULL, &sizes), -E2BIG);
 	requirements.scratch_bytes = U32_MAX;
-	KUNIT_EXPECT_EQ(test, icp_ipe_job_layout(&configs[0], &requirements, &sizes), -ERANGE);
+	ret = icp_ipe_job_layout(&configs[0], &requirements, NULL, &sizes);
+	KUNIT_EXPECT_EQ(test, ret, -ERANGE);
 	KUNIT_EXPECT_EQ(test, icp_ipe_job_page_size(SIZE_MAX, &sizes.image), -EOVERFLOW);
 }
 
@@ -342,7 +347,111 @@ static void icp_ipe_job_test_producer_fences(struct kunit *test)
 	dma_fence_signal(&fence->fence);
 }
 
+struct icp_ipe_ccm_dma_test {
+	dma_addr_t next;
+	unsigned int calls, allocations, frees, fail_call;
+};
+
+static void *icp_ipe_ccm_test_alloc(struct device *dev, size_t size,
+				    dma_addr_t *dma, gfp_t gfp, unsigned long attrs)
+{
+	struct icp_ipe_ccm_dma_test *state = dev_get_drvdata(dev);
+	void *cpu;
+
+	if (++state->calls == state->fail_call)
+		return NULL;
+	cpu = alloc_pages_exact(size, gfp | __GFP_ZERO);
+	if (!cpu)
+		return NULL;
+	*dma = state->next;
+	state->next += size;
+	state->allocations++;
+	return cpu;
+}
+
+static void icp_ipe_ccm_test_free(struct device *dev, size_t size, void *cpu,
+				  dma_addr_t dma, unsigned long attrs)
+{
+	struct icp_ipe_ccm_dma_test *state = dev_get_drvdata(dev);
+
+	state->frees++;
+	free_pages_exact(cpu, size);
+}
+
+static const struct dma_map_ops icp_ipe_ccm_test_dma_ops = {
+	.alloc = icp_ipe_ccm_test_alloc,
+	.free = icp_ipe_ccm_test_free,
+};
+
+static void icp_ipe_job_ccm_ownership(struct kunit *test)
+{
+	const struct icp_ipe_config config = { 64, 64, 64 };
+	const struct icp_ipe_requirements requirements = { PAGE_SIZE, PAGE_SIZE };
+	struct icp_ipe_ccm ccm = { .coefficient = { { 128 }, { 0, 128 }, { 0, 0, 128 } } };
+	struct icp_ipe_ccm_dma_test state = { .next = ICP_IPE_IMAGE_IOVA + SZ_16M };
+	struct icp_ipe_job_test_export *input = icp_ipe_job_test_export(test);
+	struct icp_ipe_job_test_export *output = icp_ipe_job_test_export(test);
+	struct device *dev = kunit_device_register(test, "ipe-ccm-dma");
+	struct icp_ipe_job *job;
+	struct icp_hfi_frame_result result = {};
+	unsigned int i;
+	int ret;
+
+	KUNIT_ASSERT_NOT_NULL(test, input);
+	KUNIT_ASSERT_NOT_NULL(test, output);
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, dev);
+	output->iova += SZ_1M;
+	dev->coherent_dma_mask = DMA_BIT_MASK(32);
+	dev->dma_mask = &dev->coherent_dma_mask;
+	dev_set_drvdata(dev, &state);
+	set_dma_ops(dev, &icp_ipe_ccm_test_dma_ops);
+	if (get_dma_ops(dev) != &icp_ipe_ccm_test_dma_ops) {
+		kunit_skip(test, "fake coherent operations require ARCH_HAS_DMA_OPS");
+		return;
+	}
+	/* A failed sixth allocation cannot leak the five earlier work regions. */
+	state.fail_call = 6;
+	job = NULL;
+	ret = icp_ipe_job_prepare(dev, &config, &requirements, &ccm,
+				  input->caller, output->caller, 1, 0, &job);
+	KUNIT_EXPECT_EQ(test, ret, -ENOMEM);
+	KUNIT_EXPECT_PTR_EQ(test, job, NULL);
+	KUNIT_EXPECT_EQ(test, state.allocations, 5);
+	KUNIT_EXPECT_EQ(test, state.frees, 5);
+	KUNIT_EXPECT_EQ(test, input->mapped, input->unmapped);
+	KUNIT_EXPECT_EQ(test, output->mapped, output->unmapped);
+
+	state.fail_call = 0;
+	KUNIT_ASSERT_EQ(test, icp_ipe_job_prepare(dev, &config, &requirements, &ccm,
+						  input->caller, output->caller, 2, 0, &job), 0);
+	KUNIT_ASSERT_EQ(test, kunit_add_action_or_reset(test, icp_ipe_job_test_put_job, job), 0);
+	KUNIT_EXPECT_EQ(test, job->num_regions, 8);
+	KUNIT_EXPECT_EQ(test, job->buffers.ccm_program.size, PAGE_SIZE);
+	KUNIT_EXPECT_NE(test, job->buffers.ccm_program.iova, job->buffers.cdm.iova);
+	ccm.coefficient[0][0] = 0;
+	KUNIT_EXPECT_EQ(test, job->ccm.coefficient[0][0], 128);
+	KUNIT_EXPECT_EQ(test, icp_ipe_frame_validate(&config, &requirements,
+						     &job->buffers, &job->ccm), 0);
+	for (i = 0; i < job->num_regions; i++)
+		if (job->regions[i].iova == job->buffers.ccm_program.iova)
+			break;
+	KUNIT_EXPECT_LT(test, i, job->num_regions);
+	/* Command storage must never qualify as writable firmware dump memory. */
+	result.hang_dump_address = job->buffers.ccm_program.iova;
+	result.hang_dump_size = 44;
+	KUNIT_EXPECT_EQ(test, icp_ipe_job_result_validate(job, &result), -ERANGE);
+	icp_ipe_job_test_drop_caller(input);
+	icp_ipe_job_test_drop_caller(output);
+	KUNIT_EXPECT_EQ(test, input->released, 0);
+	KUNIT_EXPECT_EQ(test, output->released, 0);
+	kunit_release_action(test, icp_ipe_job_test_put_job, job);
+	KUNIT_EXPECT_EQ(test, state.allocations, state.frees);
+	KUNIT_EXPECT_EQ(test, input->released, 1);
+	KUNIT_EXPECT_EQ(test, output->released, 1);
+}
+
 static struct kunit_case icp_ipe_job_test_cases[] = {
+	KUNIT_CASE(icp_ipe_job_ccm_ownership),
 	KUNIT_CASE(icp_ipe_job_test_layout),
 	KUNIT_CASE(icp_ipe_job_test_regions),
 	KUNIT_CASE(icp_ipe_job_test_result_ranges),
