@@ -29,6 +29,56 @@ enum icp_ipe_array_index {
 	ICP_IPE_ARRAY_ICA2,
 };
 
+int icp_ipe_ccm_validate(const struct icp_ipe_ccm *ccm)
+{
+	unsigned int row, col;
+
+	if (!ccm)
+		return 0;
+	/* Only q=0 has a complete original packing/stripe/descriptor oracle. */
+	if (ccm->q_factor)
+		return -EINVAL;
+	for (row = 0; row < 3; row++) {
+		if (ccm->offset[row] < -1024 || ccm->offset[row] > 1023)
+			return -ERANGE;
+		for (col = 0; col < 3; col++)
+			if (ccm->coefficient[row][col] < -2048 ||
+			    ccm->coefficient[row][col] > 2047)
+				return -ERANGE;
+	}
+	return 0;
+}
+
+static u32 icp_ipe_ccm_pair(s16 low, s16 high, u32 mask)
+{
+	return ((u32)low & mask) | (((u32)high & mask) << 16);
+}
+
+static void icp_ipe_ccm_build(struct icp_ipe_ccm_program *program,
+			      const struct icp_ipe_ccm *ccm)
+{
+	const s16 (*m)[3] = ccm->coefficient;
+	const s16 *k = ccm->offset;
+
+	memset(program, 0, sizeof(*program));
+	program->header = cpu_to_le32(0x03000009);
+	program->register_offset = cpu_to_le32(0x5e68);
+	program->value[0] = cpu_to_le32(icp_ipe_ccm_pair(m[1][1], m[2][1], 0xfff));
+	program->value[1] = cpu_to_le32((u32)m[0][1] & 0xfff);
+	program->value[2] = cpu_to_le32(icp_ipe_ccm_pair(m[1][2], m[2][2], 0xfff));
+	program->value[3] = cpu_to_le32((u32)m[0][2] & 0xfff);
+	program->value[4] = cpu_to_le32(icp_ipe_ccm_pair(m[1][0], m[2][0], 0xfff));
+	program->value[5] = cpu_to_le32((u32)m[0][0] & 0xfff);
+	program->value[6] = cpu_to_le32(icp_ipe_ccm_pair(k[1], k[2], 0x7ff));
+	program->value[7] = cpu_to_le32((u32)k[0] & 0x7ff);
+	program->value[8] = cpu_to_le32(ccm->q_factor);
+}
+
+static u64 icp_ipe_ccm_base_length(const struct icp_ipe_buffer *buffer)
+{
+	return buffer->iova | ((u64)(sizeof(struct icp_ipe_ccm_program) - 1) << 44);
+}
+
 static int icp_ipe_config_validate(const struct icp_ipe_config *config)
 {
 	if (!config || config->width < 2 || config->width > 4096 ||
@@ -115,9 +165,10 @@ static bool icp_ipe_buffers_overlap(const struct icp_ipe_buffer *a,
 static int icp_ipe_frame_preflight(const struct icp_ipe_config *config,
 				  const struct icp_ipe_requirements *requirements,
 				  const struct icp_ipe_frame_buffers *buffers,
+				  const struct icp_ipe_ccm *ccm,
 				  struct icp_ipe_stripe_info *info)
 {
-	const struct icp_ipe_buffer *all[9];
+	const struct icp_ipe_buffer *all[10];
 	size_t luma, chroma;
 	unsigned int i, j;
 	int ret;
@@ -125,6 +176,10 @@ static int icp_ipe_frame_preflight(const struct icp_ipe_config *config,
 	ret = icp_ipe_config_validate(config);
 	if (ret || !requirements || !buffers)
 		return ret ?: -EINVAL;
+
+	ret = icp_ipe_ccm_validate(ccm);
+	if (ret)
+		return ret;
 
 	/* A size query runs no vendor code and never writes a stripe buffer. */
 	ret = icp_ipe_stripe_generate(NULL, 0, config->width, config->height, info);
@@ -145,6 +200,7 @@ static int icp_ipe_frame_preflight(const struct icp_ipe_config *config,
 	all[6] = &buffers->input[1];
 	all[7] = &buffers->output[0];
 	all[8] = &buffers->output[1];
+	all[9] = &buffers->ccm_program;
 
 	for (i = 0; i < ARRAY_SIZE(all); i++) {
 		size_t minimum;
@@ -170,11 +226,15 @@ static int icp_ipe_frame_preflight(const struct icp_ipe_config *config,
 			minimum = max(requirements->cdm_bytes, info->cdm_bytes);
 			alignment = 32;
 			break;
+		case 9:
+			minimum = ccm ? sizeof(struct icp_ipe_ccm_program) : 0;
+			alignment = 8;
+			break;
 		default:
 			minimum = i & 1 ? luma : chroma;
 			break;
 		}
-		ret = icp_ipe_buffer_validate(all[i], minimum, alignment, i < 3);
+		ret = icp_ipe_buffer_validate(all[i], minimum, alignment, i < 3 || i == 9);
 		if (ret)
 			return ret;
 	}
@@ -189,7 +249,8 @@ static int icp_ipe_frame_preflight(const struct icp_ipe_config *config,
 }
 
 static void icp_ipe_iq_init(struct icp_ipe_iq_settings *iq,
-			    const struct icp_ipe_config *config)
+			    const struct icp_ipe_config *config,
+			    bool ccm_enabled)
 {
 	struct icp_ipe_zoom_window *zoom = &iq->ica[0].zoom;
 
@@ -201,13 +262,16 @@ static void icp_ipe_iq_init(struct icp_ipe_iq_settings *iq,
 	iq->video_clamp.luma_max = cpu_to_le32(255);
 	iq->video_clamp.chroma_max = cpu_to_le32(255);
 	iq->display_clamp = iq->video_clamp;
+	iq->color_correct_enable = cpu_to_le32(ccm_enabled);
 }
 
 static bool icp_ipe_iq_valid(const struct icp_ipe_iq_settings *iq,
-			     const struct icp_ipe_config *config)
+			     const struct icp_ipe_config *config,
+			     bool ccm_enabled)
 {
 	const struct icp_ipe_zoom_window *zoom = &iq->ica[0].zoom;
 	const u8 *bytes = (const u8 *)iq;
+	size_t ccm_offset = offsetof(struct icp_ipe_iq_settings, color_correct_enable);
 	unsigned int i;
 
 	if (le32_to_cpu(zoom->full_width) != config->width ||
@@ -215,7 +279,9 @@ static bool icp_ipe_iq_valid(const struct icp_ipe_iq_settings *iq,
 	    zoom->left || zoom->top ||
 	    le32_to_cpu(zoom->width) != config->width ||
 	    le32_to_cpu(zoom->height) != config->height ||
-	    memchr_inv(bytes + 24, 0, 2440 - 24) ||
+	    memchr_inv(bytes + 24, 0, ccm_offset - 24) ||
+	    le32_to_cpu(iq->color_correct_enable) != ccm_enabled ||
+	    memchr_inv(bytes + 2192, 0, 2440 - 2192) ||
 	    memchr_inv(bytes + 2472, 0, sizeof(*iq) - 2472))
 		return false;
 
@@ -238,7 +304,8 @@ static __le32 icp_ipe_array_offset(unsigned int index)
 }
 
 static int icp_ipe_array_validate(const struct icp_ipe_frame_buffers *buffers,
-				 u32 base, __le32 selector, unsigned int index)
+				 u32 base, __le32 selector, unsigned int index,
+				 const struct icp_ipe_ccm *ccm)
 {
 	const struct icp_ipe_frame_package *package = buffers->package.vaddr;
 	const struct icp_ipe_program_array *array = &package->array[index];
@@ -254,6 +321,15 @@ static int icp_ipe_array_validate(const struct icp_ipe_frame_buffers *buffers,
 		return -EINVAL;
 	if (array->allocator)
 		return -EINVAL;
+	if (ccm && index == ICP_IPE_ARRAY_POST_LTM) {
+		if (le32_to_cpu(array->count) != 1 ||
+		    le64_to_cpu(program->base_length) !=
+			icp_ipe_ccm_base_length(&buffers->ccm_program) ||
+		    le32_to_cpu(program->type) != ICP_IPE_PROGRAM_GENERIC ||
+		    program->uid || program->single_register || program->allocated_internally)
+			return -EINVAL;
+		return 0;
+	}
 	if (!array->count)
 		return memchr_inv(program, 0, sizeof(*program)) ? -EINVAL : 0;
 	if (le32_to_cpu(array->count) != 1 || program->base_length ||
@@ -267,6 +343,7 @@ static int icp_ipe_array_validate(const struct icp_ipe_frame_buffers *buffers,
 int icp_ipe_frame_build(const struct icp_ipe_config *config,
 			const struct icp_ipe_requirements *requirements,
 			const struct icp_ipe_frame_buffers *buffers,
+			const struct icp_ipe_ccm *ccm,
 			u32 request_id, u64 user_arg)
 {
 	struct icp_ipe_frame_package *package;
@@ -276,7 +353,7 @@ int icp_ipe_frame_build(const struct icp_ipe_config *config,
 	unsigned int i;
 	int ret;
 
-	ret = icp_ipe_frame_preflight(config, requirements, buffers, &info);
+	ret = icp_ipe_frame_preflight(config, requirements, buffers, ccm, &info);
 	if (ret)
 		return ret;
 
@@ -285,7 +362,7 @@ int icp_ipe_frame_build(const struct icp_ipe_config *config,
 	if (ret)
 		return ret;
 
-	icp_ipe_iq_init(buffers->iq.vaddr, config);
+	icp_ipe_iq_init(buffers->iq.vaddr, config, !!ccm);
 	package = buffers->package.vaddr;
 	memset(package, 0, sizeof(*package));
 	frame = &package->frame.data;
@@ -318,6 +395,14 @@ int icp_ipe_frame_build(const struct icp_ipe_config *config,
 		package->array[i].count = cpu_to_le32(1);
 		package->array[i].program.type = cpu_to_le32(ICP_IPE_PROGRAM_SKIP);
 	}
+	if (ccm) {
+		struct icp_ipe_program *program;
+
+		icp_ipe_ccm_build(buffers->ccm_program.vaddr, ccm);
+		program = &package->array[ICP_IPE_ARRAY_POST_LTM].program;
+		program->base_length = cpu_to_le64(icp_ipe_ccm_base_length(&buffers->ccm_program));
+		program->type = cpu_to_le32(ICP_IPE_PROGRAM_GENERIC);
+	}
 	package->frame.user_arg = cpu_to_le64(user_arg);
 
 	return 0;
@@ -325,7 +410,8 @@ int icp_ipe_frame_build(const struct icp_ipe_config *config,
 
 int icp_ipe_frame_validate(const struct icp_ipe_config *config,
 			   const struct icp_ipe_requirements *requirements,
-			   const struct icp_ipe_frame_buffers *buffers)
+			   const struct icp_ipe_frame_buffers *buffers,
+			   const struct icp_ipe_ccm *ccm)
 {
 	const struct icp_ipe_frame_package *package;
 	const struct icp_ipe_frame_data *frame;
@@ -335,16 +421,23 @@ int icp_ipe_frame_validate(const struct icp_ipe_config *config,
 	unsigned int i, plane;
 	int ret;
 
-	ret = icp_ipe_frame_preflight(config, requirements, buffers, &info);
+	ret = icp_ipe_frame_preflight(config, requirements, buffers, ccm, &info);
 	if (ret)
 		return ret;
 	ret = icp_ipe_stripe_validate(buffers->stripes.vaddr, info.bytes,
 				      config->width, config->height, &info);
 	if (ret)
 		return ret;
-	if (!icp_ipe_iq_valid(buffers->iq.vaddr, config))
+	if (!icp_ipe_iq_valid(buffers->iq.vaddr, config, !!ccm))
 		return -EINVAL;
 
+	if (ccm) {
+		struct icp_ipe_ccm_program expected;
+
+		icp_ipe_ccm_build(&expected, ccm);
+		if (memcmp(buffers->ccm_program.vaddr, &expected, sizeof(expected)))
+			return -EINVAL;
+	}
 	package = buffers->package.vaddr;
 	frame = &package->frame.data;
 	set = &frame->frame_set[0];
@@ -363,20 +456,22 @@ int icp_ipe_frame_validate(const struct icp_ipe_config *config,
 		return -EINVAL;
 
 	ret = icp_ipe_array_validate(buffers, base, frame->pre_ltm_program_array,
-				     ICP_IPE_ARRAY_PRE_LTM);
+				     ICP_IPE_ARRAY_PRE_LTM, ccm);
 	if (!ret)
 		ret = icp_ipe_array_validate(buffers, base, frame->post_ltm_program_array,
-					     ICP_IPE_ARRAY_POST_LTM);
+					     ICP_IPE_ARRAY_POST_LTM, ccm);
 	for (i = 0; !ret && i < 4; i++) {
-		ret = icp_ipe_array_validate(buffers, base, frame->anr_program_array[i], i);
+		ret = icp_ipe_array_validate(buffers, base, frame->anr_program_array[i], i, ccm);
 		if (!ret)
 			ret = icp_ipe_array_validate(buffers, base, frame->tf_program_array[i],
-						     ICP_IPE_ARRAY_TF_FULL + i);
+						     ICP_IPE_ARRAY_TF_FULL + i, ccm);
 	}
 	if (!ret)
-		ret = icp_ipe_array_validate(buffers, base, set->ica1_program_array, ICP_IPE_ARRAY_ICA1);
+		ret = icp_ipe_array_validate(buffers, base, set->ica1_program_array,
+					     ICP_IPE_ARRAY_ICA1, ccm);
 	if (!ret)
-		ret = icp_ipe_array_validate(buffers, base, set->ica2_program_array, ICP_IPE_ARRAY_ICA2);
+		ret = icp_ipe_array_validate(buffers, base, set->ica2_program_array,
+					     ICP_IPE_ARRAY_ICA2, ccm);
 	if (ret)
 		return ret;
 

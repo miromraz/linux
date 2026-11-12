@@ -26,6 +26,7 @@ enum icp_ipe_job_work {
 	ICP_IPE_JOB_STRIPES,
 	ICP_IPE_JOB_SCRATCH,
 	ICP_IPE_JOB_CDM,
+	ICP_IPE_JOB_CCM,
 	ICP_IPE_JOB_WORK_COUNT,
 };
 
@@ -51,6 +52,8 @@ struct icp_ipe_job {
 	struct icp_ipe_job_import image[2];
 	struct icp_ipe_job_region regions[ICP_IPE_JOB_MAX_REGIONS];
 	unsigned int num_regions;
+	struct icp_ipe_ccm ccm;
+	bool ccm_enabled;
 };
 
 static struct icp_ipe_buffer *icp_ipe_job_work_buffer(struct icp_ipe_job *job,
@@ -65,8 +68,10 @@ static struct icp_ipe_buffer *icp_ipe_job_work_buffer(struct icp_ipe_job *job,
 		return &job->buffers.stripes;
 	case ICP_IPE_JOB_SCRATCH:
 		return &job->buffers.scratch;
-	default:
+	case ICP_IPE_JOB_CDM:
 		return &job->buffers.cdm;
+	default:
+		return &job->buffers.ccm_program;
 	}
 }
 
@@ -84,6 +89,7 @@ static int icp_ipe_job_page_size(size_t size, size_t *aligned)
 
 static int icp_ipe_job_layout(const struct icp_ipe_config *config,
 			      const struct icp_ipe_requirements *requirements,
+			      const struct icp_ipe_ccm *ccm,
 			      struct icp_ipe_job_sizes *sizes)
 {
 	struct icp_ipe_config_io checked;
@@ -94,6 +100,9 @@ static int icp_ipe_job_layout(const struct icp_ipe_config *config,
 
 	if (!requirements)
 		return -EINVAL;
+	ret = icp_ipe_ccm_validate(ccm);
+	if (ret)
+		return ret;
 	ret = icp_ipe_config_build(&checked, config, 0);
 	if (ret)
 		return ret;
@@ -107,6 +116,7 @@ static int icp_ipe_job_layout(const struct icp_ipe_config *config,
 	sizes->work[ICP_IPE_JOB_STRIPES] = info.bytes;
 	sizes->work[ICP_IPE_JOB_SCRATCH] = requirements->scratch_bytes;
 	sizes->work[ICP_IPE_JOB_CDM] = max(requirements->cdm_bytes, info.cdm_bytes);
+	sizes->work[ICP_IPE_JOB_CCM] = ccm ? sizeof(struct icp_ipe_ccm_program) : 0;
 	for (i = 0; i < ARRAY_SIZE(sizes->work); i++) {
 		ret = icp_ipe_job_page_size(sizes->work[i], &sizes->work[i]);
 		if (ret)
@@ -243,10 +253,12 @@ void icp_ipe_job_release(struct icp_ipe_job *job)
 int icp_ipe_job_prepare(struct device *dma_dev,
 			const struct icp_ipe_config *config,
 			const struct icp_ipe_requirements *requirements,
+			const struct icp_ipe_ccm *ccm,
 			struct dma_buf *input, struct dma_buf *output,
 			u32 request_id, u64 user_arg, struct icp_ipe_job **out)
 {
 	struct icp_ipe_job_sizes sizes;
+	struct icp_ipe_ccm snapshot;
 	struct icp_ipe_buffer *buffer;
 	struct icp_ipe_job *job;
 	unsigned long deadline;
@@ -257,13 +269,21 @@ int icp_ipe_job_prepare(struct device *dma_dev,
 	if (!dma_dev || !out || IS_ERR_OR_NULL(input) || IS_ERR_OR_NULL(output) ||
 	    input == output)
 		return -EINVAL;
-	ret = icp_ipe_job_layout(config, requirements, &sizes);
+	if (ccm) {
+		snapshot = *ccm;
+		ccm = &snapshot;
+	}
+	ret = icp_ipe_job_layout(config, requirements, ccm, &sizes);
 	if (ret)
 		return ret;
 	job = kzalloc(sizeof(*job), GFP_KERNEL);
 	if (!job)
 		return -ENOMEM;
 	job->dma_dev = get_device(dma_dev);
+	if (ccm) {
+		job->ccm = *ccm;
+		job->ccm_enabled = true;
+	}
 	deadline = jiffies + msecs_to_jiffies(1000);
 	ret = icp_ipe_job_import_map(dma_dev, input, DMA_TO_DEVICE, sizes.image,
 				     deadline, &job->image[0]);
@@ -300,10 +320,12 @@ int icp_ipe_job_prepare(struct device *dma_dev,
 		planes[1].iova = planes[0].iova + sizes.luma;
 		planes[1].size = sizes.chroma;
 	}
-	ret = icp_ipe_frame_build(config, requirements, &job->buffers, request_id, user_arg);
+	ret = icp_ipe_frame_build(config, requirements, &job->buffers,
+				  job->ccm_enabled ? &job->ccm : NULL, request_id, user_arg);
 	if (ret)
 		goto fail;
-	ret = icp_ipe_frame_validate(config, requirements, &job->buffers);
+	ret = icp_ipe_frame_validate(config, requirements, &job->buffers,
+				     job->ccm_enabled ? &job->ccm : NULL);
 	if (ret)
 		goto fail;
 	*out = job;
@@ -338,7 +360,8 @@ int icp_ipe_job_result_validate(const struct icp_ipe_job *job,
 				const struct icp_hfi_frame_result *result)
 {
 	const struct icp_ipe_frame_buffers *buffers;
-	const struct icp_ipe_buffer *work[ICP_IPE_JOB_WORK_COUNT];
+	/* A host register program is input, not firmware-owned dump workspace. */
+	const struct icp_ipe_buffer *work[ICP_IPE_JOB_CCM];
 	unsigned int i;
 
 	if (!job || !result)
