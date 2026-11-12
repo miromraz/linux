@@ -1505,7 +1505,78 @@ static void icp_cold_domains_follow_genpd_state(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, icp_require_cold_domains(domains), -ENODEV);
 }
 
+struct icp_boot_test_context {
+	struct icp_a5 icp;
+	unsigned int starts;
+	bool queues_before_start;
+};
+
+/*
+ * Deliberately model a reset which clears the GP bank. This is a regression
+ * model, not a claim about observed silicon reset semantics. The actual boot
+ * path must publish its queues and GP values after this boundary.
+ */
+static void icp_boot_test_reset(struct icp_a5 *icp)
+{
+	struct icp_boot_test_context *ctx = container_of(icp, typeof(*ctx), icp);
+	u32 offset;
+
+	ctx->starts++;
+	ctx->queues_before_start = !!le32_to_cpu(icp->queues->hdr.version);
+	for (offset = HFI_FW_VERSION; offset <= HFI_IMAGE_LEN; offset += sizeof(u32))
+		writel(0, icp->sierra + offset);
+	icp->started = true;
+	/* End the poll without enabling a real IRQ: this test covers publication. */
+	writel(2, icp->sierra + HFI_INIT_RESPONSE);
+}
+
+static void icp_boot_publishes_after_cpu_start(struct kunit *test)
+{
+	static const struct {
+		u32 offset, value;
+	} expected[] = {
+		{ HFI_QUEUE_PTR, ICP_SHARED_IOVA },
+		{ HFI_SFR_PTR, ICP_SHARED_IOVA + ICP_SFR_OFF },
+		{ HFI_SHARED_PTR, ICP_SHARED_IOVA },
+		{ HFI_SHARED_LEN, ICP_SHARED_SIZE },
+		{ HFI_HEAP_PTR, ICP_SECHEAP_IOVA },
+		{ HFI_HEAP_LEN, ICP_HEAP_SIZE },
+		{ HFI_TRACE_PTR, ICP_QDSS_IOVA },
+		{ HFI_TRACE_LEN, ICP_TRACE_SIZE },
+		{ HFI_IMAGE_PTR, ICP_IMAGE_IOVA },
+		{ HFI_IMAGE_LEN, ICP_IMAGE_SIZE },
+		{ HFI_INIT_REQUEST, 1 },
+	};
+	struct icp_boot_test_context *ctx;
+	struct icp_a5 *icp;
+	unsigned int i;
+
+	ctx = kunit_kzalloc(test, sizeof(*ctx), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, ctx);
+	icp = &ctx->icp;
+	icp->dev = kunit_device_register(test, "icp-boot");
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, icp->dev);
+	icp->sierra = (void __iomem *)kunit_kzalloc(test, SZ_4K, GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, icp->sierra);
+	icp->shared = kunit_kzalloc(test, ICP_DMA_SIZE, GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, icp->shared);
+	icp->queues = icp->shared;
+	kunit_activate_static_stub(test, icp_boot_start_cpu, icp_boot_test_reset);
+
+	KUNIT_EXPECT_EQ(test, icp_boot(icp), -EPROTO);
+	KUNIT_EXPECT_EQ(test, ctx->starts, 1);
+	KUNIT_EXPECT_FALSE(test, ctx->queues_before_start);
+	KUNIT_EXPECT_TRUE(test, icp->started);
+	KUNIT_EXPECT_FALSE(test, icp->irq_enabled);
+	KUNIT_EXPECT_EQ(test, le32_to_cpu(icp->queues->hdr.num_q), 3);
+	KUNIT_EXPECT_EQ(test, get_unaligned_le32(icp->shared + ICP_SFR_OFF), SZ_4K);
+	for (i = 0; i < ARRAY_SIZE(expected); i++)
+		KUNIT_EXPECT_EQ_MSG(test, readl(icp->sierra + expected[i].offset),
+				    expected[i].value, "HFI register %#x", expected[i].offset);
+}
+
 static struct kunit_case icp_dispatch_cases[] = {
+	KUNIT_CASE(icp_boot_publishes_after_cpu_start),
 	KUNIT_CASE(icp_dispatch_stale_cookie),
 	KUNIT_CASE(icp_dispatch_fault_cancels),
 	KUNIT_CASE(icp_dispatch_malformed_reply),
