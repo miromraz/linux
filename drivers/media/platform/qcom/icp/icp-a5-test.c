@@ -39,6 +39,8 @@ struct icp_session_test_context {
 	enum icp_session_test_failure failure;
 	bool stale_first, fail_alloc, fail_release;
 	int responder_error;
+	unsigned int pm_suspends;
+	int pm_suspend_error;
 };
 
 static bool icp_session_test_frame(struct icp_session_test_context *ctx, u32 iova);
@@ -663,6 +665,114 @@ static void icp_session_roundtrip(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, ctx->stale_replies, ARRAY_SIZE(opcodes));
 	for (i = 0; i < ARRAY_SIZE(opcodes); i++)
 		KUNIT_EXPECT_EQ(test, ctx->opcodes[i], opcodes[i]);
+	KUNIT_EXPECT_EQ(test, ctx->responder_error, 0);
+}
+
+static int icp_session_destroy_test_suspend(struct device *dev)
+{
+	struct icp_a5 *icp = dev_get_drvdata(dev);
+	struct icp_session_test_context *ctx = container_of(icp, typeof(*ctx), icp);
+
+	ctx->pm_suspends++;
+	return ctx->pm_suspend_error;
+}
+
+static const struct dev_pm_ops icp_session_destroy_test_pm_ops = {
+	.runtime_suspend = icp_session_destroy_test_suspend,
+};
+
+static void icp_session_destroy_pm_result(struct kunit *test, int error, bool suspended)
+{
+	struct icp_session_test_context *ctx = icp_session_test_init(test);
+	struct icp_ipe_requirements requirements;
+	struct icp_ipe_session *session;
+	struct device *dev;
+
+	KUNIT_ASSERT_NOT_NULL(test, ctx);
+	dev = ctx->icp.dev;
+	KUNIT_ASSERT_EQ(test, icp_ipe_session_create(dev, &session), 0);
+	KUNIT_ASSERT_EQ(test, icp_ipe_session_configure(session, &icp_session_test_config,
+							&requirements), 0);
+	ctx->pm_suspend_error = error;
+	dev->driver->pm = &icp_session_destroy_test_pm_ops;
+	/* Remove the fixture's extra reference: destroy must enter runtime PM. */
+	pm_runtime_put_noidle(dev);
+	if (suspended) {
+		pm_runtime_disable(dev);
+		KUNIT_ASSERT_EQ(test, pm_runtime_set_suspended(dev), 0);
+		pm_runtime_enable(dev);
+	}
+	KUNIT_EXPECT_EQ(test, icp_ipe_session_destroy(session), error);
+	KUNIT_EXPECT_EQ(test, ctx->pm_suspends, suspended ? 0 : 1);
+	KUNIT_EXPECT_EQ(test, atomic_read(&dev->power.usage_count), 0);
+	KUNIT_EXPECT_EQ(test, pm_runtime_status_suspended(dev), !error);
+	KUNIT_EXPECT_TRUE(test, list_empty(&ctx->icp.sessions));
+	KUNIT_EXPECT_EQ(test, ctx->icp.active_sessions, 0);
+	KUNIT_EXPECT_EQ(test, kref_read(&ctx->icp.reference), 1);
+	KUNIT_EXPECT_EQ(test, ctx->releases, 1);
+	KUNIT_EXPECT_EQ(test, ctx->responder_error, 0);
+	if (suspended) {
+		/* Confirm the framework's positive success result on this fixture. */
+		pm_runtime_get_noresume(dev);
+		KUNIT_EXPECT_EQ(test, pm_runtime_put_sync_suspend(dev), 1);
+	}
+}
+
+static void icp_session_destroy_suspend_success(struct kunit *test)
+{
+	icp_session_destroy_pm_result(test, 0, false);
+}
+
+static void icp_session_destroy_suspend_busy(struct kunit *test)
+{
+	icp_session_destroy_pm_result(test, -EBUSY, false);
+}
+
+static void icp_session_destroy_suspend_error(struct kunit *test)
+{
+	icp_session_destroy_pm_result(test, -EIO, false);
+}
+
+static void icp_session_destroy_already_suspended(struct kunit *test)
+{
+	icp_session_destroy_pm_result(test, 0, true);
+}
+
+static void icp_session_destroy_preserves_cleanup_error(struct kunit *test)
+{
+	struct icp_session_test_context *ctx = icp_session_test_init(test);
+	struct icp_ipe_requirements requirements;
+	struct icp_ipe_session *session;
+	struct device *dev;
+	void *cpu;
+	u32 iova;
+
+	KUNIT_ASSERT_NOT_NULL(test, ctx);
+	dev = ctx->icp.dev;
+	KUNIT_ASSERT_EQ(test, icp_ipe_session_create(dev, &session), 0);
+	KUNIT_ASSERT_EQ(test, icp_ipe_session_configure(session, &icp_session_test_config,
+							&requirements), 0);
+	cpu = session->config.cpu;
+	iova = session->config.iova;
+	ctx->fail_opcode = ICP_HFI_OP_IPE_ABORT;
+	ctx->failure = ICP_TEST_REMOTE_ERROR;
+	ctx->pm_suspend_error = -EIO;
+	dev->driver->pm = &icp_session_destroy_test_pm_ops;
+	pm_runtime_put_noidle(dev);
+	KUNIT_EXPECT_EQ(test, icp_ipe_session_destroy(session), -EREMOTEIO);
+	KUNIT_EXPECT_EQ(test, ctx->pm_suspends, 1);
+	KUNIT_EXPECT_EQ(test, atomic_read(&dev->power.usage_count), 0);
+	KUNIT_EXPECT_FALSE(test, pm_runtime_status_suspended(dev));
+	KUNIT_EXPECT_FALSE(test, list_empty(&ctx->icp.sessions));
+	KUNIT_EXPECT_EQ(test, ctx->icp.active_sessions, 0);
+	KUNIT_EXPECT_EQ(test, kref_read(&ctx->icp.reference), 2);
+	KUNIT_EXPECT_TRUE(test, session->closed);
+	KUNIT_EXPECT_FALSE(test, session->pm_held);
+	KUNIT_EXPECT_TRUE(test, session->firmware_mapped);
+	KUNIT_EXPECT_PTR_EQ(test, session->config.cpu, cpu);
+	KUNIT_EXPECT_EQ(test, session->config.iova, iova);
+	KUNIT_EXPECT_EQ(test, ctx->releases, 0);
+	KUNIT_EXPECT_EQ(test, atomic_read(&ctx->icp.fault), -EREMOTEIO);
 	KUNIT_EXPECT_EQ(test, ctx->responder_error, 0);
 }
 
@@ -1716,6 +1826,11 @@ static struct kunit_case icp_dispatch_cases[] = {
 	KUNIT_CASE(icp_dispatch_malformed_reply),
 	KUNIT_CASE(icp_dispatch_timeout_race),
 	KUNIT_CASE(icp_session_roundtrip),
+	KUNIT_CASE(icp_session_destroy_suspend_success),
+	KUNIT_CASE(icp_session_destroy_suspend_busy),
+	KUNIT_CASE(icp_session_destroy_suspend_error),
+	KUNIT_CASE(icp_session_destroy_already_suspended),
+	KUNIT_CASE(icp_session_destroy_preserves_cleanup_error),
 	KUNIT_CASE(icp_session_map_error_retains_buffer),
 	KUNIT_CASE(icp_session_config_status_error_retains_buffer),
 	KUNIT_CASE(icp_session_config_malformed_retains_buffer),
