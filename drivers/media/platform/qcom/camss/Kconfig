@@ -12,7 +12,8 @@ config VIDEO_QCOM_CAMSS
 config VIDEO_QCOM_CAMSS_KUNIT_TEST
 	bool "KUnit tests for the Qualcomm CAMSS lifecycle" if !KUNIT_ALL_TESTS
 	depends on VIDEO_QCOM_CAMSS=y && KUNIT=y
+	select TRACING if TRACING_SUPPORT
 	default KUNIT_ALL_TESTS
 	help
-	  Tests for the Titan 170 pixel path lifecycle and the video node
-	  format and start unwind helpers, against faked hardware.
+	  Tests for the Titan 170 pixel path lifecycle, CSID diagnostics and
+	  the video node format and start unwind helpers, against faked hardware.
