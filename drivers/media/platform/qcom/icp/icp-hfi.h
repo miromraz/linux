@@ -210,7 +210,7 @@ struct icp_hfi_ipe_frame_done {
 	__le64 user_arg;
 } __packed;
 
-/* Abort/destroy use natural u64 alignment; MEM_MAP's payload is packed. */
+/* Abort/destroy use natural u64 alignment. */
 struct icp_hfi_ipe_done {
 	__le32 status;
 	__le32 padding;
@@ -225,8 +225,8 @@ struct icp_hfi_mem_map {
 } __packed;
 
 struct icp_hfi_mem_map_done {
-	__le32 status;
-	__le64 user_arg;
+	/* MAP/UNMAP emit these allocated bytes without initializing them. */
+	__le32 unused[3];
 } __packed;
 
 struct icp_hfi_session_result {
