@@ -361,7 +361,7 @@ int icp_ipe_job_result_validate(const struct icp_ipe_job *job,
 {
 	const struct icp_ipe_frame_buffers *buffers;
 	/* A host register program is input, not firmware-owned dump workspace. */
-	const struct icp_ipe_buffer *work[ICP_IPE_JOB_CCM];
+	const struct icp_ipe_buffer *work[ICP_IPE_JOB_CDM + 1];
 	unsigned int i;
 
 	if (!job || !result)
