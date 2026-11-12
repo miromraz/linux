@@ -1270,6 +1270,7 @@ static int icp_halt(struct icp_a5 *icp)
 		.size = cpu_to_le32(sizeof(prep)), .type = cpu_to_le32(ICP_HFI_CMD_SYS_PC_PREP),
 	};
 	u32 status, control;
+	bool wfi_before_disable;
 	int ret, prep_ret = 0;
 
 	if (!icp->started)
@@ -1278,6 +1279,7 @@ static int icp_halt(struct icp_a5 *icp)
 		prep_ret = icp_transaction(icp, &prep, sizeof(prep), ICP_HFI_MSG_SYS_PC_PREP_DONE, 0);
 	ret = readl_poll_timeout(icp->sierra + A5_STATUS, status,
 				 status & A5_WFI, 1000, 150000);
+	wfi_before_disable = !ret;
 	writel(0, icp->sierra + A5_INT_ENABLE);
 	if (icp->irq_enabled) {
 		disable_irq(icp->irq);
@@ -1294,8 +1296,8 @@ static int icp_halt(struct icp_a5 *icp)
 					 status & A5_WFI, 1000, 150000);
 	if (ret || control & (A5_ENABLE | A5_WAKE)) {
 		icp->wedged = true;
-		dev_err(icp->dev, "A5 halt failed: PC_PREP %d, WFI poll %d, status %#x, control %#x\n",
-			prep_ret, ret, status, control);
+		dev_err(icp->dev, "A5 halt failed: PC_PREP %d, WFI before disable %u, poll %d, status %#x, control %#x\n",
+			prep_ret, wfi_before_disable, ret, status, control);
 		return -EBUSY;
 	}
 	icp->started = false;
