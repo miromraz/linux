@@ -13,6 +13,7 @@
 #define ICP_IPE_OUTPUT_DISPLAY		8
 #define ICP_IPE_FORMAT_LINEAR_NV12	20
 #define ICP_IPE_NUM_PROGRAM_ARRAYS	12
+#define ICP_IPE_PROGRAM_GENERIC		20
 #define ICP_IPE_PROGRAM_SKIP		255
 #define ICP_IPE_IMAGE_IOVA		0x10c00000U
 #define ICP_IPE_IMAGE_SIZE		0xa9c00000U
@@ -28,6 +29,26 @@ struct icp_ipe_config {
 struct icp_ipe_requirements {
 	u32 scratch_bytes;
 	u32 cdm_bytes;
+};
+
+/*
+ * Per-frame hardware coefficients in source matrix order. Coefficients are
+ * signed 12-bit integers with 7 + q_factor fractional bits; offsets are signed
+ * 11-bit integers. The initial supported subset requires q_factor = 0.
+ * NULL selects bypass. No floating-point conversion or tuning
+ * selection is performed by the driver.
+ */
+struct icp_ipe_ccm {
+	s16 coefficient[3][3];
+	s16 offset[3];
+	u8 q_factor;
+};
+
+/* One fixed continuous-register command, separate from firmware CDM workspace. */
+struct icp_ipe_ccm_program {
+	__le32 header;
+	__le32 register_offset;
+	__le32 value[9];
 };
 
 struct icp_ipe_image_info {
@@ -146,9 +167,9 @@ struct icp_ipe_clamp_settings {
 };
 
 /*
- * Exact IpeIQSettings layout. Only the named first-frame bypass profile is
- * constructed. Disabled module payloads are zero, never imported tuning or
- * register streams; enabling those modules needs their own typed settings.
+ * Exact IpeIQSettings layout. Optional CCM has its own typed host program.
+ * Other disabled module payloads are zero, never imported tuning or register
+ * streams; enabling those modules needs their own typed settings.
  */
 struct icp_ipe_iq_settings {
 	struct icp_ipe_ica_settings ica[2];
@@ -160,7 +181,7 @@ struct icp_ipe_iq_settings {
 	__le32 chroma_upscaler[2];
 	__le32 disabled_color_transform;
 	__le32 disabled_ltm[23];
-	__le32 disabled_color_correct;
+	__le32 color_correct_enable;
 	__le32 disabled_gamma;
 	__le32 disabled_lut2d;
 	__le32 disabled_chroma_enhancement;
@@ -216,6 +237,7 @@ struct icp_ipe_frame_buffers {
 	struct icp_ipe_buffer stripes;
 	struct icp_ipe_buffer scratch;
 	struct icp_ipe_buffer cdm;
+	struct icp_ipe_buffer ccm_program;
 	struct icp_ipe_buffer input[ICP_IPE_NUM_PLANES];
 	struct icp_ipe_buffer output[ICP_IPE_NUM_PLANES];
 };
@@ -241,6 +263,8 @@ static_assert(sizeof(struct icp_ipe_zoom_window) == 24);
 static_assert(sizeof(struct icp_ipe_ica_settings) == 192);
 static_assert(offsetof(struct icp_ipe_ica_settings, grid_enable) == 176);
 static_assert(sizeof(struct icp_ipe_iq_settings) == 2584);
+static_assert(offsetof(struct icp_ipe_iq_settings, color_correct_enable) == 2188);
+static_assert(sizeof(struct icp_ipe_ccm_program) == 44);
 static_assert(offsetof(struct icp_ipe_iq_settings, disabled_anr) == 384);
 static_assert(offsetof(struct icp_ipe_iq_settings, disabled_tf) == 608);
 static_assert(offsetof(struct icp_ipe_iq_settings, video_clamp) == 2440);
@@ -253,12 +277,15 @@ static_assert(offsetof(struct icp_ipe_frame_package, array) == 3816);
 
 int icp_ipe_config_build(struct icp_ipe_config_io *dst,
 			 const struct icp_ipe_config *config, u64 user_arg);
+int icp_ipe_ccm_validate(const struct icp_ipe_ccm *ccm);
 int icp_ipe_frame_build(const struct icp_ipe_config *config,
 			const struct icp_ipe_requirements *requirements,
 			const struct icp_ipe_frame_buffers *buffers,
+			const struct icp_ipe_ccm *ccm,
 			u32 request_id, u64 user_arg);
 int icp_ipe_frame_validate(const struct icp_ipe_config *config,
 			   const struct icp_ipe_requirements *requirements,
-			   const struct icp_ipe_frame_buffers *buffers);
+			   const struct icp_ipe_frame_buffers *buffers,
+			   const struct icp_ipe_ccm *ccm);
 
 #endif
