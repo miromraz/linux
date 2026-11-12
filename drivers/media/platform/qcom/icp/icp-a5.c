@@ -30,6 +30,7 @@
 #include <dt-bindings/power/qcom,rpmhpd.h>
 
 #include "icp-hfi.h"
+#include "icp-hw-test.h"
 #include "icp-ipe.h"
 #include "icp-ipe-hw.h"
 #include "icp-ipe-job.h"
@@ -795,7 +796,8 @@ static void icp_drop_session_pm(struct icp_a5 *icp)
 	}
 }
 
-int icp_ipe_session_create(struct device *provider, struct icp_ipe_session **out)
+static int icp_session_create(struct device *provider, const atomic_t *cancelled,
+			      struct icp_ipe_session **out)
 {
 	struct icp_hfi_create_handle create = {
 		.size = cpu_to_le32(sizeof(create)),
@@ -815,6 +817,10 @@ int icp_ipe_session_create(struct device *provider, struct icp_ipe_session **out
 	if (!session)
 		return -ENOMEM;
 	device_lock(provider);
+	if (cancelled && atomic_read(cancelled)) {
+		ret = -ECANCELED;
+		goto free;
+	}
 	icp = dev_get_drvdata(provider);
 	if (!icp || icp->dev != provider || icp->removing) {
 		ret = -ENODEV;
@@ -880,6 +886,19 @@ free:
 	kfree(session);
 	return ret;
 }
+
+int icp_ipe_session_create(struct device *provider, struct icp_ipe_session **out)
+{
+	return icp_session_create(provider, NULL, out);
+}
+
+#if IS_ENABLED(CONFIG_VIDEO_QCOM_ICP_HW_TEST)
+int icp_hw_test_session_create(struct device *provider, const atomic_t *cancelled,
+			       struct icp_ipe_session **out)
+{
+	return icp_session_create(provider, cancelled, out);
+}
+#endif
 
 int icp_ipe_session_configure(struct icp_ipe_session *session,
 			      const struct icp_ipe_config *config,
@@ -1620,6 +1639,7 @@ static int icp_probe(struct platform_device *pdev)
 	}
 	pm_runtime_mark_last_busy(icp->dev);
 	pm_runtime_put_autosuspend(icp->dev);
+	icp_hw_test_start(icp->dev);
 	return 0;
 free:
 	platform_set_drvdata(pdev, NULL);
@@ -1631,6 +1651,7 @@ static void icp_remove(struct platform_device *pdev)
 {
 	struct icp_a5 *icp = platform_get_drvdata(pdev);
 
+	icp_hw_test_cancel(&pdev->dev);
 	mutex_lock(&icp->session_lock);
 	icp->removing = true;
 	icp_drop_session_pm(icp);
@@ -1649,6 +1670,7 @@ static void icp_shutdown(struct platform_device *pdev)
 {
 	struct icp_a5 *icp = platform_get_drvdata(pdev);
 
+	icp_hw_test_cancel(&pdev->dev);
 	mutex_lock(&icp->session_lock);
 	icp->removing = true;
 	icp_drop_session_pm(icp);
