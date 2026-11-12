@@ -59,23 +59,79 @@ static void icp_hw_export_guards(struct kunit *test)
 {
 	struct dma_buf *dmabuf = icp_hw_test_buffer(test);
 	struct icp_hw_buffer *buffer;
+	struct icp_hw_output_evidence evidence;
 	u32 expected, actual;
 
 	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, dmabuf);
 	buffer = dmabuf->priv;
 	KUNIT_ASSERT_EQ(test, icp_hw_fill(dmabuf, true, &expected), 0);
-	KUNIT_EXPECT_EQ(test, icp_hw_check(dmabuf, true, expected, &actual), 0);
+	KUNIT_EXPECT_EQ(test, icp_hw_check(dmabuf, true, expected, &actual, NULL), 0);
 	KUNIT_ASSERT_EQ(test, dma_buf_begin_cpu_access(dmabuf, DMA_TO_DEVICE), 0);
 	((u8 *)buffer->vaddr)[buffer->image_bytes] ^= 1;
 	KUNIT_ASSERT_EQ(test, dma_buf_end_cpu_access(dmabuf, DMA_TO_DEVICE), 0);
-	KUNIT_EXPECT_EQ(test, icp_hw_check(dmabuf, true, expected, &actual), -EOVERFLOW);
+	KUNIT_EXPECT_EQ(test, icp_hw_check(dmabuf, true, expected, &actual, NULL), -EOVERFLOW);
 	KUNIT_ASSERT_EQ(test, icp_hw_fill(dmabuf, true, &expected), 0);
 	KUNIT_ASSERT_EQ(test, dma_buf_begin_cpu_access(dmabuf, DMA_TO_DEVICE), 0);
 	((u8 *)buffer->vaddr)[17] ^= 1;
 	KUNIT_ASSERT_EQ(test, dma_buf_end_cpu_access(dmabuf, DMA_TO_DEVICE), 0);
-	KUNIT_EXPECT_EQ(test, icp_hw_check(dmabuf, true, expected, &actual), -EILSEQ);
+	KUNIT_EXPECT_EQ(test, icp_hw_check(dmabuf, true, expected, &actual, NULL), -EILSEQ);
 	KUNIT_ASSERT_EQ(test, icp_hw_fill(dmabuf, false, &expected), 0);
-	KUNIT_EXPECT_EQ(test, icp_hw_check(dmabuf, false, expected, &actual), -ENODATA);
+	KUNIT_EXPECT_EQ(test, icp_hw_check(dmabuf, false, expected, &actual, &evidence), -ENODATA);
+}
+
+static void icp_hw_output_witnesses(struct kunit *test)
+{
+	static const struct {
+		unsigned int offset, bytes, y_unwritten, uv_unwritten;
+	} partial[] = {
+		{ 0, 128 * 96, 96, 0 },
+		{ 128 * 96, 128 * 48, 0, 48 },
+		{ 13 * 128, 128, 1, 0 },
+		{ 128 * 96 + 7 * 128, 128, 0, 1 },
+	};
+	struct dma_buf *dmabuf = icp_hw_test_buffer(test);
+	struct icp_hw_output_evidence evidence;
+	struct icp_hw_buffer *buffer;
+	u32 before, actual;
+	u8 *pixels;
+	unsigned int i;
+
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, dmabuf);
+	buffer = dmabuf->priv;
+	pixels = buffer->vaddr;
+	for (i = 0; i < ARRAY_SIZE(partial); i++) {
+		KUNIT_ASSERT_EQ(test, icp_hw_fill(dmabuf, true, &before), 0);
+		KUNIT_ASSERT_EQ(test, dma_buf_begin_cpu_access(dmabuf, DMA_TO_DEVICE), 0);
+		memset(pixels + partial[i].offset, ICP_HW_TEST_GUARD, partial[i].bytes);
+		KUNIT_ASSERT_EQ(test, dma_buf_end_cpu_access(dmabuf, DMA_TO_DEVICE), 0);
+		KUNIT_EXPECT_EQ(test, icp_hw_check(dmabuf, false, before, &actual, &evidence), -ENODATA);
+		KUNIT_EXPECT_TRUE(test, evidence.valid);
+		KUNIT_EXPECT_EQ(test, evidence.plane[0].unwritten_rows, partial[i].y_unwritten);
+		KUNIT_EXPECT_EQ(test, evidence.plane[1].unwritten_rows, partial[i].uv_unwritten);
+	}
+	KUNIT_ASSERT_EQ(test, icp_hw_fill(dmabuf, true, &before), 0);
+	KUNIT_EXPECT_EQ(test, icp_hw_check(dmabuf, false, before, &actual, &evidence), 0);
+	KUNIT_EXPECT_GT(test, evidence.plane[0].changed, 0);
+	KUNIT_EXPECT_GT(test, evidence.plane[1].changed, 0);
+	KUNIT_EXPECT_EQ(test, evidence.plane[0].absolute_difference, 0);
+	KUNIT_EXPECT_EQ(test, evidence.plane[1].absolute_difference, 0);
+	KUNIT_EXPECT_GT(test, evidence.plane[1].swapped_difference, 0);
+
+	/* A nonzero difference is measured, not rejected as a failed bit-exact copy. */
+	KUNIT_ASSERT_EQ(test, dma_buf_begin_cpu_access(dmabuf, DMA_TO_DEVICE), 0);
+	pixels[0] = 0;
+	KUNIT_ASSERT_EQ(test, dma_buf_end_cpu_access(dmabuf, DMA_TO_DEVICE), 0);
+	KUNIT_EXPECT_EQ(test, icp_hw_check(dmabuf, false, before, &actual, &evidence), 0);
+	KUNIT_EXPECT_GT(test, evidence.plane[0].absolute_difference, 0);
+
+	KUNIT_ASSERT_EQ(test, icp_hw_fill(dmabuf, true, &before), 0);
+	KUNIT_ASSERT_EQ(test, dma_buf_begin_cpu_access(dmabuf, DMA_TO_DEVICE), 0);
+	for (i = 128 * 96; i < ICP_HW_TEST_IMAGE_BYTES; i += 2)
+		swap(pixels[i], pixels[i + 1]);
+	KUNIT_ASSERT_EQ(test, dma_buf_end_cpu_access(dmabuf, DMA_TO_DEVICE), 0);
+	KUNIT_EXPECT_EQ(test, icp_hw_check(dmabuf, false, before, &actual, &evidence), 0);
+	KUNIT_EXPECT_GT(test, evidence.plane[1].absolute_difference, 0);
+	KUNIT_EXPECT_EQ(test, evidence.plane[1].swapped_difference, 0);
 }
 
 struct icp_hw_test_dma {
@@ -311,6 +367,7 @@ static void icp_hw_remove_while_waiting(struct kunit *test)
 static struct kunit_case icp_hw_test_cases[] = {
 	KUNIT_CASE(icp_hw_export_ownership),
 	KUNIT_CASE(icp_hw_export_guards),
+	KUNIT_CASE(icp_hw_output_witnesses),
 	KUNIT_CASE(icp_hw_export_mapping),
 	KUNIT_CASE(icp_hw_completion_ownership),
 	KUNIT_CASE(icp_hw_remove_while_waiting),
