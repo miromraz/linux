@@ -8,12 +8,13 @@ struct device;
 struct dma_buf;
 struct icp_hfi_frame_result;
 struct icp_ipe_config;
+struct icp_ipe_ccm;
 struct icp_ipe_requirements;
 struct icp_ipe_job;
 
 /* Resource policy for coherent working memory, not an IPE hardware limit. */
 #define ICP_IPE_JOB_WORK_LIMIT	(128UL * 1024 * 1024)
-#define ICP_IPE_JOB_MAX_REGIONS	7
+#define ICP_IPE_JOB_MAX_REGIONS	8
 
 /* Page-aligned extents owned by the job, for the private firmware MEM_MAP. */
 struct icp_ipe_job_region {
@@ -36,11 +37,14 @@ struct icp_ipe_job_region {
  * prevent userspace reusing them elsewhere. Independent job references prevent
  * page reuse by the allocator, but cannot prevent writes to a reused image.
  * Preparation submits no frame and does not consume the caller's references.
+ * Optional CCM is copied before any import or wait; NULL preserves bypass.
+ * The current runtime client always passes NULL until hardware qualification.
  * Failure leaves *out unchanged.
  */
 int icp_ipe_job_prepare(struct device *dma_dev,
 			const struct icp_ipe_config *config,
 			const struct icp_ipe_requirements *requirements,
+			const struct icp_ipe_ccm *ccm,
 			struct dma_buf *input, struct dma_buf *output,
 			u32 request_id, u64 user_arg, struct icp_ipe_job **out);
 u32 icp_ipe_job_frame_iova(const struct icp_ipe_job *job);

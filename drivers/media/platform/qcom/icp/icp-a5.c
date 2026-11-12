@@ -1013,8 +1013,10 @@ int icp_ipe_session_process(struct icp_ipe_session *session, struct dma_buf *inp
 		ret = -EOPNOTSUPP;
 	if (ret)
 		goto unlock;
+	/* Active optional IQ still needs a qualified hardware client. */
 	ret = icp_ipe_job_prepare(&icp->context->dev, &session->format,
-				  &session->requirements, input, output, request_id, 0, &session->job);
+				  &session->requirements, NULL, input, output,
+				  request_id, 0, &session->job);
 	if (ret)
 		goto unlock;
 	ret = icp_session_job_map(session, true);
