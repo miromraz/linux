@@ -1,3 +1,9 @@
+linux-sunfish (7.2.8-sm7150-camera2-20261112.10) unstable; urgency=medium
+
+  * Build the private, next-start SM7150 PHY auxiliary comparison.
+
+ -- Miroslav Mraz <miro@cotg.cz>  Thu, 12 Nov 2026 02:30:00 +0000
+
 linux-sunfish (7.2.8-sm7150-camera2-20261112.9) unstable; urgency=medium
 
   * Observe actual RDI STREAMOFF without changing receiver configuration.
