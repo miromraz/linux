@@ -1455,6 +1455,11 @@ static void icp_cold_test_cleanup(void *data)
 	pm_genpd_remove(&entry->domain);
 }
 
+static void icp_cold_test_unregister_device(void *data)
+{
+	root_device_unregister(data);
+}
+
 static void icp_cold_domains_follow_genpd_state(struct kunit *test)
 {
 	static const char * const names[] = { "icp-cold-bps", "icp-cold-ipe0", "icp-cold-ipe1" };
@@ -1469,8 +1474,11 @@ static void icp_cold_domains_follow_genpd_state(struct kunit *test)
 	entries = kunit_kcalloc(test, ARRAY_SIZE(domains), sizeof(*entries), GFP_KERNEL);
 	KUNIT_ASSERT_NOT_NULL(test, entries);
 	for (i = 0; i < ARRAY_SIZE(domains); i++) {
-		entries[i].dev = kunit_device_register(test, names[i]);
+		/* genpd attachment must happen before a device binds to a driver. */
+		entries[i].dev = root_device_register(names[i]);
 		KUNIT_ASSERT_NOT_ERR_OR_NULL(test, entries[i].dev);
+		KUNIT_ASSERT_EQ(test, kunit_add_action_or_reset(test,
+			icp_cold_test_unregister_device, entries[i].dev), 0);
 		entries[i].domain.name = names[i];
 		KUNIT_ASSERT_EQ(test, pm_genpd_init(&entries[i].domain, NULL, true), 0);
 		KUNIT_ASSERT_EQ(test, kunit_add_action_or_reset(test, icp_cold_test_cleanup,
@@ -1487,8 +1495,10 @@ static void icp_cold_domains_follow_genpd_state(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, icp_require_cold_domains(domains), -EBUSY);
 	KUNIT_ASSERT_EQ(test, pm_runtime_put_sync_suspend(domains[2]), 0);
 	KUNIT_EXPECT_EQ(test, icp_require_cold_domains(domains), 0);
-	missing = kunit_device_register(test, "icp-cold-missing");
+	missing = root_device_register("icp-cold-missing");
 	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, missing);
+	KUNIT_ASSERT_EQ(test, kunit_add_action_or_reset(test,
+		icp_cold_test_unregister_device, missing), 0);
 	domains[1] = missing;
 	KUNIT_EXPECT_EQ(test, icp_require_cold_domains(domains), -ENODEV);
 	domains[1] = NULL;
