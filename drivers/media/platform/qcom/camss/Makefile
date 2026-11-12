@@ -1,7 +1,8 @@
 # SPDX-License-Identifier: GPL-2.0-only
 # Makefile for Qualcomm CAMSS driver
 
-# camss-vfe-17x-trace.h
+# Local trace event headers
+CFLAGS_camss-csid-gen2.o := -I$(src)
 CFLAGS_camss-vfe-17x.o := -I$(src)
 
 qcom-camss-objs += \

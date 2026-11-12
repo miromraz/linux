@@ -16,6 +16,9 @@
 #include "camss-csid-gen2.h"
 #include "camss.h"
 
+#define CREATE_TRACE_POINTS
+#include "camss-csid-gen2-trace.h"
+
 /* The CSID 2 IP-block is different from the others,
  * and is of a bare-bones Lite version, with no PIX
  * interface support. As a result of that it has an
@@ -85,6 +88,15 @@
 #define		CSI2_RX_CFG1_CGC_MODE				7
 #define			CGC_MODE_DYNAMIC_GATING		0
 #define			CGC_MODE_ALWAYS_ON		1
+
+/* Full Titan 170 receiver diagnostics; not the Lite register layout. */
+#define CSID_CSI2_RX_LANE_MISR(lane)	(0x150 + 4 * (lane))
+#define CSID_CSI2_RX_TOTAL_PACKETS	0x160
+#define CSID_CSI2_RX_STATS_ECC		0x164
+#define CSID_CSI2_RX_TOTAL_CRC_ERRORS	0x168
+#define CSID_RDI_MISR(rdi, index)		(0x354 + 0x100 * (rdi) + 4 * (index))
+#define CSID_RDI_FORMAT_MEASURE(rdi, index)	(0x378 + 0x100 * (rdi) + 4 * (index))
+#define CSID_RDI_BYTE_COUNTER(rdi, index)	(0x3e0 + 0x100 * (rdi) + 4 * (index))
 
 #define CSID_RDI_CFG0(rdi)			((csid_is_lite(csid) ? 0x200 : 0x300) \
 						 + 0x100 * (rdi))
@@ -215,6 +227,47 @@ static bool csid_port_is_ipp(struct csid_device *csid, u8 port)
 {
 	return port == CSID_IPP_PORT && csid->res->has_ipp &&
 	       camss_titan170_pix;
+}
+
+static void csid_trace_rx_snapshot(struct csid_device *csid, bool enable)
+{
+	struct csid_gen2_rx_snapshot s;
+	unsigned int i, j;
+
+	if (!trace_camss_csid_rx_snapshot_enabled() ||
+	    csid->camss->res->version != CAMSS_7150 || csid_is_lite(csid))
+		return;
+
+	memset(&s, 0, sizeof(s));
+	s.csid = csid->id;
+	s.enable = enable;
+	s.ports = csid->phy.en_vc;
+	s.rx_status = readl_relaxed(csid->base + CSID_CSI2_RX_IRQ_STATUS);
+	s.rx_cfg0 = readl_relaxed(csid->base + CSID_CSI2_RX_CFG0);
+	s.rx_cfg1 = readl_relaxed(csid->base + CSID_CSI2_RX_CFG1);
+	for (i = 0; i < ARRAY_SIZE(s.lane_misr); i++)
+		s.lane_misr[i] = readl_relaxed(csid->base + CSID_CSI2_RX_LANE_MISR(i));
+	s.packets = readl_relaxed(csid->base + CSID_CSI2_RX_TOTAL_PACKETS);
+	s.ecc = readl_relaxed(csid->base + CSID_CSI2_RX_STATS_ECC);
+	s.crc = readl_relaxed(csid->base + CSID_CSI2_RX_TOTAL_CRC_ERRORS);
+
+	for (i = 0; i < MSM_CSID_MAX_SRC_STREAMS; i++) {
+		if (!(s.ports & BIT(i)) || csid_port_is_ipp(csid, i) ||
+		    i >= ARRAY_SIZE(s.rdi_cfg0))
+			continue;
+		s.rdi_mask |= BIT(i);
+		s.rdi_cfg0[i] = readl_relaxed(csid->base + CSID_RDI_CFG0(i));
+		for (j = 0; j < 4; j++)
+			s.rdi_misr[4 * i + j] =
+				readl_relaxed(csid->base + CSID_RDI_MISR(i, j));
+		for (j = 0; j < 3; j++)
+			s.rdi_format[3 * i + j] =
+				readl_relaxed(csid->base + CSID_RDI_FORMAT_MEASURE(i, j));
+		for (j = 0; j < 2; j++)
+			s.rdi_bytes[2 * i + j] =
+				readl_relaxed(csid->base + CSID_RDI_BYTE_COUNTER(i, j));
+	}
+	trace_camss_csid_rx_snapshot(&s);
 }
 
 static void __csid_ctrl_rdi(struct csid_device *csid, int enable, u8 rdi)
@@ -405,6 +458,9 @@ static void csid_configure_stream(struct csid_device *csid, u8 enable)
 	struct csid_testgen_config *tg = &csid->testgen;
 	u8 i;
 
+	if (!enable)
+		csid_trace_rx_snapshot(csid, false);
+
 	/* Loop through all enabled ports and configure a stream for each */
 	for (i = 0; i < MSM_CSID_MAX_SRC_STREAMS; i++)
 		if (csid->phy.en_vc & BIT(i)) {
@@ -422,6 +478,9 @@ static void csid_configure_stream(struct csid_device *csid, u8 enable)
 			__csid_configure_rx(csid, &csid->phy, 0);
 			__csid_ctrl_rdi(csid, enable, i);
 		}
+
+	if (enable)
+		csid_trace_rx_snapshot(csid, true);
 }
 
 static int csid_configure_testgen_pattern(struct csid_device *csid, s32 val)
@@ -521,3 +580,7 @@ const struct csid_hw_ops csid_ops_gen2 = {
 	.src_pad_code = csid_src_pad_code,
 	.subdev_init = csid_subdev_init,
 };
+
+#if IS_ENABLED(CONFIG_VIDEO_QCOM_CAMSS_KUNIT_TEST)
+#include "camss-csid-gen2-test.c"
+#endif
