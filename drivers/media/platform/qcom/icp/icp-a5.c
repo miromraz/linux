@@ -1263,6 +1263,15 @@ static int icp_initialize(struct icp_a5 *icp)
 	return ret;
 }
 
+static void icp_halt_disable_cpu(struct icp_a5 *icp)
+{
+	u32 control;
+
+	KUNIT_STATIC_STUB_REDIRECT(icp_halt_disable_cpu, icp);
+	control = readl(icp->sierra + A5_CONTROL);
+	writel(control & ~(A5_ENABLE | A5_WAKE), icp->sierra + A5_CONTROL);
+}
+
 /* CPU stop only: image-engine DMA has its own completion/quarantine contract. */
 static int icp_halt(struct icp_a5 *icp)
 {
@@ -1270,34 +1279,29 @@ static int icp_halt(struct icp_a5 *icp)
 		.size = cpu_to_le32(sizeof(prep)), .type = cpu_to_le32(ICP_HFI_CMD_SYS_PC_PREP),
 	};
 	u32 status, control;
-	bool wfi_before_disable;
 	int ret, prep_ret = 0;
 
 	if (!icp->started)
 		return 0;
 	if (icp->hfi_ready && !atomic_read(&icp->fault))
 		prep_ret = icp_transaction(icp, &prep, sizeof(prep), ICP_HFI_MSG_SYS_PC_PREP_DONE, 0);
-	ret = readl_poll_timeout(icp->sierra + A5_STATUS, status,
-				 status & A5_WFI, 1000, 150000);
-	wfi_before_disable = !ret;
 	writel(0, icp->sierra + A5_INT_ENABLE);
 	if (icp->irq_enabled) {
 		disable_irq(icp->irq);
 		icp->irq_enabled = false;
 	}
 	icp_fail(icp, -ESHUTDOWN);
-	control = readl(icp->sierra + A5_CONTROL);
-	writel(control & ~(A5_ENABLE | A5_WAKE), icp->sierra + A5_CONTROL);
+	/* WFI is observed while enabled, before the Sierra disable/reset sequence. */
+	ret = readl_poll_timeout(icp->sierra + A5_STATUS, status,
+				 status & A5_WFI, 1000, 150000);
+	icp_halt_disable_cpu(icp);
 	writel(readl(icp->sierra + A5_RESET), icp->sierra + A5_RESET);
 	writel(0, icp->sierra + HFI_INIT_REQUEST);
 	control = readl(icp->sierra + A5_CONTROL);
-	if (!ret)
-		ret = readl_poll_timeout(icp->sierra + A5_STATUS, status,
-					 status & A5_WFI, 1000, 150000);
 	if (ret || control & (A5_ENABLE | A5_WAKE)) {
 		icp->wedged = true;
-		dev_err(icp->dev, "A5 halt failed: PC_PREP %d, WFI before disable %u, poll %d, status %#x, control %#x\n",
-			prep_ret, wfi_before_disable, ret, status, control);
+		dev_err(icp->dev, "A5 halt failed: PC_PREP %d, WFI poll %d, status %#x, control %#x\n",
+			prep_ret, ret, status, control);
 		return -EBUSY;
 	}
 	icp->started = false;

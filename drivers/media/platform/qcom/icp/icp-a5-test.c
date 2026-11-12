@@ -1505,6 +1505,136 @@ static void icp_cold_domains_follow_genpd_state(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, icp_require_cold_domains(domains), -ENODEV);
 }
 
+struct icp_halt_test_context {
+	struct icp_a5 icp;
+	u32 stuck_control, disabled_control;
+	unsigned int disables;
+};
+
+/* Run the real CONTROL write, then model the observed withdrawal of WFI. */
+static void icp_halt_test_disable(struct icp_a5 *icp)
+{
+	struct icp_halt_test_context *ctx = container_of(icp, typeof(*ctx), icp);
+	struct kunit *test = kunit_get_current_test();
+
+	kunit_deactivate_static_stub(test, icp_halt_disable_cpu);
+	icp_halt_disable_cpu(icp);
+	ctx->disables++;
+	ctx->disabled_control = readl(icp->sierra + A5_CONTROL);
+	writel(0x200, icp->sierra + A5_STATUS);
+	writel(ctx->disabled_control | ctx->stuck_control, icp->sierra + A5_CONTROL);
+}
+
+static struct icp_halt_test_context *icp_halt_test_init(struct kunit *test, const char *name)
+{
+	struct icp_halt_test_context *ctx;
+	struct icp_a5 *icp;
+
+	ctx = kunit_kzalloc(test, sizeof(*ctx), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, ctx);
+	icp = &ctx->icp;
+	icp->dev = kunit_device_register(test, name);
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, icp->dev);
+	icp->sierra = (void __iomem *)kunit_kzalloc(test, SZ_4K, GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, icp->sierra);
+	spin_lock_init(&icp->reply_lock);
+	init_completion(&icp->reply);
+	icp->started = true;
+	icp->hfi_ready = true;
+	icp->pc_disabled = true;
+	/* Exercise CPU stop without an HFI responder; preserve an earlier fault. */
+	atomic_set(&icp->fault, -EIO);
+	writel(A5_ENABLE | A5_WAKE | A5_CLOCK_GATE_WFI, icp->sierra + A5_CONTROL);
+	writel(0x280, icp->sierra + A5_STATUS);
+	writel(0x10, icp->sierra + A5_RESET);
+	writel(A5_HOST_IRQ, icp->sierra + A5_INT_ENABLE);
+	writel(1, icp->sierra + HFI_INIT_REQUEST);
+	kunit_activate_static_stub(test, icp_halt_disable_cpu, icp_halt_test_disable);
+	return ctx;
+}
+
+static void icp_halt_test_expect_disable(struct kunit *test,
+					 struct icp_halt_test_context *ctx)
+{
+	KUNIT_EXPECT_EQ(test, ctx->disables, 1);
+	KUNIT_EXPECT_EQ(test, ctx->disabled_control, A5_CLOCK_GATE_WFI);
+	KUNIT_EXPECT_EQ(test, readl(ctx->icp.sierra + A5_RESET), 0x10);
+	KUNIT_EXPECT_EQ(test, readl(ctx->icp.sierra + A5_INT_ENABLE), 0);
+	KUNIT_EXPECT_EQ(test, readl(ctx->icp.sierra + HFI_INIT_REQUEST), 0);
+	KUNIT_EXPECT_EQ(test, atomic_read(&ctx->icp.fault), -EIO);
+}
+
+static void icp_halt_wfi_withdraws_after_disable(struct kunit *test)
+{
+	struct icp_halt_test_context *ctx = icp_halt_test_init(test, "icp-halt");
+
+	KUNIT_ASSERT_NOT_NULL(test, ctx);
+	KUNIT_EXPECT_EQ(test, icp_halt(&ctx->icp), 0);
+	icp_halt_test_expect_disable(test, ctx);
+	KUNIT_EXPECT_EQ(test, readl(ctx->icp.sierra + A5_STATUS), 0x200);
+	KUNIT_EXPECT_FALSE(test, ctx->icp.started);
+	KUNIT_EXPECT_FALSE(test, ctx->icp.hfi_ready);
+	KUNIT_EXPECT_FALSE(test, ctx->icp.pc_disabled);
+	KUNIT_EXPECT_FALSE(test, ctx->icp.wedged);
+}
+
+static void icp_halt_initial_wfi_timeout_retains_owner(struct kunit *test)
+{
+	struct icp_halt_test_context *ctx = icp_halt_test_init(test, "icp-halt");
+
+	KUNIT_ASSERT_NOT_NULL(test, ctx);
+	writel(0x200, ctx->icp.sierra + A5_STATUS);
+	KUNIT_EXPECT_EQ(test, icp_halt(&ctx->icp), -EBUSY);
+	icp_halt_test_expect_disable(test, ctx);
+	KUNIT_EXPECT_TRUE(test, ctx->icp.started);
+	KUNIT_EXPECT_TRUE(test, ctx->icp.hfi_ready);
+	KUNIT_EXPECT_TRUE(test, ctx->icp.pc_disabled);
+	KUNIT_EXPECT_TRUE(test, ctx->icp.wedged);
+}
+
+static void icp_halt_stuck_control_retains_owner(struct kunit *test)
+{
+	static const struct {
+		const char *name;
+		u32 bit;
+	} cases[] = {
+		{ "icp-halt-enable", A5_ENABLE },
+		{ "icp-halt-wake", A5_WAKE },
+	};
+	struct icp_halt_test_context *ctx;
+	unsigned int i;
+
+	for (i = 0; i < ARRAY_SIZE(cases); i++) {
+		ctx = icp_halt_test_init(test, cases[i].name);
+		KUNIT_ASSERT_NOT_NULL(test, ctx);
+		ctx->stuck_control = cases[i].bit;
+		KUNIT_EXPECT_EQ(test, icp_halt(&ctx->icp), -EBUSY);
+		icp_halt_test_expect_disable(test, ctx);
+		KUNIT_EXPECT_TRUE(test, ctx->icp.started);
+		KUNIT_EXPECT_TRUE(test, ctx->icp.hfi_ready);
+		KUNIT_EXPECT_TRUE(test, ctx->icp.pc_disabled);
+		KUNIT_EXPECT_TRUE(test, ctx->icp.wedged);
+	}
+}
+
+static void icp_halt_already_stopped_is_unchanged(struct kunit *test)
+{
+	struct icp_halt_test_context *ctx = icp_halt_test_init(test, "icp-halt");
+
+	KUNIT_ASSERT_NOT_NULL(test, ctx);
+	ctx->icp.started = false;
+	KUNIT_EXPECT_EQ(test, icp_halt(&ctx->icp), 0);
+	KUNIT_EXPECT_EQ(test, ctx->disables, 0);
+	KUNIT_EXPECT_EQ(test, readl(ctx->icp.sierra + A5_CONTROL),
+			A5_ENABLE | A5_WAKE | A5_CLOCK_GATE_WFI);
+	KUNIT_EXPECT_EQ(test, readl(ctx->icp.sierra + A5_STATUS), 0x280);
+	KUNIT_EXPECT_EQ(test, readl(ctx->icp.sierra + A5_INT_ENABLE), A5_HOST_IRQ);
+	KUNIT_EXPECT_EQ(test, readl(ctx->icp.sierra + HFI_INIT_REQUEST), 1);
+	KUNIT_EXPECT_TRUE(test, ctx->icp.hfi_ready);
+	KUNIT_EXPECT_TRUE(test, ctx->icp.pc_disabled);
+	KUNIT_EXPECT_FALSE(test, ctx->icp.wedged);
+}
+
 struct icp_boot_test_context {
 	struct icp_a5 icp;
 	unsigned int starts;
@@ -1576,6 +1706,10 @@ static void icp_boot_publishes_after_cpu_start(struct kunit *test)
 }
 
 static struct kunit_case icp_dispatch_cases[] = {
+	KUNIT_CASE(icp_halt_wfi_withdraws_after_disable),
+	KUNIT_CASE(icp_halt_initial_wfi_timeout_retains_owner),
+	KUNIT_CASE(icp_halt_stuck_control_retains_owner),
+	KUNIT_CASE(icp_halt_already_stopped_is_unchanged),
 	KUNIT_CASE(icp_boot_publishes_after_cpu_start),
 	KUNIT_CASE(icp_dispatch_stale_cookie),
 	KUNIT_CASE(icp_dispatch_fault_cancels),
