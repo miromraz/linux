@@ -82,6 +82,13 @@ struct csid_hw_ops {
 	void (*configure_stream)(struct csid_device *csid, u8 enable);
 
 	/*
+	 * trace_stream_state - Optional read-only stream transition observation
+	 * @csid: CSID device
+	 * @enable: true after successful enable, false before any disable writes
+	 */
+	void (*trace_stream_state)(struct csid_device *csid, bool enable);
+
+	/*
 	 * configure_testgen_pattern - Validates and configures output pattern mode
 	 * of test pattern generator
 	 * @csid: CSID device
