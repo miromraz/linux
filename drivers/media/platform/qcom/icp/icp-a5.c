@@ -1294,6 +1294,8 @@ static int icp_halt(struct icp_a5 *icp)
 					 status & A5_WFI, 1000, 150000);
 	if (ret || control & (A5_ENABLE | A5_WAKE)) {
 		icp->wedged = true;
+		dev_err(icp->dev, "A5 halt failed: PC_PREP %d, WFI poll %d, status %#x, control %#x\n",
+			prep_ret, ret, status, control);
 		return -EBUSY;
 	}
 	icp->started = false;
@@ -1374,6 +1376,8 @@ static int icp_runtime_suspend_locked(struct device *dev)
 		ret = icp_ipe_hw_stop(icp->ipe_hw, &reset);
 		if (ret) {
 			icp->wedged = true;
+			dev_err(icp->dev, "IPE stop reset failed: %d, CDM done %#x, TOP done %#x\n",
+				ret, reset.cdm_done, reset.top_done);
 			return ret;
 		}
 	}
