@@ -1,3 +1,13 @@
+linux-sunfish (7.2.8-sm7150-camera2-20261112.8) trixie; urgency=medium
+
+  * Add opt-in read-only Titan 170 CSI receiver snapshots for PN9 data-integrity
+    investigation, without changing interrupts, timing or statistics trust.
+  * Record packet/ECC/CRC counters and lane/RDI observations around streaming;
+    limit register access to the validated full SM7150 CSID layout.
+  * Exercise actual trace callbacks, disabled/layout gates and stream ordering.
+
+ -- Miroslav Mraz <mraz.miro@seznam.cz>  Thu, 12 Nov 2026 00:45:00 +0000
+
 linux-sunfish (7.2.8-sm7150-camera2-20261111.7) trixie; urgency=medium
 
   * Allocate Titan 170 PIX staging as noncontiguous pages with a contiguous
