@@ -9,6 +9,20 @@ config VIDEO_QCOM_CAMSS
 	select VIDEOBUF2_VMALLOC
 	select V4L2_FWNODE
 
+config VIDEO_QCOM_CAMSS_SM7150_PHY_DIAG
+	bool "Private SM7150 CSIPHY auxiliary-register diagnostic"
+	depends on VIDEO_QCOM_CAMSS && DEBUG_KERNEL
+	default n
+	help
+	  Allow an explicit next-start selection of nine auxiliary D-PHY
+	  literals from the public sunfish v1.2 source. The original values
+	  remain the default. This is a bounded diagnostic, not a complete
+	  stock PHY configuration or a qualified receiver fix.
+
+	  The sm7150_phy_stock_aux module parameter affects the next PHY start
+	  only. Stop all camera routes before changing it and use one exclusive
+	  capture owner. An optional trace records final configuration readback.
+
 config VIDEO_QCOM_CAMSS_KUNIT_TEST
 	bool "KUnit tests for the Qualcomm CAMSS lifecycle" if !KUNIT_ALL_TESTS
 	depends on VIDEO_QCOM_CAMSS=y && KUNIT=y

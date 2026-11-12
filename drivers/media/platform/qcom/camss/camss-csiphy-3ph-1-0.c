@@ -15,6 +15,20 @@
 #include <linux/delay.h>
 #include <linux/interrupt.h>
 #include <linux/io.h>
+#include <linux/moduleparam.h>
+
+#if IS_ENABLED(CONFIG_VIDEO_QCOM_CAMSS_SM7150_PHY_DIAG)
+#define CREATE_TRACE_POINTS
+#include "camss-csiphy-sm7150-trace.h"
+#endif
+
+static bool sm7150_phy_stock_aux;
+
+#if IS_ENABLED(CONFIG_VIDEO_QCOM_CAMSS_SM7150_PHY_DIAG)
+module_param(sm7150_phy_stock_aux, bool, 0644);
+MODULE_PARM_DESC(sm7150_phy_stock_aux,
+		 "Use sunfish v1.2 auxiliary literals on the next SM7150 PHY start");
+#endif
 
 #define CSIPHY_3PH_LNn_CFG1(n)			(0x000 + 0x100 * (n))
 #define CSIPHY_3PH_LNn_CFG1_SWI_REC_DLY_PRG	(BIT(7) | BIT(6))
@@ -1205,8 +1219,42 @@ static void csiphy_gen1_config_lanes(struct csiphy_device *csiphy,
 	writel_relaxed(val, csiphy->base + CSIPHY_3PH_LNn_MISC1(l));
 }
 
+/*
+ * Only the auxiliary default literals from Google's sunfish v1.2 table at
+ * c6d66c401d23a399a453b64824bb74945e4708d3. Other differences from that table,
+ * including DNP handling and additional writes, are deliberately unchanged.
+ */
+static u32 csiphy_sm7150_aux_value(u32 address, u32 value, bool stock_aux)
+{
+	if (!IS_ENABLED(CONFIG_VIDEO_QCOM_CAMSS_SM7150_PHY_DIAG) || !stock_aux)
+		return value;
+
+	switch (address) {
+	case 0x0900:
+		return 0x06;
+	case 0x0908:
+		return 0x07;
+	case 0x0c88:
+		return 0x14;
+	case 0x0a00:
+		return 0x0b;
+	case 0x0a08:
+		return 0x01;
+	case 0x0b00:
+		return 0x01;
+	case 0x0b08:
+		return 0x03;
+	case 0x0c00:
+		return 0x0e;
+	case 0x0c08:
+		return 0x1d;
+	default:
+		return value;
+	}
+}
+
 static void csiphy_gen2_config_lanes(struct csiphy_device *csiphy,
-				     u8 settle_cnt)
+				     u8 settle_cnt, bool stock_aux)
 {
 	const struct csiphy_lane_regs *r = csiphy->regs->lane_regs;
 	int i, array_size = csiphy->regs->lane_array_size;
@@ -1224,6 +1272,8 @@ static void csiphy_gen2_config_lanes(struct csiphy_device *csiphy,
 			continue;
 		default:
 			val = r->reg_data;
+			if (r->csiphy_param_type == CSIPHY_DEFAULT_PARAMS)
+				val = csiphy_sm7150_aux_value(r->reg_addr, val, stock_aux);
 			break;
 		}
 		writel_relaxed(val, csiphy->base + r->reg_addr);
@@ -1270,12 +1320,51 @@ static bool csiphy_is_gen2(u32 version)
 	return ret;
 }
 
+#if IS_ENABLED(CONFIG_VIDEO_QCOM_CAMSS_SM7150_PHY_DIAG)
+static void csiphy_sm7150_trace_config(struct csiphy_device *csiphy,
+				       struct csiphy_config *cfg,
+				       s64 link_freq, u8 lane_mask,
+				       bool stock_aux)
+{
+	/* DL0, clock, DL1, DL2, DL3; auxiliary words and settle are distinct. */
+	static const u16 aux_offsets[] = {
+		0x0900, 0x0908, 0x0c80, 0x0c88, 0x0a00,
+		0x0a08, 0x0b00, 0x0b08, 0x0c00, 0x0c08,
+	};
+	static const u16 settle_offsets[] = { 0x0008, 0x0708, 0x0208, 0x0408, 0x0608 };
+	struct csiphy_sm7150_config_snapshot snapshot = {
+		.csiphy = csiphy->id,
+		.stock_aux = stock_aux,
+		.lane_mask = lane_mask,
+		.link_freq = link_freq,
+		.timer_hz = csiphy->timer_clk_rate,
+	};
+	unsigned int i;
+
+	if (csiphy->camss->res->version != CAMSS_7150 || cfg->combo_mode ||
+	    !trace_camss_csiphy_sm7150_config_enabled())
+		return;
+
+	/* Flush posted configuration writes before recording actual readback. */
+	for (i = 0; i < ARRAY_SIZE(aux_offsets); i++)
+		snapshot.aux[i] = readl(csiphy->base + aux_offsets[i]);
+	for (i = 0; i < ARRAY_SIZE(settle_offsets); i++)
+		snapshot.settle[i] = readl(csiphy->base + settle_offsets[i]);
+
+	trace_camss_csiphy_sm7150_config(&snapshot);
+}
+#endif
+
 static void csiphy_lanes_enable(struct csiphy_device *csiphy,
 				struct csiphy_config *cfg,
 				s64 link_freq, u8 lane_mask)
 {
 	struct csiphy_lanes_cfg *c = &cfg->csi2->lane_cfg;
 	struct csiphy_device_regs *regs = csiphy->regs;
+	/* One selection for the whole start; parameter writes never touch MMIO. */
+	bool stock_aux = IS_ENABLED(CONFIG_VIDEO_QCOM_CAMSS_SM7150_PHY_DIAG) &&
+		csiphy->camss->res->version == CAMSS_7150 && !cfg->combo_mode &&
+		READ_ONCE(sm7150_phy_stock_aux);
 	u8 settle_cnt;
 	u8 val;
 	int i;
@@ -1302,7 +1391,7 @@ static void csiphy_lanes_enable(struct csiphy_device *csiphy,
 		       CSIPHY_3PH_CMN_CSI_COMMON_CTRLn(regs->offset, 0));
 
 	if (csiphy_is_gen2(csiphy->camss->res->version))
-		csiphy_gen2_config_lanes(csiphy, settle_cnt);
+		csiphy_gen2_config_lanes(csiphy, settle_cnt, stock_aux);
 	else
 		csiphy_gen1_config_lanes(csiphy, cfg, settle_cnt);
 
@@ -1311,6 +1400,10 @@ static void csiphy_lanes_enable(struct csiphy_device *csiphy,
 		writel_relaxed(0, csiphy->base +
 			       CSIPHY_3PH_CMN_CSI_COMMON_CTRLn(regs->offset, i));
 	}
+
+#if IS_ENABLED(CONFIG_VIDEO_QCOM_CAMSS_SM7150_PHY_DIAG)
+	csiphy_sm7150_trace_config(csiphy, cfg, link_freq, lane_mask, stock_aux);
+#endif
 }
 
 static void csiphy_lanes_disable(struct csiphy_device *csiphy,
@@ -1401,3 +1494,8 @@ const struct csiphy_hw_ops csiphy_ops_3ph_1_0 = {
 	.isr = csiphy_isr,
 	.init = csiphy_init,
 };
+
+#if IS_ENABLED(CONFIG_VIDEO_QCOM_CAMSS_KUNIT_TEST) && \
+	IS_ENABLED(CONFIG_VIDEO_QCOM_CAMSS_SM7150_PHY_DIAG)
+#include "camss-csiphy-sm7150-test.c"
+#endif
