@@ -1,3 +1,9 @@
+linux-sunfish (7.2.8-sm7150-camera2-20261112.9) unstable; urgency=medium
+
+  * Observe actual RDI STREAMOFF without changing receiver configuration.
+
+ -- Miroslav Mraz <miro@cotg.cz>  Thu, 12 Nov 2026 01:10:00 +0000
+
 linux-sunfish (7.2.8-sm7150-camera2-20261112.8) trixie; urgency=medium
 
   * Add opt-in read-only Titan 170 CSI receiver snapshots for PN9 data-integrity
