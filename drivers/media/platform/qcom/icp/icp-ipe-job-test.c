@@ -108,7 +108,8 @@ static void icp_ipe_job_test_drop_caller(void *data)
 	flush_delayed_fput();
 }
 
-static struct icp_ipe_job_test_export *icp_ipe_job_test_export(struct kunit *test)
+static struct icp_ipe_job_test_export *icp_ipe_job_test_export_size(struct kunit *test,
+								    size_t size)
 {
 	DEFINE_DMA_BUF_EXPORT_INFO(info);
 	struct icp_ipe_job_test_export *state;
@@ -117,7 +118,7 @@ static struct icp_ipe_job_test_export *icp_ipe_job_test_export(struct kunit *tes
 	if (!state)
 		return NULL;
 	state->iova = ICP_IPE_IMAGE_IOVA;
-	state->length = 4 * PAGE_SIZE;
+	state->length = size;
 	state->nents = 1;
 	info.ops = &icp_ipe_job_test_export_ops;
 	info.size = state->length;
@@ -129,6 +130,11 @@ static struct icp_ipe_job_test_export *icp_ipe_job_test_export(struct kunit *tes
 	if (kunit_add_action_or_reset(test, icp_ipe_job_test_drop_caller, state))
 		return NULL;
 	return state;
+}
+
+static struct icp_ipe_job_test_export *icp_ipe_job_test_export(struct kunit *test)
+{
+	return icp_ipe_job_test_export_size(test, 4 * PAGE_SIZE);
 }
 
 static void icp_ipe_job_test_put_job(void *data)
@@ -385,12 +391,12 @@ static const struct dma_map_ops icp_ipe_ccm_test_dma_ops = {
 
 static void icp_ipe_job_ccm_ownership(struct kunit *test)
 {
-	const struct icp_ipe_config config = { 64, 64, 64 };
+	const struct icp_ipe_config config = { 128, 96, 128 };
 	const struct icp_ipe_requirements requirements = { PAGE_SIZE, PAGE_SIZE };
 	struct icp_ipe_ccm ccm = { .coefficient = { { 128 }, { 0, 128 }, { 0, 0, 128 } } };
 	struct icp_ipe_ccm_dma_test state = { .next = ICP_IPE_IMAGE_IOVA + SZ_16M };
-	struct icp_ipe_job_test_export *input = icp_ipe_job_test_export(test);
-	struct icp_ipe_job_test_export *output = icp_ipe_job_test_export(test);
+	struct icp_ipe_job_test_export *input = icp_ipe_job_test_export_size(test, 8 * PAGE_SIZE);
+	struct icp_ipe_job_test_export *output = icp_ipe_job_test_export_size(test, 8 * PAGE_SIZE);
 	struct device *dev = kunit_device_register(test, "ipe-ccm-dma");
 	struct icp_ipe_job *job;
 	struct icp_hfi_frame_result result = {};
