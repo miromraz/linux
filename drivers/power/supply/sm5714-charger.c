@@ -122,6 +122,9 @@ static const int sm5714_zone_ichg[] = {
 #define SM5714_WARM_FLOAT_MV              4150
 #define SM5714_WARM_RECHARGE_MV           4000
 #define SM5714_WARM_BUCK_ON_MV            4100
+#define SM5714_COOL_RECHARGE_MV           4230
+#define SM5714_RECHARGE_MV                4310
+#define SM5714_FULL_MV                    4280
 
 /*
  * Charger thermistor limits, in tenths of a degree on the standard 100k
@@ -141,6 +144,12 @@ static const int sm5714_zone_ichg[] = {
 #define SM5714_MIX_BATT_RELEASE           390
 #define SM5714_MIX_CHG_HOT                513
 #define SM5714_MIX_INPUT_MA               (650 + 50)
+
+/* Safety timer: 9120 s at 3650 mA, 5400 s after a recharge */
+#define SM5714_TIMER_CURRENT_MA           3650
+#define SM5714_TIMER_BUDGET               (9120LL * 1000 * SM5714_TIMER_CURRENT_MA)
+#define SM5714_TIMER_RECHARGE_BUDGET      (5400LL * 1000 * SM5714_TIMER_CURRENT_MA)
+#define SM5714_TIMER_IDLE_RUNS            5
 
 struct sm5714_charger {
 	struct device *dev;
@@ -170,7 +179,13 @@ struct sm5714_charger {
 	bool hot_buck_off;
 	int vbat_low_runs;
 	bool hold;
+	bool full;
 	bool charging;
+	bool timer_expired;
+	s64 timer_budget;	/* mA * ms */
+	ktime_t timer_last;
+	int idle_runs;
+	ktime_t idle_last;
 	int batt_temp;
 	int chg_temp;
 	bool chg_temp_valid;
@@ -623,6 +638,7 @@ static void sm5714_enter_zone(struct sm5714_charger *drv, int zone, int vbat)
 			 drv->batt_temp < 0 ? "-" : "", abs(drv->batt_temp) / 10,
 			 abs(drv->batt_temp) % 10, drv->zone, zone, vbat);
 
+	drv->timer_budget = SM5714_TIMER_BUDGET;
 	drv->hold = false;
 	drv->hot_buck_off = false;
 
@@ -642,14 +658,15 @@ static void sm5714_enter_zone(struct sm5714_charger *drv, int zone, int vbat)
  * and the battery voltage are read before taking it.
  */
 static bool sm5714_policy(struct sm5714_charger *drv, const struct sm5714_source *src,
-			  int vbat)
+			  int vbat, bool periodic)
 {
 	int input_ma, charge_ma, float_mv;
-	int zone, ret, health;
+	int zone, recharge_mv, ret, health;
 	unsigned int st1, st2;
 	bool vbus, charging, buck_off, fault = false;
 	int old_status = drv->status, old_health = drv->health;
 	bool old_vbus = drv->vbus;
+	ktime_t now = ktime_get_boottime();
 
 	ret = regmap_read(drv->regmap, SM5714_CHG_REG_STATUS1, &st1);
 	if (!ret)
@@ -662,12 +679,16 @@ static bool sm5714_policy(struct sm5714_charger *drv, const struct sm5714_source
 	vbus = (st1 & SM5714_CHG_STATUS1_VBUSOK) && !drv->otg;
 	drv->usb_type = src->usb_type;
 
-	/* a new source starts from the defaults */
-	if (!vbus && drv->vbus) {
-		drv->user_input_ma = 0;
-		drv->user_charge_ma = 0;
+	/* a new source starts from the defaults; our own OTG output is no unplug */
+	if (!drv->otg) {
+		if (!vbus && drv->vbus) {
+			drv->user_input_ma = 0;
+			drv->user_charge_ma = 0;
+			drv->full = false;
+			drv->timer_expired = false;
+		}
+		drv->vbus = vbus;
 	}
-	drv->vbus = vbus;
 
 	/* battery thermistor: zones with hysteresis */
 	zone = SM5714_ZONE_NORMAL;
@@ -681,7 +702,7 @@ static bool sm5714_policy(struct sm5714_charger *drv, const struct sm5714_source
 					   SM5714_ZONE_NORMAL);
 		}
 	}
-	/* a read error is no zone change: keep the swelling state */
+	/* a read error is no zone change: keep the timer and the swelling state */
 	if (!fault && (!drv->zone_init || zone != drv->zone)) {
 		sm5714_enter_zone(drv, zone, vbat);
 		drv->zone_init = true;
@@ -755,15 +776,63 @@ static bool sm5714_policy(struct sm5714_charger *drv, const struct sm5714_source
 	}
 
 	float_mv = drv->float_mv;
-	if (drv->zone == SM5714_ZONE_WARM)
+	recharge_mv = SM5714_RECHARGE_MV;
+	if (drv->zone == SM5714_ZONE_WARM) {
 		float_mv = min(float_mv, SM5714_WARM_FLOAT_MV);
+		recharge_mv = SM5714_WARM_RECHARGE_MV;
+	} else if (drv->zone < SM5714_ZONE_NORMAL) {
+		recharge_mv = SM5714_COOL_RECHARGE_MV;
+	}
+
+	/*
+	 * Full: top-off while charging, and outside the warm zone (float 4150 mV)
+	 * a battery at the vendor full voltage. Charging then stays off until
+	 * the battery drops to the recharge level.
+	 */
+	if (vbus && drv->charging && !drv->full && (st2 & SM5714_CHG_STATUS2_TOPOFF) &&
+	    (drv->zone == SM5714_ZONE_WARM || vbat >= SM5714_FULL_MV)) {
+		dev_info(drv->dev, "charge done, vbat %d mV\n", vbat);
+		drv->full = true;
+	} else if (drv->full && vbat && vbat <= recharge_mv) {
+		dev_info(drv->dev, "recharging, vbat %d mV\n", vbat);
+		drv->full = false;
+		drv->timer_budget = min(drv->timer_budget, SM5714_TIMER_RECHARGE_BUDGET);
+	}
 
 	buck_off = drv->behaviour == POWER_SUPPLY_CHARGE_BEHAVIOUR_FORCE_DISCHARGE ||
 		   drv->zone == SM5714_ZONE_OVERHEATLIMIT || drv->chg_hot || drv->hot_buck_off;
 	charging = vbus && !fault && !buck_off && charge_ma &&
 		   drv->behaviour == POWER_SUPPLY_CHARGE_BEHAVIOUR_AUTO &&
-		   !drv->hold;
+		   !drv->hold && !drv->full && !drv->timer_expired;
 
+	/*
+	 * Safety timer, counted in charge (mA * ms) like the vendor driver:
+	 * the charge current, or what 90 % of the input power gives. Only the
+	 * time since a run that left charging on counts, and at most two wake
+	 * intervals of it, so a suspend without charging never does.
+	 */
+	if (drv->charging && drv->timer_last)
+		drv->timer_budget -= (s64)min3(charge_ma, SM5714_TIMER_CURRENT_MA,
+					       src->mv * input_ma / float_mv * 9 / 10) *
+				     min(ktime_ms_delta(now, drv->timer_last),
+					 2 * ktime_to_ms(SM5714_WAKE_INTERVAL));
+	drv->timer_last = now;
+	if (charging && drv->timer_budget <= 0) {
+		dev_warn(drv->dev, "safety timer expired\n");
+		drv->timer_expired = true;
+		charging = false;
+	}
+	/* a full budget again after five unplugged samples (vendor driver) */
+	if (vbus) {
+		drv->idle_runs = 0;
+	} else if (periodic && !drv->otg &&
+		   ktime_ms_delta(now, drv->idle_last) >=
+		   jiffies_to_msecs(SM5714_POLL_INTERVAL) * 4 / 5) {
+		/* one sample per poll interval, also when supplier events run the work */
+		drv->idle_last = now;
+		if (++drv->idle_runs >= SM5714_TIMER_IDLE_RUNS)
+			drv->timer_budget = SM5714_TIMER_BUDGET;
+	}
 	drv->charging = charging;
 
 	/* without a source: charging off and a safe input limit (vendor driver) */
@@ -796,6 +865,8 @@ static bool sm5714_policy(struct sm5714_charger *drv, const struct sm5714_source
 		health = POWER_SUPPLY_HEALTH_UNSPEC_FAILURE;
 	else if (!vbus && (st1 & SM5714_CHG_STATUS1_VBUSOVP))
 		health = POWER_SUPPLY_HEALTH_OVERVOLTAGE;
+	else if (drv->timer_expired)
+		health = POWER_SUPPLY_HEALTH_SAFETY_TIMER_EXPIRE;
 	else if (drv->zone == SM5714_ZONE_OVERHEATLIMIT || drv->chg_hot)
 		health = POWER_SUPPLY_HEALTH_HOT;
 	else if (drv->zone == SM5714_ZONE_OVERHEAT)
@@ -812,19 +883,22 @@ static bool sm5714_policy(struct sm5714_charger *drv, const struct sm5714_source
 
 	if (!vbus || drv->behaviour == POWER_SUPPLY_CHARGE_BEHAVIOUR_FORCE_DISCHARGE)
 		drv->status = POWER_SUPPLY_STATUS_DISCHARGING;
+	else if (drv->full)
+		drv->status = POWER_SUPPLY_STATUS_FULL;
 	else if (charging)
 		drv->status = POWER_SUPPLY_STATUS_CHARGING;
 	else
 		drv->status = POWER_SUPPLY_STATUS_NOT_CHARGING;
 
-	dev_dbg(drv->dev, "vbus %d zone %d temp %d/%d vbat %d in %d chg %d fv %d on %d off %d\n",
+	dev_dbg(drv->dev, "vbus %d zone %d temp %d/%d vbat %d in %d chg %d fv %d on %d off %d timer %lld s idle %d\n",
 		vbus, drv->zone, drv->batt_temp, drv->chg_temp, vbat, input_ma, charge_ma,
-		float_mv, charging, buck_off);
+		float_mv, charging, buck_off,
+		div_s64(drv->timer_budget, 1000 * SM5714_TIMER_CURRENT_MA), drv->idle_runs);
 
 	return drv->status != old_status || drv->health != old_health || vbus != old_vbus;
 }
 
-static void sm5714_charger_update(struct sm5714_charger *drv)
+static void sm5714_charger_update(struct sm5714_charger *drv, bool periodic)
 {
 	struct sm5714_source src;
 	bool changed;
@@ -839,7 +913,7 @@ static void sm5714_charger_update(struct sm5714_charger *drv)
 	vbat = sm5714_vbat_mv();
 
 	mutex_lock(&drv->lock);
-	changed = sm5714_policy(drv, &src, vbat);
+	changed = sm5714_policy(drv, &src, vbat, periodic);
 	mutex_unlock(&drv->lock);
 
 	if (changed)
@@ -850,7 +924,7 @@ static void sm5714_charger_work(struct work_struct *work)
 {
 	struct sm5714_charger *drv = container_of(work, struct sm5714_charger, work.work);
 
-	sm5714_charger_update(drv);
+	sm5714_charger_update(drv, true);
 
 	/*
 	 * With a source attached, wake up from suspend for the next run, so
@@ -1001,7 +1075,7 @@ static int sm5714_charger_set_property(struct power_supply *psy,
 	}
 	mutex_unlock(&drv->lock);
 
-	sm5714_charger_update(drv);
+	sm5714_charger_update(drv, false);
 	return 0;
 }
 
@@ -1126,6 +1200,7 @@ static int sm5714_charger_probe(struct i2c_client *i2c)
 	drv->dev = dev;
 	drv->default_input_ma = 500;
 	drv->default_charge_ma = 500;
+	drv->timer_budget = SM5714_TIMER_BUDGET;
 	drv->health = POWER_SUPPLY_HEALTH_UNKNOWN;
 	drv->status = POWER_SUPPLY_STATUS_UNKNOWN;
 	INIT_DELAYED_WORK(&drv->work, sm5714_charger_work);
