@@ -303,8 +303,7 @@ static const struct power_supply_desc sm5714_charger_desc = {
 
 static const struct regmap_config sm5714_charger_regmap = {
 	.reg_bits	= 8,
-	.val_bits	= 16,
-	.val_format_endian = REGMAP_ENDIAN_LITTLE,
+	.val_bits	= 8,
 };
 
 static int sm5714_charger_probe(struct i2c_client *i2c)
