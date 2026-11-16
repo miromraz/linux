@@ -10,6 +10,7 @@
  * datasheet is available.
  */
 #include <linux/i2c.h>
+#include <linux/iio/consumer.h>
 #include <linux/kernel.h>
 #include <linux/mod_devicetable.h>
 #include <linux/module.h>
@@ -22,11 +23,11 @@
 #define SM5714_FG_ADDR_SRAM_SOC		0x00
 #define SM5714_FG_ADDR_SRAM_VBAT	0x03
 #define SM5714_FG_ADDR_SRAM_CURRENT	0x05
-#define SM5714_FG_ADDR_SRAM_TEMPERATURE	0x07
 
 struct sm5714_fg {
 	struct power_supply *psy;
 	struct i2c_client *i2c;
+	struct iio_channel *temp;
 	int charge_full_design_uah;
 };
 
@@ -62,15 +63,22 @@ static int sm5714_fg_get_property(struct power_supply *psy,
 				  union power_supply_propval *val)
 {
 	struct sm5714_fg *drv = power_supply_get_drvdata(psy);
-	int raw;
+	int raw, ret;
 
 	switch (psp) {
 	case POWER_SUPPLY_PROP_TEMP:
-		raw = sm5714_fg_read_sram(drv, SM5714_FG_ADDR_SRAM_TEMPERATURE);
-		if (raw < 0)
-			return raw;
-		/* tenths of a degree Celsius */
-		val->intval = sm5714_fg_sign(raw, ((raw & 0x7fff) * 10 * 2989) >> 19);
+		/*
+		 * The gauge's own temperature word (SRAM 0x07) is the SM5714
+		 * die, which follows the charge current; the battery NTC is
+		 * read through a PMIC ADC channel instead.
+		 */
+		if (!drv->temp)
+			return -ENODATA;
+		ret = iio_read_channel_processed(drv->temp, &raw);
+		if (ret < 0)
+			return ret;
+		/* milli-degrees to tenths of a degree Celsius */
+		val->intval = raw / 100;
 		break;
 	case POWER_SUPPLY_PROP_CAPACITY:
 		raw = sm5714_fg_read_sram(drv, SM5714_FG_ADDR_SRAM_SOC);
@@ -140,6 +148,14 @@ static int sm5714_fg_probe(struct i2c_client *i2c)
 		return -ENOMEM;
 	drv->i2c = i2c;
 
+	drv->temp = devm_iio_channel_get(&i2c->dev, "temp");
+	if (IS_ERR(drv->temp)) {
+		if (PTR_ERR(drv->temp) != -ENODEV)
+			return dev_err_probe(&i2c->dev, PTR_ERR(drv->temp),
+					     "failed to get temperature channel\n");
+		drv->temp = NULL;
+	}
+
 	fg_cfg.drv_data = drv;
 	fg_cfg.fwnode = dev_fwnode(&i2c->dev);
 
@@ -190,3 +206,4 @@ module_i2c_driver(sm5714_fg_driver);
 MODULE_DESCRIPTION("Silicon Mitus SM5714 fuel gauge driver");
 MODULE_AUTHOR("map220v <map220v300@gmail.com>");
 MODULE_LICENSE("GPL");
+MODULE_IMPORT_NS("IIO_CONSUMER");
