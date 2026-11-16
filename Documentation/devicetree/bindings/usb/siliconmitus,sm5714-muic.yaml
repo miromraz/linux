@@ -14,8 +14,10 @@ description:
   Type-C/USB block. This binding describes the MUIC (Micro USB Interface
   Controller) block, which is exposed on its own I2C address and contains the
   analog switch for the USB D+/D- data lines. It is used as a Type-C mode
-  switch, driven by the Type-C CC detection block through the connector graph,
-  to force the data lines onto the USB path while operating as a host.
+  switch, driven by the Type-C port controller through the connector graph,
+  to force the data lines onto the USB path while operating as a host. While
+  operating as a device, its automatic BC1.2 charger detection routes the data
+  lines, and the detected charger type is reported as a USB power supply.
 
 properties:
   compatible:
@@ -25,6 +27,14 @@ properties:
     maxItems: 1
 
   mode-switch: true
+
+  vbus-supply:
+    description:
+      The supply that drives VBUS while the port is the USB host. While it is
+      enabled the data lines are forced onto the USB path; otherwise they are
+      left to BC1.2 detection.
+
+  post-init-providers: true
 
   port:
     $ref: /schemas/graph.yaml#/properties/port
@@ -51,6 +61,7 @@ examples:
             reg = <0x25>;
 
             mode-switch;
+            vbus-supply = <&vreg_usb_otg_vbus>;
 
             port {
                 sm5714_muic_ept: endpoint {
