@@ -1,0 +1,158 @@
+# SPDX-License-Identifier: (GPL-2.0-only OR BSD-2-Clause)
+%YAML 1.2
+---
+$id: http://devicetree.org/schemas/power/supply/nxp,pca9468.yaml#
+$schema: http://devicetree.org/meta-schemas/core.yaml#
+
+title: NXP PCA9468 2:1 switched-capacitor direct charger
+
+maintainers:
+  - Miroslav Mráz <miroslav.mraz@techmania.cz>
+
+description: |
+  The PCA9468 halves the input voltage of a USB PD PPS adapter into the
+  battery (2:1 direct charging). The adapter runs in current-limit mode, its
+  voltage and current are requested through the TCPM source power supply of
+  the USB-C port controller. While direct charging runs, the main (buck)
+  charger is suspended through its charge_behaviour property.
+
+allOf:
+  - $ref: power-supply.yaml#
+
+properties:
+  compatible:
+    const: nxp,pca9468
+
+  reg:
+    maxItems: 1
+
+  nxp,input-current-limit-microamp:
+    description:
+      Maximum direct-charging input current. Programmed at probe and the upper
+      bound of every step and of the runtime input current limit.
+    minimum: 1000000
+    maximum: 5000000
+
+  nxp,sense-resistor-micro-ohms:
+    description: Input current sense resistor.
+    enum: [5000, 10000]
+
+  nxp,switching-frequency-hz:
+    enum: [440000, 490000, 540000, 590000, 630000, 680000, 730000, 780000,
+           833000, 893000, 935000, 980000, 1020000, 1080000, 1120000, 1160000]
+
+  nxp,ntc-threshold-microvolt:
+    description:
+      Hardware NTC protection threshold on the NTC pin, 2.346 mV resolution.
+      0 effectively disables the hardware trip.
+    minimum: 0
+    maximum: 2399958
+
+  nxp,dc-step-table:
+    $ref: /schemas/types.yaml#/definitions/uint32-matrix
+    description: |
+      Direct-charging steps in order. Each row is
+      <state-of-charge-limit-percent input-current-microamp float-microvolt>.
+      A session starts at the first step whose state-of-charge limit is above
+      the battery capacity. The next step is taken when the battery reaches the float
+      voltage and the input current has tapered to the next step's current.
+      Float voltages are capped by the monitored battery.
+    minItems: 1
+    maxItems: 4
+    items:
+      items:
+        - description: State of charge below which a session may start here
+          maximum: 100
+        - description: Input current in microamps
+          minimum: 1000000
+          maximum: 5000000
+        - description: Float voltage in microvolts
+          minimum: 3725000
+          maximum: 5000000
+
+  nxp,ntc-temp-table:
+    $ref: /schemas/types.yaml#/definitions/int32-matrix
+    description:
+      Board thermistor curve on the NTC pin as <microvolt millicelsius> pairs,
+      sorted by ascending voltage. Used to report the thermistor temperature
+      and to stop direct charging above nxp,ntc-temp-max-millicelsius.
+    minItems: 2
+    maxItems: 32
+    items:
+      items:
+        - description: NTC pin voltage in microvolts
+        - description: Temperature in millicelsius
+
+  nxp,ntc-temp-max-millicelsius:
+    description: Direct charging stops at or above this thermistor temperature.
+
+  nxp,pps-source:
+    $ref: /schemas/types.yaml#/definitions/phandle
+    description:
+      USB-C port controller whose TCPM source power supply drives the PPS
+      adapter.
+
+  nxp,main-charger:
+    $ref: /schemas/types.yaml#/definitions/phandle
+    description: Main (buck) charger, suspended while direct charging runs.
+
+  nxp,fuel-gauge:
+    $ref: /schemas/types.yaml#/definitions/phandle
+    description: Fuel gauge that reports the battery capacity.
+
+  io-channels:
+    maxItems: 1
+    description: Battery thermistor, processed value in millicelsius.
+
+  io-channel-names:
+    const: batt-therm
+
+dependencies:
+  nxp,ntc-temp-table: [ "nxp,ntc-temp-max-millicelsius" ]
+
+required:
+  - compatible
+  - reg
+  - nxp,input-current-limit-microamp
+  - nxp,sense-resistor-micro-ohms
+  - nxp,switching-frequency-hz
+  - nxp,ntc-threshold-microvolt
+  - nxp,dc-step-table
+  - nxp,pps-source
+  - nxp,main-charger
+  - nxp,fuel-gauge
+  - monitored-battery
+  - io-channels
+  - io-channel-names
+
+unevaluatedProperties: false
+
+examples:
+  - |
+    i2c {
+        #address-cells = <1>;
+        #size-cells = <0>;
+
+        charger@57 {
+            compatible = "nxp,pca9468";
+            reg = <0x57>;
+
+            nxp,input-current-limit-microamp = <2550000>;
+            nxp,sense-resistor-micro-ohms = <5000>;
+            nxp,switching-frequency-hz = <980000>;
+            nxp,ntc-threshold-microvolt = <0>;
+            nxp,dc-step-table = <12 2500000 4095000>,
+                                <50 2030000 4220000>,
+                                <100 1825000 4380000>;
+            nxp,ntc-temp-table = <105000 90000>, <426972 50000>,
+                                 <1367718 0>, <1625778 (-20000)>;
+            nxp,ntc-temp-max-millicelsius = <55000>;
+
+            nxp,pps-source = <&typec>;
+            nxp,main-charger = <&buck>;
+            nxp,fuel-gauge = <&fuel_gauge>;
+            monitored-battery = <&battery>;
+            io-channels = <&pmic_adc 0x4f>;
+            io-channel-names = "batt-therm";
+        };
+    };
