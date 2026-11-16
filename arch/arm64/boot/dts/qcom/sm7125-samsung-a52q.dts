@@ -13,6 +13,7 @@
 #include <dt-bindings/sound/qcom,q6asm.h>
 #include <dt-bindings/sound/qcom,q6dsp-lpass-ports.h>
 #include <dt-bindings/media/video-interfaces.h>
+#include <dt-bindings/usb/pd.h>
 #include "sm7125-samsung-common.dtsi"
 
 / {
@@ -324,10 +325,13 @@
 &i2c4 {
 	status = "okay";
 
-	usb-switch@25 {
+	sm5714_muic: usb-switch@25 {
 		compatible = "siliconmitus,sm5714-muic";
 		reg = <0x25>;
 		mode-switch;
+		vbus-supply = <&vreg_usb_otg_vbus>;
+		/* the charger itself waits for the Type-C port, which needs this mux */
+		post-init-providers = <&vreg_usb_otg_vbus>;
 
 		port {
 			sm5714_muic_ep: endpoint {
@@ -386,6 +390,8 @@
 };
 
 &i2c11 {
+	/* stock speed; PD replies have a ~25 ms budget */
+	clock-frequency = <400000>;
 	status = "okay";
 
 	sm5714_typec: typec@33 {
@@ -397,6 +403,8 @@
 		pinctrl-0 = <&typec_int>;
 
 		vbus-supply = <&vreg_usb_otg_vbus>;
+		/* the charger itself waits for this port's power supply */
+		post-init-providers = <&vreg_usb_otg_vbus>;
 
 		connector {
 			compatible = "usb-c-connector";
@@ -404,6 +412,31 @@
 			data-role = "dual";
 			try-power-role = "sink";
 			typec-power-opmode = "default";
+			self-powered;
+
+			/* stock: 5 V / 900 mA OTG */
+			source-pdos = <PDO_FIXED(5000, 900, PDO_FIXED_DUAL_ROLE |
+							    PDO_FIXED_SUSPEND |
+							    PDO_FIXED_USB_COMM |
+							    PDO_FIXED_DATA_SWAP)>;
+			/*
+			 * 9 V at the stock 15 W buck limit; the PPS APDO is for
+			 * the PCA9468 2:1 direct charger (needs >= 9.8 V, stock
+			 * input limit 2.5 A).
+			 */
+			sink-pdos = <PDO_FIXED(5000, 3000, PDO_FIXED_DUAL_ROLE |
+							   PDO_FIXED_USB_COMM |
+							   PDO_FIXED_DATA_SWAP)
+				     PDO_FIXED(9000, 1670, 0)
+				     PDO_PPS_APDO(3300, 11000, 2500)>;
+			/*
+			 * Kept low: TCPM rejects PPS requests below this power
+			 * and the PCA9468 loop steps down to ~1 A at ~8 V. TCPM
+			 * picks fixed PDOs by source power (ties: higher voltage).
+			 */
+			op-sink-microwatt = <7500000>;
+			/* MUIC BC1.2 detection (0.73 s DCD timer) sets the Rp-default current */
+			sink-bc12-completion-time-ms = <1000>;
 
 			ports {
 				#address-cells = <1>;
