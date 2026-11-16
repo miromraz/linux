@@ -79,11 +79,13 @@ config TYPEC_MUX_PTN36502
 config TYPEC_MUX_SM5714
 	tristate "Silicon Mitus SM5714 MUIC USB data switch driver"
 	depends on I2C
+	depends on POWER_SUPPLY
 	select REGMAP_I2C
 	help
 	  Driver for the USB D+/D- data switch in the Silicon Mitus SM5714
 	  MUIC, used as a Type-C mode switch to force the data lines onto the
-	  USB path while the port operates as a host.
+	  USB path while the port operates as a host. It also reports the
+	  BC1.2 charger type as a USB power supply.
 	  If compiled as a module, the module will be named sm5714-muic.
 
 config TYPEC_MUX_TUSB1046
