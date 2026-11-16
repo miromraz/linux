@@ -115,6 +115,9 @@
 #define DC_TA_IIN_OFFSET_UA		100000
 #define DC_IIN_DONE_UA			500000	/* a52q DT pca9468,input-itopoff */
 #define DC_MAX_RETRY			3
+/* stock sec_direct_charger: after 3 DC errors the buck charges until detach */
+#define DC_MAX_ERRORS			3
+#define DC_ERROR_RETRY_MS		10000
 #define DC_PDMSG_WAIT_MS		200
 #define DC_ENABLE_DELAY_MS		150
 #define DC_CC_CHECK_MS			10000
@@ -260,6 +263,8 @@ struct pca9468 {
 	unsigned long last_pps;
 	unsigned long pps_done;		/* end of the last TCPM request */
 	int retry_cnt;
+	int err_cnt;			/* DC errors since the adapter was attached */
+	unsigned long retry_at;		/* no new session before this after an error */
 	int step;
 	int step_cnt;
 	int v_float;
@@ -798,6 +803,25 @@ static void pca9468_dc_exit(struct pca9468 *chg, const char *reason)
 	power_supply_changed(chg->psy);
 }
 
+/*
+ * Leave DC after an error or a lost PPS contract that may be transient
+ * (hard or soft reset): retry later, up to DC_MAX_ERRORS per attach.
+ */
+static void pca9468_dc_fail(struct pca9468 *chg, const char *reason)
+{
+	pca9468_dc_exit(chg, reason);
+	if (++chg->err_cnt < DC_MAX_ERRORS) {
+		chg->latched = false;
+		chg->retry_at = jiffies + msecs_to_jiffies(DC_ERROR_RETRY_MS);
+		mod_delayed_work(chg->wq, &chg->dc_work, msecs_to_jiffies(DC_ERROR_RETRY_MS));
+		dev_info(chg->dev, "DC error %d of %d, retry in %d s\n", chg->err_cnt,
+			 DC_MAX_ERRORS, DC_ERROR_RETRY_MS / 1000);
+	} else {
+		dev_warn(chg->dev, "DC error %d: off until the adapter is detached\n",
+			 chg->err_cnt);
+	}
+}
+
 /* NULL when DC may run, else the reason it may not */
 static const char *pca9468_dc_blocked(struct pca9468 *chg)
 {
@@ -1266,7 +1290,7 @@ static int pca9468_dc_run(struct pca9468 *chg)
 	}
 	if (pca9468_psy_get(chg->pps, POWER_SUPPLY_PROP_ONLINE, &online) ||
 	    online != TCPM_PSY_PPS_ONLINE) {
-		pca9468_dc_exit(chg, "PPS lost");
+		pca9468_dc_fail(chg, "PPS lost");
 		return -ECANCELED;
 	}
 	if (pca9468_psy_get(chg->buck, POWER_SUPPLY_PROP_CHARGE_BEHAVIOUR, &buck) ||
@@ -1334,12 +1358,15 @@ static int pca9468_dc_idle(struct pca9468 *chg)
 		 */
 		if (type == POWER_SUPPLY_USB_TYPE_C) {
 			chg->latched = false;
+			chg->err_cnt = 0;
 			chg->health = POWER_SUPPLY_HEALTH_GOOD;
 		}
 		return -ENODEV;
 	}
 	if (chg->latched || !READ_ONCE(chg->dc_enabled))
 		return -EPERM;
+	if (time_before(jiffies, chg->retry_at))
+		return jiffies_to_msecs(chg->retry_at - jiffies);
 	if (type != POWER_SUPPLY_USB_TYPE_PD_PPS && type != POWER_SUPPLY_USB_TYPE_PD_PPS_SPR_AVS)
 		return -EOPNOTSUPP;
 
@@ -1365,7 +1392,7 @@ static void pca9468_dc_work(struct work_struct *work)
 		if (delay < 0 && chg->state != DC_IDLE) {
 			/* the start sequence failed */
 			dev_err(chg->dev, "DC start failed: %pe\n", ERR_PTR(delay));
-			pca9468_dc_exit(chg, "start failed");
+			pca9468_dc_fail(chg, "start failed");
 		}
 	} else {
 		delay = pca9468_dc_run(chg);
@@ -1377,7 +1404,7 @@ static void pca9468_dc_work(struct work_struct *work)
 			dev_err(chg->dev, "DC error: %pe\n", ERR_PTR(delay));
 			if (chg->health == POWER_SUPPLY_HEALTH_GOOD)
 				chg->health = POWER_SUPPLY_HEALTH_UNSPEC_FAILURE;
-			pca9468_dc_exit(chg, "error");
+			pca9468_dc_fail(chg, "error");
 		}
 	}
 	if (delay < 0)
@@ -1621,9 +1648,9 @@ static int pca9468_state_show(struct seq_file *s, void *unused)
 	pca9468_read_adc(chg, PCA9468_ADC_VBAT, &vbat);
 
 	/* unlocked snapshot: the worker may hold the lock for seconds */
-	seq_printf(s, "state: %s\nenabled: %d\nlatched: %d\nlast exit: %s\n",
+	seq_printf(s, "state: %s\nenabled: %d\nlatched: %d\nerrors: %d\nlast exit: %s\n",
 		   pca9468_dc_state_names[READ_ONCE(chg->state)], READ_ONCE(chg->dc_enabled),
-		   chg->latched, chg->exit_reason ?: "-");
+		   chg->latched, chg->err_cnt, chg->exit_reason ?: "-");
 	seq_printf(s, "step: %d\nv_float: %d\niin_cc: %d\n", chg->step, chg->v_float,
 		   chg->iin_cc);
 	seq_printf(s, "ta_vol: %d\nta_cur: %d\nta_target_vol: %d\nta_max_vol: %d\nta_max_cur: %d\n",
