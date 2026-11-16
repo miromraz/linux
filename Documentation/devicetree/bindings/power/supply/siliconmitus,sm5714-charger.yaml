@@ -15,6 +15,9 @@ description:
   exposed on its own I2C address. It controls battery charging, provides
   the USB OTG VBUS boost regulator and a torch LED output.
 
+allOf:
+  - $ref: power-supply.yaml#
+
 properties:
   compatible:
     const: siliconmitus,sm5714-charger
@@ -29,13 +32,15 @@ properties:
 
   siliconmitus,input-current-limit:
     $ref: /schemas/types.yaml#/definitions/uint32
-    description: Input (VBUS) current limit in mA.
+    description:
+      Input (VBUS) current limit in mA while the power source is unknown.
     minimum: 100
     maximum: 3000
 
   siliconmitus,charging-current:
     $ref: /schemas/types.yaml#/definitions/uint32
-    description: Fast-charging current in mA.
+    description:
+      Fast-charging current in mA while the power source is unknown.
     minimum: 100
     maximum: 3500
 
@@ -44,6 +49,31 @@ properties:
     description: Top-off (charge termination) current in mA.
     minimum: 100
     maximum: 675
+
+  monitored-battery:
+    description:
+      The battery; its constant-charge-voltage-max-microvolt sets the float
+      voltage.
+
+  power-supplies:
+    description:
+      The power source, usually the USB Type-C port. Its current, voltage
+      and USB type set the input current limit.
+
+  io-channels:
+    description:
+      ADC channels of the battery and the charger thermistor, each optional.
+      Without the battery thermistor the charger keeps the default currents.
+    minItems: 1
+    maxItems: 2
+
+  io-channel-names:
+    minItems: 1
+    maxItems: 2
+    items:
+      enum:
+        - batt-therm
+        - chg-therm
 
   usb-otg-vbus:
     type: object
@@ -55,7 +85,7 @@ required:
   - compatible
   - reg
 
-additionalProperties: false
+unevaluatedProperties: false
 
 examples:
   - |
@@ -71,6 +101,11 @@ examples:
             siliconmitus,input-current-limit = <1300>;
             siliconmitus,charging-current = <1300>;
             siliconmitus,topoff-current = <225>;
+
+            monitored-battery = <&battery>;
+            power-supplies = <&typec>;
+            io-channels = <&pmic_adc 0x4f>, <&pmic_adc 0x4d>;
+            io-channel-names = "batt-therm", "chg-therm";
 
             usb-otg-vbus {
                 regulator-name = "usb_otg_vbus";
