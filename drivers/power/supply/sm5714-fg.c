@@ -14,6 +14,7 @@
 #include <linux/kernel.h>
 #include <linux/mod_devicetable.h>
 #include <linux/module.h>
+#include <linux/mutex.h>
 #include <linux/power_supply.h>
 #include <linux/property.h>
 
@@ -27,6 +28,7 @@
 struct sm5714_fg {
 	struct power_supply *psy;
 	struct i2c_client *i2c;
+	struct mutex sram_lock;	/* SRAM address/data pair */
 	struct iio_channel *temp;
 	int charge_full_design_uah;
 };
@@ -45,11 +47,13 @@ static int sm5714_fg_read_sram(struct sm5714_fg *drv, u8 addr)
 {
 	int ret;
 
+	mutex_lock(&drv->sram_lock);
 	ret = i2c_smbus_write_word_data(drv->i2c, SM5714_FG_REG_SRAM_RADDR, addr);
-	if (ret < 0)
-		return ret;
+	if (ret >= 0)
+		ret = i2c_smbus_read_word_data(drv->i2c, SM5714_FG_REG_SRAM_RDATA);
+	mutex_unlock(&drv->sram_lock);
 
-	return i2c_smbus_read_word_data(drv->i2c, SM5714_FG_REG_SRAM_RDATA);
+	return ret;
 }
 
 /* SRAM words are sign-magnitude: bit 15 is the sign. */
@@ -147,6 +151,9 @@ static int sm5714_fg_probe(struct i2c_client *i2c)
 	if (!drv)
 		return -ENOMEM;
 	drv->i2c = i2c;
+	ret = devm_mutex_init(&i2c->dev, &drv->sram_lock);
+	if (ret)
+		return ret;
 
 	drv->temp = devm_iio_channel_get(&i2c->dev, "temp");
 	if (IS_ERR(drv->temp)) {
