@@ -8,6 +8,7 @@
 #include <linux/bits.h>
 #include <linux/delay.h>
 #include <linux/i2c.h>
+#include <linux/iio/consumer.h>
 #include <linux/kernel.h>
 #include <linux/ktime.h>
 #include <linux/leds.h>
@@ -79,10 +80,74 @@
 /* wake from suspend for the policy well within the 90 s watchdog */
 #define SM5714_WAKE_INTERVAL              ms_to_ktime(60000)
 
+/* Battery temperature zones, in the order of rising temperature */
+enum sm5714_zone {
+	SM5714_ZONE_COLD,
+	SM5714_ZONE_COOL3,
+	SM5714_ZONE_COOL2,
+	SM5714_ZONE_COOL1,
+	SM5714_ZONE_NORMAL,
+	SM5714_ZONE_WARM,
+	SM5714_ZONE_OVERHEAT,
+	SM5714_ZONE_OVERHEATLIMIT,
+};
+
+/*
+ * Zone boundaries in tenths of a degree Celsius. Boundary i separates
+ * zone i from zone i + 1. The cool boundaries are left upwards above the
+ * value, the hot ones are entered at the value. Leaving a zone towards
+ * NORMAL needs 1.9 degrees of hysteresis.
+ *
+ * The vendor limits are 0, 5, 15, 18, 42, 50 and 70 C on the vendor table
+ * for this NTC. Near 0 C the standard 100k table reads up to 0.6 degrees
+ * warmer for the same ADC code, so the cool limits are the vendor ones
+ * converted through the standard table. The hot side differs by less than
+ * 0.1 degree up to 50 C.
+ */
+static const int sm5714_zone_bound[] = { 6, 55, 152, 181, 420, 500, 700 };
+#define SM5714_ZONE_HYST                  19
+
+/* Charge current cap per zone in mA; 0 means no charging */
+static const int sm5714_zone_ichg[] = {
+	[SM5714_ZONE_COLD]		= 0,
+	[SM5714_ZONE_COOL3]		= 437,
+	[SM5714_ZONE_COOL2]		= 1047,
+	[SM5714_ZONE_COOL1]		= SM5714_CHARGE_MAX_MA,
+	[SM5714_ZONE_NORMAL]		= SM5714_CHARGE_MAX_MA,
+	[SM5714_ZONE_WARM]		= 1563,
+	[SM5714_ZONE_OVERHEAT]		= 0,
+	[SM5714_ZONE_OVERHEATLIMIT]	= 0,
+};
+
+#define SM5714_WARM_FLOAT_MV              4150
+#define SM5714_WARM_RECHARGE_MV           4000
+#define SM5714_WARM_BUCK_ON_MV            4100
+
+/*
+ * Charger thermistor limits, in tenths of a degree on the standard 100k
+ * table, which reads 1.0..2.0 degrees hotter than the vendor table for
+ * this NTC: vendor 55.5/53.0 degrees become 56.9/54.3.
+ */
+#define SM5714_CHG_HOT_LIMIT              569
+#define SM5714_CHG_HOT_RELEASE            543
+#define SM5714_CHG_BUCK_OFF               700
+
+/*
+ * Mix limit: a warm battery (42.0 C, released at 39.0 C) next to a hot
+ * charger (vendor 50.0 C, 51.3 C here) caps the input to what charges
+ * at the first top-off current plus 50 mA: float * 700 mA / (0.9 * VBUS).
+ */
+#define SM5714_MIX_BATT_HOT               420
+#define SM5714_MIX_BATT_RELEASE           390
+#define SM5714_MIX_CHG_HOT                513
+#define SM5714_MIX_INPUT_MA               (650 + 50)
+
 struct sm5714_charger {
 	struct device *dev;
 	struct power_supply *psy;
 	struct regmap *regmap;
+	struct iio_channel *batt_therm;
+	struct iio_channel *chg_therm;
 	struct delayed_work work;
 	struct alarm alarm;
 	bool use_autostop;
@@ -97,7 +162,18 @@ struct sm5714_charger {
 	int user_charge_ma;	/* 0: not set */
 	int float_mv;
 	bool vbus;
+	int zone;
+	bool zone_init;
+	bool chg_hot;
+	bool chg_limit;
+	bool mix_limit;
+	bool hot_buck_off;
+	int vbat_low_runs;
+	bool hold;
 	bool charging;
+	int batt_temp;
+	int chg_temp;
+	bool chg_temp_valid;
 	int usb_type;
 	int health;
 	int status;
@@ -125,6 +201,7 @@ static enum power_supply_property sm5714_charger_props[] = {
 	POWER_SUPPLY_PROP_CONSTANT_CHARGE_CURRENT_MAX,
 	POWER_SUPPLY_PROP_CONSTANT_CHARGE_VOLTAGE,
 	POWER_SUPPLY_PROP_CONSTANT_CHARGE_VOLTAGE_MAX,
+	POWER_SUPPLY_PROP_TEMP,
 	POWER_SUPPLY_PROP_CHARGE_BEHAVIOUR,
 };
 
@@ -356,6 +433,42 @@ out:
 	return ret;
 }
 
+static int sm5714_read_temp(struct iio_channel *chan, int *temp)
+{
+	int ret, val;
+
+	ret = iio_read_channel_processed(chan, &val);
+	if (ret < 0)
+		return ret;
+
+	/* milli-degrees to tenths of a degree Celsius */
+	*temp = val / 100;
+	return 0;
+}
+
+static int sm5714_zone(int temp, int cur)
+{
+	int i, zone = SM5714_ZONE_COLD;
+
+	for (i = 0; i < ARRAY_SIZE(sm5714_zone_bound); i++) {
+		int bound = sm5714_zone_bound[i];
+
+		if (i < SM5714_ZONE_NORMAL) {
+			if (cur <= i)
+				bound += SM5714_ZONE_HYST;
+			if (temp > bound)
+				zone = i + 1;
+		} else {
+			if (cur > i)
+				bound -= SM5714_ZONE_HYST;
+			if (temp >= bound)
+				zone = i + 1;
+		}
+	}
+
+	return zone;
+}
+
 /*
  * Input and charge current the power source allows, from the supplier
  * power supply (the Type-C port). src->known is false when it reports
@@ -424,6 +537,24 @@ static void sm5714_source_limits(struct power_supply *psy, struct sm5714_source 
 	}
 }
 
+/* Battery voltage from the fuel gauge of the same SM5714, 0 if unknown or implausible */
+static int sm5714_vbat_mv(void)
+{
+	union power_supply_propval val;
+	struct power_supply *fg;
+	int ret;
+
+	fg = power_supply_get_by_name("sm5714-fg");
+	if (!fg)
+		return 0;
+	ret = power_supply_get_property(fg, POWER_SUPPLY_PROP_VOLTAGE_NOW, &val);
+	power_supply_put(fg);
+	if (ret || val.intval < 2500000 || val.intval > 4700000)
+		return 0;
+
+	return val.intval / 1000;
+}
+
 static int sm5714_set_charging(struct sm5714_charger *drv, bool enable, int input_ma)
 {
 	unsigned int cntl1;
@@ -485,15 +616,38 @@ static int sm5714_set_wdt(struct sm5714_charger *drv, bool enable, unsigned int 
 				 SM5714_CHG_WDTCNTL_KICK, SM5714_CHG_WDTCNTL_KICK);
 }
 
+static void sm5714_enter_zone(struct sm5714_charger *drv, int zone, int vbat)
+{
+	if (drv->batt_therm)
+		dev_info(drv->dev, "battery %s%d.%d C: zone %d -> %d, vbat %d mV\n",
+			 drv->batt_temp < 0 ? "-" : "", abs(drv->batt_temp) / 10,
+			 abs(drv->batt_temp) % 10, drv->zone, zone, vbat);
+
+	drv->hold = false;
+	drv->hot_buck_off = false;
+
+	/* swelling rules: keep high voltages out of a warm battery */
+	if (zone == SM5714_ZONE_WARM || zone == SM5714_ZONE_OVERHEAT) {
+		if (!vbat || vbat > SM5714_WARM_FLOAT_MV)
+			drv->hot_buck_off = true;
+		else if (zone == SM5714_ZONE_WARM && vbat > SM5714_WARM_RECHARGE_MV)
+			drv->hold = true;
+	}
+
+	drv->zone = zone;
+}
+
 /*
  * Apply the charging policy; called with the lock held. The source limits
- * are read before taking it.
+ * and the battery voltage are read before taking it.
  */
-static bool sm5714_policy(struct sm5714_charger *drv, const struct sm5714_source *src)
+static bool sm5714_policy(struct sm5714_charger *drv, const struct sm5714_source *src,
+			  int vbat)
 {
-	int input_ma, charge_ma, ret, health;
+	int input_ma, charge_ma, float_mv;
+	int zone, ret, health;
 	unsigned int st1, st2;
-	bool vbus, charging, buck_off;
+	bool vbus, charging, buck_off, fault = false;
 	int old_status = drv->status, old_health = drv->health;
 	bool old_vbus = drv->vbus;
 
@@ -515,21 +669,100 @@ static bool sm5714_policy(struct sm5714_charger *drv, const struct sm5714_source
 	}
 	drv->vbus = vbus;
 
-	/*
-	 * Currents: source, user, and the board defaults as an upper bound
-	 * as long as nothing watches the battery temperature.
-	 */
-	input_ma = src->known ? src->input_ma : drv->default_input_ma;
-	charge_ma = src->known ? src->charge_ma : drv->default_charge_ma;
+	/* battery thermistor: zones with hysteresis */
+	zone = SM5714_ZONE_NORMAL;
+	if (drv->batt_therm) {
+		ret = sm5714_read_temp(drv->batt_therm, &drv->batt_temp);
+		if (ret) {
+			dev_err_ratelimited(drv->dev, "battery temperature: %d\n", ret);
+			fault = true;
+		} else {
+			zone = sm5714_zone(drv->batt_temp, drv->zone_init ? drv->zone :
+					   SM5714_ZONE_NORMAL);
+		}
+	}
+	/* a read error is no zone change: keep the swelling state */
+	if (!fault && (!drv->zone_init || zone != drv->zone)) {
+		sm5714_enter_zone(drv, zone, vbat);
+		drv->zone_init = true;
+	}
+
+	/* below 4100 mV, twice in a row, the buck comes back, still without charging */
+	if (drv->hot_buck_off && vbat && vbat < SM5714_WARM_BUCK_ON_MV) {
+		if (++drv->vbat_low_runs >= 2) {
+			drv->hot_buck_off = false;
+			drv->hold = true;
+		}
+	} else {
+		drv->vbat_low_runs = 0;
+	}
+	if (drv->hold && vbat && vbat <= SM5714_WARM_RECHARGE_MV)
+		drv->hold = false;
+
+	/* charger thermistor */
+	if (drv->chg_therm) {
+		ret = sm5714_read_temp(drv->chg_therm, &drv->chg_temp);
+		drv->chg_temp_valid = !ret;
+		if (ret) {
+			dev_err_ratelimited(drv->dev, "charger temperature: %d\n", ret);
+			fault = true;
+		} else {
+			if (drv->chg_temp >= SM5714_CHG_BUCK_OFF)
+				drv->chg_hot = true;
+			else if (drv->chg_temp < SM5714_CHG_BUCK_OFF - SM5714_ZONE_HYST)
+				drv->chg_hot = false;
+			if (drv->chg_temp >= SM5714_CHG_HOT_LIMIT)
+				drv->chg_limit = true;
+			else if (drv->chg_temp <= SM5714_CHG_HOT_RELEASE)
+				drv->chg_limit = false;
+		}
+	}
+
+	if (drv->batt_therm && drv->chg_therm && !fault) {
+		if (drv->batt_temp >= SM5714_MIX_BATT_HOT && drv->chg_temp >= SM5714_MIX_CHG_HOT)
+			drv->mix_limit = true;
+		else if (drv->batt_temp <= SM5714_MIX_BATT_RELEASE)
+			drv->mix_limit = false;
+	}
+
+	/* currents: source, user, vendor maximum, zone, charger temperature */
+	input_ma = src->known ? src->input_ma :
+		   drv->user_input_ma ? SM5714_INPUT_MAX_MA : drv->default_input_ma;
+	charge_ma = src->known ? src->charge_ma :
+		    drv->user_charge_ma ? SM5714_CHARGE_MAX_MA : drv->default_charge_ma;
 	if (drv->user_input_ma)
 		input_ma = min(input_ma, drv->user_input_ma);
 	if (drv->user_charge_ma)
 		charge_ma = min(charge_ma, drv->user_charge_ma);
-	input_ma = min3(input_ma, drv->default_input_ma, SM5714_INPUT_MAX_MA);
-	charge_ma = min3(charge_ma, drv->default_charge_ma, SM5714_CHARGE_MAX_MA);
+	if (!drv->batt_therm) {
+		/* no temperature policy: stay at the board defaults */
+		input_ma = min(input_ma, drv->default_input_ma);
+		charge_ma = min(charge_ma, drv->default_charge_ma);
+	}
+	input_ma = min(input_ma, SM5714_INPUT_MAX_MA);
+	charge_ma = min3(charge_ma, SM5714_CHARGE_MAX_MA, sm5714_zone_ichg[drv->zone]);
+	if (drv->mix_limit)
+		input_ma = min3(input_ma, SM5714_MIX_INPUT_MA,
+				drv->float_mv * SM5714_MIX_INPUT_MA * 10 / (src->mv * 9));
+	if (drv->chg_limit) {
+		if (src->mv > SM5714_HV_MV) {
+			input_ma = min(input_ma, 1000);
+			charge_ma = min(charge_ma, 1400);
+		} else if (src->mv * input_ma >= 14500 * 1000) {
+			input_ma = min(input_ma, 1800);
+			charge_ma = min(charge_ma, 2100);
+		}
+	}
 
-	buck_off = drv->behaviour == POWER_SUPPLY_CHARGE_BEHAVIOUR_FORCE_DISCHARGE;
-	charging = vbus && drv->behaviour == POWER_SUPPLY_CHARGE_BEHAVIOUR_AUTO;
+	float_mv = drv->float_mv;
+	if (drv->zone == SM5714_ZONE_WARM)
+		float_mv = min(float_mv, SM5714_WARM_FLOAT_MV);
+
+	buck_off = drv->behaviour == POWER_SUPPLY_CHARGE_BEHAVIOUR_FORCE_DISCHARGE ||
+		   drv->zone == SM5714_ZONE_OVERHEATLIMIT || drv->chg_hot || drv->hot_buck_off;
+	charging = vbus && !fault && !buck_off && charge_ma &&
+		   drv->behaviour == POWER_SUPPLY_CHARGE_BEHAVIOUR_AUTO &&
+		   !drv->hold;
 
 	drv->charging = charging;
 
@@ -545,7 +778,7 @@ static bool sm5714_policy(struct sm5714_charger *drv, const struct sm5714_source
 	drv->buck_off = buck_off;
 	ret = chg_set_charging_current(drv, charge_ma);
 	if (!ret)
-		ret = chg_set_float_voltage(drv, drv->float_mv);
+		ret = chg_set_float_voltage(drv, float_mv);
 	if (!ret && !buck_off)
 		ret = sm5714_update_op_mode(drv);
 	if (!ret && drv->charging)
@@ -559,23 +792,34 @@ static bool sm5714_policy(struct sm5714_charger *drv, const struct sm5714_source
 	if (ret)
 		dev_err(drv->dev, "failed to apply charging policy: %d\n", ret);
 
-	if (vbus)
-		health = POWER_SUPPLY_HEALTH_GOOD;
-	else if (st1 & SM5714_CHG_STATUS1_VBUSOVP)
+	if (fault)
+		health = POWER_SUPPLY_HEALTH_UNSPEC_FAILURE;
+	else if (!vbus && (st1 & SM5714_CHG_STATUS1_VBUSOVP))
 		health = POWER_SUPPLY_HEALTH_OVERVOLTAGE;
+	else if (drv->zone == SM5714_ZONE_OVERHEATLIMIT || drv->chg_hot)
+		health = POWER_SUPPLY_HEALTH_HOT;
+	else if (drv->zone == SM5714_ZONE_OVERHEAT)
+		health = POWER_SUPPLY_HEALTH_OVERHEAT;
+	else if (drv->zone == SM5714_ZONE_WARM)
+		health = POWER_SUPPLY_HEALTH_WARM;
+	else if (drv->zone == SM5714_ZONE_COLD)
+		health = POWER_SUPPLY_HEALTH_COLD;
+	else if (drv->zone < SM5714_ZONE_NORMAL)
+		health = POWER_SUPPLY_HEALTH_COOL;
 	else
-		health = POWER_SUPPLY_HEALTH_UNKNOWN;
+		health = POWER_SUPPLY_HEALTH_GOOD;
 	drv->health = health;
 
-	if (!vbus || buck_off)
+	if (!vbus || drv->behaviour == POWER_SUPPLY_CHARGE_BEHAVIOUR_FORCE_DISCHARGE)
 		drv->status = POWER_SUPPLY_STATUS_DISCHARGING;
 	else if (charging)
 		drv->status = POWER_SUPPLY_STATUS_CHARGING;
 	else
 		drv->status = POWER_SUPPLY_STATUS_NOT_CHARGING;
 
-	dev_dbg(drv->dev, "vbus %d in %d chg %d on %d buck_off %d\n",
-		vbus, input_ma, charge_ma, charging, buck_off);
+	dev_dbg(drv->dev, "vbus %d zone %d temp %d/%d vbat %d in %d chg %d fv %d on %d off %d\n",
+		vbus, drv->zone, drv->batt_temp, drv->chg_temp, vbat, input_ma, charge_ma,
+		float_mv, charging, buck_off);
 
 	return drv->status != old_status || drv->health != old_health || vbus != old_vbus;
 }
@@ -584,6 +828,7 @@ static void sm5714_charger_update(struct sm5714_charger *drv)
 {
 	struct sm5714_source src;
 	bool changed;
+	int vbat;
 
 	/*
 	 * Other power supplies take their own locks, and the Type-C port
@@ -591,9 +836,10 @@ static void sm5714_charger_update(struct sm5714_charger *drv)
 	 * held: never call them with drv->lock held.
 	 */
 	sm5714_source_limits(drv->psy, &src);
+	vbat = sm5714_vbat_mv();
 
 	mutex_lock(&drv->lock);
-	changed = sm5714_policy(drv, &src);
+	changed = sm5714_policy(drv, &src, vbat);
 	mutex_unlock(&drv->lock);
 
 	if (changed)
@@ -710,6 +956,11 @@ static int sm5714_charger_get_property(struct power_supply *psy,
 	case POWER_SUPPLY_PROP_CONSTANT_CHARGE_VOLTAGE_MAX:
 		val->intval = drv->float_mv * 1000;
 		break;
+	case POWER_SUPPLY_PROP_TEMP:
+		if (!drv->chg_temp_valid)
+			return -ENODATA;
+		val->intval = drv->chg_temp;
+		break;
 	case POWER_SUPPLY_PROP_CHARGE_BEHAVIOUR:
 		val->intval = drv->behaviour;
 		break;
@@ -804,6 +1055,15 @@ static void sm5714_charger_stop_work(void *data)
 	pm_relax(&drv->psy->dev);
 }
 
+static struct iio_channel *sm5714_get_iio(struct device *dev, const char *name)
+{
+	struct iio_channel *chan = devm_iio_channel_get(dev, name);
+
+	if (IS_ERR(chan) && PTR_ERR(chan) == -ENODEV)
+		return NULL;
+	return chan;
+}
+
 static int sm5714_charger_init(struct device *dev, struct sm5714_charger *drv)
 {
 	static const u8 option_regs[] = { 0xEA, 0xED, 0xE4, 0xCB };
@@ -882,6 +1142,18 @@ static int sm5714_charger_probe(struct i2c_client *i2c)
 	drv->regmap = devm_regmap_init_i2c(i2c, &sm5714_charger_regmap);
 	if (IS_ERR(drv->regmap))
 		return PTR_ERR(drv->regmap);
+
+	drv->batt_therm = sm5714_get_iio(dev, "batt-therm");
+	if (IS_ERR(drv->batt_therm))
+		return dev_err_probe(dev, PTR_ERR(drv->batt_therm),
+				     "failed to get battery thermistor\n");
+	if (!drv->batt_therm)
+		dev_warn(dev, "no battery thermistor, charging at the default currents\n");
+
+	drv->chg_therm = sm5714_get_iio(dev, "chg-therm");
+	if (IS_ERR(drv->chg_therm))
+		return dev_err_probe(dev, PTR_ERR(drv->chg_therm),
+				     "failed to get charger thermistor\n");
 
 	error = sm5714_charger_init(dev, drv);
 	if (error)
@@ -975,3 +1247,4 @@ module_i2c_driver(sm5714_charger_driver);
 MODULE_DESCRIPTION("Samsung SM5714-CHARGER");
 MODULE_AUTHOR("map220v <map220v300@gmail.com>");
 MODULE_LICENSE("GPL");
+MODULE_IMPORT_NS("IIO_CONSUMER");
