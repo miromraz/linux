@@ -91,4 +91,18 @@ config TYPEC_QCOM_PMIC
 	  This driver enables Type-C role switching, orientation, Alternate
 	  mode and Power Delivery support both for VBUS and VCONN.
 
+config TYPEC_SM5714
+	tristate "Silicon Mitus SM5714 Type-C and PD controller driver"
+	depends on I2C
+	depends on REGULATOR
+	select REGMAP_I2C
+	help
+	  Say Y or M here if your system uses the Type-C and USB Power
+	  Delivery block of the Silicon Mitus SM5714 combo PMIC. The driver
+	  connects its CC detection and PD PHY to the Type-C Port Controller
+	  Manager, which negotiates power and data roles and PD contracts.
+
+	  If you choose to build this driver as a module, it will be called
+	  sm5714.
+
 endif # TYPEC_TCPM

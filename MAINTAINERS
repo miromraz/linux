@@ -25132,12 +25132,12 @@ S:	Maintained
 F:	Documentation/devicetree/bindings/usb/siliconmitus,sm5714-muic.yaml
 F:	drivers/usb/typec/mux/sm5714-muic.c
 
-SILICON MITUS SM5714 TYPE-C CC DRIVER
+SILICON MITUS SM5714 TYPE-C AND PD DRIVER
 M:	Miroslav Mráz <miroslav.mraz@techmania.cz>
 L:	linux-usb@vger.kernel.org
 S:	Maintained
 F:	Documentation/devicetree/bindings/usb/siliconmitus,sm5714-cc.yaml
-F:	drivers/usb/typec/sm5714-cc.c
+F:	drivers/usb/typec/tcpm/sm5714.c
 
 SILICON MOTION SM712 FRAME BUFFER DRIVER
 M:	Sudip Mukherjee <sudipm.mukherjee@gmail.com>
