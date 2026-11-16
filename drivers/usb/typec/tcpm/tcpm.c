@@ -3891,6 +3891,15 @@ static void tcpm_pd_ctrl_request(struct tcpm_port *port,
 		case SRC_READY:
 		case SNK_READY:
 			if (port->vdm_state > VDM_STATE_READY) {
+				/*
+				 * A partner that does not support Discover Identity
+				 * answers Not_Supported. Discovery is then complete;
+				 * otherwise it is sent again after every new contract.
+				 */
+				if (port->ams == DISCOVER_IDENTITY && rx_sop_type == TCPC_TX_SOP &&
+				    port->tx_sop_type == TCPC_TX_SOP)
+					tcpm_update_vdm_discovery_state(port,
+									VDM_DISCOVERY_COMPLETE);
 				port->vdm_state = VDM_STATE_DONE;
 				if (tcpm_vdm_ams(port))
 					tcpm_ams_finish(port);
