@@ -6,6 +6,7 @@
 #include <linux/alarmtimer.h>
 #include <linux/bitfield.h>
 #include <linux/bits.h>
+#include <linux/debugfs.h>
 #include <linux/delay.h>
 #include <linux/i2c.h>
 #include <linux/iio/consumer.h>
@@ -151,6 +152,8 @@ static const int sm5714_zone_ichg[] = {
 #define SM5714_TIMER_RECHARGE_BUDGET      (5400LL * 1000 * SM5714_TIMER_CURRENT_MA)
 #define SM5714_TIMER_IDLE_RUNS            5
 
+#define SM5714_TEMP_NONE                  INT_MIN
+
 struct sm5714_charger {
 	struct device *dev;
 	struct power_supply *psy;
@@ -192,6 +195,8 @@ struct sm5714_charger {
 	int usb_type;
 	int health;
 	int status;
+	int fake_batt_temp;
+	int fake_chg_temp;
 	struct led_classdev torch_led;
 };
 
@@ -448,9 +453,14 @@ out:
 	return ret;
 }
 
-static int sm5714_read_temp(struct iio_channel *chan, int *temp)
+static int sm5714_read_temp(struct iio_channel *chan, int fake, int *temp)
 {
 	int ret, val;
+
+	if (fake != SM5714_TEMP_NONE) {
+		*temp = fake;
+		return 0;
+	}
 
 	ret = iio_read_channel_processed(chan, &val);
 	if (ret < 0)
@@ -693,7 +703,7 @@ static bool sm5714_policy(struct sm5714_charger *drv, const struct sm5714_source
 	/* battery thermistor: zones with hysteresis */
 	zone = SM5714_ZONE_NORMAL;
 	if (drv->batt_therm) {
-		ret = sm5714_read_temp(drv->batt_therm, &drv->batt_temp);
+		ret = sm5714_read_temp(drv->batt_therm, drv->fake_batt_temp, &drv->batt_temp);
 		if (ret) {
 			dev_err_ratelimited(drv->dev, "battery temperature: %d\n", ret);
 			fault = true;
@@ -722,7 +732,7 @@ static bool sm5714_policy(struct sm5714_charger *drv, const struct sm5714_source
 
 	/* charger thermistor */
 	if (drv->chg_therm) {
-		ret = sm5714_read_temp(drv->chg_therm, &drv->chg_temp);
+		ret = sm5714_read_temp(drv->chg_therm, drv->fake_chg_temp, &drv->chg_temp);
 		drv->chg_temp_valid = !ret;
 		if (ret) {
 			dev_err_ratelimited(drv->dev, "charger temperature: %d\n", ret);
@@ -1120,6 +1130,70 @@ static const struct regmap_config sm5714_charger_regmap = {
 	.val_bits	= 8,
 };
 
+#ifdef CONFIG_DEBUG_FS
+/* Fake temperatures in tenths of a degree; out of -40..100 degrees clears */
+static int sm5714_fake_temp_set(struct sm5714_charger *drv, int *fake, u64 val)
+{
+	int temp = (s64)val;
+
+	mutex_lock(&drv->lock);
+	*fake = (temp < -400 || temp > 1000) ? SM5714_TEMP_NONE : temp;
+	mutex_unlock(&drv->lock);
+
+	sm5714_charger_update(drv, false);
+	return 0;
+}
+
+static int sm5714_fake_batt_temp_get(void *data, u64 *val)
+{
+	*val = (s64)((struct sm5714_charger *)data)->fake_batt_temp;
+	return 0;
+}
+
+static int sm5714_fake_batt_temp_set(void *data, u64 val)
+{
+	struct sm5714_charger *drv = data;
+
+	return sm5714_fake_temp_set(drv, &drv->fake_batt_temp, val);
+}
+
+static int sm5714_fake_chg_temp_get(void *data, u64 *val)
+{
+	*val = (s64)((struct sm5714_charger *)data)->fake_chg_temp;
+	return 0;
+}
+
+static int sm5714_fake_chg_temp_set(void *data, u64 val)
+{
+	struct sm5714_charger *drv = data;
+
+	return sm5714_fake_temp_set(drv, &drv->fake_chg_temp, val);
+}
+
+DEFINE_DEBUGFS_ATTRIBUTE_SIGNED(sm5714_fake_batt_temp_fops, sm5714_fake_batt_temp_get,
+				sm5714_fake_batt_temp_set, "%lld\n");
+DEFINE_DEBUGFS_ATTRIBUTE_SIGNED(sm5714_fake_chg_temp_fops, sm5714_fake_chg_temp_get,
+				sm5714_fake_chg_temp_set, "%lld\n");
+
+static void sm5714_debugfs_remove(void *data)
+{
+	debugfs_remove_recursive(data);
+}
+
+static void sm5714_debugfs_init(struct sm5714_charger *drv)
+{
+	struct dentry *dir = debugfs_create_dir("sm5714-charger", NULL);
+
+	debugfs_create_file_unsafe("fake_batt_temp", 0600, dir, drv,
+				   &sm5714_fake_batt_temp_fops);
+	debugfs_create_file_unsafe("fake_chg_temp", 0600, dir, drv,
+				   &sm5714_fake_chg_temp_fops);
+	devm_add_action_or_reset(drv->dev, sm5714_debugfs_remove, dir);
+}
+#else
+static void sm5714_debugfs_init(struct sm5714_charger *drv) { }
+#endif
+
 static void sm5714_charger_stop_work(void *data)
 {
 	struct sm5714_charger *drv = data;
@@ -1200,6 +1274,8 @@ static int sm5714_charger_probe(struct i2c_client *i2c)
 	drv->dev = dev;
 	drv->default_input_ma = 500;
 	drv->default_charge_ma = 500;
+	drv->fake_batt_temp = SM5714_TEMP_NONE;
+	drv->fake_chg_temp = SM5714_TEMP_NONE;
 	drv->timer_budget = SM5714_TIMER_BUDGET;
 	drv->health = POWER_SUPPLY_HEALTH_UNKNOWN;
 	drv->status = POWER_SUPPLY_STATUS_UNKNOWN;
@@ -1290,6 +1366,7 @@ static int sm5714_charger_probe(struct i2c_client *i2c)
 	if (error)
 		return error;
 
+	sm5714_debugfs_init(drv);
 	enable_delayed_work(&drv->work);
 	queue_delayed_work(system_freezable_wq, &drv->work, 0);
 
