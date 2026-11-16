@@ -12,8 +12,9 @@ maintainers:
 description:
   The SM5714 is a combo PMIC integrating a charger, a fuel gauge and a
   Type-C/USB block. This binding describes the fuel gauge block, which is
-  exposed on its own I2C address and reports battery voltage, current,
-  temperature and state of charge.
+  exposed on its own I2C address and reports battery voltage, current
+  and state of charge. The battery temperature comes from an external
+  thermistor read through an ADC channel.
 
 properties:
   compatible:
@@ -23,6 +24,14 @@ properties:
     maxItems: 1
 
   monitored-battery: true
+
+  io-channels:
+    items:
+      - description: ADC channel of the battery thermistor
+
+  io-channel-names:
+    items:
+      - const: temp
 
 required:
   - compatible
@@ -39,6 +48,8 @@ examples:
         fuel-gauge@71 {
             compatible = "siliconmitus,sm5714-fg";
             reg = <0x71>;
+            io-channels = <&pmic_adc 0x4f>;
+            io-channel-names = "temp";
         };
     };
 ...
