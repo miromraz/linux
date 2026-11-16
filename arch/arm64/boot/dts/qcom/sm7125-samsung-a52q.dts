@@ -340,7 +340,7 @@
 		};
 	};
 
-	charger@49 {
+	sm5714_charger: charger@49 {
 		compatible = "siliconmitus,sm5714-charger";
 		reg = <0x49>;
 
@@ -360,7 +360,55 @@
 		};
 	};
 
-	fuel-gauge@71 {
+	charger@57 {
+		compatible = "nxp,pca9468";
+		reg = <0x57>;
+
+		/* Values from the stock atoll-sec-a52q-battery-r04.dtsi */
+		nxp,input-current-limit-microamp = <2550000>;
+		nxp,sense-resistor-micro-ohms = <5000>;
+		nxp,switching-frequency-hz = <980000>;
+		nxp,ntc-threshold-microvolt = <0>;
+		/* battery,dc_step_chg_cond_soc, val_iout / 2, val_vfloat */
+		nxp,dc-step-table = <12 2500000 4095000>,
+				    <50 2030000 4220000>,
+				    <100 1825000 4380000>;
+		/* battery,dchg_temp_table_adc/data */
+		nxp,ntc-temp-table = <105000 90000>,
+				     <129030 85000>,
+				     <154836 80000>,
+				     <182988 75000>,
+				     <218178 70000>,
+				     <258060 65000>,
+				     <304980 60000>,
+				     <361284 55000>,
+				     <426972 50000>,
+				     <499698 45000>,
+				     <577116 40000>,
+				     <668610 35000>,
+				     <769488 30000>,
+				     <872712 25000>,
+				     <978282 20000>,
+				     <1081506 15000>,
+				     <1184730 10000>,
+				     <1280916 5000>,
+				     <1367718 0>,
+				     <1447482 (-5000)>,
+				     <1515516 (-10000)>,
+				     <1576512 (-15000)>,
+				     <1625778 (-20000)>;
+		/* stock derates at 55.5 C (battery,chg_high_temp); stop DC instead */
+		nxp,ntc-temp-max-millicelsius = <55000>;
+
+		nxp,pps-source = <&sm5714_typec>;
+		nxp,main-charger = <&sm5714_charger>;
+		nxp,fuel-gauge = <&sm5714_fg>;
+		monitored-battery = <&battery>;
+		io-channels = <&pm6150_adc ADC5_AMUX_THM3_100K_PU>;
+		io-channel-names = "batt-therm";
+	};
+
+	sm5714_fg: fuel-gauge@71 {
 		compatible = "siliconmitus,sm5714-fg";
 		reg = <0x71>;
 
