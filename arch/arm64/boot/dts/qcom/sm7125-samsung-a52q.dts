@@ -26,6 +26,7 @@
 		charge-full-design-microamp-hours = <4500000>;
 		voltage-max-design-microvolt = <4380000>;
 		voltage-min-design-microvolt = <3400000>;
+		constant-charge-voltage-max-microvolt = <4380000>;
 	};
 
 	vreg_nfc_pvdd: regulator-nfc-pvdd {
@@ -344,6 +345,12 @@
 		siliconmitus,charging-current = <1300>;
 		siliconmitus,topoff-current = <225>;
 
+		monitored-battery = <&battery>;
+		power-supplies = <&sm5714_typec>;
+		io-channels = <&pm6150_adc ADC5_AMUX_THM3_100K_PU>,
+			      <&pm6150_adc ADC5_AMUX_THM1_100K_PU>;
+		io-channel-names = "batt-therm", "chg-therm";
+
 		vreg_usb_otg_vbus: usb-otg-vbus {
 			regulator-name = "usb_otg_vbus";
 		};
@@ -381,7 +388,7 @@
 &i2c11 {
 	status = "okay";
 
-	typec@33 {
+	sm5714_typec: typec@33 {
 		compatible = "siliconmitus,sm5714-cc";
 		reg = <0x33>;
 		interrupts-extended = <&tlmm 104 IRQ_TYPE_LEVEL_LOW>;
