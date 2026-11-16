@@ -164,6 +164,7 @@ struct sm5714_charger {
 	struct alarm alarm;
 	bool use_autostop;
 	struct mutex lock;	/* everything below and the operating mode */
+	bool shutdown;
 	bool otg;
 	bool torch;
 	bool buck_off;
@@ -176,6 +177,7 @@ struct sm5714_charger {
 	bool vbus;
 	int zone;
 	bool zone_init;
+	bool zone_valid;
 	bool chg_hot;
 	bool chg_limit;
 	bool mix_limit;
@@ -390,8 +392,12 @@ static int sm5714_otg_set(struct regulator_dev *rdev, bool on)
 	int ret;
 
 	mutex_lock(&drv->lock);
-	drv->otg = on;
-	ret = sm5714_update_op_mode(drv);
+	if (drv->shutdown) {
+		ret = 0;
+	} else {
+		drv->otg = on;
+		ret = sm5714_update_op_mode(drv);
+	}
 	mutex_unlock(&drv->lock);
 
 	return ret;
@@ -436,6 +442,9 @@ static int sm5714_torch_set(struct led_classdev *led, enum led_brightness b)
 	int ret;
 
 	mutex_lock(&drv->lock);
+	ret = 0;
+	if (drv->shutdown)
+		goto out;
 	if (b) {
 		ret = regmap_update_bits(drv->regmap, SM5714_CHG_REG_FLEDCNTL2,
 					 0x7 << 4, (b - 1) << 4);
@@ -717,6 +726,7 @@ static bool sm5714_policy(struct sm5714_charger *drv, const struct sm5714_source
 		sm5714_enter_zone(drv, zone, vbat);
 		drv->zone_init = true;
 	}
+	drv->zone_valid = !fault;
 
 	/* below 4100 mV, twice in a row, the buck comes back, still without charging */
 	if (drv->hot_buck_off && vbat && vbat < SM5714_WARM_BUCK_ON_MV) {
@@ -923,7 +933,7 @@ static void sm5714_charger_update(struct sm5714_charger *drv, bool periodic)
 	vbat = sm5714_vbat_mv();
 
 	mutex_lock(&drv->lock);
-	changed = sm5714_policy(drv, &src, vbat, periodic);
+	changed = !drv->shutdown && sm5714_policy(drv, &src, vbat, periodic);
 	mutex_unlock(&drv->lock);
 
 	if (changed)
@@ -1064,6 +1074,10 @@ static int sm5714_charger_set_property(struct power_supply *psy,
 		return -EINVAL;
 
 	mutex_lock(&drv->lock);
+	if (drv->shutdown) {
+		mutex_unlock(&drv->lock);
+		return -ESHUTDOWN;
+	}
 	switch (psp) {
 	case POWER_SUPPLY_PROP_INPUT_CURRENT_LIMIT:
 		drv->user_input_ma = clamp(val->intval / 1000, 100, SM5714_INPUT_MAX_MA);
@@ -1367,10 +1381,41 @@ static int sm5714_charger_probe(struct i2c_client *i2c)
 		return error;
 
 	sm5714_debugfs_init(drv);
+	i2c_set_clientdata(i2c, drv);
 	enable_delayed_work(&drv->work);
 	queue_delayed_work(system_freezable_wq, &drv->work, 0);
 
 	return 0;
+}
+
+/*
+ * Leave the charger to the boot loader with charging on at a safe input
+ * limit, unless the temperatures, the safety timer or the user forbid it.
+ */
+static void sm5714_charger_shutdown(struct i2c_client *i2c)
+{
+	struct sm5714_charger *drv = i2c_get_clientdata(i2c);
+	bool charge;
+
+	if (!drv)
+		return;
+
+	disable_delayed_work_sync(&drv->work);
+	alarm_cancel(&drv->alarm);
+
+	mutex_lock(&drv->lock);
+	/* from here on nothing else touches the registers */
+	drv->shutdown = true;
+	charge = drv->zone_valid && sm5714_zone_ichg[drv->zone] && !drv->timer_expired &&
+		 !drv->chg_hot && !drv->hot_buck_off &&
+		 drv->behaviour == POWER_SUPPLY_CHARGE_BEHAVIOUR_AUTO;
+	chg_set_input_current_limit(drv, SM5714_SAFE_INPUT_MA);
+	regmap_update_bits(drv->regmap, SM5714_CHG_REG_FLEDCNTL1, 0x3, SM5714_FLED_MODE_OFF);
+	regmap_update_bits(drv->regmap, SM5714_CHG_REG_CNTL2, 0xF, SM5714_OP_MODE_CHG_ON_VBUS);
+	regmap_update_bits(drv->regmap, SM5714_CHG_REG_CNTL1, SM5714_CHG_CNTL1_ENCHG,
+			   charge ? SM5714_CHG_CNTL1_ENCHG : 0);
+	regmap_clear_bits(drv->regmap, SM5714_CHG_REG_WDTCNTL, SM5714_CHG_WDTCNTL_EN);
+	mutex_unlock(&drv->lock);
 }
 
 static const struct i2c_device_id sm5714_i2c_ids[] = {
@@ -1391,6 +1436,7 @@ static struct i2c_driver sm5714_charger_driver = {
 		.of_match_table = sm5714_of_match_table,
 	},
 	.probe	= sm5714_charger_probe,
+	.shutdown = sm5714_charger_shutdown,
 	.id_table   = sm5714_i2c_ids,
 };
 
