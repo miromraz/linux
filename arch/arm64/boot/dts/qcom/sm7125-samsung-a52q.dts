@@ -331,6 +331,8 @@
 		reg = <0x71>;
 
 		monitored-battery = <&battery>;
+		io-channels = <&pm6150_adc ADC5_AMUX_THM3_100K_PU>;
+		io-channel-names = "temp";
 	};
 };
 
@@ -401,6 +403,22 @@
 	firmware-name = "qcom/sm7125/a52q/ipa_fws.mbn";
 
 	status = "okay";
+};
+
+&pm6150_adc {
+	channel@4d {
+		reg = <ADC5_AMUX_THM1_100K_PU>;
+		qcom,ratiometric;
+		qcom,hw-settle-time = <200>;
+		label = "chg_therm";
+	};
+
+	channel@4f {
+		reg = <ADC5_AMUX_THM3_100K_PU>;
+		qcom,ratiometric;
+		qcom,hw-settle-time = <200>;
+		label = "batt_therm";
+	};
 };
 
 /*
