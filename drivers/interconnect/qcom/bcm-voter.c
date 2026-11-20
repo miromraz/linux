@@ -9,6 +9,7 @@
 #include <linux/of.h>
 #include <linux/platform_device.h>
 
+#include <soc/qcom/cmd-db.h>
 #include <soc/qcom/rpmh.h>
 #include <soc/qcom/tcs.h>
 
@@ -390,6 +391,32 @@ out:
 }
 EXPORT_SYMBOL_GPL(qcom_icc_bcm_voter_commit);
 
+/*
+ * No icc node maps to ALC, but the bootloader may leave it voted, which keeps
+ * the SoC out of CX collapse and AOSS sleep. Vote (12, 0) while awake, as the
+ * downstream kernel does, and nothing in the sleep set.
+ */
+static void bcm_voter_clear_alc(struct bcm_voter *voter)
+{
+	struct tcs_cmd cmd;
+	u32 addr;
+	int ret;
+
+	addr = cmd_db_read_addr("ALC");
+	if (!addr)
+		return;
+
+	/* The active vote also becomes the wake vote in the RPMh cache. */
+	tcs_cmd_gen(&cmd, 12, 0, addr, true, true);
+	ret = rpmh_write(voter->dev, RPMH_ACTIVE_ONLY_STATE, &cmd, 1);
+	if (!ret) {
+		tcs_cmd_gen(&cmd, 0, 0, addr, true, false);
+		ret = rpmh_write(voter->dev, RPMH_SLEEP_STATE, &cmd, 1);
+	}
+	if (ret)
+		dev_err(voter->dev, "failed to clear the ALC vote: %d\n", ret);
+}
+
 static int qcom_icc_bcm_voter_probe(struct platform_device *pdev)
 {
 	struct device_node *np = pdev->dev.of_node;
@@ -408,6 +435,8 @@ static int qcom_icc_bcm_voter_probe(struct platform_device *pdev)
 	mutex_init(&voter->lock);
 	INIT_LIST_HEAD(&voter->commit_list);
 	INIT_LIST_HEAD(&voter->ws_list);
+
+	bcm_voter_clear_alc(voter);
 
 	mutex_lock(&bcm_voter_lock);
 	list_add_tail(&voter->voter_node, &bcm_voters);
