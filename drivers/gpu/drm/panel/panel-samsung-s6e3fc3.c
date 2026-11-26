@@ -135,7 +135,8 @@ static void ams646yd04_init_sequence(struct mipi_dsi_multi_context *dsi_ctx)
 	mipi_dsi_dcs_write_seq_multi(dsi_ctx, MIPI_DCS_SET_DISPLAY_BRIGHTNESS, 0x03, 0xff);
 	mipi_dsi_dcs_write_seq_multi(dsi_ctx, 0xb5, 0x14);
 	mipi_dsi_dcs_write_seq_multi(dsi_ctx, 0xb0, 0x00, 0x76, 0x63);
-	mipi_dsi_dcs_write_seq_multi(dsi_ctx, 0x04, 0x63, 0x00, 0x00, 0x00);
+	/* AOR: stock uses 00 00 18 for every normal-mode brightness level */
+	mipi_dsi_dcs_write_seq_multi(dsi_ctx, 0x63, 0x00, 0x00, 0x18);
 
 	/* Frequency update */
 	mipi_dsi_dcs_write_seq_multi(dsi_ctx, 0xf7, 0x0f);
