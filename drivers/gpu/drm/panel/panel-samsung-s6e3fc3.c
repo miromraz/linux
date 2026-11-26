@@ -354,7 +354,7 @@ static struct backlight_device *s6e3fc3_create_backlight(struct mipi_dsi_device 
 		.type = BACKLIGHT_RAW,
 		.brightness = 1023,
 		.max_brightness = 1023,
-		.scale = BACKLIGHT_SCALE_NON_LINEAR,
+		.scale = BACKLIGHT_SCALE_LINEAR,
 	};
 
 	return devm_backlight_device_register(dev, dev_name(dev), dev, dsi,
