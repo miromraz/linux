@@ -40,7 +40,8 @@ struct panel_desc {
 	const struct drm_display_mode *modes;
 	unsigned int num_modes;
 	const struct mipi_dsi_device_info dsi_info;
-	void (*init_sequence)(struct mipi_dsi_multi_context *dsi_ctx);
+	void (*init_sequence)(struct mipi_dsi_multi_context *dsi_ctx,
+			      u16 brightness);
 };
 
 static inline struct panel_info *to_panel_info(struct drm_panel *panel)
@@ -48,7 +49,8 @@ static inline struct panel_info *to_panel_info(struct drm_panel *panel)
 	return container_of(panel, struct panel_info, panel);
 }
 
-static void ams646yd04_init_sequence(struct mipi_dsi_multi_context *dsi_ctx)
+static void ams646yd04_init_sequence(struct mipi_dsi_multi_context *dsi_ctx,
+				     u16 brightness)
 {
 	mipi_dsi_dcs_exit_sleep_mode_multi(dsi_ctx);
 	mipi_dsi_msleep(dsi_ctx, 30);
@@ -132,7 +134,8 @@ static void ams646yd04_init_sequence(struct mipi_dsi_multi_context *dsi_ctx)
 	mipi_dsi_dcs_write_seq_multi(dsi_ctx, 0xb0, 0x00, 0x02, 0x90);
 	mipi_dsi_dcs_write_seq_multi(dsi_ctx, 0x90, 0x1c);
 	mipi_dsi_dcs_write_seq_multi(dsi_ctx, 0x53, 0x20);
-	mipi_dsi_dcs_write_seq_multi(dsi_ctx, MIPI_DCS_SET_DISPLAY_BRIGHTNESS, 0x03, 0xff);
+	mipi_dsi_dcs_write_var_seq_multi(dsi_ctx, MIPI_DCS_SET_DISPLAY_BRIGHTNESS,
+					 brightness >> 8, brightness & 0xff);
 	mipi_dsi_dcs_write_seq_multi(dsi_ctx, 0xb5, 0x14);
 	mipi_dsi_dcs_write_seq_multi(dsi_ctx, 0xb0, 0x00, 0x76, 0x63);
 	/* AOR: stock uses 00 00 18 for every normal-mode brightness level */
@@ -202,7 +205,11 @@ static int s6e3fc3_enable(struct drm_panel *panel)
 	struct panel_info *pinfo = to_panel_info(panel);
 	struct mipi_dsi_multi_context dsi_ctx = { .dsi = pinfo->dsi };
 
-	pinfo->desc->init_sequence(&dsi_ctx);
+	/*
+	 * Pass the stored level: backlight_get_brightness() reads 0 here, the
+	 * backlight is un-blanked only after this op, in drm_panel_enable().
+	 */
+	pinfo->desc->init_sequence(&dsi_ctx, panel->backlight->props.brightness);
 	if (dsi_ctx.accum_err) {
 		gpiod_set_value_cansleep(pinfo->reset_gpio, 1);
 		regulator_bulk_disable(ARRAY_SIZE(pinfo->supplies), pinfo->supplies);
