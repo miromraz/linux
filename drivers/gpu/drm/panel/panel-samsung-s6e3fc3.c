@@ -85,11 +85,17 @@ static void ams646yd04_init_sequence(struct mipi_dsi_multi_context *dsi_ctx,
 	/* Unlock Level 2 Key */
 	mipi_dsi_dcs_write_seq_multi(dsi_ctx, 0xfc, 0x5a, 0x5a);
 
-	/* Default 1711 Mbps (REV D) */
+	/*
+	 * FFC for the DSI lane rate (REV D). The vendor kernel writes 0x3641
+	 * for 1711 Mbps, 0x35a8 for 1730 and 0x3741 for 1680 Mbps: word * rate
+	 * is constant. The 90 Hz mode runs the lanes at 1740 Mbps and gets the
+	 * word for that rate; with 0x3641 it scans at 91.5 Hz. The 60 Hz mode
+	 * (1160 Mbps, outside the vendor table) keeps 0x3641.
+	 */
 	mipi_dsi_dcs_write_seq_multi(dsi_ctx, 0xb0, 0x00, 0x2a, 0xc5);
 	mipi_dsi_dcs_write_seq_multi(dsi_ctx, 0xc5, 0x0d, 0x10, 0x80, 0x45);
 	mipi_dsi_dcs_write_seq_multi(dsi_ctx, 0xb0, 0x00, 0x2e, 0xc5);
-	mipi_dsi_dcs_write_seq_multi(dsi_ctx, 0xc5, 0x36, 0x41);
+	mipi_dsi_dcs_write_var_seq_multi(dsi_ctx, 0xc5, hz90 ? 0x35 : 0x36, hz90 ? 0x5a : 0x41);
 
 	/* Lock Level 2 Key */
 	mipi_dsi_dcs_write_seq_multi(dsi_ctx, 0xfc, 0xa5, 0xa5);
