@@ -13,12 +13,14 @@
 #include <video/mipi_display.h>
 
 #include <drm/drm_connector.h>
+#include <drm/drm_crtc.h>
 #include <drm/drm_mipi_dsi.h>
 #include <drm/drm_modes.h>
 #include <drm/drm_panel.h>
 
 struct panel_info {
 	struct drm_panel panel;
+	struct drm_connector *connector;
 	struct mipi_dsi_device *dsi;
 	const struct panel_desc *desc;
 
@@ -41,7 +43,7 @@ struct panel_desc {
 	unsigned int num_modes;
 	const struct mipi_dsi_device_info dsi_info;
 	void (*init_sequence)(struct mipi_dsi_multi_context *dsi_ctx,
-			      u16 brightness);
+			      u16 brightness, int vrefresh);
 };
 
 static inline struct panel_info *to_panel_info(struct drm_panel *panel)
@@ -50,8 +52,10 @@ static inline struct panel_info *to_panel_info(struct drm_panel *panel)
 }
 
 static void ams646yd04_init_sequence(struct mipi_dsi_multi_context *dsi_ctx,
-				     u16 brightness)
+				     u16 brightness, int vrefresh)
 {
+	bool hz90 = vrefresh == 90;
+
 	mipi_dsi_dcs_exit_sleep_mode_multi(dsi_ctx);
 	mipi_dsi_msleep(dsi_ctx, 30);
 
@@ -114,17 +118,14 @@ static void ams646yd04_init_sequence(struct mipi_dsi_multi_context *dsi_ctx,
 	mipi_dsi_generic_write_seq_multi(dsi_ctx, 0x6a, 0x07, 0x00, 0xc0);
 	mipi_dsi_generic_write_seq_multi(dsi_ctx, 0xf7, 0x0f);
 	mipi_dsi_usleep_range(dsi_ctx, 17000, 18000);
-	/* Frequency setting 1 */
-	mipi_dsi_generic_write_seq_multi(dsi_ctx, 0x60, 0x00, 0x00);
+	/* Frequency setting 1-4: 90 or 60 Hz scan rate (REV D and later) */
+	mipi_dsi_generic_write_var_seq_multi(dsi_ctx, 0x60, 0x00, hz90 ? 0x04 : 0x00);
 	mipi_dsi_generic_write_seq_multi(dsi_ctx, 0xb0, 0x00, 0x08, 0xf2);
-	/* Frequency setting 2 */
-	mipi_dsi_generic_write_seq_multi(dsi_ctx, 0xf2, 0x04);
+	mipi_dsi_generic_write_var_seq_multi(dsi_ctx, 0xf2, hz90 ? 0xb4 : 0x04);
 	mipi_dsi_generic_write_seq_multi(dsi_ctx, 0xb0, 0x00, 0x2c, 0x6a);
-	/* Frequency setting 3 */
-	mipi_dsi_generic_write_seq_multi(dsi_ctx, 0x6a, 0x80);
+	mipi_dsi_generic_write_var_seq_multi(dsi_ctx, 0x6a, hz90 ? 0xc0 : 0x80);
 	mipi_dsi_generic_write_seq_multi(dsi_ctx, 0xb0, 0x00, 0x28, 0x68);
-	/* Frequency setting 4 */
-	mipi_dsi_generic_write_seq_multi(dsi_ctx, 0x68, 0x22);
+	mipi_dsi_generic_write_var_seq_multi(dsi_ctx, 0x68, hz90 ? 0x02 : 0x22);
 
 	/* Smooth Dimming 4 frame */
 	mipi_dsi_dcs_write_seq_multi(dsi_ctx, 0xb0, 0x00, 0x92, 0x63);
@@ -200,6 +201,17 @@ static void s6e3fc3_reset(struct panel_info *pinfo)
 	usleep_range(12000, 13000);
 }
 
+/* Refresh rate of the mode being enabled; the first mode until there is a state */
+static int s6e3fc3_vrefresh(struct panel_info *pinfo)
+{
+	struct drm_connector *connector = pinfo->connector;
+
+	if (!connector || !connector->state || !connector->state->crtc)
+		return drm_mode_vrefresh(&pinfo->desc->modes[0]);
+
+	return drm_mode_vrefresh(&connector->state->crtc->state->mode);
+}
+
 static int s6e3fc3_enable(struct drm_panel *panel)
 {
 	struct panel_info *pinfo = to_panel_info(panel);
@@ -209,7 +221,8 @@ static int s6e3fc3_enable(struct drm_panel *panel)
 	 * Pass the stored level: backlight_get_brightness() reads 0 here, the
 	 * backlight is un-blanked only after this op, in drm_panel_enable().
 	 */
-	pinfo->desc->init_sequence(&dsi_ctx, panel->backlight->props.brightness);
+	pinfo->desc->init_sequence(&dsi_ctx, panel->backlight->props.brightness,
+				   s6e3fc3_vrefresh(pinfo));
 	if (dsi_ctx.accum_err) {
 		gpiod_set_value_cansleep(pinfo->reset_gpio, 1);
 		regulator_bulk_disable(ARRAY_SIZE(pinfo->supplies), pinfo->supplies);
@@ -288,6 +301,7 @@ static int s6e3fc3_get_modes(struct drm_panel *panel,
 	connector->display_info.width_mm = pinfo->desc->width_mm;
 	connector->display_info.height_mm = pinfo->desc->height_mm;
 	connector->display_info.bpc = pinfo->desc->bpc;
+	pinfo->connector = connector;
 
 	return pinfo->desc->num_modes;
 }
