@@ -318,7 +318,7 @@ static const struct gc5035_regval gc5035_global_regs[] = {
 	/* Analog & CISCTL */
 	{0xfe, 0x00},
 	{0x05, 0x02},
-	{0x06, 0xda},
+	{0x06, 0xd8},
 	{0x9d, 0x0c},
 	{0x09, 0x00},
 	{0x0a, 0x04},
@@ -508,7 +508,7 @@ static const struct gc5035_regval gc5035_2592x1944_regs[] = {
 	/* Analog & CISCTL */
 	{0xfe, 0x00},
 	{0x05, 0x02},
-	{0x06, 0xda},
+	{0x06, 0xd8},
 	{0x9d, 0x0c},
 	{0x09, 0x00},
 	{0x0a, 0x04},
@@ -626,7 +626,7 @@ static const struct gc5035_regval gc5035_1296x972_regs[] = {
 	/* Analog & CISCTL */
 	{0xfe, 0x00},
 	{0x05, 0x02},
-	{0x06, 0xda},
+	{0x06, 0xd8},
 	{0x9d, 0x0c},
 	{0x09, 0x00},
 	{0x0a, 0x04},
@@ -744,7 +744,7 @@ static const struct gc5035_regval gc5035_1280x720_regs[] = {
 	/* Analog & CISCTL */
 	{0xfe, 0x00},
 	{0x05, 0x02},
-	{0x06, 0xda},
+	{0x06, 0xd8},
 	{0x9d, 0x0c},
 	{0x09, 0x00},
 	{0x0a, 0x04},
@@ -823,8 +823,10 @@ static const struct gc5035_regval gc5035_1280x720_regs[] = {
 
 /*
  * All modes read the full 1960-row analogue window (0x0d/0x0e), binning and
- * cropping happen afterwards, so every mode has the 2920-pixel line of the
- * full mode and cannot go below ~2000 lines per frame (measured: 29.9 fps).
+ * cropping happen afterwards, so every mode has the line of the full mode.
+ * Line length 2912 (0x05/0x06 = 0x02d8) and frame length 2004 are those of
+ * the Galaxy A52 5G stock sensor module for this window: 175.2 MHz /
+ * (2912 x 2004) = 30.02 fps. The previous 2920 x 2008 gave 29.88 fps.
  */
 static const struct gc5035_mode gc5035_modes[] = {
 	{
@@ -832,8 +834,8 @@ static const struct gc5035_mode gc5035_modes[] = {
 		.height = 1944,
 		.max_fps = 30,
 		.exp_def = 0x258,
-		.hts_def = 2920,
-		.vts_def = 2008,
+		.hts_def = 2912,
+		.vts_def = 2004,
 		.crop = { 0, 0, 2592, 1944 },
 		.reg_list = gc5035_2592x1944_regs,
 		.num_regs = ARRAY_SIZE(gc5035_2592x1944_regs),
@@ -843,8 +845,8 @@ static const struct gc5035_mode gc5035_modes[] = {
 		.height = 972,
 		.max_fps = 30,
 		.exp_def = 0x258,
-		.hts_def = 2920,
-		.vts_def = 2008,
+		.hts_def = 2912,
+		.vts_def = 2004,
 		.crop = { 0, 0, 2592, 1944 },
 		.reg_list = gc5035_1296x972_regs,
 		.num_regs = ARRAY_SIZE(gc5035_1296x972_regs),
@@ -854,8 +856,8 @@ static const struct gc5035_mode gc5035_modes[] = {
 		.height = 720,
 		.max_fps = 30,
 		.exp_def = 0x258,
-		.hts_def = 2920,
-		.vts_def = 2008,
+		.hts_def = 2912,
+		.vts_def = 2004,
 		/* binned window starts at (11, 10) */
 		.crop = { 22, 20, 2560, 1440 },
 		.reg_list = gc5035_1280x720_regs,
