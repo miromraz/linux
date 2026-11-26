@@ -592,6 +592,21 @@ static int csid_set_clock_rates(struct csid_device *csid)
 				dev_err(dev, "clk set rate failed: %d\n", ret);
 				return ret;
 			}
+		} else if (strstr(clock->name, "cphy_rx")) {
+			/*
+			 * Same source as the CSIPHY clock (cphy_rx_clk_src), so
+			 * the same rule; the lowest rate would undo what the
+			 * CSIPHY asked for and stall links above 1.05 Gsym/s.
+			 */
+			u64 min_rate = link_freq / (cphy ? 7 : 4);
+
+			camss_add_clock_margin(&min_rate);
+
+			for (j = 0; j < clock->nfreqs - 1; j++)
+				if (min_rate < clock->freq[j])
+					break;
+
+			clk_set_rate(clock->clk, clock->freq[j]);
 		} else if (clock->nfreqs) {
 			clk_set_rate(clock->clk, clock->freq[0]);
 		}
