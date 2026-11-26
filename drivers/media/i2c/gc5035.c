@@ -164,7 +164,7 @@ struct gc5035_mode {
 	u32 hts_def;
 	u32 vts_def;
 	u32 exp_def;
-	struct v4l2_rect crop;		/* in the 2592x1944 pixel array */
+	struct v4l2_rect crop;		/* in the 2600x1944 pixel array */
 	const struct gc5035_regval *reg_list;
 	size_t num_regs;
 };
@@ -560,16 +560,23 @@ static const struct gc5035_regval gc5035_2592x1944_regs[] = {
 	{0x4e, 0x3c},
 	{0x44, 0x08},
 
-	/* Crop */
+	/*
+	 * Crop: 2600x1944 from column 3 of the 2608-column analogue window,
+	 * i.e. the 2592x1944 image from column 7 plus 4 columns on each side.
+	 * TEMPORARY (a52q): the extra columns only feed the interpolation
+	 * border of the libcamera soft ISP, which drops 4 columns on each side
+	 * of RAW10 input; the processed image then covers exactly the 2592x1944
+	 * active area. Drop when the soft ISP handles its border.
+	 */
 	{0xfe, 0x01},
 	{0x91, 0x00},
 	{0x92, 0x08},
 	{0x93, 0x00},
-	{0x94, 0x07},
+	{0x94, 0x03},
 	{0x95, 0x07},
 	{0x96, 0x98},
 	{0x97, 0x0a},
-	{0x98, 0x20},
+	{0x98, 0x28},
 	{0x99, 0x00},
 
 	/* MIPI */
@@ -830,13 +837,13 @@ static const struct gc5035_regval gc5035_1280x720_regs[] = {
  */
 static const struct gc5035_mode gc5035_modes[] = {
 	{
-		.width = 2592,
+		.width = 2600,
 		.height = 1944,
 		.max_fps = 30,
 		.exp_def = 0x258,
 		.hts_def = 2912,
 		.vts_def = 2004,
-		.crop = { 0, 0, 2592, 1944 },
+		.crop = { 0, 0, 2600, 1944 },
 		.reg_list = gc5035_2592x1944_regs,
 		.num_regs = ARRAY_SIZE(gc5035_2592x1944_regs),
 	},
@@ -847,7 +854,7 @@ static const struct gc5035_mode gc5035_modes[] = {
 		.exp_def = 0x258,
 		.hts_def = 2912,
 		.vts_def = 2004,
-		.crop = { 0, 0, 2592, 1944 },
+		.crop = { 4, 0, 2592, 1944 },
 		.reg_list = gc5035_1296x972_regs,
 		.num_regs = ARRAY_SIZE(gc5035_1296x972_regs),
 	},
@@ -859,7 +866,7 @@ static const struct gc5035_mode gc5035_modes[] = {
 		.hts_def = 2912,
 		.vts_def = 2004,
 		/* binned window starts at (11, 10) */
-		.crop = { 22, 20, 2560, 1440 },
+		.crop = { 26, 20, 2560, 1440 },
 		.reg_list = gc5035_1280x720_regs,
 		.num_regs = ARRAY_SIZE(gc5035_1280x720_regs),
 	},
@@ -1367,8 +1374,11 @@ static int gc5035_get_selection(struct v4l2_subdev *sd,
 		return 0;
 	case V4L2_SEL_TGT_NATIVE_SIZE:
 	case V4L2_SEL_TGT_CROP_BOUNDS:
-	case V4L2_SEL_TGT_CROP_DEFAULT:
 		sel->r = gc5035_modes[0].crop;
+		return 0;
+	case V4L2_SEL_TGT_CROP_DEFAULT:
+		/* the active area: the full mode without its 4-column borders */
+		sel->r = (struct v4l2_rect){ 4, 0, 2592, 1944 };
 		return 0;
 	default:
 		return -EINVAL;
@@ -1533,7 +1543,7 @@ static int gc5035_init_state(struct v4l2_subdev *subdev,
 	struct v4l2_subdev_format fmt = {
 		.which = V4L2_SUBDEV_FORMAT_TRY,
 		.format = {
-			.width = 2592,
+			.width = 2600,
 			.height = 1944,
 		}
 	};
