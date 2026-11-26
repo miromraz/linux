@@ -52,6 +52,7 @@
 #include "s5kgw1p_modes.h"
 #include "s5kgw1p_mode_4624x2604.h"
 #include "s5kgw1p_mode_4000x3000.h"
+#include "s5kgw1p_mode_9248x6936.h"
 
 struct s5kgw1p_mode {
 	u32 width;
@@ -69,14 +70,17 @@ struct s5kgw1p_mode {
 
 /*
  * C-PHY symbol rate: 19.2 MHz / 3 * op_pll_mult (0x0310) / 0x0312:
- * 1001.6 MHz for mode[1]/[5] and fast_1g, 960 MHz for mode[4]. Report
+ * 1001.6 MHz for mode[1]/[5] and fast_1g, 960 MHz for mode[4], 1664 MHz
+ * for the full-resolution mode[0]. Report
  * the exact rates instead of rounding the existing modes to 1 GHz.
  * The vendor 4x4 mode runs its link at 1708.8 MHz, which
  * camss rejects ("Pixel clock is too high for CSIPHY"), so it is moved onto
  * the mode[1] output PLL. Its VT pixel rate is then 864 MP/s, measured:
  * 4160 x 20000 -> 10.38 fps, 8324 x 6920 -> 15.01 fps, 8324 x 14968 -> 6.94 fps.
  */
-static const s64 s5kgw1p_link_freq_menu[] = { 1001600000, 960000000 };
+static const s64 s5kgw1p_link_freq_menu[] = {
+	1001600000, 960000000, 1664000000,
+};
 
 static const struct cci_reg_sequence s5kgw1p_fast_1g[] = {
 	{ CCI_REG16(0x030c), 0x0001 }, { CCI_REG16(0x0310), 0x0139 },
@@ -120,6 +124,18 @@ static const struct s5kgw1p_mode s5kgw1p_modes[] = {
 		.num_regs = ARRAY_SIZE(s5kgw1p_mode_4000x3000_regs),
 		.link_freq_index = 1,
 		.crop = { 312, 234, 4000, 3000 },
+	},
+	{	/*
+		 * vendor mode[0]: full resolution, no binning, 15.0 fps.
+		 * Same VT PLL and analogue window as mode[1]. The sensor
+		 * delivers a Bayer mosaic here too (remosaic on the chip).
+		 */
+		.width = 9248, .height = 6936, .llp = 13560, .fll = 7078,
+		.fll_def = 7078, .pixel_rate = 1440000000,
+		.regs = s5kgw1p_mode_9248x6936_regs,
+		.num_regs = ARRAY_SIZE(s5kgw1p_mode_9248x6936_regs),
+		.link_freq_index = 2,
+		.crop = { 0, 0, 4624, 3468 },
 	},
 };
 
