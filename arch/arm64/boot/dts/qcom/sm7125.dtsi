@@ -17,14 +17,15 @@
 
 /*
  * The Adreno 618 on SM7125 (atoll) is fused to GPU speed-bin 159, which the
- * driver maps to opp-supported-hw bit 3 (0x08). Add the NOM_L1 750 MHz top
- * OPP this bin tops out at and extend the shared lower OPPs to it. The
- * TURBO/TURBO_L1 800/825 MHz OPPs stay sc7180-only (no bit 3 set).
+ * driver maps to opp-supported-hw bit 3 (0x08). Add the 750 MHz top OPP this
+ * bin tops out at and extend the shared lower OPPs to it. 750 MHz is above
+ * the 650 MHz limit of NOM_L1, so it runs at TURBO like 800 MHz. The 800/825
+ * MHz OPPs stay sc7180-only (no bit 3 set).
  */
 &gpu_opp_table {
 	opp-750000000 {
 		opp-hz = /bits/ 64 <750000000>;
-		opp-level = <RPMH_REGULATOR_LEVEL_NOM_L1>;
+		opp-level = <RPMH_REGULATOR_LEVEL_TURBO>;
 		opp-peak-kBps = <7216000>;
 		opp-supported-hw = <0x08>;
 	};
