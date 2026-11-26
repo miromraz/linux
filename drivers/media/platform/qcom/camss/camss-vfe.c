@@ -1392,8 +1392,10 @@ static void vfe_try_format(struct vfe_line *line,
 		if (i >= line->nformats)
 			fmt->code = MEDIA_BUS_FMT_UYVY8_1X16;
 
-		fmt->width = clamp_t(u32, fmt->width, 1, 8191);
-		fmt->height = clamp_t(u32, fmt->height, 1, 8191);
+		fmt->width = clamp_t(u32, fmt->width, 1,
+				     camss_frame_max_size(to_vfe(line)->camss));
+		fmt->height = clamp_t(u32, fmt->height, 1,
+				      camss_frame_max_size(to_vfe(line)->camss));
 
 		fmt->field = V4L2_FIELD_NONE;
 		fmt->colorspace = V4L2_COLORSPACE_SRGB;

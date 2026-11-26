@@ -177,6 +177,15 @@ s64 camss_get_link_freq(struct media_entity *entity, unsigned int bpp,
 int camss_get_pixel_clock(struct media_entity *entity, u64 *pixel_clock);
 int camss_pm_domain_on(struct camss *camss, int id);
 void camss_pm_domain_off(struct camss *camss, int id);
+/*
+ * Largest frame width or height. The Titan 170 RDI paths have no size limit
+ * (the write masters run frame based); 16383 covers the 9248x6936 sensors.
+ */
+static inline u32 camss_frame_max_size(const struct camss *camss)
+{
+	return camss->res->version == CAMSS_7180 ? 16383 : 8191;
+}
+
 int camss_vfe_get(struct camss *camss, int id);
 void camss_vfe_put(struct camss *camss, int id);
 bool camss_is_own_subdev(struct camss *camss, struct v4l2_subdev *sd);
