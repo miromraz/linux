@@ -154,7 +154,12 @@ static int csiphy_set_clock_rates(struct csiphy_device *csiphy)
 		struct camss_clock *clock = &csiphy->clock[i];
 
 		if (csiphy->rate_set[i]) {
-			u64 min_rate = link_freq / 4;
+			/*
+			 * The PHY clock takes the received words: a byte per
+			 * 4 link-frequency cycles on D-PHY, 16 bits per 7
+			 * symbols on C-PHY (where link_freq is the symbol rate).
+			 */
+			u64 min_rate = link_freq / (cphy ? 7 : 4);
 			long round_rate;
 
 			camss_add_clock_margin(&min_rate);
