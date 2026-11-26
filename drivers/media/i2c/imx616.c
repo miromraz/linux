@@ -42,13 +42,17 @@
 #define IMX616_EXPOSURE_MARGIN	48
 
 /*
- * The vendor OP PLL runs the link at 2056 Mbps/lane, faster than CAMSS
- * receives cleanly on this SoC (scrambled, truncated frames); every mode
- * table halves it (OPPLL_MPY 257 -> 129), which all modes share.
+ * Link frequencies (half the D-PHY lane rate), indexed by imx616_mode:
+ * - the binned modes run the vendor OP PLL halved (OPPLL_MPY 257 -> 129,
+ *   2056 -> 1032 Mbps/lane): at 2056 Mbps/lane CAMSS received scrambled,
+ *   truncated frames;
+ * - the full-size mode keeps the vendor OP PLL (OPPLL_MPY 277, 2216
+ *   Mbps/lane): at its line length a line needs 1961 Mbps/lane, so it cannot
+ *   be halved without changing the vendor timing.
  */
-#define IMX616_LINK_FREQ	516000000LL
+static const s64 imx616_link_freq_menu[] = { 516000000, 1108000000 };
 
-/* Full pixel array and the 6528x4896 active area both modes are binned from */
+/* Full pixel array and the 6528x4896 active area every mode reads */
 #define IMX616_NATIVE_WIDTH	6560
 #define IMX616_NATIVE_HEIGHT	4928
 #define IMX616_ACTIVE_LEFT	16
@@ -66,6 +70,7 @@ struct imx616_mode {
 	u32 fll_def;		/* frame_length_lines for 30 fps */
 	/* VT pixel rate: 24 MHz / 4 * pll_mpy / vt_pix_clk_div 5 * 4 / vt_sys_clk_div */
 	s64 pixel_rate;
+	u8 link_freq_index;
 	const struct cci_reg_sequence *regs;
 	unsigned int num_regs;
 };
@@ -85,6 +90,14 @@ static const struct imx616_mode imx616_modes[] = {
 		.regs = imx616_mode_1632x1224_regs,
 		.num_regs = ARRAY_SIZE(imx616_mode_1632x1224_regs),
 	},
+	{	/* full size (remosaic in the sensor), 24 fps */
+		.width = 6528, .height = 4896, .llp = 7192, .fll = 5005,
+		.fll_def = 5005,
+		.pixel_rate = 864000000,
+		.link_freq_index = 1,
+		.regs = imx616_mode_6528x4896_regs,
+		.num_regs = ARRAY_SIZE(imx616_mode_6528x4896_regs),
+	},
 };
 
 /* Bayer order of the readout, indexed by (vflip << 1 | hflip) */
@@ -95,8 +108,6 @@ static const u32 imx616_mbus_codes[] = {
 
 static const char * const imx616_supply_names[] = { "vio", "vana", "vdig" };
 #define IMX616_NUM_SUPPLIES ARRAY_SIZE(imx616_supply_names)
-
-static const s64 imx616_link_freq_menu[] = { IMX616_LINK_FREQ };
 
 static const char * const imx616_test_pattern_menu[] = {
 	"Disabled", "Solid Color", "100% Color Bars", "Fade to Grey", "PN9",
@@ -112,6 +123,7 @@ struct imx616 {
 	u32 mclk_freq;
 
 	struct v4l2_ctrl_handler ctrls;
+	struct v4l2_ctrl *link_freq;
 	struct v4l2_ctrl *pixel_rate;
 	struct v4l2_ctrl *exposure;
 	struct v4l2_ctrl *vblank;
@@ -304,7 +316,9 @@ static int imx616_apply_mode(struct imx616 *s, const struct imx616_mode *mode)
 	int ret;
 
 	s->mode = mode;
-	ret = __v4l2_ctrl_s_ctrl_int64(s->pixel_rate, mode->pixel_rate);
+	ret = __v4l2_ctrl_s_ctrl(s->link_freq, mode->link_freq_index);
+	if (!ret)
+		ret = __v4l2_ctrl_s_ctrl_int64(s->pixel_rate, mode->pixel_rate);
 	if (!ret)
 		ret = __v4l2_ctrl_modify_range(s->hblank, hblank, hblank, 1, hblank);
 	if (!ret)
@@ -386,7 +400,7 @@ static int imx616_get_selection(struct v4l2_subdev *sd,
 		sel->r = (struct v4l2_rect){ 0, 0, IMX616_NATIVE_WIDTH,
 					     IMX616_NATIVE_HEIGHT };
 		return 0;
-	case V4L2_SEL_TGT_CROP:		/* both modes bin the whole active area */
+	case V4L2_SEL_TGT_CROP:		/* every mode reads the whole active area */
 	case V4L2_SEL_TGT_CROP_DEFAULT:
 	case V4L2_SEL_TGT_CROP_BOUNDS:
 		sel->r = (struct v4l2_rect){ IMX616_ACTIVE_LEFT, IMX616_ACTIVE_TOP,
@@ -443,7 +457,6 @@ static int imx616_init_ctrls(struct imx616 *s)
 	struct v4l2_ctrl_handler *h = &s->ctrls;
 	struct i2c_client *c = v4l2_get_subdevdata(&s->sd);
 	struct v4l2_fwnode_device_properties props;
-	struct v4l2_ctrl *ctrl;
 	int ret;
 
 	const struct imx616_mode *mode = s->mode;
@@ -451,14 +464,16 @@ static int imx616_init_ctrls(struct imx616 *s)
 	v4l2_ctrl_handler_init(h, 12);
 	h->lock = &s->lock;
 
-	ctrl = v4l2_ctrl_new_int_menu(h, NULL, V4L2_CID_LINK_FREQ, 0, 0,
-				      imx616_link_freq_menu);
-	if (ctrl)
-		ctrl->flags |= V4L2_CTRL_FLAG_READ_ONLY;
+	s->link_freq = v4l2_ctrl_new_int_menu(h, NULL, V4L2_CID_LINK_FREQ,
+					      ARRAY_SIZE(imx616_link_freq_menu) - 1,
+					      mode->link_freq_index,
+					      imx616_link_freq_menu);
+	if (s->link_freq)
+		s->link_freq->flags |= V4L2_CTRL_FLAG_READ_ONLY;
 
 	s->pixel_rate = v4l2_ctrl_new_std(h, NULL, V4L2_CID_PIXEL_RATE,
 					  imx616_modes[1].pixel_rate,
-					  imx616_modes[0].pixel_rate, 1,
+					  imx616_modes[2].pixel_rate, 1,
 					  mode->pixel_rate);
 	if (s->pixel_rate)
 		s->pixel_rate->flags |= V4L2_CTRL_FLAG_READ_ONLY;
