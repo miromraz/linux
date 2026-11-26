@@ -65,8 +65,8 @@ config MTK_MT6797_CPU_CL2
 	help
 	  Say Y here to let the MediaTek MT6797 Cortex-A72 cores be taken
 	  offline and back online (and so deep suspend with all ten CPUs).
-	  Only takes effect with psci_allow_broken_cpu_off on the kernel
-	  command line. Experimental.
+	  psci_allow_broken_cpu_off=0 on the kernel command line turns it
+	  off. Experimental.
 
 config MTK_PMIC_WRAP
 	tristate "MediaTek PMIC Wrapper Support"

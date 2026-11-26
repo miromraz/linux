@@ -11,7 +11,8 @@
  * the stock 3.18 kernel does that before CPU_ON (cpu_power_on_buck()) and
  * disables the MP2 synchronous DCM before AFFINITY_INFO of the last core.
  *
- * With psci_allow_broken_cpu_off this driver provides those kernel-side steps:
+ * Unless psci_allow_broken_cpu_off=0, this driver provides those kernel-side
+ * steps:
  *
  *  - before AFFINITY_INFO: wait, bounded, for the core's STANDBYWFI so the
  *    firmware poll cannot spin forever with interrupts masked, then for the
@@ -215,7 +216,7 @@ static int mt6797_cl2_probe(struct platform_device *pdev)
 
 	ret = psci_set_cpu_kill_prepare(mt6797_cl2_kill_prepare);
 	if (ret)
-		dev_info(dev, "A72 CPU_OFF not allowed (psci_allow_broken_cpu_off unset)\n");
+		dev_info(dev, "A72 CPU_OFF not allowed (psci_allow_broken_cpu_off=0)\n");
 	else
 		dev_warn(dev, "A72 hotplug enabled (experimental)\n");
 

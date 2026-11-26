@@ -55,18 +55,17 @@ static const struct psci_cpu_off_broken_soc psci_cpu_off_broken_socs[] __initcon
 static cpumask_t psci_cpu_off_broken_mask __ro_after_init;
 
 /*
- * "psci_allow_broken_cpu_off" on the command line (experimental, off by
- * default) makes the flagged CPUs hotpluggable again, for a platform whose
- * power sequencer supplies what its firmware expects around CPU_OFF (see
+ * The flagged CPUs become hotpluggable again for a platform whose power
+ * sequencer supplies what its firmware expects around CPU_OFF (see
  * psci_set_cpu_kill_prepare()). Until such a sequencer registers, CPU_OFF of
- * the flagged CPUs is still refused.
+ * the flagged CPUs is still refused. "psci_allow_broken_cpu_off=0" on the
+ * command line keeps them non-removable.
  */
-static bool psci_allow_broken_cpu_off __ro_after_init;
+static bool psci_allow_broken_cpu_off __ro_after_init = true;
 
 static int __init psci_allow_broken_cpu_off_setup(char *s)
 {
-	psci_allow_broken_cpu_off = true;
-	return 0;
+	return kstrtobool(s ?: "1", &psci_allow_broken_cpu_off);
 }
 early_param("psci_allow_broken_cpu_off", psci_allow_broken_cpu_off_setup);
 
@@ -99,7 +98,7 @@ static void __init psci_init_cpu_off_broken(void)
 		pr_info("firmware cannot CPU_OFF CPUs %*pbl; keeping them non-removable\n",
 			cpumask_pr_args(&psci_cpu_off_broken_mask));
 	if (psci_allow_broken_cpu_off && !cpumask_empty(&psci_cpu_off_broken_mask))
-		pr_warn("psci_allow_broken_cpu_off: CPUs %*pbl become removable once a platform sequencer registers\n",
+		pr_info("CPUs %*pbl become removable once a platform sequencer registers\n",
 			cpumask_pr_args(&psci_cpu_off_broken_mask));
 }
 
@@ -150,8 +149,8 @@ static int (*psci_cpu_kill_prepare)(unsigned int cpu);
 
 /*
  * Register the step a platform's firmware needs on the control CPU before
- * AFFINITY_INFO completes CPU_OFF of a flagged CPU. Only allowed with
- * psci_allow_broken_cpu_off; from then on the flagged CPUs may be CPU_OFF'd.
+ * AFFINITY_INFO completes CPU_OFF of a flagged CPU. Refused with
+ * psci_allow_broken_cpu_off=0; from then on the flagged CPUs may be CPU_OFF'd.
  */
 int psci_set_cpu_kill_prepare(int (*fn)(unsigned int cpu))
 {
@@ -170,7 +169,7 @@ static bool psci_cpu_off_broken(unsigned int cpu)
 
 static bool cpu_psci_cpu_can_disable(unsigned int cpu)
 {
-	/* With the opt-in, cpu_disable() still refuses until a sequencer registers */
+	/* Unless opted out, cpu_disable() still refuses until a sequencer registers */
 	return !psci_tos_resident_on(cpu) &&
 	       (psci_allow_broken_cpu_off || !psci_cpu_off_broken(cpu));
 }

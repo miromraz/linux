@@ -584,7 +584,7 @@
 	cpu-supply = <&da9214_buckb>;
 };
 
-/* Re-powers the cluster for CPU hotplug (psci_allow_broken_cpu_off only). */
+/* Re-powers the cluster for CPU hotplug (off with psci_allow_broken_cpu_off=0). */
 &a72_power {
 	vproc-supply = <&da9214_buckb>;
 	status = "okay";
