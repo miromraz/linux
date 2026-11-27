@@ -12,7 +12,7 @@
 #include <linux/iio/consumer.h>
 #include <linux/kernel.h>
 #include <linux/ktime.h>
-#include <linux/leds.h>
+#include <linux/led-class-flash.h>
 #include <linux/minmax.h>
 #include <linux/mutex.h>
 #include <linux/regulator/driver.h>
@@ -53,7 +53,9 @@
 #define SM5714_CHG_WDTCNTL_CLEAR          BIT(6)
 #define SM5714_CHG_REG_BSTCNTL1           0x23	/* 3:0 boost voltage, 7:6 OTG current */
 #define SM5714_CHG_REG_FLEDCNTL1          0x41	/* 1:0 LED mode */
-#define SM5714_CHG_REG_FLEDCNTL2          0x42	/* 6:4 torch current */
+#define SM5714_CHG_REG_FLEDCNTL2          0x42
+#define SM5714_FLEDCNTL2_FLASH_CUR        GENMASK(3, 0)
+#define SM5714_FLEDCNTL2_TORCH_CUR        GENMASK(6, 4)
 #define SM5714_CHG_REG_CHGCNTL11          0x46
 #define SM5714_CHG_CHGCNTL11_AICL_TH      GENMASK(7, 6)
 
@@ -67,7 +69,20 @@
 #define SM5714_OTG_CURRENT_900MA          0x1
 #define SM5714_FLED_MODE_OFF              0x0
 #define SM5714_FLED_MODE_TORCH            0x1
+#define SM5714_FLED_MODE_FLASH            0x2
 #define SM5714_TORCH_MAX_BRIGHTNESS       8	/* 50..225 mA in 25 mA steps */
+/*
+ * Flash current: code 0..15 = 600..1350 mA in 50 mA steps (vendor A52Q DT
+ * comment). The vendor driver's own conversion gives up to 1500 mA for the
+ * same codes, the vendor flash limit; start at the lowest code.
+ */
+#define SM5714_FLASH_MIN_UA               600000
+#define SM5714_FLASH_STEP_UA              50000
+#define SM5714_FLASH_MAX_UA               1350000
+/* No hardware flash timer is known: a work item ends the strobe */
+#define SM5714_FLASH_TIMEOUT_MIN_US       1000
+#define SM5714_FLASH_TIMEOUT_STEP_US      1000
+#define SM5714_FLASH_TIMEOUT_MAX_US       1280000	/* vendor flash duration-ms */
 #define SM5714_AICL_TH_4500MV             0x2
 #define SM5714_TOPOFF_TIMER_45MIN         0x3
 #define SM5714_WDT_TIMER_90S              0x2
@@ -167,6 +182,7 @@ struct sm5714_charger {
 	bool shutdown;
 	bool otg;
 	bool torch;
+	bool flash;
 	bool buck_off;
 	int behaviour;
 	int default_input_ma;
@@ -199,7 +215,8 @@ struct sm5714_charger {
 	int status;
 	int fake_batt_temp;
 	int fake_chg_temp;
-	struct led_classdev torch_led;
+	struct led_classdev_flash fled;
+	struct delayed_work flash_work;
 };
 
 /* What the power source allows, from the supplier power supply */
@@ -338,7 +355,8 @@ static int chg_get_float_voltage(struct sm5714_charger *charger, int *mV)
 /*
  * The boost converter is shared by USB OTG and the flash LED; one operating
  * mode covers both (vendor op-mode table, reduced to the states used here).
- * OTG wins over everything, then the torch, then a suspended buck.
+ * OTG wins over everything, then the flash and the torch, then a suspended
+ * buck.
  */
 static int sm5714_update_op_mode(struct sm5714_charger *drv)
 {
@@ -356,8 +374,12 @@ static int sm5714_update_op_mode(struct sm5714_charger *drv)
 	 */
 	if (drv->otg) {
 		mode = SM5714_OP_MODE_USB_OTG;
-	} else if (drv->torch && (drv->buck_off || !(st1 & SM5714_CHG_STATUS1_VBUSOK))) {
+	} else if (drv->flash ||
+		   (drv->torch && (drv->buck_off || !(st1 & SM5714_CHG_STATUS1_VBUSOK)))) {
 		mode = SM5714_OP_MODE_FLASH_BOOST;
+		/* vendor op-mode table: 500 mA for the flash alone */
+		if (drv->flash && !drv->torch)
+			cur = SM5714_OTG_CURRENT_500MA;
 	} else if (drv->buck_off) {
 		mode = SM5714_OP_MODE_SUSPEND;
 	} else {
@@ -374,6 +396,19 @@ static int sm5714_update_op_mode(struct sm5714_charger *drv)
 	ret = regmap_read(drv->regmap, SM5714_CHG_REG_CNTL2, &old);
 	if (ret)
 		return ret;
+
+	/*
+	 * Without VBUS the vendor driver starts the boost in OTG mode for 2 ms
+	 * before it enters the flash boost mode.
+	 */
+	if (mode == SM5714_OP_MODE_FLASH_BOOST && !(st1 & SM5714_CHG_STATUS1_VBUSOK) &&
+	    (old & 0xF) != SM5714_OP_MODE_FLASH_BOOST) {
+		ret = regmap_update_bits(drv->regmap, SM5714_CHG_REG_CNTL2, 0xF,
+					 SM5714_OP_MODE_USB_OTG);
+		if (ret)
+			return ret;
+		usleep_range(2000, 2500);
+	}
 
 	ret = regmap_update_bits(drv->regmap, SM5714_CHG_REG_CNTL2, 0xF, mode);
 	if (ret)
@@ -436,9 +471,24 @@ static const struct regulator_desc sm5714_otg_desc = {
 	.n_voltages = 1,
 };
 
+static void sm5714_source_limits(struct power_supply *psy, struct sm5714_source *src);
+
+static struct sm5714_charger *fled_to_sm5714(struct led_classdev_flash *fled)
+{
+	return container_of(fled, struct sm5714_charger, fled);
+}
+
+/* LED mode for the current state; a running flash strobe wins over the torch */
+static unsigned int sm5714_fled_mode(struct sm5714_charger *drv)
+{
+	if (drv->flash)
+		return SM5714_FLED_MODE_FLASH;
+	return drv->torch ? SM5714_FLED_MODE_TORCH : SM5714_FLED_MODE_OFF;
+}
+
 static int sm5714_torch_set(struct led_classdev *led, enum led_brightness b)
 {
-	struct sm5714_charger *drv = container_of(led, struct sm5714_charger, torch_led);
+	struct sm5714_charger *drv = fled_to_sm5714(lcdev_to_flcdev(led));
 	int ret;
 
 	mutex_lock(&drv->lock);
@@ -447,7 +497,8 @@ static int sm5714_torch_set(struct led_classdev *led, enum led_brightness b)
 		goto out;
 	if (b) {
 		ret = regmap_update_bits(drv->regmap, SM5714_CHG_REG_FLEDCNTL2,
-					 0x7 << 4, (b - 1) << 4);
+					 SM5714_FLEDCNTL2_TORCH_CUR,
+					 FIELD_PREP(SM5714_FLEDCNTL2_TORCH_CUR, b - 1));
 		if (ret)
 			goto out;
 	}
@@ -456,10 +507,151 @@ static int sm5714_torch_set(struct led_classdev *led, enum led_brightness b)
 	if (ret)
 		goto out;
 	ret = regmap_update_bits(drv->regmap, SM5714_CHG_REG_FLEDCNTL1, 0x3,
-				 b ? SM5714_FLED_MODE_TORCH : SM5714_FLED_MODE_OFF);
+				 sm5714_fled_mode(drv));
 out:
 	mutex_unlock(&drv->lock);
 	return ret;
+}
+
+/* Called with the lock held */
+static int sm5714_flash_on(struct sm5714_charger *drv)
+{
+	u32 code = (drv->fled.brightness.val - SM5714_FLASH_MIN_UA) / SM5714_FLASH_STEP_UA;
+	int ret;
+
+	ret = regmap_update_bits(drv->regmap, SM5714_CHG_REG_FLEDCNTL2,
+				 SM5714_FLEDCNTL2_FLASH_CUR,
+				 FIELD_PREP(SM5714_FLEDCNTL2_FLASH_CUR, code));
+	if (ret)
+		return ret;
+	drv->flash = true;
+	ret = sm5714_update_op_mode(drv);
+	if (ret)
+		return ret;
+	/* the vendor driver waits 2 ms after the boost mode change */
+	usleep_range(2000, 2500);
+	return regmap_update_bits(drv->regmap, SM5714_CHG_REG_FLEDCNTL1, 0x3,
+				  SM5714_FLED_MODE_FLASH);
+}
+
+/*
+ * Called with the lock held; the LED goes off before the boost does. The
+ * flash counts as on until the LED write succeeded, so a failure is retried.
+ */
+static int sm5714_flash_off(struct sm5714_charger *drv)
+{
+	int ret;
+
+	ret = regmap_update_bits(drv->regmap, SM5714_CHG_REG_FLEDCNTL1, 0x3,
+				 drv->torch ? SM5714_FLED_MODE_TORCH : SM5714_FLED_MODE_OFF);
+	if (ret)
+		return ret;
+	drv->flash = false;
+	return sm5714_update_op_mode(drv);
+}
+
+static void sm5714_flash_timeout_work(struct work_struct *work)
+{
+	struct sm5714_charger *drv = container_of(to_delayed_work(work),
+						  struct sm5714_charger, flash_work);
+
+	mutex_lock(&drv->lock);
+	if (drv->flash && !drv->shutdown && sm5714_flash_off(drv)) {
+		dev_err(drv->dev, "failed to end the flash strobe, retrying\n");
+		if (drv->flash)
+			mod_delayed_work(system_highpri_wq, &drv->flash_work,
+					 msecs_to_jiffies(10));
+	}
+	mutex_unlock(&drv->lock);
+}
+
+static int sm5714_flash_brightness_set(struct led_classdev_flash *fled, u32 brightness)
+{
+	/* the LED core keeps the value in fled->brightness; it is applied on strobe */
+	return 0;
+}
+
+static int sm5714_flash_strobe_set(struct led_classdev_flash *fled, bool state)
+{
+	struct sm5714_charger *drv = fled_to_sm5714(fled);
+	struct sm5714_source src;
+	int ret = 0;
+
+	/*
+	 * The vendor driver lowers a high-voltage VBUS to 5 V before it lights
+	 * the flash; this driver cannot, so it refuses.
+	 */
+	if (state) {
+		sm5714_source_limits(drv->psy, &src);
+		if (src.mv > SM5714_HV_MV)
+			return -EBUSY;
+	}
+
+	/*
+	 * The LED core serializes strobe calls; with no timeout work left, the
+	 * one armed below can only end this strobe. ponytail: jiffy resolution,
+	 * an hrtimer if the strobe length has to be exact.
+	 */
+	cancel_delayed_work_sync(&drv->flash_work);
+
+	mutex_lock(&drv->lock);
+	if (drv->shutdown) {
+		ret = state ? -ENODEV : 0;
+	} else if (state) {
+		ret = sm5714_flash_on(drv);
+		if (ret)
+			sm5714_flash_off(drv);
+		/* a failed off is retried by the work at once */
+		if (drv->flash)
+			mod_delayed_work(system_highpri_wq, &drv->flash_work,
+					 ret ? 0 : usecs_to_jiffies(fled->timeout.val));
+	} else {
+		ret = sm5714_flash_off(drv);
+		if (ret && drv->flash)
+			mod_delayed_work(system_highpri_wq, &drv->flash_work, 0);
+	}
+	mutex_unlock(&drv->lock);
+
+	return ret;
+}
+
+static int sm5714_flash_strobe_get(struct led_classdev_flash *fled, bool *state)
+{
+	struct sm5714_charger *drv = fled_to_sm5714(fled);
+
+	mutex_lock(&drv->lock);
+	*state = drv->flash;
+	mutex_unlock(&drv->lock);
+
+	return 0;
+}
+
+static int sm5714_flash_timeout_set(struct led_classdev_flash *fled, u32 timeout)
+{
+	/* the LED core keeps the value in fled->timeout; it is applied on strobe */
+	return 0;
+}
+
+static const struct led_flash_ops sm5714_flash_ops = {
+	.flash_brightness_set = sm5714_flash_brightness_set,
+	.strobe_set = sm5714_flash_strobe_set,
+	.strobe_get = sm5714_flash_strobe_get,
+	.timeout_set = sm5714_flash_timeout_set,
+};
+
+/*
+ * After the LED is gone, and before suspend (the timeout work does not run
+ * while suspended): stop a running strobe before the boost is left on.
+ */
+static void sm5714_flash_release(void *data)
+{
+	struct sm5714_charger *drv = data;
+
+	cancel_delayed_work_sync(&drv->flash_work);
+	mutex_lock(&drv->lock);
+	if (drv->flash && !drv->shutdown)
+		sm5714_flash_off(drv);
+	mutex_unlock(&drv->lock);
 }
 
 static int sm5714_read_temp(struct iio_channel *chan, int fake, int *temp)
@@ -1279,6 +1471,7 @@ static int sm5714_charger_probe(struct i2c_client *i2c)
 	struct sm5714_charger *drv;
 	struct regulator_config reg_cfg = {};
 	struct regulator_dev *rdev;
+	struct led_classdev *led;
 	int topoff_current = 100;
 
 	drv = devm_kzalloc(&i2c->dev, sizeof(*drv), GFP_KERNEL);
@@ -1369,12 +1562,32 @@ static int sm5714_charger_probe(struct i2c_client *i2c)
 	if (IS_ERR(rdev))
 		return dev_err_probe(dev, PTR_ERR(rdev), "failed to register OTG VBUS regulator\n");
 
-	drv->torch_led.name = "white:torch";
-	drv->torch_led.max_brightness = SM5714_TORCH_MAX_BRIGHTNESS;
-	drv->torch_led.brightness_set_blocking = sm5714_torch_set;
-	error = devm_led_classdev_register(dev, &drv->torch_led);
+	INIT_DELAYED_WORK(&drv->flash_work, sm5714_flash_timeout_work);
+	error = devm_add_action_or_reset(dev, sm5714_flash_release, drv);
 	if (error)
-		return dev_err_probe(dev, error, "failed to register torch LED\n");
+		return error;
+
+	led = &drv->fled.led_cdev;
+	led->name = "white:torch";
+	led->max_brightness = SM5714_TORCH_MAX_BRIGHTNESS;
+	led->brightness_set_blocking = sm5714_torch_set;
+	led->flags |= LED_DEV_CAP_FLASH;
+	drv->fled.ops = &sm5714_flash_ops;
+	drv->fled.brightness = (struct led_flash_setting) {
+		.min = SM5714_FLASH_MIN_UA,
+		.max = SM5714_FLASH_MAX_UA,
+		.step = SM5714_FLASH_STEP_UA,
+		.val = SM5714_FLASH_MIN_UA,
+	};
+	drv->fled.timeout = (struct led_flash_setting) {
+		.min = SM5714_FLASH_TIMEOUT_MIN_US,
+		.max = SM5714_FLASH_TIMEOUT_MAX_US,
+		.step = SM5714_FLASH_TIMEOUT_STEP_US,
+		.val = SM5714_FLASH_TIMEOUT_MAX_US,
+	};
+	error = devm_led_classdev_flash_register(dev, &drv->fled);
+	if (error)
+		return dev_err_probe(dev, error, "failed to register flash LED\n");
 
 	error = devm_add_action_or_reset(dev, sm5714_charger_stop_work, drv);
 	if (error)
@@ -1418,6 +1631,17 @@ static void sm5714_charger_shutdown(struct i2c_client *i2c)
 	mutex_unlock(&drv->lock);
 }
 
+static int sm5714_charger_suspend(struct device *dev)
+{
+	struct sm5714_charger *drv = dev_get_drvdata(dev);
+
+	if (drv)
+		sm5714_flash_release(drv);
+	return 0;
+}
+
+static DEFINE_SIMPLE_DEV_PM_OPS(sm5714_charger_pm, sm5714_charger_suspend, NULL);
+
 static const struct i2c_device_id sm5714_i2c_ids[] = {
 	{ "sm5714-charger", 0 },
 	{ },
@@ -1434,6 +1658,7 @@ static struct i2c_driver sm5714_charger_driver = {
 	.driver = {
 		.name = "sm5714-charger",
 		.of_match_table = sm5714_of_match_table,
+		.pm = pm_sleep_ptr(&sm5714_charger_pm),
 	},
 	.probe	= sm5714_charger_probe,
 	.shutdown = sm5714_charger_shutdown,
