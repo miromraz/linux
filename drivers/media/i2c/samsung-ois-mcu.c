@@ -21,6 +21,7 @@
  * resumed (and initialised) first, and suspended after the sensor.
  */
 
+#include <linux/debugfs.h>
 #include <linux/delay.h>
 #include <linux/device.h>
 #include <linux/gpio/consumer.h>
@@ -28,6 +29,7 @@
 #include <linux/limits.h>
 #include <linux/mod_devicetable.h>
 #include <linux/module.h>
+#include <linux/mutex.h>
 #include <linux/nvmem-consumer.h>
 #include <linux/of.h>
 #include <linux/pm_runtime.h>
@@ -84,6 +86,9 @@ struct ois_mcu {
 	struct nvmem_cell *cal_mark_cell;
 	struct nvmem_cell *xygg_cell;
 	struct device_link *sensor_link;
+	struct mutex lock;	/* mode vs. runtime resume */
+	u8 mode;		/* OIS_REG_MODE value applied after init */
+	struct dentry *debugfs_mode;
 };
 
 static int ois_write(struct ois_mcu *ois, u16 reg, const u8 *data, size_t len)
@@ -327,7 +332,9 @@ static int ois_runtime_resume(struct device *dev)
 		goto err;
 	usleep_range(20000, 21000);
 
-	ret = ois_set_mode(ois, OIS_MODE_MOVIE);
+	mutex_lock(&ois->lock);
+	ret = ois_set_mode(ois, ois->mode);
+	mutex_unlock(&ois->lock);
 	if (ret)
 		goto err;
 
@@ -359,6 +366,42 @@ static int ois_runtime_suspend(struct device *dev)
 	ois_power_off(ois);
 	return 0;
 }
+
+/*
+ * Test knob, not ABI: the OIS_REG_MODE value used while the sensor streams
+ * (0 or 1 = gyro compensation, 5 = centering, i.e. lens held centred and
+ * stabilisation off). Applied at once if the MCU is powered, else at the
+ * next resume. Mainline has no OIS control yet; the upstream direction is
+ * V4L2_CID_IMAGE_STABILIZATION on a subdev.
+ */
+static int ois_mode_get(void *data, u64 *val)
+{
+	struct ois_mcu *ois = data;
+
+	*val = READ_ONCE(ois->mode);
+	return 0;
+}
+
+static int ois_mode_set(void *data, u64 val)
+{
+	struct ois_mcu *ois = data;
+	struct device *dev = &ois->client->dev;
+	int ret = 0;
+
+	if (val != OIS_MODE_STILL && val != OIS_MODE_MOVIE &&
+	    val != OIS_MODE_CENTERING)
+		return -EINVAL;
+
+	mutex_lock(&ois->lock);
+	WRITE_ONCE(ois->mode, val);
+	if (pm_runtime_get_if_active(dev) > 0) {
+		ret = ois_set_mode(ois, val);
+		pm_runtime_put(dev);
+	}
+	mutex_unlock(&ois->lock);
+	return ret;
+}
+DEFINE_DEBUGFS_ATTRIBUTE(ois_mode_fops, ois_mode_get, ois_mode_set, "%llu\n");
 
 static const struct dev_pm_ops ois_pm_ops = {
 	SET_RUNTIME_PM_OPS(ois_runtime_suspend, ois_runtime_resume, NULL)
@@ -420,7 +463,11 @@ static int ois_probe(struct i2c_client *client)
 		return -ENOMEM;
 
 	ois->client = client;
+	ois->mode = OIS_MODE_MOVIE;
 	i2c_set_clientdata(client, ois);
+	ret = devm_mutex_init(dev, &ois->lock);
+	if (ret)
+		return ret;
 
 	ois->vdd = devm_regulator_get(dev, "vdd");
 	if (IS_ERR(ois->vdd))
@@ -454,6 +501,9 @@ static int ois_probe(struct i2c_client *client)
 
 	/* Held in reset until the sensor's runtime-resume powers us. */
 	pm_runtime_enable(dev);
+	ois->debugfs_mode = debugfs_create_file_unsafe("ois_mode", 0600,
+						       client->debugfs, ois,
+						       &ois_mode_fops);
 
 	return 0;
 }
@@ -462,6 +512,8 @@ static void ois_remove(struct i2c_client *client)
 {
 	struct ois_mcu *ois = i2c_get_clientdata(client);
 
+	/* The client's debugfs dir outlives the driver data. */
+	debugfs_remove(ois->debugfs_mode);
 	pm_runtime_disable(&client->dev);
 	if (IS_ENABLED(CONFIG_PM) && !pm_runtime_status_suspended(&client->dev))
 		ois_runtime_suspend(&client->dev);
