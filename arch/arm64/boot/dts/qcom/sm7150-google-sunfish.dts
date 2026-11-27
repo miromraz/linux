@@ -587,7 +587,7 @@
 
 		vreg_l13a_1p8: ldo13 {
 			regulator-name = "vreg_l13a_1p8";
-			regulator-min-microvolt = <1696000>;
+			regulator-min-microvolt = <1800000>;
 			regulator-max-microvolt = <1904000>;
 			regulator-initial-mode = <RPMH_REGULATOR_MODE_HPM>;
 		};
