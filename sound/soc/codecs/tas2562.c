@@ -23,7 +23,7 @@
 #include "tas2562.h"
 
 #define TAS2562_FORMATS (SNDRV_PCM_FMTBIT_S16_LE | SNDRV_PCM_FMTBIT_S24_LE |\
-			 SNDRV_PCM_FORMAT_S32_LE)
+			 SNDRV_PCM_FMTBIT_S32_LE)
 
 /* DVC equation involves floating point math
  * round(10^(volume in dB/20)*2^30)
