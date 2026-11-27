@@ -2,4 +2,5 @@
 obj-y += camss/
 obj-y += icp/
 obj-y += iris/
+obj-y += sde-rot/
 obj-y += venus/

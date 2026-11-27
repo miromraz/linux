@@ -1,0 +1,17 @@
+# SPDX-License-Identifier: GPL-2.0-only
+config VIDEO_QCOM_SDE_ROT
+	tristate "Qualcomm SDE offline rotator"
+	depends on V4L_MEM2MEM_DRIVERS
+	depends on VIDEO_DEV
+	depends on ARCH_QCOM || COMPILE_TEST
+	depends on COMMON_CLK && OF && PM
+	select PM_OPP
+	select VIDEOBUF2_DMA_CONTIG
+	select V4L2_MEM2MEM_DEV
+	help
+	  Memory-to-memory rotator in the display subsystem of Qualcomm
+	  SM7150 SoCs (MDSS 5.2): rotates linear RGB and NV12 frames by
+	  90, 180 or 270 degrees and flips them.
+
+	  To compile this driver as a module, choose M here: the module
+	  will be called qcom-sde-rot.
