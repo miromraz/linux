@@ -4303,6 +4303,56 @@
 
 				status = "disabled";
 			};
+
+			mdss_rotator: rotator@aea8800 {
+				compatible = "qcom,sm7150-mdss-rotator";
+				reg = <0x0 0x0aea8800 0x0 0x2600>,
+				      <0x0 0x0aeb8000 0x0 0x3000>;
+				reg-names = "rot",
+					    "vbif";
+
+				interrupts-extended = <&mdss 2>;
+
+				clocks = <&dispcc DISPCC_MDSS_AHB_CLK>,
+					 <&dispcc DISPCC_MDSS_ROT_CLK>,
+					 <&gcc GCC_DISP_SF_AXI_CLK>;
+				clock-names = "iface",
+					      "rot",
+					      "bus";
+
+				interconnects = <&mmss_noc MASTER_ROTATOR QCOM_ICC_TAG_ALWAYS
+						 &mc_virt SLAVE_EBI_CH0 QCOM_ICC_TAG_ALWAYS>;
+				interconnect-names = "rot-mem";
+
+				iommus = <&apps_smmu 0x1020 0x0>;
+
+				operating-points-v2 = <&rot_opp_table>;
+				power-domains = <&rpmhpd RPMHPD_CX>;
+
+				rot_opp_table: opp-table {
+					compatible = "operating-points-v2";
+
+					opp-200000000 {
+						opp-hz = /bits/ 64 <200000000>;
+						required-opps = <&rpmhpd_opp_low_svs>;
+					};
+
+					opp-300000000 {
+						opp-hz = /bits/ 64 <300000000>;
+						required-opps = <&rpmhpd_opp_svs>;
+					};
+
+					opp-344000000 {
+						opp-hz = /bits/ 64 <344000000>;
+						required-opps = <&rpmhpd_opp_svs_l1>;
+					};
+
+					opp-430000000 {
+						opp-hz = /bits/ 64 <430000000>;
+						required-opps = <&rpmhpd_opp_nom>;
+					};
+				};
+			};
 		};
 
 		dispcc: clock-controller@af00000 {
