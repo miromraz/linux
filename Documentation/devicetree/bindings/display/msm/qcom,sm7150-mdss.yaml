@@ -73,6 +73,13 @@ patternProperties:
           - const: qcom,sm7150-dsi-ctrl
           - const: qcom,mdss-dsi-ctrl
 
+  "^rotator@[0-9a-f]+$":
+    type: object
+    additionalProperties: true
+    properties:
+      compatible:
+        const: qcom,sm7150-mdss-rotator
+
   "^phy@[0-9a-f]+$":
     type: object
     additionalProperties: true
