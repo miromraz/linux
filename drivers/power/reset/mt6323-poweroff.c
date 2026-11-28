@@ -99,7 +99,16 @@ static int mt6323_pwrc_probe(struct platform_device *pdev)
 	pwrc->base = res->start;
 	pwrc->regmap = mt6397_chip->regmap;
 	pwrc->dev = &pdev->dev;
-	pwrc->data = device_get_match_data(&pdev->dev) ?: &mt6323_pwrc_data;
+	pwrc->data = device_get_match_data(&pdev->dev);
+	if (!pwrc->data) {
+		/*
+		 * MT6323 boards have always bound by cell name. Other PMICs
+		 * need their power-controller node to get the right BBPU value.
+		 */
+		if (mt6397_chip->chip_id != MT6323_CHIP_ID)
+			return -ENODEV;
+		pwrc->data = &mt6323_pwrc_data;
+	}
 
 	ret = devm_register_sys_off_handler(pwrc->dev,
 					    SYS_OFF_MODE_POWER_OFF,
