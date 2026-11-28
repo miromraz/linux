@@ -19,6 +19,9 @@
 #include <linux/mfd/mt6397/rtc.h>
 #include <linux/reboot.h>
 
+#define MT6351_CHR_CON0		0x0f78
+#define MT6351_CHR_CON0_CHRDET	BIT(5)
+
 struct mt6323_pwrc_data {
 	/* BBPU value written to power down (BBPU bit clear) */
 	u16 bbpu_off;
@@ -26,6 +29,9 @@ struct mt6323_pwrc_data {
 	bool clear_2sec;
 	/* copy an armed RTC alarm into the boot loader power-on time */
 	bool pwron_alarm;
+	/* charger detect status, absolute PMIC register (0: not supported) */
+	u32 chrdet_reg;
+	u32 chrdet_mask;
 };
 
 struct mt6323_pwrc {
@@ -47,6 +53,8 @@ static const struct mt6323_pwrc_data mt6351_pwrc_data = {
 	.bbpu_off = RTC_BBPU_KEY | RTC_BBPU_AUTO | RTC_BBPU_PWREN,
 	.clear_2sec = true,
 	.pwron_alarm = true,
+	.chrdet_reg = MT6351_CHR_CON0,
+	.chrdet_mask = MT6351_CHR_CON0_CHRDET,
 };
 
 static void mt6323_pwrc_trigger(struct mt6323_pwrc *pwrc)
@@ -115,6 +123,18 @@ static void mt6323_pwrc_save_pwron_time(struct mt6323_pwrc *pwrc)
 static int mt6323_do_pwroff(struct sys_off_data *data)
 {
 	struct mt6323_pwrc *pwrc = data->cb_data;
+	unsigned int val;
+
+	/*
+	 * VBUS powers the PMIC straight back on after a BBPU power-down, so
+	 * leave a charging system to the next power-off handler (firmware).
+	 */
+	if (pwrc->data->chrdet_reg &&
+	    !regmap_read(pwrc->regmap, pwrc->data->chrdet_reg, &val) &&
+	    (val & pwrc->data->chrdet_mask)) {
+		dev_info(pwrc->dev, "charger attached, deferring power-off\n");
+		return NOTIFY_DONE;
+	}
 
 	if (pwrc->data->pwron_alarm) {
 		mt6323_pwrc_save_pwron_time(pwrc);
