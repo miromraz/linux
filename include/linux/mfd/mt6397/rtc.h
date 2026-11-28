@@ -72,10 +72,26 @@
 #define RTC_PDN1               0x002c
 /* Boot-mode spare bits read by the boot loader (LK) after a warm reset. */
 #define RTC_PDN1_RECOVERY_MASK 0x0030
+#define RTC_PDN1_PWRON_TIME    BIT(7)
 #define RTC_PDN1_FASTBOOT      BIT(13)
 
+/*
+ * Power-on alarm time, checked by the boot loader on an RTC alarm power-on.
+ * Month and year use the same encoding as RTC_AL_MTH and RTC_AL_YEA.
+ */
 #define RTC_PDN2               0x002e
+#define RTC_PDN2_PWRON_MTH_MASK GENMASK(3, 0)
 #define RTC_PDN2_PWRON_ALARM   BIT(4)
+#define RTC_PDN2_PWRON_YEA_MASK GENMASK(14, 8)
+#define RTC_PDN2_PWRON_LOGO    BIT(15)
+
+#define RTC_SPAR0              0x0030
+#define RTC_SPAR0_PWRON_SEC_MASK GENMASK(5, 0)
+
+#define RTC_SPAR1              0x0032
+#define RTC_SPAR1_PWRON_MIN_MASK GENMASK(5, 0)
+#define RTC_SPAR1_PWRON_HOU_MASK GENMASK(10, 6)
+#define RTC_SPAR1_PWRON_DOM_MASK GENMASK(15, 11)
 
 #define RTC_CALI_MT6351        0x003a
 #define RTC_CALI_MASK          GENMASK(13, 0)

@@ -8,6 +8,7 @@
  *
  */
 
+#include <linux/bitfield.h>
 #include <linux/bits.h>
 #include <linux/err.h>
 #include <linux/module.h>
@@ -23,6 +24,8 @@ struct mt6323_pwrc_data {
 	u16 bbpu_off;
 	/* disable the RTC two-second reboot before powering down */
 	bool clear_2sec;
+	/* copy an armed RTC alarm into the boot loader power-on time */
+	bool pwron_alarm;
 };
 
 struct mt6323_pwrc {
@@ -43,6 +46,7 @@ static const struct mt6323_pwrc_data mt6323_pwrc_data = {
 static const struct mt6323_pwrc_data mt6351_pwrc_data = {
 	.bbpu_off = RTC_BBPU_KEY | RTC_BBPU_AUTO | RTC_BBPU_PWREN,
 	.clear_2sec = true,
+	.pwron_alarm = true,
 };
 
 static void mt6323_pwrc_trigger(struct mt6323_pwrc *pwrc)
@@ -60,9 +64,62 @@ static void mt6323_pwrc_trigger(struct mt6323_pwrc *pwrc)
 		dev_err(pwrc->dev, "RTC write trigger timed out: %d\n", ret);
 }
 
+/*
+ * The boot loader powers the system straight back off after an RTC alarm
+ * unless RTC_PDN1_PWRON_TIME is set and the power-on time in PDN2, SPAR0 and
+ * SPAR1 matches the current time. Copy the armed alarm there only now: SPAR1
+ * may serve as a boot counter while the system runs.
+ */
+static void mt6323_pwrc_save_pwron_time(struct mt6323_pwrc *pwrc)
+{
+	struct regmap *map = pwrc->regmap;
+	u16 al[RTC_OFFSET_COUNT];
+	unsigned int irqen;
+
+	if (regmap_read(map, pwrc->base + RTC_IRQ_EN, &irqen) ||
+	    !(irqen & RTC_IRQ_EN_AL) ||
+	    regmap_bulk_read(map, pwrc->base + RTC_AL_SEC, al,
+			     RTC_OFFSET_COUNT)) {
+		/* Do not let a stale power-on time validate a later alarm */
+		regmap_update_bits(map, pwrc->base + RTC_PDN1,
+				   RTC_PDN1_PWRON_TIME, 0);
+		return;
+	}
+
+	regmap_update_bits(map, pwrc->base + RTC_SPAR0,
+			   RTC_SPAR0_PWRON_SEC_MASK,
+			   FIELD_PREP(RTC_SPAR0_PWRON_SEC_MASK,
+				      FIELD_GET(RTC_AL_SEC_MASK,
+						al[RTC_OFFSET_SEC])));
+	regmap_write(map, pwrc->base + RTC_SPAR1,
+		     FIELD_PREP(RTC_SPAR1_PWRON_MIN_MASK,
+				FIELD_GET(RTC_AL_MIN_MASK, al[RTC_OFFSET_MIN])) |
+		     FIELD_PREP(RTC_SPAR1_PWRON_HOU_MASK,
+				FIELD_GET(RTC_AL_HOU_MASK, al[RTC_OFFSET_HOUR])) |
+		     FIELD_PREP(RTC_SPAR1_PWRON_DOM_MASK,
+				FIELD_GET(RTC_AL_DOM_MASK, al[RTC_OFFSET_DOM])));
+	/* Leave PWRON_LOGO clear so the boot loader selects the alarm boot */
+	regmap_update_bits(map, pwrc->base + RTC_PDN2,
+			   RTC_PDN2_PWRON_MTH_MASK | RTC_PDN2_PWRON_YEA_MASK |
+			   RTC_PDN2_PWRON_LOGO,
+			   FIELD_PREP(RTC_PDN2_PWRON_MTH_MASK,
+				      FIELD_GET(RTC_AL_MTH_MASK,
+						al[RTC_OFFSET_MTH])) |
+			   FIELD_PREP(RTC_PDN2_PWRON_YEA_MASK,
+				      FIELD_GET(RTC_AL_YEA_MASK,
+						al[RTC_OFFSET_YEAR])));
+	regmap_update_bits(map, pwrc->base + RTC_PDN1, RTC_PDN1_PWRON_TIME,
+			   RTC_PDN1_PWRON_TIME);
+}
+
 static int mt6323_do_pwroff(struct sys_off_data *data)
 {
 	struct mt6323_pwrc *pwrc = data->cb_data;
+
+	if (pwrc->data->pwron_alarm) {
+		mt6323_pwrc_save_pwron_time(pwrc);
+		mt6323_pwrc_trigger(pwrc);
+	}
 
 	if (pwrc->data->clear_2sec) {
 		regmap_update_bits(pwrc->regmap, pwrc->base + RTC_AL_SEC,
