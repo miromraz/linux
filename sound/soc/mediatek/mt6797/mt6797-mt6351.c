@@ -241,6 +241,7 @@ static struct platform_driver mt6797_mt6351_driver = {
 #ifdef CONFIG_OF
 		.of_match_table = mt6797_mt6351_dt_match,
 #endif
+		.pm = &snd_soc_pm_ops,
 	},
 	.probe = mt6797_mt6351_dev_probe,
 };
