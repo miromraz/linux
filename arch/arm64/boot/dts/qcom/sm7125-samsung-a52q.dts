@@ -853,6 +853,8 @@
 		reset-gpios = <&tlmm 21 GPIO_ACTIVE_LOW>;
 		pinctrl-0 = <&cam_mclk4_default>;
 		pinctrl-names = "default";		orientation = <0>;
+		nvmem-cells = <&front_cam_qsc>;
+		nvmem-cell-names = "qsc";
 		rotation = <90>;
 
 		port {
@@ -1046,6 +1048,16 @@
 		pagesize = <32>;
 		read-only;
 		vcc-supply = <&vreg_cam_l3>;
+
+		nvmem-layout {
+			compatible = "fixed-layout";
+			#address-cells = <1>;
+			#size-cells = <1>;
+
+			front_cam_qsc: qsc@80 {
+				reg = <0x80 0x618>;
+			};
+		};
 	};
 };
 
