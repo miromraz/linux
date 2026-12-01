@@ -45,6 +45,16 @@ properties:
   vio-supply:
     description: Digital I/O voltage supply, 1.8 volts.
 
+  nvmem-cells:
+    maxItems: 1
+    description:
+      QSC (quad sensitivity correction) calibration data of this module,
+      written to the sensor in the full-size mode.
+
+  nvmem-cell-names:
+    items:
+      - const: qsc
+
   port:
     $ref: /schemas/graph.yaml#/$defs/port-base
     additionalProperties: false
@@ -92,6 +102,8 @@ examples:
             vana-supply = <&vreg_2p8>;
             vdig-supply = <&vreg_1p1>;
             vio-supply = <&vreg_1p8>;
+            nvmem-cells = <&qsc>;
+            nvmem-cell-names = "qsc";
 
             port {
                 endpoint {
