@@ -19,8 +19,16 @@
  *    last core turn the MP2 synchronous DCM off (stock cpu_psci_cpu_kill()).
  *  - before CPU_ON of the first core into a powered-off cluster: the stock
  *    cpu_power_on_buck() sequence (MP2_CPUSYS reset release, PWRAP-SPI reset
- *    latch around the buck B enable and the isolation release, B SRAM LDO),
- *    plus the MP2 DCM configuration U-Boot applies at boot.
+ *    latch around the buck B enable and the isolation release, B SRAM LDO).
+ *  - after CPU_ON of that core, on the core itself: the MP2 synchronous DCM
+ *    configuration U-Boot applies at boot. The stock kernel does this after
+ *    CPU_ON as well (psci.c, only for the first A72 into an empty cluster);
+ *    MCUCFG2 reads back 0 while the cluster is off, so a write before
+ *    CPU_ON would likely be lost.
+ *
+ * Only CPU8 (core 0 of the cluster) first into a powered-off cluster has been
+ * tested, and the stock hotplug policy always starts with it, so onlining
+ * CPU9 first is refused with -EBUSY.
  *
  * Buck B is enabled once and left on; the stock kernel also turns it and the
  * SRAM LDO off after the last core, which is not needed for correctness.
@@ -75,6 +83,7 @@ struct mt6797_cl2 {
 	struct reset_control *pwrap_rst;
 	struct regulator *vproc;
 	bool vproc_on;
+	bool repowered;		/* cluster re-powered, sync DCM still to enable */
 };
 
 static struct mt6797_cl2 *mt6797_cl2;
@@ -145,6 +154,14 @@ static int mt6797_cl2_cpu_prepare(unsigned int cpu)
 	if (val & MP2_CPUTOP_PWR_ON)
 		return 0;
 
+	/* Only CPU8 first into a powered-off cluster has been tested. */
+	if (MPIDR_AFFINITY_LEVEL(cpu_logical_map(cpu), 0)) {
+		dev_info_ratelimited(cl2->dev,
+				     "CPU%u cannot power up the A72 cluster; bring CPU8 up first\n",
+				     cpu);
+		return -EBUSY;
+	}
+
 	regmap_set_bits(cl2->spm, SPM_MP2_CPUSYS_PWR_CON, MP2_CPUTOP_PWR_RST_B);
 	readl(cl2->mcucfg + IDVFS_ARMPLL_CON0);	/* vendor dummy read */
 
@@ -171,8 +188,21 @@ static int mt6797_cl2_cpu_prepare(unsigned int cpu)
 		      0, 0, 0, 0, 0, 0, &res);
 	udelay(240);
 
-	mt6797_cl2_sync_dcm(cl2, true);
+	cl2->repowered = true;
 	dev_dbg(cl2->dev, "cluster power prepared for CPU%u\n", cpu);
+
+	return 0;
+}
+
+/* Incoming CPU, after CPU_ON: the cluster power domain is up now. */
+static int mt6797_cl2_cpu_online(unsigned int cpu)
+{
+	struct mt6797_cl2 *cl2 = mt6797_cl2;
+
+	if (mt6797_cl2_cpu(cpu) && cl2->repowered) {
+		mt6797_cl2_sync_dcm(cl2, true);
+		cl2->repowered = false;
+	}
 
 	return 0;
 }
@@ -181,7 +211,7 @@ static int mt6797_cl2_probe(struct platform_device *pdev)
 {
 	struct device *dev = &pdev->dev;
 	struct mt6797_cl2 *cl2;
-	int ret;
+	int ret, prepare_state;
 
 	cl2 = devm_kzalloc(dev, sizeof(*cl2), GFP_KERNEL);
 	if (!cl2)
@@ -213,6 +243,15 @@ static int mt6797_cl2_probe(struct platform_device *pdev)
 					mt6797_cl2_cpu_prepare, NULL);
 	if (ret < 0)
 		return dev_err_probe(dev, ret, "failed to add cpuhp state\n");
+	prepare_state = ret;
+
+	ret = cpuhp_setup_state_nocalls(CPUHP_AP_ONLINE_DYN,
+					"soc/mt6797-cl2:online",
+					mt6797_cl2_cpu_online, NULL);
+	if (ret < 0) {
+		cpuhp_remove_state_nocalls(prepare_state);
+		return dev_err_probe(dev, ret, "failed to add cpuhp state\n");
+	}
 
 	ret = psci_set_cpu_kill_prepare(mt6797_cl2_kill_prepare);
 	if (ret)
