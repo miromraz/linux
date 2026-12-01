@@ -1108,3 +1108,7 @@
 &cpu_pd7 {
 	domain-idle-states = <&big_cpu_sleep_1>;
 };
+
+&wifi {
+	qcom,calibration-variant = "samsung_a52q";
+};
