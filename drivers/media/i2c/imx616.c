@@ -12,6 +12,7 @@
 #include <linux/gpio/consumer.h>
 #include <linux/i2c.h>
 #include <linux/module.h>
+#include <linux/nvmem-consumer.h>
 #include <linux/of_graph.h>
 #include <linux/pm_runtime.h>
 #include <linux/regulator/consumer.h>
@@ -30,6 +31,19 @@
 #define IMX616_REG_LLP		CCI_REG16(0x0342)	/* line length pck */
 #define IMX616_REG_TEST_PATTERN	CCI_REG16(0x0600)
 #define IMX616_REG_ORIENTATION	CCI_REG8(0x0101)	/* bit0 h-mirror, bit1 v-flip */
+
+/*
+ * QSC (quad sensitivity correction) calibration of the module, in the EEPROM
+ * and written to the sensor in the full-size mode. The stock camera.qcom.so
+ * (sha256 11c0855a35bfc64c2ab19bae06923966061cab660bd12cebae923628f5b8e44d)
+ * builds the list at 0x5803c4..0x580470: for the EEPROM "n24s64b_imx616", EEPROM
+ * offset 0x80, sensor base 0xc500, count 0x618, 16-bit address, 8-bit data, no
+ * delay, plain single-byte writes. At 0x343390 it is submitted with the mode
+ * configuration, only for the non-binned modes (here: 6528x4896), before
+ * stream-on.
+ */
+#define IMX616_REG_QSC		0xc500
+#define IMX616_QSC_SIZE		0x618
 
 /*
  * Limits from the vendor sensor library (com.samsung.sensor.imx616.so):
@@ -71,6 +85,7 @@ struct imx616_mode {
 	/* VT pixel rate: 24 MHz / 4 * pll_mpy / vt_pix_clk_div 5 * 4 / vt_sys_clk_div */
 	s64 pixel_rate;
 	u8 link_freq_index;
+	bool qsc;		/* write the module's QSC calibration */
 	const struct cci_reg_sequence *regs;
 	unsigned int num_regs;
 };
@@ -95,6 +110,7 @@ static const struct imx616_mode imx616_modes[] = {
 		.fll_def = 5005,
 		.pixel_rate = 864000000,
 		.link_freq_index = 1,
+		.qsc = true,
 		.regs = imx616_mode_6528x4896_regs,
 		.num_regs = ARRAY_SIZE(imx616_mode_6528x4896_regs),
 	},
@@ -121,6 +137,7 @@ struct imx616 {
 	struct gpio_desc *reset_gpio;
 	struct regulator_bulk_data supplies[IMX616_NUM_SUPPLIES];
 	u32 mclk_freq;
+	u8 *qsc;		/* IMX616_QSC_SIZE bytes, NULL if not available */
 
 	struct v4l2_ctrl_handler ctrls;
 	struct v4l2_ctrl *link_freq;
@@ -177,10 +194,14 @@ static int imx616_power_off(struct device *dev)
 
 static int imx616_start(struct imx616 *s)
 {
+	unsigned int i;
 	int ret = 0;
 
 	cci_multi_reg_write(s->regmap, imx616_init, ARRAY_SIZE(imx616_init), &ret);
 	cci_multi_reg_write(s->regmap, s->mode->regs, s->mode->num_regs, &ret);
+	if (s->mode->qsc && s->qsc)
+		for (i = 0; i < IMX616_QSC_SIZE; i++)
+			cci_write(s->regmap, CCI_REG8(IMX616_REG_QSC + i), s->qsc[i], &ret);
 	if (ret)
 		return ret;
 	ret = __v4l2_ctrl_handler_setup(&s->ctrls);
@@ -546,6 +567,39 @@ static int imx616_parse_dt(struct imx616 *s, struct device *dev)
 	return 0;
 }
 
+/* The QSC calibration is optional: without the nvmem cell no QSC is written */
+static int imx616_get_qsc(struct imx616 *s, struct device *dev)
+{
+	struct nvmem_cell *cell;
+	size_t len;
+	void *buf;
+
+	cell = devm_nvmem_cell_get(dev, "qsc");
+	if (IS_ERR(cell)) {
+		if (PTR_ERR(cell) == -EPROBE_DEFER)
+			return dev_err_probe(dev, -EPROBE_DEFER, "qsc cell\n");
+		if (PTR_ERR(cell) != -ENOENT)
+			dev_warn(dev, "no QSC calibration: %pe\n", cell);
+		return 0;
+	}
+
+	buf = nvmem_cell_read(cell, &len);
+	if (IS_ERR(buf)) {
+		dev_warn(dev, "QSC read failed: %pe\n", buf);
+		return 0;
+	}
+	if (len != IMX616_QSC_SIZE) {
+		dev_warn(dev, "QSC is %zu bytes, expected %d: ignored\n",
+			 len, IMX616_QSC_SIZE);
+		kfree(buf);
+		return 0;
+	}
+	s->qsc = devm_kmemdup(dev, buf, len, GFP_KERNEL);
+	kfree(buf);
+
+	return s->qsc ? 0 : -ENOMEM;
+}
+
 static int imx616_probe(struct i2c_client *c)
 {
 	struct device *dev = &c->dev;
@@ -568,6 +622,10 @@ static int imx616_probe(struct i2c_client *c)
 		return dev_err_probe(dev, PTR_ERR(s->regmap), "regmap init\n");
 
 	ret = imx616_parse_dt(s, dev);
+	if (ret)
+		return ret;
+
+	ret = imx616_get_qsc(s, dev);
 	if (ret)
 		return ret;
 
