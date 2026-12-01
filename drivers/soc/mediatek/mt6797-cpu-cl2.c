@@ -38,6 +38,7 @@
 #include <linux/bits.h>
 #include <linux/cpu.h>
 #include <linux/cpuhotplug.h>
+#include <linux/debugfs.h>
 #include <linux/delay.h>
 #include <linux/io.h>
 #include <linux/mfd/syscon.h>
@@ -46,6 +47,7 @@
 #include <linux/regmap.h>
 #include <linux/regulator/consumer.h>
 #include <linux/reset.h>
+#include <linux/seq_file.h>
 
 #include <asm/cputype.h>
 #include <asm/smp.h>
@@ -59,10 +61,14 @@
 
 /* SPM (syscon@10006000) registers, vendor mt_spm_reg_mt6797.h names. */
 #define SPM_CPU_IDLE_STA2		0x178
+#define SPM_CPU_PWR_STATUS		0x188
+#define SPM_CPU_PWR_STATUS_2ND		0x18c
 #define MP2_CPU_STANDBYWFI(n)		BIT(10 + (n))
 #define SPM_MP2_CPUSYS_PWR_CON		0x218
 #define MP2_CPUTOP_PWR_RST_B		BIT(0)
 #define MP2_CPUTOP_PWR_ON		BIT(2)
+#define SPM_MP2_CPU0_PWR_CON		0x240
+#define SPM_MP2_CPU1_PWR_CON		0x244
 #define SPM_CPU_EXT_BUCK_ISO		0x290
 #define CPU_EXT_BUCK_ISO_MP2		GENMASK(1, 0)
 
@@ -207,6 +213,50 @@ static int mt6797_cl2_cpu_online(unsigned int cpu)
 	return 0;
 }
 
+/* Read-only power state of the cluster, for debugging hotplug. */
+static int mt6797_cl2_status_show(struct seq_file *m, void *unused)
+{
+	static const struct {
+		const char *name;
+		unsigned int reg;
+	} regs[] = {
+		{ "spm_cpu_idle_sta2", SPM_CPU_IDLE_STA2 },
+		{ "spm_cpu_pwr_status", SPM_CPU_PWR_STATUS },
+		{ "spm_cpu_pwr_status_2nd", SPM_CPU_PWR_STATUS_2ND },
+		{ "spm_mp2_cpusys_pwr_con", SPM_MP2_CPUSYS_PWR_CON },
+		{ "spm_mp2_cpu0_pwr_con", SPM_MP2_CPU0_PWR_CON },
+		{ "spm_mp2_cpu1_pwr_con", SPM_MP2_CPU1_PWR_CON },
+		{ "spm_cpu_ext_buck_iso", SPM_CPU_EXT_BUCK_ISO },
+	};
+	struct mt6797_cl2 *cl2 = m->private;
+	u32 val, top = 0;
+	int i, ret = 0;
+
+	/* No cluster power transition while the registers are read. */
+	cpus_read_lock();
+	for (i = 0; i < ARRAY_SIZE(regs); i++) {
+		ret = regmap_read(cl2->spm, regs[i].reg, &val);
+		if (ret)
+			goto unlock;
+		if (regs[i].reg == SPM_MP2_CPUSYS_PWR_CON)
+			top = val;
+		seq_printf(m, "%s 0x%08x\n", regs[i].name, val);
+	}
+
+	/* MCUCFG2 is in the cluster power domain: only read it when powered. */
+	if (top & MP2_CPUTOP_PWR_ON)
+		seq_printf(m, "mcucfg_sync_dcm_mp2 0x%08x\n",
+			   readl(cl2->mcucfg + MCUCFG_SYNC_DCM_MP2));
+	else
+		seq_puts(m, "mcucfg_sync_dcm_mp2 off\n");
+
+unlock:
+	cpus_read_unlock();
+
+	return ret;
+}
+DEFINE_SHOW_ATTRIBUTE(mt6797_cl2_status);
+
 static int mt6797_cl2_probe(struct platform_device *pdev)
 {
 	struct device *dev = &pdev->dev;
@@ -258,6 +308,9 @@ static int mt6797_cl2_probe(struct platform_device *pdev)
 		dev_info(dev, "A72 CPU_OFF not allowed (psci_allow_broken_cpu_off=0)\n");
 	else
 		dev_warn(dev, "A72 hotplug enabled (experimental)\n");
+
+	debugfs_create_file("mt6797-cpu-cl2", 0400, NULL, cl2,
+			    &mt6797_cl2_status_fops);
 
 	return 0;
 }
