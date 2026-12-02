@@ -7,8 +7,9 @@
  * itself, which works while the port acts as a USB device. When the port acts
  * as a host it leaves the data lines open, so the switch has to be forced onto
  * the USB path manually. The Type-C port driver drives this switch through the
- * connector graph: TYPEC_STATE_USB forces the USB path when the port is the
- * host, any other state returns to automatic so BC1.2 keeps working.
+ * connector graph: TYPEC_STATE_USB turns BC1.2 detection off and forces the
+ * USB path when the port is the host, any other state returns to automatic
+ * with BC1.2 detection on.
  *
  * The BC1.2 result is published as a USB power supply for the charger.
  *
@@ -34,6 +35,9 @@
 
 #define SM5714_MUIC_REG_INT1		0x01
 #define SM5714_MUIC_REG_INT2		0x02
+
+#define SM5714_MUIC_REG_CNTL		0x05
+#define SM5714_MUIC_CNTL_BC12OFF	BIT(1)
 
 #define SM5714_MUIC_REG_MANUAL_SW	0x06
 #define SM5714_MUIC_MANUAL_SW_MANUAL	BIT(7)
@@ -149,6 +153,17 @@ static int sm5714_muic_mux_set(struct typec_mux_dev *mux,
 		manual_sw = SM5714_MUIC_MANUAL_SW_AUTO;
 		break;
 	}
+
+	/*
+	 * The vendor driver turns BC1.2 detection off while the port is the
+	 * host, before it forces the USB path, and back on before it leaves
+	 * it; do the same.
+	 */
+	ret = regmap_update_bits(muic->regmap, SM5714_MUIC_REG_CNTL,
+				 SM5714_MUIC_CNTL_BC12OFF,
+				 host ? SM5714_MUIC_CNTL_BC12OFF : 0);
+	if (ret)
+		return ret;
 
 	ret = regmap_write(muic->regmap, SM5714_MUIC_REG_MANUAL_SW, manual_sw);
 	if (ret)
@@ -296,6 +311,12 @@ static int sm5714_muic_probe(struct i2c_client *client)
 	if (ret)
 		return dev_err_probe(dev, ret, "failed to reset data switch\n");
 
+	/* A reboot taken while hosting leaves the bit set: the chip keeps its registers. */
+	ret = regmap_update_bits(muic->regmap, SM5714_MUIC_REG_CNTL,
+				 SM5714_MUIC_CNTL_BC12OFF, 0);
+	if (ret)
+		return dev_err_probe(dev, ret, "failed to enable BC1.2 detection\n");
+
 	psy_cfg.drv_data = muic;
 	psy_cfg.fwnode = dev_fwnode(dev);
 	muic->psy = devm_power_supply_register(dev, &sm5714_muic_psy_desc, &psy_cfg);
@@ -322,15 +343,30 @@ static int sm5714_muic_probe(struct i2c_client *client)
 	return 0;
 }
 
+/*
+ * Automatic mode with BC1.2 detection on, which is also how the vendor driver
+ * leaves the chip at shutdown, so the boot loader and off-mode charging detect
+ * a charger plugged in while the phone is off.
+ */
+static void sm5714_muic_restore(struct sm5714_muic *muic)
+{
+	regmap_update_bits(muic->regmap, SM5714_MUIC_REG_CNTL,
+			   SM5714_MUIC_CNTL_BC12OFF, 0);
+	regmap_write(muic->regmap, SM5714_MUIC_REG_MANUAL_SW,
+		     SM5714_MUIC_MANUAL_SW_AUTO);
+}
+
 static void sm5714_muic_remove(struct i2c_client *client)
 {
 	struct sm5714_muic *muic = i2c_get_clientdata(client);
 
 	typec_mux_unregister(muic->mux);
+	sm5714_muic_restore(muic);
+}
 
-	/* Restore automatic mode so BC1.2 charger detection keeps working. */
-	regmap_write(muic->regmap, SM5714_MUIC_REG_MANUAL_SW,
-		     SM5714_MUIC_MANUAL_SW_AUTO);
+static void sm5714_muic_shutdown(struct i2c_client *client)
+{
+	sm5714_muic_restore(i2c_get_clientdata(client));
 }
 
 static const struct i2c_device_id sm5714_muic_table[] = {
@@ -352,6 +388,7 @@ static struct i2c_driver sm5714_muic_driver = {
 	},
 	.probe		= sm5714_muic_probe,
 	.remove		= sm5714_muic_remove,
+	.shutdown	= sm5714_muic_shutdown,
 	.id_table	= sm5714_muic_table,
 };
 module_i2c_driver(sm5714_muic_driver);
