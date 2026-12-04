@@ -429,12 +429,21 @@ static const struct v4l2_ctrl_ops venc_ctrl_ops = {
 
 int venc_ctrl_init(struct venus_inst *inst)
 {
+	u64 bitrate_mode_skip = ~(BIT(V4L2_MPEG_VIDEO_BITRATE_MODE_VBR) |
+				  BIT(V4L2_MPEG_VIDEO_BITRATE_MODE_CBR) |
+				  BIT(V4L2_MPEG_VIDEO_BITRATE_MODE_CQ));
+	u8 bitrate_mode_def = V4L2_MPEG_VIDEO_BITRATE_MODE_VBR;
 	int ret;
 	struct v4l2_ctrl_hdr10_mastering_display p_hdr10_mastering = {
 		{ 34000, 13250, 7500 },
 		{ 16000, 34500, 3000 }, 15635, 16450, 10000000, 500,
 	};
 	struct v4l2_ctrl_hdr10_cll_info p_hdr10_cll = { 1000, 400 };
+
+	if (inst->core->res->enc_no_vbr) {
+		bitrate_mode_skip |= BIT(V4L2_MPEG_VIDEO_BITRATE_MODE_VBR);
+		bitrate_mode_def = V4L2_MPEG_VIDEO_BITRATE_MODE_CBR;
+	}
 
 	ret = v4l2_ctrl_handler_init(&inst->ctrl_handler, 59);
 	if (ret)
@@ -443,10 +452,7 @@ int venc_ctrl_init(struct venus_inst *inst)
 	v4l2_ctrl_new_std_menu(&inst->ctrl_handler, &venc_ctrl_ops,
 		V4L2_CID_MPEG_VIDEO_BITRATE_MODE,
 		V4L2_MPEG_VIDEO_BITRATE_MODE_CBR,
-		~((1 << V4L2_MPEG_VIDEO_BITRATE_MODE_VBR) |
-		  (1 << V4L2_MPEG_VIDEO_BITRATE_MODE_CBR) |
-		  (1 << V4L2_MPEG_VIDEO_BITRATE_MODE_CQ)),
-		V4L2_MPEG_VIDEO_BITRATE_MODE_VBR);
+		bitrate_mode_skip, bitrate_mode_def);
 
 	v4l2_ctrl_new_std_menu(&inst->ctrl_handler, &venc_ctrl_ops,
 		V4L2_CID_MPEG_VIDEO_H264_ENTROPY_MODE,
