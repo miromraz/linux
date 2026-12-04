@@ -1140,6 +1140,13 @@ static const struct venus_resources sm7150_res = {
 	.fw_ctrl_pds = true,
 	.dsp_ifaceq = true,
 	/*
+	 * "14:VIDEO.IR.1.2" acks the whole encoder setup but never returns
+	 * the first frame when the rate control is VBR; CBR encodes.
+	 * Downstream defaults to RC off and sends no rate control unless
+	 * userspace selects one.
+	 */
+	.enc_no_vbr = true,
+	/*
 	 * The firmware advertises MPEG2 but MPEG2 decode sessions fail on
 	 * "14:VIDEO.IR.1.2" (session errors right after initialization).
 	 */
