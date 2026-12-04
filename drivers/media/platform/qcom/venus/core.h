@@ -101,6 +101,8 @@ struct venus_resources {
 	bool fw_ctrl_pds;
 	/* firmware has an internal CVP block and needs the DSP queue programmed */
 	bool dsp_ifaceq;
+	/* firmware stops responding on the first frame of a VBR encode */
+	bool enc_no_vbr;
 	const char * const resets[VIDC_RESETS_NUM_MAX];
 	unsigned int resets_num;
 	enum hfi_version hfi_version;
