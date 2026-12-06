@@ -1168,12 +1168,19 @@ static void core_put_v4(struct venus_core *core)
  */
 static int venus_fw_ctrl_pds_on(struct venus_core *core)
 {
-	const struct venus_resources *res = core->res;
 	struct device **pds = core->pmdomains->pd_devs;
 	struct device *dev = core->dev;
+	unsigned long freq = 0;
+	struct dev_pm_opp *opp;
 	int ret;
 
-	ret = dev_pm_opp_set_rate(dev, res->freq_tbl[res->freq_tbl_size - 1].freq);
+	/* Lowest OPP: a board may allow less than the SoC frequency table */
+	opp = dev_pm_opp_find_freq_ceil(dev, &freq);
+	if (IS_ERR(opp))
+		return PTR_ERR(opp);
+	dev_pm_opp_put(opp);
+
+	ret = dev_pm_opp_set_rate(dev, freq);
 	if (ret)
 		return ret;
 
