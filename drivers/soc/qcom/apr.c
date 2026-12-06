@@ -192,7 +192,7 @@ static int apr_do_rx_callback(struct packet_router *apr, struct apr_rx_buf *abuf
 	uint16_t hdr_size, msg_type, ver, svc_id;
 	struct pkt_router_svc *svc;
 	struct apr_device *adev;
-	struct apr_driver *adrv = NULL;
+	const struct device_driver *drv = NULL;
 	struct apr_resp_pkt resp;
 	struct apr_hdr *hdr;
 	unsigned long flags;
@@ -232,13 +232,15 @@ static int apr_do_rx_callback(struct packet_router *apr, struct apr_rx_buf *abuf
 	svc_id = hdr->dest_svc;
 	spin_lock_irqsave(&apr->svcs_lock, flags);
 	svc = idr_find(&apr->svcs_idr, svc_id);
-	if (svc && svc->dev->driver) {
+	if (svc) {
 		adev = svc_to_apr_device(svc);
-		adrv = to_apr_driver(adev->dev.driver);
+		drv = READ_ONCE(adev->dev.driver);
+		if (drv)
+			get_device(&adev->dev);
 	}
 	spin_unlock_irqrestore(&apr->svcs_lock, flags);
 
-	if (!adrv || !adev) {
+	if (!drv) {
 		dev_err(apr->dev, "APR: service is not registered (%d)\n",
 			svc_id);
 		return -EINVAL;
@@ -254,7 +256,8 @@ static int apr_do_rx_callback(struct packet_router *apr, struct apr_rx_buf *abuf
 	if (resp.payload_size > 0)
 		resp.payload = buf + hdr_size;
 
-	adrv->callback(adev, &resp);
+	to_apr_driver(drv)->callback(adev, &resp);
+	put_device(&adev->dev);
 
 	return 0;
 }
