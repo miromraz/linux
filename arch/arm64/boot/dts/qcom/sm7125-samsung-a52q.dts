@@ -257,6 +257,24 @@
 	};
 };
 
+&remoteproc_adsp {
+	glink-edge {
+		apr {
+			service@9 {
+				compatible = "qcom,q6mvm";
+				reg = <APR_SVC_ADSP_MVM>;
+				qcom,protection-domain = "avs/audio", "msm/adsp/audio_pd";
+			};
+
+			service@b {
+				compatible = "qcom,q6cvp";
+				reg = <APR_SVC_ADSP_CVP>;
+				qcom,protection-domain = "avs/audio", "msm/adsp/audio_pd";
+			};
+		};
+	};
+};
+
 &q6afedai {
 	dai@113 {
 		reg = <RX_CODEC_DMA_RX_0>;
