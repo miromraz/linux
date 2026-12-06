@@ -4591,8 +4591,9 @@
 			compatible = "qcom,soundwire-v1.5.1";
 			reg = <0 0x62630000 0 0x2000>;
 			status = "disabled";
-			interrupts = <GIC_SPI 296 IRQ_TYPE_LEVEL_HIGH>;
-			interrupt-names = "core";
+			interrupts-extended = <&intc GIC_SPI 296 IRQ_TYPE_LEVEL_HIGH>,
+					      <&pdc 75 IRQ_TYPE_LEVEL_HIGH>;
+			interrupt-names = "core", "wakeup";
 
 			clocks = <&txmacro>;
 			clock-names = "iface";
