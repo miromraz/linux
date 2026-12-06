@@ -87,6 +87,7 @@ static const struct clk_parent_data videocc_parent_data_1[] = {
 };
 
 static const struct freq_tbl ftbl_videocc_iris_clk_src[] = {
+	F(200000000, P_VIDEOCC_PLL0_OUT_MAIN, 2, 0, 0),
 	F(240000000, P_VIDEOCC_PLL0_OUT_MAIN, 2, 0, 0),
 	F(338000000, P_VIDEOCC_PLL0_OUT_MAIN, 2, 0, 0),
 	F(365000000, P_VIDEOCC_PLL0_OUT_MAIN, 2, 0, 0),
