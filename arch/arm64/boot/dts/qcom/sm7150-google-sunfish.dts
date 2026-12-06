@@ -1753,6 +1753,18 @@
 	status = "okay";
 };
 
+/* This phone has the 200 MHz video core variant (stock binds SKU 1) */
+&venus_opp_table {
+	/delete-node/ opp-240000000;
+	/delete-node/ opp-338000000;
+	/delete-node/ opp-365000000;
+
+	opp-200000000 {
+		opp-hz = /bits/ 64 <200000000>;
+		required-opps = <&rpmhpd_opp_low_svs>;
+	};
+};
+
 &wifi {
 	vdd-0.8-cx-mx-supply = <&vdd_wcss_cx>;
 	vdd-1.8-xo-supply = <&vreg_l1c_1p8>;
