@@ -134,6 +134,15 @@ config SND_SOC_QDSP6_USB
       with the SoC USB framework to initialize a session
       with active USB SND devices.
 
+config SND_SOC_QDSP6_VOICE
+	tristate "Qualcomm QDSP6 modem voice call support"
+	depends on SND_SOC_QDSP6
+	help
+	  Connect the modem voice stream to the board audio ports through
+	  the QDSP6 voice services (MVM and CVP) for circuit-switched and
+	  VoLTE calls. Select Y or M if the board uses an APR-based QDSP6
+	  for call audio.
+
 config SND_SOC_QDSP6
 	tristate "SoC ALSA audio driver for QDSP6"
 	depends on QCOM_APR
