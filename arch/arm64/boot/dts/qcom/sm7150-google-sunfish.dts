@@ -1224,6 +1224,10 @@
 	status = "okay";
 };
 
+&npu {
+	firmware-name = "qcom/sm7150/google/sunfish/npu.mdt";
+};
+
 &pm6150_charger {
 	monitored-battery = <&battery>;
 	/*
