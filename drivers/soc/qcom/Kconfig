@@ -297,6 +297,19 @@ config QCOM_INLINE_CRYPTO_ENGINE
 	tristate
 	select QCOM_SCM
 
+config QCOM_NPU
+	tristate "Qualcomm SM7150 NPU driver"
+	depends on ARCH_QCOM || COMPILE_TEST
+	depends on PM
+	depends on INTERCONNECT || !INTERCONNECT
+	select QCOM_MDT_LOADER
+	select QCOM_SCM
+	help
+	  Driver for the neural processing unit (NPU) of the Qualcomm SM7150
+	  SoC. At this stage it powers the NPU up, boots its firmware and
+	  exchanges loopback and property messages with it through debugfs,
+	  for bring-up testing. It does not run networks.
+
 config QCOM_PBS
 	tristate "PBS trigger support for Qualcomm Technologies, Inc. PMICS"
 	depends on SPMI
