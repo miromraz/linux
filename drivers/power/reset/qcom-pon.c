@@ -12,6 +12,23 @@
 #include <linux/reboot-mode.h>
 #include <linux/regmap.h>
 
+#define PON_PERPH_SUBTYPE		0x05
+#define  PON_SUBTYPE_GEN2_PRIMARY	0x04
+#define  PON_SUBTYPE_GEN2_SECONDARY	0x05
+
+#define PON_PS_HOLD_RST_CTL		0x5a
+#define PON_PS_HOLD_RST_CTL2		0x5b
+
+/* GEN2 power-on/reset reason registers */
+#define PON_GEN2_PON_REASON1		0xc0
+#define PON_GEN2_WARM_RESET_REASON1	0xc2
+#define PON_GEN2_POFF_REASON1		0xc5
+#define PON_GEN2_OFF_REASON		0xc7
+#define PON_GEN2_FAULT_REASON1		0xc8
+#define PON_GEN2_FAULT_REASON2		0xc9
+#define PON_GEN2_S3_RESET_REASON	0xca
+#define PON_GEN2_SOFT_RESET_REASON1	0xcb
+
 #define PON_SOFT_RB_SPARE		0x8f
 
 #define GEN1_REASON_SHIFT		2
@@ -42,6 +59,53 @@ static int qcom_pon_reboot_mode_write(struct reboot_mode_driver *reboot,
 		dev_err(pon->dev, "update reboot mode bits failed\n");
 
 	return ret;
+}
+
+/* Diagnostics only: read-only, never fails the probe */
+static void qcom_pon_log_reasons(struct qcom_pon *pon)
+{
+	static const struct {
+		const char *name;
+		u16 offset;
+	} regs[] = {
+		{ "pon", PON_GEN2_PON_REASON1 },
+		{ "warm", PON_GEN2_WARM_RESET_REASON1 },
+		{ "poff1", PON_GEN2_POFF_REASON1 },
+		{ "off", PON_GEN2_OFF_REASON },
+		{ "fault1", PON_GEN2_FAULT_REASON1 },
+		{ "fault2", PON_GEN2_FAULT_REASON2 },
+		{ "s3", PON_GEN2_S3_RESET_REASON },
+		{ "soft", PON_GEN2_SOFT_RESET_REASON1 },
+		{ "ps_hold_ctl", PON_PS_HOLD_RST_CTL },
+		{ "ps_hold_ctl2", PON_PS_HOLD_RST_CTL2 },
+	};
+	char buf[160];
+	unsigned int val;
+	int len, i, ret;
+
+	ret = regmap_read(pon->regmap, pon->baseaddr + PON_PERPH_SUBTYPE, &val);
+	if (ret)
+		goto err;
+
+	/* The reason registers below exist on GEN2 PON peripherals only */
+	if (val != PON_SUBTYPE_GEN2_PRIMARY && val != PON_SUBTYPE_GEN2_SECONDARY)
+		return;
+
+	len = scnprintf(buf, sizeof(buf), "subtype=0x%02x", val);
+	for (i = 0; i < ARRAY_SIZE(regs); i++) {
+		ret = regmap_read(pon->regmap, pon->baseaddr + regs[i].offset,
+				  &val);
+		if (ret)
+			goto err;
+		len += scnprintf(buf + len, sizeof(buf) - len, " %s=0x%02x",
+				 regs[i].name, val);
+	}
+
+	dev_info(pon->dev, "PON reason: %s\n", buf);
+	return;
+
+err:
+	dev_warn(pon->dev, "failed to read PON reason registers: %d\n", ret);
 }
 
 static int qcom_pon_probe(struct platform_device *pdev)
@@ -81,6 +145,8 @@ static int qcom_pon_probe(struct platform_device *pdev)
 	}
 
 	platform_set_drvdata(pdev, pon);
+
+	qcom_pon_log_reasons(pon);
 
 	return devm_of_platform_populate(&pdev->dev);
 }
