@@ -11,6 +11,7 @@
 #include <dt-bindings/clock/qcom,sm7150-camcc.h>
 #include <dt-bindings/clock/qcom,sm7150-dispcc.h>
 #include <dt-bindings/clock/qcom,sm7150-gcc.h>
+#include <dt-bindings/clock/qcom,sm7150-npucc.h>
 #include <dt-bindings/clock/qcom,sm7150-videocc.h>
 #include <dt-bindings/dma/qcom-gpi.h>
 #include <dt-bindings/interconnect/qcom,icc.h>
@@ -3438,6 +3439,80 @@
 			qcom,bcm-voters = <&apps_bcm_voter>;
 
 			#interconnect-cells = <2>;
+		};
+
+		npu: npu@9800000 {
+			compatible = "qcom,sm7150-npu";
+			reg = <0x0 0x09800000 0x0 0x40000>,
+			      <0x0 0x09900000 0x0 0x10000>;
+			reg-names = "tcm",
+				    "core";
+
+			interrupts = <GIC_SPI 583 IRQ_TYPE_EDGE_RISING>,
+				     <GIC_SPI 585 IRQ_TYPE_EDGE_RISING>,
+				     <GIC_SPI 587 IRQ_TYPE_EDGE_RISING>;
+			interrupt-names = "error",
+					  "wdog",
+					  "ipc";
+
+			clocks = <&aoss_qmp>,
+				 <&npucc NPU_CC_ARMWIC_CORE_CLK>,
+				 <&npucc NPU_CC_CAL_DP_CLK>,
+				 <&npucc NPU_CC_CAL_DP_CDC_CLK>,
+				 <&npucc NPU_CC_CONF_NOC_AHB_CLK>,
+				 <&npucc NPU_CC_COMP_NOC_AXI_CLK>,
+				 <&npucc NPU_CC_NPU_CORE_CLK>,
+				 <&npucc NPU_CC_NPU_CORE_CTI_CLK>,
+				 <&npucc NPU_CC_NPU_CORE_APB_CLK>,
+				 <&npucc NPU_CC_NPU_CORE_ATB_CLK>,
+				 <&npucc NPU_CC_NPU_CPC_CLK>,
+				 <&npucc NPU_CC_NPU_CPC_TIMER_CLK>,
+				 <&npucc NPU_CC_QTIMER_CORE_CLK>,
+				 <&npucc NPU_CC_SLEEP_CLK>,
+				 <&npucc NPU_CC_BWMON_CLK>,
+				 <&npucc NPU_CC_PERF_CNT_CLK>,
+				 <&npucc NPU_CC_BTO_CORE_CLK>;
+			clock-names = "qdss",
+				      "armwic_core",
+				      "cal_dp",
+				      "cal_dp_cdc",
+				      "conf_noc_ahb",
+				      "comp_noc_axi",
+				      "core",
+				      "core_cti",
+				      "core_apb",
+				      "core_atb",
+				      "cpc",
+				      "cpc_timer",
+				      "qtimer_core",
+				      "sleep",
+				      "bwmon",
+				      "perf_cnt",
+				      "bto_core";
+
+			power-domains = <&npucc NPU_CORE_GDSC>;
+
+			iommus = <&apps_smmu 0x1461 0x0>;
+
+			memory-region = <&npu_mem>;
+
+			interconnects = <&compute_noc MASTER_NPU QCOM_ICC_TAG_ALWAYS
+					 &mc_virt SLAVE_EBI_CH0 QCOM_ICC_TAG_ALWAYS>;
+		};
+
+		npucc: clock-controller@9910000 {
+			compatible = "qcom,sm7150-npucc";
+			reg = <0x0 0x09910000 0x0 0x10000>;
+
+			clocks = <&rpmhcc RPMH_CXO_CLK>,
+				 <&gcc GCC_NPU_GPLL0_CLK_SRC>,
+				 <&gcc GCC_NPU_GPLL0_DIV_CLK_SRC>;
+
+			power-domains = <&rpmhpd RPMHPD_CX>;
+
+			#clock-cells = <1>;
+			#reset-cells = <1>;
+			#power-domain-cells = <1>;
 		};
 
 		usb_1: usb@a6f8800 {
