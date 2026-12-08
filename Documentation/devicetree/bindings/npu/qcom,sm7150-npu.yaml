@@ -1,0 +1,137 @@
+# SPDX-License-Identifier: (GPL-2.0-only OR BSD-2-Clause)
+%YAML 1.2
+---
+$id: http://devicetree.org/schemas/npu/qcom,sm7150-npu.yaml#
+$schema: http://devicetree.org/meta-schemas/core.yaml#
+
+title: Qualcomm SM7150 Neural Processing Unit
+
+maintainers:
+  - autopilot <autopilot@localhost>
+
+description:
+  The neural processing unit (NPU) of the Qualcomm SM7150 SoC. A small
+  control core runs signed firmware and drives the compute engine; the host
+  talks to it through queues in the NPU's tightly coupled memory.
+
+properties:
+  compatible:
+    const: qcom,sm7150-npu
+
+  reg:
+    maxItems: 2
+
+  reg-names:
+    items:
+      - const: tcm
+      - const: core
+
+  interrupts:
+    maxItems: 3
+
+  interrupt-names:
+    items:
+      - const: error
+      - const: wdog
+      - const: ipc
+
+  clocks:
+    maxItems: 17
+
+  clock-names:
+    items:
+      - const: qdss
+      - const: armwic_core
+      - const: cal_dp
+      - const: cal_dp_cdc
+      - const: conf_noc_ahb
+      - const: comp_noc_axi
+      - const: core
+      - const: core_cti
+      - const: core_apb
+      - const: core_atb
+      - const: cpc
+      - const: cpc_timer
+      - const: qtimer_core
+      - const: sleep
+      - const: bwmon
+      - const: perf_cnt
+      - const: bto_core
+
+  power-domains:
+    maxItems: 1
+
+  iommus:
+    maxItems: 1
+
+  memory-region:
+    maxItems: 1
+    description: Carveout the firmware is loaded into.
+
+  firmware-name:
+    maxItems: 1
+    description: Path of the signed NPU firmware (.mdt) for this board.
+
+  interconnects:
+    maxItems: 1
+    description: Path from the NPU to DDR.
+
+required:
+  - compatible
+  - reg
+  - reg-names
+  - interrupts
+  - interrupt-names
+  - clocks
+  - clock-names
+  - power-domains
+  - iommus
+  - memory-region
+  - firmware-name
+
+additionalProperties: false
+
+examples:
+  - |
+    #include <dt-bindings/clock/qcom,sm7150-npucc.h>
+    #include <dt-bindings/interconnect/qcom,icc.h>
+    #include <dt-bindings/interconnect/qcom,sm7150-rpmh.h>
+    #include <dt-bindings/interrupt-controller/arm-gic.h>
+
+    npu@9800000 {
+      compatible = "qcom,sm7150-npu";
+      reg = <0x09800000 0x40000>,
+            <0x09900000 0x10000>;
+      reg-names = "tcm", "core";
+      interrupts = <GIC_SPI 583 IRQ_TYPE_EDGE_RISING>,
+                   <GIC_SPI 585 IRQ_TYPE_EDGE_RISING>,
+                   <GIC_SPI 587 IRQ_TYPE_EDGE_RISING>;
+      interrupt-names = "error", "wdog", "ipc";
+      clocks = <&aoss_qmp>, <&npucc NPU_CC_ARMWIC_CORE_CLK>,
+               <&npucc NPU_CC_CAL_DP_CLK>,
+               <&npucc NPU_CC_CAL_DP_CDC_CLK>,
+               <&npucc NPU_CC_CONF_NOC_AHB_CLK>,
+               <&npucc NPU_CC_COMP_NOC_AXI_CLK>,
+               <&npucc NPU_CC_NPU_CORE_CLK>,
+               <&npucc NPU_CC_NPU_CORE_CTI_CLK>,
+               <&npucc NPU_CC_NPU_CORE_APB_CLK>,
+               <&npucc NPU_CC_NPU_CORE_ATB_CLK>,
+               <&npucc NPU_CC_NPU_CPC_CLK>,
+               <&npucc NPU_CC_NPU_CPC_TIMER_CLK>,
+               <&npucc NPU_CC_QTIMER_CORE_CLK>,
+               <&npucc NPU_CC_SLEEP_CLK>,
+               <&npucc NPU_CC_BWMON_CLK>,
+               <&npucc NPU_CC_PERF_CNT_CLK>,
+               <&npucc NPU_CC_BTO_CORE_CLK>;
+      clock-names = "qdss", "armwic_core", "cal_dp", "cal_dp_cdc", "conf_noc_ahb",
+                    "comp_noc_axi", "core", "core_cti", "core_apb",
+                    "core_atb", "cpc", "cpc_timer", "qtimer_core", "sleep",
+                    "bwmon", "perf_cnt", "bto_core";
+      power-domains = <&npucc NPU_CORE_GDSC>;
+      iommus = <&apps_smmu 0x1461 0x0>;
+      memory-region = <&npu_mem>;
+      firmware-name = "qcom/sm7150/google/sunfish/npu.mdt";
+      interconnects = <&compute_noc MASTER_NPU QCOM_ICC_TAG_ALWAYS
+                       &mc_virt SLAVE_EBI_CH0 QCOM_ICC_TAG_ALWAYS>;
+    };
+...
