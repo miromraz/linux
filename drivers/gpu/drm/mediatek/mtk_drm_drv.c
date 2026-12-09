@@ -37,8 +37,32 @@
 #define DRIVER_MAJOR 1
 #define DRIVER_MINOR 0
 
+/*
+ * drm_atomic_helper_commit_tail_rpm(), but waiting for the page flip events
+ * instead of the next vblank. Without a GCE mailbox and shadow registers, a
+ * plane whose fetch geometry changes is switched off for one frame and its
+ * event is sent one frame after the vblank that ends that frame (see
+ * mtk_crtc_ddp_config()). Waiting for that vblank only would return from a
+ * blocking commit while its event is still pending: the next nonblocking
+ * commit is then refused with -EBUSY by drm_atomic_helper_setup_commit(),
+ * and the old framebuffers are cleaned up while the hardware may still fetch
+ * them.
+ */
+static void mtk_drm_atomic_commit_tail(struct drm_atomic_commit *state)
+{
+	struct drm_device *dev = state->dev;
+
+	drm_atomic_helper_commit_modeset_disables(dev, state);
+	drm_atomic_helper_commit_modeset_enables(dev, state);
+	drm_atomic_helper_commit_planes(dev, state, DRM_PLANE_COMMIT_ACTIVE_ONLY);
+	drm_atomic_helper_fake_vblank(state);
+	drm_atomic_helper_commit_hw_done(state);
+	drm_atomic_helper_wait_for_flip_done(dev, state);
+	drm_atomic_helper_cleanup_planes(dev, state);
+}
+
 static const struct drm_mode_config_helper_funcs mtk_drm_mode_config_helpers = {
-	.atomic_commit_tail = drm_atomic_helper_commit_tail_rpm,
+	.atomic_commit_tail = mtk_drm_atomic_commit_tail,
 };
 
 static struct drm_framebuffer *
