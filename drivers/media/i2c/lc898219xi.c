@@ -4,6 +4,7 @@
 
 #include <linux/delay.h>
 #include <linux/i2c.h>
+#include <linux/iopoll.h>
 #include <linux/module.h>
 #include <linux/pm_runtime.h>
 #include <linux/regmap.h>
@@ -24,6 +25,10 @@
 #define LC898219XI_MIN_FOCUS_POS 0
 #define LC898219XI_FOCUS_STEPS 1
 #define LC898219XI_DAC_ADDR CCI_REG16(0x84)
+/* The controller's internal EEPROM answers at its own address. */
+#define LC898219XI_EEPROM_ADDR 0x73
+/* With temperature acquisition on, the initial download takes up to ~40 ms. */
+#define LC898219XI_DOWNLOAD_TIMEOUT_US 100000
 
 static const char *const lc898219xi_supply_names[] = {
 	"vdd",
@@ -68,10 +73,21 @@ static int lc898219xi_set_dac(struct lc898219xi *lc898219xi, u16 val)
 	return ret;
 }
 
-/* One wake attempt. The rails are already up when this is called. */
-static int lc898219xi_wake(struct i2c_client *client)
+/* Shift-up gain of the lens temperature correction, from an EEPROM code. */
+static unsigned int lc898219xi_ltc_shift(unsigned int code)
 {
-	int regdata, retry, ret;
+	return code <= 2 ? code : 0;
+}
+
+/* One wake attempt. The rails are already up when this is called. */
+static int lc898219xi_wake(struct lc898219xi *lc898219xi)
+{
+	struct i2c_client *client = v4l2_get_subdevdata(&lc898219xi->sd);
+	struct regmap *map = lc898219xi->regmap;
+	union i2c_smbus_data gains;
+	int regdata, status, ret;
+	u16 temp_a, temp_b;
+	u64 temp;
 
 	regdata = i2c_smbus_read_byte_data(client, 0xF0);
 	if (regdata < 0) {
@@ -84,25 +100,62 @@ static int lc898219xi_wake(struct i2c_client *client)
 		return -ENODEV;
 	}
 
+	/* The lens temperature correction gains are in EEPROM byte 0x3F. */
+	ret = i2c_smbus_xfer(client->adapter, LC898219XI_EEPROM_ADDR, 0,
+			     I2C_SMBUS_READ, 0x3F, I2C_SMBUS_BYTE_DATA, &gains);
+	if (ret < 0) {
+		/* As the stock driver does, correct without a shift-up gain. */
+		dev_warn_once(&client->dev, "failed to read the LTC gains: %d\n",
+			      ret);
+		gains.byte = 0;
+		ret = 0;
+	}
+
 	usleep_range(1000, 1010);
+
+	/*
+	 * Enable temperature acquisition, release standby and sample the lens
+	 * temperature the correction starts from.
+	 */
+	cci_write(map, CCI_REG8(0x8E), 0x15, &ret);
+	cci_write(map, CCI_REG8(0x8D), 0x20, &ret);
+	cci_write(map, CCI_REG8(0x81), 0x80, &ret);
+	if (ret)
+		return ret;
+	usleep_range(1000, 1010);
+	ret = cci_read(map, CCI_REG16(0x58), &temp, NULL);
+	if (ret)
+		return ret;
+	temp_a = temp << lc898219xi_ltc_shift((gains.byte >> 3) & 0x7);
+	temp_b = temp << lc898219xi_ltc_shift(gains.byte & 0x7);
 
 	ret = i2c_smbus_write_byte_data(client, 0xE0, 0x01);
 	if (ret < 0)
 		return ret;
 	msleep(8);
 
-	for (retry = 0; retry < 10; retry++) {
-		int check = i2c_smbus_read_byte_data(client, 0xB3);
-
-		if (check < 0)
-			return check;
-		if ((check & 0xE0) == 0)
-			return i2c_smbus_write_byte_data(client, 0x8C, 0xE9);
-		usleep_range(1000, 1010);
+	ret = read_poll_timeout(i2c_smbus_read_byte_data, status,
+				status < 0 || !(status & 0xE0), 1000,
+				LC898219XI_DOWNLOAD_TIMEOUT_US, false,
+				client, 0xB3);
+	if (status < 0)
+		return status;
+	if (ret) {
+		dev_dbg(&client->dev, "LSI wake up check failed\n");
+		return ret;
 	}
 
-	dev_dbg(&client->dev, "LSI wake up check failed\n");
-	return -ETIMEDOUT;
+	/*
+	 * Seed the correction with that temperature before enabling it;
+	 * unseeded, its state starts from zero.
+	 */
+	cci_write(map, CCI_REG16(0x30), temp_a, &ret);
+	cci_write(map, CCI_REG16(0x32), temp_a, &ret);
+	cci_write(map, CCI_REG16(0x76), temp_b, &ret);
+	cci_write(map, CCI_REG16(0x78), temp_b, &ret);
+	cci_write(map, CCI_REG8(0x8C), 0xE9, &ret);
+
+	return ret;
 }
 
 static int lc898219xi_power_on(struct lc898219xi *lc898219xi)
@@ -128,7 +181,7 @@ static int lc898219xi_power_on(struct lc898219xi *lc898219xi)
 	return 0;
 }
 
-static int lc898219xi_wake_retry(struct i2c_client *client)
+static int lc898219xi_wake_retry(struct lc898219xi *lc898219xi)
 {
 	int attempt, ret;
 
@@ -139,7 +192,7 @@ static int lc898219xi_wake_retry(struct i2c_client *client)
 	 * Give the coil a few more tries before giving up.
 	 */
 	for (attempt = 0; attempt < 3; attempt++) {
-		ret = lc898219xi_wake(client);
+		ret = lc898219xi_wake(lc898219xi);
 		if (!ret)
 			return 0;
 		usleep_range(10000, 12000);
@@ -212,7 +265,7 @@ static int __maybe_unused lc898219xi_runtime_resume(struct device *dev)
 	 * the lens, so do not fail its resume over a lens that does not wake.
 	 * Power the lens off again instead; the next resume retries.
 	 */
-	ret = lc898219xi_wake_retry(to_i2c_client(dev));
+	ret = lc898219xi_wake_retry(lc898219xi);
 	if (ret)
 		dev_err_ratelimited(dev, "wake up failed: %d\n", ret);
 	else
@@ -309,7 +362,7 @@ static int lc898219xi_probe(struct i2c_client *client)
 	if (ret)
 		return ret;
 
-	ret = lc898219xi_wake_retry(client);
+	ret = lc898219xi_wake_retry(lc898219xi);
 	if (ret) {
 		/*
 		 * Retry rather than fail for good: a coil that is not awake yet
