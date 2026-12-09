@@ -748,6 +748,13 @@
 	 * must overlap buck B's [1.00, 1.09] V. The buck-B core then clamps the
 	 * delivered Vproc up to its 1.00 V floor at runtime; the voltage is not
 	 * pinned here.
+	 *
+	 * The lowest OPP, 338 MHz, is index 15 of the vendor FY and SB columns.
+	 * The firmware PLL call programs it with the /4 post divider (it uses /4
+	 * at or below 500 MHz), so the PLL VCO runs at 1352 MHz, as it does for
+	 * the 676 MHz OPP on /2. The vendor kernel instead keeps the PLL at
+	 * 676 MHz and halves it in the ARMPLLDIV clock divider, which the MCUMIXED
+	 * clock driver does not model.
 	 */
 	cluster2_opp: opp-table-cluster2 {
 		compatible = "operating-points-v2";
@@ -799,6 +806,11 @@
 			opp-microvolt = <850000 850000 1090000>;
 			opp-supported-hw = <0x7fad>;
 		};
+		opp-338000000 {
+			opp-hz = /bits/ 64 <338000000>;
+			opp-microvolt = <800000 800000 1090000>;
+			opp-supported-hw = <0x7fad>;
+		};
 
 		/* SB bin */
 		opp-1885000000-1 {
@@ -839,6 +851,11 @@
 		opp-676000000-1 {
 			opp-hz = /bits/ 64 <676000000>;
 			opp-microvolt = <850000 850000 1090000>;
+			opp-supported-hw = <0x0052>;
+		};
+		opp-338000000-1 {
+			opp-hz = /bits/ 64 <338000000>;
+			opp-microvolt = <800000 800000 1090000>;
 			opp-supported-hw = <0x0052>;
 		};
 	};
