@@ -889,6 +889,14 @@
 			};
 		};
 	};
+
+	/* Factory data of the front camera module, on the sensor's IO rail */
+	eeprom@51 {
+		compatible = "st,24c64", "atmel,24c64";
+		reg = <0x51>;
+		vcc-supply = <&slg51000_ldo7>;
+		read-only;
+	};
 };
 
 &cci1 {
