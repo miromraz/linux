@@ -1534,6 +1534,21 @@ int dwc3_core_init(struct dwc3 *dwc)
 		dwc3_writel(dwc, DWC3_GUCTL3, reg);
 	}
 
+	/*
+	 * With AutoRetry the host answers IN transaction errors (CRC, overrun)
+	 * with non-terminating retry ACKs. If the device keeps failing, the
+	 * controller stops completing endpoint commands, a Stop Endpoint
+	 * command times out and xHCI declares the host controller dead.
+	 * Commit 734ae15ab95a stopped enabling AutoRetry but kept the default
+	 * chosen at SoC design time, and some SoCs enable it there. Synopsys
+	 * recommends disabling it, so clear it.
+	 */
+	if (hw_mode != DWC3_GHWPARAMS0_MODE_GADGET) {
+		reg = dwc3_readl(dwc, DWC3_GUCTL);
+		reg &= ~DWC3_GUCTL_HSTINAUTORETRY;
+		dwc3_writel(dwc, DWC3_GUCTL, reg);
+	}
+
 	return 0;
 
 err_power_off_phy:
