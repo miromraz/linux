@@ -610,11 +610,53 @@ static const struct mtk_base_irq_data irq_data[MT6797_IRQ_NUM] = {
 	},
 };
 
+static bool mt6797_is_volatile_reg(struct device *dev, unsigned int reg)
+{
+	/*
+	 * Status, pointer and monitor registers the hardware updates, and the
+	 * write-1-to-clear IRQ register. AFE_DAC_CON0 also holds the read-only
+	 * AFE_ON_RETM status bits. These are not cached, so they can only be
+	 * accessed while the AFE is powered.
+	 */
+	switch (reg) {
+	case AFE_DAC_CON0:
+	case AFE_DL1_CUR:
+	case AFE_DL2_CUR:
+	case AFE_AWB_CUR:
+	case AFE_VUL_CUR:
+	case AFE_DAI_CUR:
+	case AFE_MEMIF_MON0 ... AFE_MEMIF_MON4:
+	case AFE_ADDA_SRC_DEBUG_MON0 ... AFE_ADDA_SRC_DEBUG_MON1:
+	case AFE_DMA_MON0 ... AFE_DMA_MON1:
+	case AFE_SIDETONE_MON:
+	case AFE_MRGIF_MON0 ... AFE_I2S_MON:
+	case AFE_MOD_DAI_CUR:
+	case AFE_VUL_D2_CUR:
+	case AFE_DL3_CUR:
+	case AFE_HDMI_CUR:
+	case AFE_IRQ3_MCU_CNT_MON ... AFE_IRQ4_MCU_CNT_MON:
+	case AFE_IRQ_MCU_STATUS ... AFE_IRQ_MCU_CLR:
+	case AFE_IRQ_MCU_MON2:
+	case AFE_IRQ1_MCU_CNT_MON ... AFE_IRQ5_MCU_CNT_MON:
+	case AFE_IRQ7_MCU_CNT_MON:
+	case AFE_GAIN1_CUR:
+	case AFE_GAIN2_CUR:
+	case AUDIO_TOP_DBG_MON0 ... AUDIO_TOP_DBG_MON2:
+	case AFE_CBIP_MON0 ... AFE_CBIP_SLV_DECODER_MON0:
+		return true;
+	default:
+		return false;
+	}
+}
+
 static const struct regmap_config mt6797_afe_regmap_config = {
 	.reg_bits = 32,
 	.reg_stride = 4,
 	.val_bits = 32,
 	.max_register = AFE_MAX_REGISTER,
+	.volatile_reg = mt6797_is_volatile_reg,
+	.num_reg_defaults_raw = AFE_MAX_REGISTER / 4 + 1,
+	.cache_type = REGCACHE_FLAT,
 };
 
 static irqreturn_t mt6797_afe_irq_handler(int irq_id, void *dev)
@@ -685,6 +727,10 @@ static int mt6797_afe_runtime_suspend(struct device *dev)
 	/* make sure all irq status are cleared */
 	regmap_update_bits(afe->regmap, AFE_IRQ_MCU_CLR, 0xffff, 0xffff);
 
+	/* the audio power domain may go off: keep the setup in the cache */
+	regcache_cache_only(afe->regmap, true);
+	regcache_mark_dirty(afe->regmap);
+
 	return mt6797_afe_disable_clock(afe);
 }
 
@@ -696,6 +742,14 @@ static int mt6797_afe_runtime_resume(struct device *dev)
 	ret = mt6797_afe_enable_clock(afe);
 	if (ret)
 		return ret;
+
+	regcache_cache_only(afe->regmap, false);
+	ret = regcache_sync(afe->regmap);
+	if (ret) {
+		regcache_cache_only(afe->regmap, true);
+		mt6797_afe_disable_clock(afe);
+		return ret;
+	}
 
 	/* irq signal to mcu only */
 	regmap_write(afe->regmap, AFE_IRQ_MCU_EN, AFE_IRQ_MCU_EN_MASK_SFT);
@@ -779,10 +833,20 @@ static int mt6797_afe_pcm_dev_probe(struct platform_device *pdev)
 	if (IS_ERR(afe->base_addr))
 		return PTR_ERR(afe->base_addr);
 
+	/* the register cache reads its defaults from the hardware */
+	ret = mt6797_afe_enable_clock(afe);
+	if (ret)
+		return ret;
+
 	afe->regmap = devm_regmap_init_mmio(&pdev->dev, afe->base_addr,
 					    &mt6797_afe_regmap_config);
+	mt6797_afe_disable_clock(afe);
 	if (IS_ERR(afe->regmap))
 		return PTR_ERR(afe->regmap);
+
+	/* powered down until runtime resume, which syncs the cache */
+	regcache_cache_only(afe->regmap, true);
+	regcache_mark_dirty(afe->regmap);
 
 	/* init memif */
 	afe->memif_size = MT6797_MEMIF_NUM;
@@ -851,16 +915,12 @@ static int mt6797_afe_pcm_dev_probe(struct platform_device *pdev)
 		goto err_pm_disable;
 	}
 
-	ret = pm_runtime_resume_and_get(dev);
-	if (ret)
-		goto err_pm_disable;
-
 	/* register component */
 	ret = devm_snd_soc_register_component(dev, &mtk_afe_pcm_platform,
 					      NULL, 0);
 	if (ret) {
 		dev_warn(dev, "err_platform\n");
-		goto err_pm_put;
+		goto err_pm_disable;
 	}
 
 	ret = devm_snd_soc_register_component(afe->dev,
@@ -869,18 +929,10 @@ static int mt6797_afe_pcm_dev_probe(struct platform_device *pdev)
 				     afe->num_dai_drivers);
 	if (ret) {
 		dev_warn(dev, "err_dai_component\n");
-		goto err_pm_put;
+		goto err_pm_disable;
 	}
 
 	return 0;
-
-err_pm_put:
-	pm_runtime_put_noidle(dev);
-	pm_runtime_disable(dev);
-	if (!pm_runtime_status_suspended(dev))
-		mt6797_afe_runtime_suspend(dev);
-
-	return ret;
 
 err_pm_disable:
 	pm_runtime_disable(dev);
@@ -893,7 +945,6 @@ static void mt6797_afe_pcm_dev_remove(struct platform_device *pdev)
 	pm_runtime_disable(&pdev->dev);
 	if (!pm_runtime_status_suspended(&pdev->dev))
 		mt6797_afe_runtime_suspend(&pdev->dev);
-	pm_runtime_put_sync(&pdev->dev);
 }
 
 static const struct of_device_id mt6797_afe_pcm_dt_match[] = {
