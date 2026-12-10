@@ -162,8 +162,9 @@ struct sm5714 {
 	bool tx_sop;
 	bool hrst_pending;
 	bool cc_short_reset;	/* Hard Reset sent for a CC short this attach */
-	bool suspended;		/* the I2C bus may be down: defer the IRQ */
+	bool suspended;		/* the I2C bus may be down: defer the IRQ, refuse ops */
 	bool irq_deferred;
+	bool resync;		/* an op was refused while suspended: reset on resume */
 	bool removing;		/* TCPM is going away, report no events */
 	u8 tx_id;
 	u8 tx_next_id;		/* MessageID the PHY counter is expected at */
@@ -172,6 +173,38 @@ struct sm5714 {
 static struct sm5714 *tcpc_to_sm5714(struct tcpc_dev *tcpc)
 {
 	return container_of(tcpc, struct sm5714, tcpc);
+}
+
+/*
+ * The TCPM state machine runs in a kthread that the freezer does not stop,
+ * so a timer that expires during system suspend calls the ops below after
+ * the I2C controller, our parent, may have suspended ("Transfer while
+ * suspended"). Refuse such a call without touching the bus, abort the
+ * suspend as the IRQ handler does, and let resume reset the port so that
+ * TCPM starts over from the real CC state. Caller holds sm->lock.
+ */
+static int sm5714_check_awake(struct sm5714 *sm)
+{
+	lockdep_assert_held(&sm->lock);
+
+	if (!sm->suspended)
+		return 0;
+	if (!sm->resync)
+		dev_info(sm->dev, "TCPM active during system suspend, resetting the port on resume\n");
+	sm->resync = true;
+	pm_wakeup_dev_event(sm->dev, 0, true);
+	return -EAGAIN;
+}
+
+/* sm5714_check_awake() for the ops that do not hold sm->lock */
+static int sm5714_awake(struct sm5714 *sm)
+{
+	int ret;
+
+	mutex_lock(&sm->lock);
+	ret = sm5714_check_awake(sm);
+	mutex_unlock(&sm->lock);
+	return ret;
 }
 
 static int sm5714_write_cc_cntl3(struct sm5714 *sm, u8 val)
@@ -284,6 +317,10 @@ static int sm5714_init(struct tcpc_dev *tcpc)
 
 	mutex_lock(&sm->lock);
 
+	ret = sm5714_check_awake(sm);
+	if (ret)
+		goto out;
+
 	sm->pd_rx_on = false;
 	sm->hard_reset = false;
 	sm->tx_pending = false;
@@ -332,7 +369,7 @@ static int sm5714_get_vbus(struct tcpc_dev *tcpc)
 	unsigned int val;
 	int ret;
 
-	ret = regmap_read(sm->regmap, SM5714_REG_STATUS1, &val);
+	ret = sm5714_awake(sm) ?: regmap_read(sm->regmap, SM5714_REG_STATUS1, &val);
 	if (ret)
 		return ret;
 
@@ -375,7 +412,7 @@ static int sm5714_get_cc(struct tcpc_dev *tcpc, enum typec_cc_status *cc1,
 	unsigned int st;
 	int ret;
 
-	ret = regmap_read(sm->regmap, SM5714_REG_CC_STATUS, &st);
+	ret = sm5714_awake(sm) ?: regmap_read(sm->regmap, SM5714_REG_CC_STATUS, &st);
 	if (ret)
 		return ret;
 
@@ -470,7 +507,7 @@ static int sm5714_set_cc(struct tcpc_dev *tcpc, enum typec_cc_status cc)
 	int ret;
 
 	mutex_lock(&sm->lock);
-	ret = __sm5714_set_cc(sm, cc);
+	ret = sm5714_check_awake(sm) ?: __sm5714_set_cc(sm, cc);
 	mutex_unlock(&sm->lock);
 	return ret;
 }
@@ -490,6 +527,9 @@ static int sm5714_start_toggling(struct tcpc_dev *tcpc, enum typec_port_type por
 		return sm5714_set_cc(tcpc, cc);
 
 	mutex_lock(&sm->lock);
+	ret = sm5714_check_awake(sm);
+	if (ret)
+		goto out;
 	sm->swap = SM5714_SWAP_NONE;
 
 	/* Stock detach sequence, then hand CC back to the hardware DRP toggle. */
@@ -570,9 +610,13 @@ static int sm5714_set_vconn(struct tcpc_dev *tcpc, bool on)
 static int sm5714_set_vbus(struct tcpc_dev *tcpc, bool on, bool charge)
 {
 	struct sm5714 *sm = tcpc_to_sm5714(tcpc);
-	int ret = 0;
+	int ret;
 
 	mutex_lock(&sm->lock);
+
+	ret = sm5714_check_awake(sm);
+	if (ret)
+		goto out;
 
 	/*
 	 * TCPM keeps PD enabled only through a PR_Swap; detach and hard reset
@@ -648,6 +692,10 @@ static int sm5714_set_pd_rx(struct tcpc_dev *tcpc, bool on)
 
 	mutex_lock(&sm->lock);
 
+	ret = sm5714_check_awake(sm);
+	if (ret)
+		goto out;
+
 	if (!on) {
 		sm->pd_rx_on = false;
 		sm->tx_pending = false;
@@ -719,7 +767,7 @@ static int sm5714_set_pd_rx(struct tcpc_dev *tcpc, bool on)
 	mutex_lock(&sm->lock);
 
 	val = sm->pwr_role == TYPEC_SOURCE ? SM5714_PD_CNTL1_SRC : SM5714_PD_CNTL1_SNK;
-	ret = regmap_write(sm->regmap, SM5714_REG_PD_CNTL1, val);
+	ret = sm5714_check_awake(sm) ?: regmap_write(sm->regmap, SM5714_REG_PD_CNTL1, val);
 	if (!ret)
 		sm->pd_rx_on = true;
 out:
@@ -740,7 +788,8 @@ static int sm5714_set_roles(struct tcpc_dev *tcpc, bool attached, enum typec_rol
 		val |= SM5714_PD_CNTL2_DFP;
 
 	mutex_lock(&sm->lock);
-	ret = regmap_update_bits(sm->regmap, SM5714_REG_PD_CNTL2,
+	ret = sm5714_check_awake(sm) ?:
+	      regmap_update_bits(sm->regmap, SM5714_REG_PD_CNTL2,
 				 SM5714_PD_CNTL2_SRC | SM5714_PD_CNTL2_DFP, val);
 	if (!ret)
 		sm->pwr_role = role;
@@ -765,14 +814,16 @@ static int sm5714_pd_transmit(struct tcpc_dev *tcpc, enum tcpm_transmit_type typ
 		/* Completes on INT4.HCRST_DONE (INFERRED: "hard/cable reset done"). */
 		mutex_lock(&sm->lock);
 		sm->hrst_pending = true;
-		ret = regmap_set_bits(sm->regmap, SM5714_REG_PD_CNTL4, SM5714_PD_CNTL4_HARD_RESET);
+		ret = sm5714_check_awake(sm) ?:
+		      regmap_set_bits(sm->regmap, SM5714_REG_PD_CNTL4, SM5714_PD_CNTL4_HARD_RESET);
 		if (ret)
 			sm->hrst_pending = false;
 		mutex_unlock(&sm->lock);
 		return ret;
 	case TCPC_TX_BIST_MODE_2:
 		/* Stock carrier mode sequence; there is no completion interrupt. */
-		ret = regmap_set_bits(sm->regmap, SM5714_REG_PD_CNTL2, SM5714_PD_CNTL2_BIST_CM2);
+		ret = sm5714_awake(sm) ?:
+		      regmap_set_bits(sm->regmap, SM5714_REG_PD_CNTL2, SM5714_PD_CNTL2_BIST_CM2);
 		if (ret)
 			return ret;
 		msleep(SM5714_BIST_CM2_MS);
@@ -789,6 +840,10 @@ static int sm5714_pd_transmit(struct tcpc_dev *tcpc, enum tcpm_transmit_type typ
 	id = pd_header_msgid_le(msg->header);
 
 	mutex_lock(&sm->lock);
+
+	ret = sm5714_check_awake(sm);
+	if (ret)
+		goto out;
 
 	/*
 	 * The PHY inserts the TX MessageID itself (INFERRED: stock always
@@ -811,7 +866,8 @@ static int sm5714_pd_transmit(struct tcpc_dev *tcpc, enum tcpm_transmit_type typ
 	/* TX_HEADER (0x60-0x61) and TX_PAYLOAD (0x62...) in one transfer */
 	memcpy(tx, &msg->header, sizeof(msg->header));
 	memcpy(&tx[sizeof(msg->header)], msg->payload, cnt * sizeof(msg->payload[0]));
-	ret = regmap_bulk_write(sm->regmap, SM5714_REG_TX_HEADER, tx,
+	ret = sm5714_check_awake(sm) ?:
+	      regmap_bulk_write(sm->regmap, SM5714_REG_TX_HEADER, tx,
 				sizeof(msg->header) + cnt * sizeof(msg->payload[0]));
 	if (ret)
 		goto out;
@@ -1150,17 +1206,24 @@ static int sm5714_suspend(struct device *dev)
 static int sm5714_resume(struct device *dev)
 {
 	struct sm5714 *sm = dev_get_drvdata(dev);
+	bool resync;
 
 	if (device_may_wakeup(dev))
 		disable_irq_wake(sm->irq);
 
 	mutex_lock(&sm->lock);
 	sm->suspended = false;
+	resync = sm->resync;
+	sm->resync = false;
 	if (sm->irq_deferred) {
 		sm->irq_deferred = false;
 		enable_irq(sm->irq);
 	}
 	mutex_unlock(&sm->lock);
+
+	/* TCPM saw failed ops (sm5714_check_awake()): start over from the CC state. */
+	if (resync)
+		tcpm_tcpc_reset(sm->port);
 	return 0;
 }
 
