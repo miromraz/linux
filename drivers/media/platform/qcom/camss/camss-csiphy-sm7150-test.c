@@ -40,6 +40,8 @@ struct csiphy_diag_test {
 	bool actual_readback[4];
 	bool flip_request;
 	bool request_before;
+	bool err_irq_before;
+	int settle_before;
 	unsigned int count;
 };
 
@@ -48,6 +50,8 @@ static void csiphy_diag_restore(void *data)
 	struct csiphy_diag_test *t = data;
 
 	WRITE_ONCE(sm7150_phy_stock_aux, t->request_before);
+	WRITE_ONCE(sm7150_phy_err_irq, t->err_irq_before);
+	WRITE_ONCE(sm7150_phy_settle, t->settle_before);
 }
 
 static int csiphy_diag_init(struct kunit *test)
@@ -59,13 +63,18 @@ static int csiphy_diag_init(struct kunit *test)
 	KUNIT_ASSERT_NOT_NULL(test, t);
 	test->priv = t;
 	t->request_before = READ_ONCE(sm7150_phy_stock_aux);
+	t->err_irq_before = READ_ONCE(sm7150_phy_err_irq);
+	t->settle_before = READ_ONCE(sm7150_phy_settle);
 	KUNIT_ASSERT_EQ(test, kunit_add_action_or_reset(test, csiphy_diag_restore, t), 0);
 	WRITE_ONCE(sm7150_phy_stock_aux, false);
+	WRITE_ONCE(sm7150_phy_err_irq, false);
+	WRITE_ONCE(sm7150_phy_settle, -1);
 	t->resources.version = CAMSS_7150;
 	t->camss.res = &t->resources;
 	t->csiphy.camss = &t->camss;
 	t->csiphy.id = 2;
 	t->csiphy.regs = &t->regs;
+	spin_lock_init(&t->csiphy.err.lock);
 	t->csiphy.timer_clk_rate = 300000000;
 	t->csiphy.cfg.csi2 = &t->csi2;
 	t->csi2.lane_cfg.num_data = ARRAY_SIZE(t->lanes);
