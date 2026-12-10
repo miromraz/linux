@@ -1,0 +1,56 @@
+# SPDX-License-Identifier: GPL-2.0-only OR BSD-2-Clause
+%YAML 1.2
+---
+$id: http://devicetree.org/schemas/media/i2c/onnn,lc898123f40.yaml#
+$schema: http://devicetree.org/meta-schemas/core.yaml#
+
+title: onsemi LC898123F40 Optical Image Stabilisation Controller
+
+maintainers:
+  - Miroslav Mráz <mraz.miro@seznam.cz>
+
+description:
+  The LC898123F40 is a camera module controller with a 32-bit DSP that runs
+  optical image stabilisation from firmware in its own flash. It reads a
+  gyro over its own SPI port and drives the lens shift coils; the host only
+  switches stabilisation on and off over I2C.
+
+properties:
+  compatible:
+    const: onnn,lc898123f40
+
+  reg:
+    maxItems: 1
+
+  vdd-supply:
+    description: Coil (actuator) voltage supply.
+
+  vio-supply:
+    description: I/O voltage supply.
+
+  vana-supply:
+    description: Analog voltage supply.
+
+required:
+  - compatible
+  - reg
+  - vdd-supply
+  - vio-supply
+  - vana-supply
+
+additionalProperties: false
+
+examples:
+  - |
+    i2c {
+        #address-cells = <1>;
+        #size-cells = <0>;
+
+        ois@3e {
+            compatible = "onnn,lc898123f40";
+            reg = <0x3e>;
+            vdd-supply = <&camera_ldo>;
+            vio-supply = <&slg51000_ldo7>;
+            vana-supply = <&slg51000_ldo3>;
+        };
+    };
