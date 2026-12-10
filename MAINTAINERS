@@ -20211,6 +20211,13 @@ S:	Supported
 W:	http://www.onsemi.com
 F:	drivers/net/phy/ncn*
 
+ONSEMI LC898123F40 OIS CONTROLLER DRIVER
+M:	Miroslav Mráz <mraz.miro@seznam.cz>
+L:	linux-media@vger.kernel.org
+S:	Maintained
+T:	git git://linuxtv.org/media.git
+F:	Documentation/devicetree/bindings/media/i2c/onnn,lc898123f40.yaml
+
 ONSEMI LC898219XI LENS VOICE COIL DRIVER
 M:	Vasiliy Doylov <nekocwd@mainlining.org>
 L:	linux-media@vger.kernel.org
