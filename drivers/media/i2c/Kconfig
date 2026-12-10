@@ -967,6 +967,17 @@ config VIDEO_LC898219XI
 	  To compile this driver as a module, choose M here: the
 	  module will be called lc898219xi.
 
+config VIDEO_LC898123F40
+	tristate "LC898123F40 optical image stabilisation support"
+	select V4L2_CCI_I2C
+	help
+	  This is a driver for the onsemi LC898123F40 optical image
+	  stabilisation controller, which shifts the camera lens to
+	  cancel hand shake using its own gyro and firmware.
+
+	  To compile this driver as a module, choose M here: the
+	  module will be called lc898123f40.
+
 endif
 
 menu "Flash devices"
