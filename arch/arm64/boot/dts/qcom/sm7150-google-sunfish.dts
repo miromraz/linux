@@ -837,6 +837,20 @@
 		vio-supply = <&slg51000_ldo7>;
 		vana-supply = <&slg51000_ldo3>;
 	};
+
+	/*
+	 * onsemi LC898123F40 OIS controller of the rear module. It answers
+	 * only while the focus coil rail and the module's IO and analog
+	 * rails are up, the same three the actuator above uses.
+	 */
+	ois@3e {
+		compatible = "onnn,lc898123f40";
+		reg = <0x3e>;
+
+		vdd-supply = <&camera_ldo>;
+		vio-supply = <&slg51000_ldo7>;
+		vana-supply = <&slg51000_ldo3>;
+	};
 };
 
 &cci0_i2c1 {
