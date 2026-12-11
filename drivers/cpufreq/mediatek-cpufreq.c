@@ -109,6 +109,12 @@ static int mtk_cpufreq_voltage_tracking(struct mtk_cpu_dvfs_info *info,
 	new_vsram = clamp(new_vproc + soc_data->min_volt_shift,
 			  soc_data->sram_min_volt, soc_data->sram_max_volt);
 
+	/*
+	 * If a step fails, leave both rails where they are: each step keeps
+	 * Vsram - Vproc inside the allowed window, while setting one rail back
+	 * unchecked could leave the pair outside it. The caller then treats
+	 * the rails as unknown.
+	 */
 	do {
 		if (pre_vproc <= new_vproc) {
 			vsram = clamp(pre_vproc + soc_data->max_volt_shift,
@@ -127,11 +133,8 @@ static int mtk_cpufreq_voltage_tracking(struct mtk_cpu_dvfs_info *info,
 
 			ret = regulator_set_voltage(proc_reg, vproc,
 						    soc_data->proc_max_volt);
-			if (ret) {
-				regulator_set_voltage(sram_reg, pre_vsram,
-						      soc_data->sram_max_volt);
+			if (ret)
 				return ret;
-			}
 		} else {
 			vproc = max(new_vproc,
 				    pre_vsram - soc_data->max_volt_shift);
@@ -148,11 +151,8 @@ static int mtk_cpufreq_voltage_tracking(struct mtk_cpu_dvfs_info *info,
 
 			ret = regulator_set_voltage(sram_reg, vsram,
 						    soc_data->sram_max_volt);
-			if (ret) {
-				regulator_set_voltage(proc_reg, pre_vproc,
-						      soc_data->proc_max_volt);
+			if (ret)
 				return ret;
-			}
 		}
 
 		pre_vproc = vproc;
@@ -178,8 +178,12 @@ static int mtk_cpufreq_set_voltage(struct mtk_cpu_dvfs_info *info, int vproc)
 	else
 		ret = regulator_set_voltage(info->proc_reg, vproc,
 					    soc_data->proc_max_volt);
-	if (!ret)
-		info->pre_vproc = vproc;
+	/*
+	 * After a failed write the rails may sit anywhere between the old and
+	 * the requested voltage: drop the cached value so the next transition
+	 * reads Vproc back from the regulator.
+	 */
+	info->pre_vproc = ret ? 0 : vproc;
 
 	return ret;
 }
@@ -215,16 +219,22 @@ static int mtk_cpufreq_set_target(struct cpufreq_policy *policy,
 	struct mtk_cpu_dvfs_info *info = policy->driver_data;
 	struct device *cpu_dev = info->cpu_dev;
 	struct dev_pm_opp *opp;
-	long freq_hz, pre_freq_hz;
+	long freq_hz;
 	int vproc, pre_vproc, inter_vproc, target_vproc, ret;
+	bool vproc_unknown;
 
 	inter_vproc = info->intermediate_voltage;
 
-	pre_freq_hz = clk_get_rate(cpu_clk);
-
 	mutex_lock(&info->reg_lock);
 
-	if (unlikely(info->pre_vproc <= 0))
+	/*
+	 * pre_vproc is this policy's last successful request. Without one
+	 * (first transition, or after a failed write) read the rail back, but
+	 * the rail may be shared and held higher by another consumer, so the
+	 * request below is then always made (see vproc_unknown).
+	 */
+	vproc_unknown = info->pre_vproc <= 0;
+	if (unlikely(vproc_unknown))
 		pre_vproc = regulator_get_voltage(info->proc_reg);
 	else
 		pre_vproc = info->pre_vproc;
@@ -260,7 +270,7 @@ static int mtk_cpufreq_set_target(struct cpufreq_policy *policy,
 	 * current voltage, scale up voltage first.
 	 */
 	target_vproc = max(inter_vproc, vproc);
-	if (pre_vproc <= target_vproc) {
+	if (pre_vproc <= target_vproc || vproc_unknown) {
 		ret = mtk_cpufreq_set_voltage(info, target_vproc);
 		if (ret) {
 			dev_err(cpu_dev,
@@ -284,8 +294,15 @@ static int mtk_cpufreq_set_target(struct cpufreq_policy *policy,
 	if (ret) {
 		dev_err(cpu_dev,
 			"cpu%d: failed to scale cpu clock rate!\n", policy->cpu);
-		clk_set_parent(cpu_clk, armpll);
-		mtk_cpufreq_set_voltage(info, pre_vproc);
+		/*
+		 * Lower Vproc only once the CPU is back on the PLL; if it is
+		 * still on the intermediate clock, keep the voltage that covers it.
+		 */
+		if (clk_set_parent(cpu_clk, armpll))
+			dev_err(cpu_dev, "cpu%d: cpu clock left on the intermediate clock!\n",
+				policy->cpu);
+		else
+			mtk_cpufreq_set_voltage(info, pre_vproc);
 		goto out;
 	}
 
@@ -332,12 +349,17 @@ static int mtk_cpufreq_set_target(struct cpufreq_policy *policy,
 	if (vproc < inter_vproc || vproc < pre_vproc) {
 		ret = mtk_cpufreq_set_voltage(info, vproc);
 		if (ret) {
+			/*
+			 * The CPU already runs at the target rate, and a failed
+			 * downward step leaves Vproc between the old and the new
+			 * voltage, so the new rate stays covered. Restoring the
+			 * old rate, which may need more voltage than is left,
+			 * could undervolt the CPU: keep the new rate and report
+			 * the transition as done.
+			 */
 			dev_err(cpu_dev,
 				"cpu%d: failed to scale down voltage!\n", policy->cpu);
-			clk_set_parent(cpu_clk, info->inter_clk);
-			clk_set_rate(armpll, pre_freq_hz);
-			clk_set_parent(cpu_clk, armpll);
-			goto out;
+			ret = 0;
 		}
 	}
 
