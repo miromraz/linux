@@ -73,11 +73,15 @@
 #define RTC_PDN2               0x002e
 #define RTC_PDN2_PWRON_ALARM   BIT(4)
 
+#define RTC_CALI_MT6351        0x003a
+#define RTC_CALI_MASK          GENMASK(13, 0)
+
 #define MTK_RTC_POLL_DELAY_US  10
 #define MTK_RTC_POLL_TIMEOUT   (jiffies_to_usecs(HZ))
 
 struct mtk_rtc_data {
 	u32                     wrtgr;
+	u32                     cali;
 };
 
 struct mt6397_rtc {

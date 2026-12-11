@@ -9,6 +9,7 @@
 #include <linux/container_of.h>
 #include <linux/err.h>
 #include <linux/interrupt.h>
+#include <linux/math64.h>
 #include <linux/mfd/mt6397/core.h>
 #include <linux/module.h>
 #include <linux/mutex.h>
@@ -241,6 +242,63 @@ exit:
 	return ret;
 }
 
+/*
+ * RTC_CALI[13:0] is a signed (two's complement) number of 32768 Hz ticks the
+ * RTC adds (positive) or drops (negative) every 8 seconds, with RTC_CALI_WR_SEL
+ * cleared to apply it to the 32k crystal (XOSC) path. One step is therefore
+ * 1e9 / (32768 * 8) ppb = 3814.697 ppb. Register layout from the MT6797
+ * vendor header mt_rtc_hw.h, unit and sign from the MT2523 RTC HAL
+ * (hal_rtc_set_repeat_calibration(ticks_per_8_seconds),
+ * cali = (32768 - frequency) << 3), which uses the same RTC_CALI layout.
+ */
+#define MTK_RTC_CALI_STEP_PPT	3814697
+/*
+ * A positive RTC_CALI speeds the RTC up, while a positive rtc offset makes a
+ * day pass more slowly, hence the sign flip.
+ */
+#define MTK_RTC_CALI_SIGN	(-1)
+
+static int mtk_rtc_read_offset(struct device *dev, long *offset)
+{
+	struct mt6397_rtc *rtc = dev_get_drvdata(dev);
+	u32 val;
+	int ret;
+
+	ret = regmap_read(rtc->regmap, rtc->addr_base + rtc->data->cali, &val);
+	if (ret < 0)
+		return ret;
+
+	*offset = DIV_S64_ROUND_CLOSEST((s64)MTK_RTC_CALI_SIGN *
+					sign_extend32(val & RTC_CALI_MASK, 13) *
+					MTK_RTC_CALI_STEP_PPT, 1000);
+
+	return 0;
+}
+
+static int mtk_rtc_set_offset(struct device *dev, long offset)
+{
+	struct mt6397_rtc *rtc = dev_get_drvdata(dev);
+	s64 cali;
+	int ret;
+
+	/* Anything near 1e9 ppb is rejected below; keep the s64 math in range. */
+	offset = clamp(offset, -1000000000L, 1000000000L);
+	cali = MTK_RTC_CALI_SIGN *
+	       DIV_S64_ROUND_CLOSEST((s64)offset * 1000, MTK_RTC_CALI_STEP_PPT);
+	if (cali < -8192 || cali > 8191)
+		return -ERANGE;
+
+	mutex_lock(&rtc->lock);
+	/* Bit 15 (K_EOSC32_OVERFLOW) and RTC_CALI_WR_SEL are written as 0. */
+	ret = regmap_write(rtc->regmap, rtc->addr_base + rtc->data->cali,
+			   cali & RTC_CALI_MASK);
+	if (!ret)
+		ret = mtk_rtc_write_trigger(rtc);
+	mutex_unlock(&rtc->lock);
+
+	return ret;
+}
+
 static const struct rtc_class_ops mtk_rtc_ops = {
 	.read_time  = mtk_rtc_read_time,
 	.set_time   = mtk_rtc_set_time,
@@ -319,6 +377,15 @@ out:
 
 	return ret;
 }
+
+static const struct rtc_class_ops mtk_rtc_cali_ops = {
+	.read_time   = mtk_rtc_read_time,
+	.set_time    = mtk_rtc_set_time,
+	.read_alarm  = mtk_rtc_read_alarm,
+	.set_alarm   = mtk_rtc_set_alarm,
+	.read_offset = mtk_rtc_read_offset,
+	.set_offset  = mtk_rtc_set_offset,
+};
 
 #if IS_REACHABLE(CONFIG_REBOOT_MODE)
 static int mtk_rtc_reboot_mode_write(struct reboot_mode_driver *reboot,
@@ -426,7 +493,7 @@ static int mtk_rtc_probe(struct platform_device *pdev)
 
 	device_init_wakeup(&pdev->dev, true);
 
-	rtc->rtc_dev->ops = &mtk_rtc_ops;
+	rtc->rtc_dev->ops = rtc->data->cali ? &mtk_rtc_cali_ops : &mtk_rtc_ops;
 	rtc->rtc_dev->range_min = RTC_TIMESTAMP_BEGIN_1900;
 	rtc->rtc_dev->range_max = mktime64(2027, 12, 31, 23, 59, 59);
 	rtc->rtc_dev->start_secs = mktime64(1968, 1, 2, 0, 0, 0);
@@ -470,6 +537,11 @@ static int mt6397_rtc_resume(struct device *dev)
 static SIMPLE_DEV_PM_OPS(mt6397_pm_ops, mt6397_rtc_suspend,
 			mt6397_rtc_resume);
 
+static const struct mtk_rtc_data mt6351_rtc_data = {
+	.wrtgr = RTC_WRTGR_MT6397,
+	.cali = RTC_CALI_MT6351,
+};
+
 static const struct mtk_rtc_data mt6358_rtc_data = {
 	.wrtgr = RTC_WRTGR_MT6358,
 };
@@ -480,7 +552,7 @@ static const struct mtk_rtc_data mt6397_rtc_data = {
 
 static const struct of_device_id mt6397_rtc_of_match[] = {
 	{ .compatible = "mediatek,mt6323-rtc", .data = &mt6397_rtc_data },
-	{ .compatible = "mediatek,mt6351-rtc", .data = &mt6397_rtc_data },
+	{ .compatible = "mediatek,mt6351-rtc", .data = &mt6351_rtc_data },
 	{ .compatible = "mediatek,mt6357-rtc", .data = &mt6358_rtc_data },
 	{ .compatible = "mediatek,mt6358-rtc", .data = &mt6358_rtc_data },
 	{ .compatible = "mediatek,mt6397-rtc", .data = &mt6397_rtc_data },
