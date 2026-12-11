@@ -109,14 +109,15 @@ static int get_target_freq_with_cpufreq(struct devfreq *devfreq,
 	unsigned long cpu, cpu_cur, cpu_min, cpu_max, cpu_percent;
 	unsigned long dev_min, dev_max;
 	unsigned long freq = 0;
-	int ret = 0;
 
 	for_each_online_cpu(cpu) {
+		/*
+		 * A CPU in a hotplug transition is online but not (yet, or no
+		 * longer) in its policy's CPUs: it has no frequency to follow.
+		 */
 		policy = cpufreq_cpu_get(cpu);
-		if (!policy) {
-			ret = -EINVAL;
+		if (!policy)
 			continue;
-		}
 
 		parent_cpu_data = get_parent_cpu_data(p_data, policy);
 		if (!parent_cpu_data) {
@@ -149,7 +150,7 @@ static int get_target_freq_with_cpufreq(struct devfreq *devfreq,
 		cpufreq_cpu_put(policy);
 	}
 
-	return ret;
+	return 0;
 }
 
 static int get_target_freq_with_devfreq(struct devfreq *devfreq,
