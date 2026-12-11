@@ -268,6 +268,7 @@ struct mt6797_spm {
 	u32 base_flags, last_r12;
 	unsigned int cycle;
 	bool prepared;
+	bool pwrap_prepared;
 };
 
 static bool load_verify;
@@ -364,12 +365,13 @@ static int mt6797_spm_load_im(struct mt6797_spm *spm, u32 addr,
 	regmap_write(map, SPM_PCM_CON0, SPM_REGWR_CFG_KEY | PCM_CK_EN |
 		     EN_IM_SLEEP_DVS);
 
-	if (read_poll_timeout_atomic(mt6797_spm_read, fsm,
-				     FIELD_GET(PCM_FSM_IM_STATE, fsm) == PCM_FSM_IM_READY,
-				     10, 10000, false, spm, SPM_PCM_FSM_STA))
-		dev_warn(spm->dev, "IM fetch not ready, FSM_STA %#x\n", fsm);
+	ret = read_poll_timeout_atomic(mt6797_spm_read, fsm,
+				       FIELD_GET(PCM_FSM_IM_STATE, fsm) == PCM_FSM_IM_READY,
+				       10, 10000, false, spm, SPM_PCM_FSM_STA);
+	if (ret)
+		dev_err(spm->dev, "IM fetch not ready, FSM_STA %#x\n", fsm);
 
-	return 0;
+	return ret;
 }
 
 /*
@@ -555,6 +557,7 @@ static void mt6797_spm_pwrap_suspend(struct mt6797_spm *spm, u32 vsram,
 		writel(cmds[i][0], spm->pwrap + PWRAP_DVFS_ADR(i));
 		writel(cmds[i][1], spm->pwrap + PWRAP_DVFS_WDATA(i));
 	}
+	spm->pwrap_prepared = true;
 }
 
 /* PMIC part of spm_suspend_pre_process(), mt_spm_sleep.c:482-580 */
@@ -599,10 +602,12 @@ static void mt6797_spm_suspend_finish(void)
 		return;
 	spm->prepared = false;
 
-	for (i = 0; i < PWRAP_DVFS_CMDS; i++) {
+	/* Restore the wrapper table only if prepare got far enough to save it. */
+	for (i = 0; spm->pwrap_prepared && i < PWRAP_DVFS_CMDS; i++) {
 		writel(spm->pwrap_saved[i][0], spm->pwrap + PWRAP_DVFS_ADR(i));
 		writel(spm->pwrap_saved[i][1], spm->pwrap + PWRAP_DVFS_WDATA(i));
 	}
+	spm->pwrap_prepared = false;
 	regmap_update_bits(spm->pmic, MT6351_VGPU_ANA_CON7, VGPU_LOW_IQ,
 			   spm->pmic_vgpu7);
 	regmap_update_bits(spm->pmic, MT6351_STRUP_CON4, STRUP_DIG_IO_PG_FORCE,

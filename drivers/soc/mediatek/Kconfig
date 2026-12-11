@@ -47,8 +47,8 @@ config MTK_INFRACFG
 
 config MTK_MT6797_SPM
 	tristate "MediaTek MT6797 System Power Manager"
-	depends on ARCH_MEDIATEK || COMPILE_TEST
-	depends on OF
+	depends on ARM64 && (ARCH_MEDIATEK || COMPILE_TEST)
+	depends on OF && SUSPEND
 	select MFD_SYSCON
 	select FW_LOADER
 	help
