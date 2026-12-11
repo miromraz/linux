@@ -1229,6 +1229,53 @@ static void vdec_cancel_dst_buffers(struct venus_inst *inst)
 		v4l2_m2m_buf_done(buf, VB2_BUF_STATE_ERROR);
 }
 
+/*
+ * A capture buffer: the venus_buffer the core helpers use, plus the work that
+ * gives a DROP_FRAME buffer back to the firmware (vdec_buf_done()).
+ */
+struct vdec_buffer {
+	struct venus_buffer vbuf;
+	struct work_struct requeue_work;
+};
+
+static struct vdec_buffer *to_vdec_buffer(struct vb2_buffer *vb)
+{
+	return container_of(to_venus_buffer(to_vb2_v4l2_buffer(vb)),
+			    struct vdec_buffer, vbuf);
+}
+
+static void vdec_requeue_work(struct work_struct *work)
+{
+	struct vdec_buffer *buf = container_of(work, struct vdec_buffer,
+					       requeue_work);
+	struct vb2_buffer *vb = &buf->vbuf.vb.vb2_buf;
+	struct venus_inst *inst = vb2_get_drv_priv(vb->vb2_queue);
+
+	vdec_pm_get_put(inst);
+
+	mutex_lock(&inst->lock);
+	if (inst->streamon_cap &&
+	    (inst->codec_state == VENUS_DEC_STATE_DECODING ||
+	     inst->codec_state == VENUS_DEC_STATE_DRAIN))
+		venus_helper_vb2_buf_queue(vb);
+	else
+		v4l2_m2m_buf_done(&buf->vbuf.vb, VB2_BUF_STATE_ERROR);
+	mutex_unlock(&inst->lock);
+}
+
+/* Wait for the requeue works of a capture queue (vb2 queue lock held). */
+static void vdec_flush_requeue(struct vb2_queue *q)
+{
+	struct vb2_buffer *vb;
+	unsigned int i;
+
+	for (i = 0; i < q->max_num_buffers; i++) {
+		vb = vb2_get_buffer(q, i);
+		if (vb)
+			flush_work(&to_vdec_buffer(vb)->requeue_work);
+	}
+}
+
 static int vdec_stop_capture(struct venus_inst *inst)
 {
 	int ret = 0;
@@ -1307,6 +1354,15 @@ static void vdec_stop_streaming(struct vb2_queue *q)
 
 unlock:
 	mutex_unlock(&inst->lock);
+
+	/*
+	 * A buffer the firmware returned with DROP_FRAME during the flush is
+	 * still owned by its requeue work: let it complete the buffer (the
+	 * codec state is no longer DECODING or DRAIN, so it returns it as
+	 * ERROR) before vb2 checks that every buffer came back.
+	 */
+	if (q->type == V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE)
+		vdec_flush_requeue(q);
 }
 
 static void vdec_session_release(struct venus_inst *inst)
@@ -1350,6 +1406,9 @@ static int vdec_buf_init(struct vb2_buffer *vb)
 	struct venus_inst *inst = vb2_get_drv_priv(vb->vb2_queue);
 
 	inst->buf_count++;
+
+	if (vb->type == V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE)
+		INIT_WORK(&to_vdec_buffer(vb)->requeue_work, vdec_requeue_work);
 
 	return venus_helper_vb2_buf_init(vb);
 }
@@ -1469,6 +1528,29 @@ static void vdec_buf_done(struct venus_inst *inst, unsigned int buf_type,
 		state = VB2_BUF_STATE_ERROR;
 		vb2_set_plane_payload(vb, 0, 0);
 		vb->timestamp = 0;
+
+		/*
+		 * The firmware decoded a frame that is not shown (VP8
+		 * alt-ref, VP9 show_frame = 0): that OUTPUT buffer produces
+		 * no CAPTURE buffer, so give this one back to the firmware
+		 * as if userspace had queued it again, instead of handing
+		 * out an empty ERROR buffer that userspace counts as a
+		 * frame. This runs in the HFI message thread, where
+		 * inst->lock must not be taken (vdec_stop_capture() holds
+		 * it while it waits for a flush), so a work item queues it,
+		 * on a freezable workqueue: it must not send the buffer to a
+		 * core that system suspend is powering off; it runs after
+		 * resume instead.
+		 */
+		if (type == V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE &&
+		    !(vbuf->flags & V4L2_BUF_FLAG_LAST) &&
+		    (inst->codec_state == VENUS_DEC_STATE_DECODING ||
+		     inst->codec_state == VENUS_DEC_STATE_DRAIN)) {
+			inst->sequence_cap--;
+			queue_work(system_freezable_wq,
+				   &to_vdec_buffer(vb)->requeue_work);
+			return;
+		}
 	}
 
 	v4l2_m2m_buf_done(vbuf, state);
@@ -1669,7 +1751,7 @@ static int m2m_queue_init(void *priv, struct vb2_queue *src_vq,
 	dst_vq->ops = &vdec_vb2_ops;
 	dst_vq->mem_ops = &vb2_dma_contig_memops;
 	dst_vq->drv_priv = inst;
-	dst_vq->buf_struct_size = sizeof(struct venus_buffer);
+	dst_vq->buf_struct_size = sizeof(struct vdec_buffer);
 	dst_vq->allow_zero_bytesused = 1;
 	dst_vq->min_queued_buffers = 0;
 	dst_vq->dev = inst->core->dev;
