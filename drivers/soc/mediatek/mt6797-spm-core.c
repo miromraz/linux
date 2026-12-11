@@ -269,7 +269,7 @@ struct mt6797_spm {
 	u32 im_addr, vectors[MT6797_PCM_VECTOR_COUNT];
 	u16 code_words;
 	u8 replace;
-	u32 base_flags;
+	u32 base_flags, suspend_flags;
 	bool prepared;
 	bool pmic_saved;
 	bool pwrap_prepared;
@@ -601,6 +601,11 @@ static int mt6797_spm_suspend_prepare(void)
 	u32 hwcid, lq, vsleep;
 	int ret;
 
+	spm->suspend_flags = pcm_flags ?: spm->base_flags;
+	/* Infrastructure power-down requires the vendor UART restore. */
+	if (!(spm->suspend_flags & SPM_FLAG_DIS_INFRA_PDN))
+		return -EINVAL;
+
 	mt6797_spm_guard_arm(spm);
 	spm->prepared = true;
 
@@ -859,22 +864,21 @@ static int mt6797_spm_sleep_once(struct mt6797_spm *spm, u32 flags, u32 timer,
 	 * reset the PCM. The vendor keeps the finished program in control
 	 * until the next PCM user takes over.
 	 */
-	regmap_write(map, SPM_POWER_ON_VAL0, w->r0);
+	if (!w->assert_pc)
+		regmap_write(map, SPM_POWER_ON_VAL0, w->r0);
 	regmap_write(map, SPM_PCM_PWR_IO_EN, 0);
-	mt6797_spm_reset_pcm(spm);
 
-	return 0;
+	return mt6797_spm_reset_pcm(spm);
 }
 
 static int mt6797_spm_suspend_enter(suspend_state_t state)
 {
 	struct mt6797_spm *spm = mt6797_spm_sleep;
 	u32 timer = clamp_val(suspend_timer, 1, MT6797_SPM_GUARD_SEC - 6) * 32768;
-	u32 flags = pcm_flags ?: spm->base_flags;
 	struct mt6797_spm_wake w;
 	unsigned int i, len = 0, sleeps = 0;
 	char names[192] = "";
-	u64 ticks = 0;
+	u64 ticks = 0, pcm_ticks = 0;
 	int ret;
 
 	/* pcm_suspend.bin is the program for a CPU in cluster 0, mt_spm_sleep.c:843 */
@@ -883,14 +887,18 @@ static int mt6797_spm_suspend_enter(suspend_state_t state)
 
 	mt6797_spm_gic_mask(spm);
 	do {
-		ret = mt6797_spm_sleep_once(spm, flags, timer, &w);
+		ret = mt6797_spm_sleep_once(spm, spm->suspend_flags, timer, &w);
 		if (ret)
 			break;
+		if (w.assert_pc) {
+			dev_err(spm->dev, "PCM assert at %u\n", w.assert_pc);
+			ret = -EIO;
+			break;
+		}
 		sleeps++;
 		ticks += w.ticks;
-		if (w.assert_pc)
-			dev_err(spm->dev, "PCM assert at %u\n", w.assert_pc);
-	} while (!w.assert_pc && (w.r12 & wake_src) == WAKE_SRC_PCM_TIMER &&
+		pcm_ticks += w.timer_out;
+	} while ((w.r12 & wake_src) == WAKE_SRC_PCM_TIMER &&
 		 (!suspend_cycles || sleeps < suspend_cycles) &&
 		 !pm_wakeup_pending());
 	mt6797_spm_gic_restore(spm);
@@ -907,8 +915,9 @@ static int mt6797_spm_suspend_enter(suspend_state_t state)
 	dev_info(spm->dev, "wake-up by%s: r12 %#x r12_ext %#x raw %#x/%#x misc %#x isr %#x\n",
 		 names, w.r12, w.r12_ext, w.raw_sta, w.raw_ext_sta,
 		 w.wake_misc, w.isr);
-	dev_info(spm->dev, "%u sleeps, %llu ms (arch counter); last slept %u ms (PCM timer); r13 %#x idle %#x debug %#x event %#x r0 %#x r7 %#x flags %#x md_settle %u\n",
+	dev_info(spm->dev, "%u sleeps, %llu ms (arch counter), %llu ms total (PCM timer), %u ms last; r13 %#x idle %#x debug %#x event %#x r0 %#x r7 %#x flags %#x md_settle %u\n",
 		 sleeps, div_u64(ticks * 1000, arch_timer_get_cntfrq()),
+		 div_u64(pcm_ticks * 1000, 32768),
 		 (u32)(mul_u32_u32(w.timer_out, 1000) >> 15),
 		 w.r13, w.idle_sta, w.debug_flag, w.event_reg, w.r0, w.r7,
 		 w.flags, w.md_settle);
