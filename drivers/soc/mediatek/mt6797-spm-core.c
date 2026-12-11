@@ -161,6 +161,12 @@
  * power-down, secure EINT and CSYSPWREQ.
  */
 #define WAKE_SRC_PCM_TIMER		BIT(0)
+/* TWAM and CPU wake events share the timer's R12 bit (mt_spm_internal.h). */
+#define WAKE_MISC_TWAM			BIT(18)
+#define WAKE_MISC_PCM_TIMER		BIT(19)
+#define WAKE_MISC_CPU_WAKE		BIT(20)
+#define WAKE_MISC_REASON_MASK		(WAKE_MISC_TWAM | WAKE_MISC_PCM_TIMER | \
+					 WAKE_MISC_CPU_WAKE)
 #define WAKE_SRC_DEFAULT		(WAKE_SRC_PCM_TIMER | BIT(2) | BIT(6) | \
 					 BIT(7) | BIT(14) | BIT(15) | BIT(17) | \
 					 BIT(24))
@@ -898,7 +904,8 @@ static int mt6797_spm_suspend_enter(suspend_state_t state)
 		sleeps++;
 		ticks += w.ticks;
 		pcm_ticks += w.timer_out;
-	} while ((w.r12 & wake_src) == WAKE_SRC_PCM_TIMER &&
+	} while (w.r12 == WAKE_SRC_PCM_TIMER && !w.r12_ext &&
+		 (w.wake_misc & WAKE_MISC_REASON_MASK) == WAKE_MISC_PCM_TIMER &&
 		 (!suspend_cycles || sleeps < suspend_cycles) &&
 		 !pm_wakeup_pending());
 	mt6797_spm_gic_restore(spm);
