@@ -1325,6 +1325,8 @@
 		spm {
 			compatible = "mediatek,mt6797-spm";
 			interrupts = <GIC_SPI 180 IRQ_TYPE_LEVEL_LOW>;
+			clocks = <&infrasys CLK_INFRA_SYS_CIRQ>;
+			clock-names = "cirq";
 			memory-region = <&spm_pcm_memory>;
 			mediatek,infracfg = <&infrasys>;
 		};
