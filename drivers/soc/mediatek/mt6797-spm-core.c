@@ -7,15 +7,17 @@
  * deep idle, SODI). Its registers are shared with the power domain
  * controller through the parent syscon.
  *
- * By default the driver only requests and validates the suspend PCM program.
- * With load_verify=1 it also loads that program into the PCM instruction
- * memory (IM) and reads it back without starting it. With suspend_mem=1 it
- * registers an experimental suspend-to-RAM ("mem") entry that runs the PCM
- * suspend program while the boot CPU waits in plain WFI.
+ * The driver requests and validates the suspend PCM program. With
+ * load_verify=1 it also loads that program into the PCM instruction memory
+ * (IM) and reads it back without starting it. Unless suspend_mem=0, and only
+ * if every online CPU but the boot CPU can go offline, it registers a
+ * suspend-to-RAM ("mem") entry that runs the PCM suspend program while the
+ * boot CPU waits in plain WFI.
  */
 
 #include <linux/bitfield.h>
 #include <linux/bits.h>
+#include <linux/cpu.h>
 #include <linux/dma-mapping.h>
 #include <linux/firmware.h>
 #include <linux/interrupt.h>
@@ -278,10 +280,10 @@ module_param(load_verify, bool, 0444);
 MODULE_PARM_DESC(load_verify,
 		 "Load the suspend PCM program into the SPM and read it back (touches hardware, default off)");
 
-static bool suspend_mem;
+static bool suspend_mem = true;
 module_param(suspend_mem, bool, 0444);
 MODULE_PARM_DESC(suspend_mem,
-		 "Register the experimental SPM suspend-to-RAM entry (default off)");
+		 "Register the SPM suspend-to-RAM entry if the secondary CPUs can go offline (default on)");
 
 static unsigned int suspend_timer = 20;
 module_param(suspend_timer, uint, 0644);
@@ -1065,6 +1067,22 @@ static int mt6797_spm_suspend_init(struct platform_device *pdev,
 	return 0;
 }
 
+/* "mem" takes every online CPU but the boot CPU offline first. */
+static bool mt6797_spm_cpus_removable(struct device *dev)
+{
+	unsigned int cpu;
+
+	for_each_online_cpu(cpu) {
+		if (cpu && !cpu_is_hotpluggable(cpu)) {
+			dev_info(dev, "suspend-to-RAM not offered: CPU%u cannot go offline\n",
+				 cpu);
+			return false;
+		}
+	}
+
+	return true;
+}
+
 static int mt6797_spm_probe(struct platform_device *pdev)
 {
 	struct device *dev = &pdev->dev;
@@ -1109,7 +1127,7 @@ static int mt6797_spm_probe(struct platform_device *pdev)
 
 	if (load_verify)
 		ret = mt6797_spm_load_verify(spm, &image);
-	if (!ret && suspend_mem)
+	if (!ret && suspend_mem && mt6797_spm_cpus_removable(dev))
 		ret = mt6797_spm_suspend_init(pdev, spm, &image);
 	if (!load_verify && !suspend_mem)
 		dev_info(dev, "hardware access disabled (load_verify=0, suspend_mem=0)\n");
