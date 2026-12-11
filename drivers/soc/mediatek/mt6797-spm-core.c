@@ -7,24 +7,36 @@
  * deep idle, SODI). Its registers are shared with the power domain
  * controller through the parent syscon.
  *
- * For now the driver only requests and validates the suspend PCM program.
+ * By default the driver only requests and validates the suspend PCM program.
  * With load_verify=1 it also loads that program into the PCM instruction
- * memory (IM) and reads it back. It never starts the PCM program and never
- * enters a low-power state.
+ * memory (IM) and reads it back without starting it. With suspend_mem=1 it
+ * registers an experimental suspend-to-RAM ("mem") entry that runs the PCM
+ * suspend program while the boot CPU waits in plain WFI.
  */
 
 #include <linux/bitfield.h>
 #include <linux/bits.h>
 #include <linux/dma-mapping.h>
 #include <linux/firmware.h>
+#include <linux/interrupt.h>
+#include <linux/io.h>
+#include <linux/iopoll.h>
+#include <linux/irq.h>
+#include <linux/irqchip/arm-gic-v3.h>
 #include <linux/mfd/syscon.h>
 #include <linux/module.h>
 #include <linux/of.h>
+#include <linux/of_address.h>
+#include <linux/of_platform.h>
 #include <linux/of_reserved_mem.h>
 #include <linux/platform_device.h>
 #include <linux/regmap.h>
 #include <linux/sizes.h>
 #include <linux/string_choices.h>
+#include <linux/suspend.h>
+
+#include <asm/arch_timer.h>
+#include <asm/barrier.h>
 
 #include "mt6797-spm-pcm.h"
 
@@ -37,6 +49,15 @@
  */
 #define SPM_POWERON_CONFIG_EN		0x000
 #define  SPM_BCLK_CG_EN			BIT(0)
+#define SPM_POWER_ON_VAL0		0x004
+#define SPM_POWER_ON_VAL1		0x008
+#define SPM_CLK_CON			0x00c
+#define  SYS_SETTLE_SEL			BIT(4)
+#define  SPM_LOCK_INFRA_DCM		BIT(5)
+#define  CC_SRCLKENA_MASK_0		BIT(6)
+#define SPM_CLK_SETTLE			0x010
+#define SPM_AP_STANDBY_CON		0x014
+#define  SRCCLKENI_MASK_B		BIT(23)
 #define SPM_PCM_CON0			0x018
 #define  PCM_KICK_L			BIT(0)
 #define  IM_KICK_L			BIT(1)
@@ -45,6 +66,7 @@
 #define  PCM_SW_RESET			BIT(15)
 #define SPM_PCM_CON1			0x01c
 #define  MIF_APBEN			BIT(3)
+#define  PCM_TIMER_EN			BIT(5)
 #define  IM_NONRP_EN			BIT(6)
 #define  PCM_WDT_EN			BIT(8)
 #define  PCM_WDT_WAKE_MODE		BIT(9)
@@ -54,15 +76,55 @@
 #define  SCP_APB_INTERNAL_EN		BIT(14)
 #define SPM_PCM_IM_PTR			0x020
 #define SPM_PCM_IM_LEN			0x024
+#define SPM_PCM_REG_DATA_INI		0x028
 #define SPM_PCM_PWR_IO_EN		0x02c
+#define  PCM_PWRIO_EN_R0		BIT(0)
+#define  PCM_PWRIO_EN_R7		BIT(7)
+#define  PCM_RF_SYNC_R0			BIT(16)
+#define  PCM_RF_SYNC_R7			BIT(23)
+#define SPM_PCM_TIMER_VAL		0x030
+#define SPM_PCM_WDT_VAL			0x034
 #define SPM_PCM_IM_HOST_RW_PTR		0x038
 #define  PCM_IM_HOST_EN			BIT(31)
 #define SPM_PCM_IM_HOST_RW_DAT		0x03c
+#define SPM_PCM_EVENT_VECTOR(n)		(0x040 + 4 * (n))
+#define SPM_SW_INT_CLEAR		0x094
+#define  PCM_SW_INT0			BIT(0)
+#define  PCM_SW_INT_ALL			GENMASK(9, 0)
+#define SPM_CPU_WAKEUP_EVENT		0x0b0
+#define SPM_IRQ_MASK			0x0b4
+#define  ISRM_TWAM			BIT(2)
+#define  ISRM_RET_IRQ_AUX		GENMASK(17, 9)
+#define SPM_SRC_REQ			0x0b8
+#define SPM_SRC_MASK			0x0bc
+#define SPM_SRC2_MASK			0x0c0
+#define SPM_WAKEUP_EVENT_MASK		0x0c4
+#define SPM_PCM_REG0_DATA		0x100
 #define SPM_PCM_REG1_DATA		0x104
+#define SPM_PCM_REG7_DATA		0x11c
+#define SPM_PCM_REG13_DATA		0x134
+#define SPM_PCM_REG12_EXT_DATA		0x144
+#define SPM_IRQ_STA			0x158
+#define  ISRS_PCM_RETURN		BIT(3)
+#define SPM_WAKEUP_STA			0x15c
+#define SPM_WAKEUP_EXT_STA		0x160
+#define SPM_SUBSYS_IDLE_STA		0x170
 #define SPM_PCM_FSM_STA			0x17c
 #define  PCM_FSM_STA_MASK		GENMASK(22, 0)
 #define  PCM_FSM_IM_STATE		GENMASK(9, 7)
 #define  PCM_FSM_PCM_KICK		BIT(21)
+#define SPM_MD1_PWR_CON			0x320
+#define SPM_C2K_PWR_CON			0x328
+#define SPM_CONN_PWR_CON		0x32c
+#define SPM_MAS_PAUSE_MASK_B		0x408
+#define SPM_MAS_PAUSE2_MASK_B		0x40c
+#define SPM_BSI_D0_SR			0x41c	/* SLEEP_WAKEUP_MISC backup */
+#define SPM_BSI_D1_SR			0x420	/* PCM_TIMER_OUT backup */
+#define SPM_BSI_D2_SR			0x424	/* PCM_EVENT_REG_STA backup */
+#define SPM_CPU_WFI_EN(n)		(0x540 + 4 * (n)) /* MP0 0-3, MP1 0-3, MP2 0-1 */
+#define SPM_SW_FLAG			0x600
+#define SPM_SW_DEBUG			0x604
+#define SPM_SW_RSV_0			0x608
 
 /* PCM_FSM_STA after a PCM reset, include/spm_v2/mt_spm_internal.h:39 */
 #define PCM_FSM_STA_DEF			0x48490
@@ -78,16 +140,179 @@
 #define INFRA_MISC			0xf00
 #define  INFRA_MISC_4GB_MODE		BIT(13)
 
+/* SPM_SW_FLAG bits, include/spm_v2/sleep_def_mt6797.h:22-44 */
+#define SPM_FLAG_DIS_CPU_PDN		BIT(0)
+#define SPM_FLAG_DIS_INFRA_PDN		BIT(1)
+#define SPM_FLAG_DIS_VCORE_DVS		BIT(3)
+#define SPM_FLAG_DIS_VCORE_DFS		BIT(4)
+#define SPM_FLAG_DIS_DPD		BIT(5)
+#define SPM_FLAG_DIS_MD_INFRA_PDN	BIT(7)
+#define SPM_FLAG_DIS_SYSRAM_SLEEP	BIT(16)
+#define SPM_FLAG_EN_SEGMENT2		BIT(18)
+
+/*
+ * Wake sources (PCM R12 bits, include/spm_v2/pcm_def_mt6797.h:188-222).
+ * The default is the stock WAKE_SRC_FOR_SUSPEND (mt_spm_sleep.c:166) without
+ * the modem, MD32/SCP, SEJ and SYS_CIRQ sources, none of which has a driver
+ * here, and without CONN2AP, which Wi-Fi raises within a second when it is
+ * not a Linux wakeup source: PCM timer, keypad, EINT, CONN WDT, USB CD/SC and
+ * power-down, secure EINT and CSYSPWREQ.
+ */
+#define WAKE_SRC_PCM_TIMER		BIT(0)
+#define WAKE_SRC_DEFAULT		(WAKE_SRC_PCM_TIMER | BIT(2) | BIT(6) | \
+					 BIT(7) | BIT(14) | BIT(15) | BIT(17) | \
+					 BIT(24))
+
+/*
+ * Register values of the stock suspend_ctrl (mt_spm_sleep.c:356-463) as
+ * __spm_set_power_control() (mt_spm_internal.c:623-777) writes them.
+ * AP_STANDBY_CON: conn_mask_b, scp_req_mask_b, md1_req_mask_b,
+ * mp3top_idle_mask, wfi_op AND. SRC_REQ: spm_dvfs_force_down. SRC_MASK:
+ * emi_bw_dvfs_req_mask, md_vrf18_req_0, md_ddr_en_0, conn_apsrcreq_infra,
+ * md_apsrcreq_0_infra and the six CCIF event masks. SRC2_MASK: the four C2K
+ * RCCIF wake masks, conn_ddr_en_mask_b and dvfs_halt_mask_b.
+ */
+#define SUSPEND_AP_STANDBY_CON		(BIT(26) | BIT(21) | BIT(19) | BIT(4) | BIT(0))
+#define SUSPEND_SRC_REQ			BIT(6)
+#define SUSPEND_SRC_MASK		0x10aa007e
+#define SUSPEND_SRC2_MASK		0x00f1001f
+
+/* 3 ms of 32 kHz cycles, mt_spm_sleep.c:96 */
+#define SPM_SYSCLK_SETTLE		99
+/* PCM WDT margin after the PCM timer, include/spm_v2/mt_spm_internal.h:42 */
+#define PCM_WDT_TIMEOUT			(30 * 32768)
+
+/*
+ * Blocks outside the SPM that the experimental suspend entry touches
+ * directly, each under a temporary arrangement that a mainline version
+ * has to replace with a proper interface:
+ *
+ * - MCUCFG (no DT node yet, vendor mcucfg@10200000): the cluster AXI
+ *   ACINACTM bits around WFI, mt_spm_sleep.c:77-82 and 655-664.
+ * - APHW_VER (vendor chipid@08000000 + 8): the CA01 segment selects
+ *   SPM_FLAG_EN_SEGMENT2, include/spm_v2/mt_spm_internal.h:649-655.
+ * - GIC distributor: every SPI except SPM IRQ0 is masked across the PCM
+ *   sleep (mt_irq_mask_all()/mt_irq_unmask_for_sleep(), mt_spm_sleep.c:884).
+ * - TOPRGU: mtk_wdt stops the watchdog for system sleep, so a guard
+ *   watchdog is armed over the suspend entry to reset the board if it hangs.
+ * - PMIC wrapper DVFS command table: the PCM issues PMIC writes through it
+ *   (mt_spm_pmic_wrap.c:220-238, 300-330). It holds zeros on this board,
+ *   which would make every such command write 0 to MT6351 STRUP_CON0.
+ * - MT6351 registers, through the regmap of the PMIC wrapper device.
+ */
+#define MT6797_MCUCFG_BASE		0x10200000
+#define MT6797_MCUCFG_SIZE		0x3000
+#define  MP0_AXI_CONFIG			0x02c
+#define  MP1_AXI_CONFIG			0x22c
+#define  MP2_AXI_CONFIG			0x220c
+#define  ACINACTM			BIT(4)
+#define MT6797_APHW_VER			0x08000008
+#define  MT6797_HW_VER_CA01		0xca01
+
+#define WDT_MODE			0x00
+#define  WDT_MODE_EN			BIT(0)
+#define  WDT_MODE_IRQ_EN		BIT(3)
+#define  WDT_MODE_DUAL_EN		BIT(6)
+#define  WDT_MODE_KEY			0x22000000
+#define WDT_LENGTH			0x04
+#define  WDT_LENGTH_KEY			0x8
+#define WDT_RST				0x08
+#define  WDT_RST_RELOAD			0x1971
+/* The TOPRGU maximum; WDT_LENGTH counts 1/64 s in bits [15:5]. */
+#define MT6797_SPM_GUARD_SEC		31
+
+#define PWRAP_DVFS_ADR(n)		(0x10c + 8 * (n))
+#define PWRAP_DVFS_WDATA(n)		(0x110 + 8 * (n))
+#define PWRAP_DVFS_CMDS			16
+
+/* MT6351 registers, mt-plat/mt6797/include/mach/upmu_hw.h */
+#define MT6351_STRUP_CON4		0x008
+#define  STRUP_DIG_IO_PG_FORCE		BIT(15)
+#define MT6351_STRUP_CON6		0x00c
+#define  RG_STRUP_VIO18_PG_ENB		BIT(9)
+#define MT6351_HWCID			0x200
+#define MT6351_SMPS_ANA_CON9		0x44a
+#define  RG_VCORE_VSLEEP_SEL		GENMASK(9, 8)
+#define MT6351_VCORE_ANA_CON7		0x45c
+#define  RG_VCORE_VDIFF_ENLOWIQ		BIT(1)
+#define MT6351_VGPU_ANA_CON7		0x470
+#define  VGPU_LOW_IQ			BIT(1)
+#define MT6351_BUCK_VCORE_CON5		0x60a	/* VOSEL_ON */
+#define MT6351_BUCK_VCORE_CON6		0x60c	/* VOSEL_SLEEP */
+#define MT6351_BUCK_VSRAM_PROC_CON4	0x6a8
+#define MT6351_BUCK_VSRAM_PROC_CON5	0x6aa
+/* VOLT_TO_PMIC_VAL(), mt_spm_pmic_wrap.c:53 */
+#define MT6351_VSEL(uv)			DIV_ROUND_UP((uv) - 600000, 6250)
+
+struct mt6797_spm_wake {
+	u32 assert_pc, r12, r12_ext, raw_sta, raw_ext_sta, wake_misc;
+	u32 timer_out, r13, idle_sta, debug_flag, event_reg, isr, r0, r7;
+};
+
 struct mt6797_spm {
 	struct device *dev;
 	struct regmap *regmap;
 	struct regmap *infracfg;
+
+	/* Suspend-to-RAM state, only set up with suspend_mem=1. */
+	struct regmap *pmic;
+	void __iomem *gicd, *wdt, *pwrap, *mcucfg;
+	unsigned int gic_regs, spm_intid;
+	u32 gic_enable[32];
+	u32 wdt_mode, wdt_length;
+	u32 pwrap_saved[PWRAP_DVFS_CMDS][2];
+	u32 pmic_strup4, pmic_strup6, pmic_vgpu7;
+	u32 im_addr, vectors[MT6797_PCM_VECTOR_COUNT];
+	u16 code_words;
+	u8 replace;
+	u32 base_flags, last_r12;
+	unsigned int cycle;
+	bool prepared;
 };
 
 static bool load_verify;
 module_param(load_verify, bool, 0444);
 MODULE_PARM_DESC(load_verify,
 		 "Load the suspend PCM program into the SPM and read it back (touches hardware, default off)");
+
+static bool suspend_mem;
+module_param(suspend_mem, bool, 0444);
+MODULE_PARM_DESC(suspend_mem,
+		 "Register the experimental SPM suspend-to-RAM entry (default off)");
+
+static unsigned int suspend_timer = 20;
+module_param(suspend_timer, uint, 0644);
+MODULE_PARM_DESC(suspend_timer, "PCM timer wake-up in seconds, 1-25 (default 20)");
+
+static unsigned int suspend_cycles = 1;
+module_param(suspend_cycles, uint, 0644);
+MODULE_PARM_DESC(suspend_cycles,
+		 "Re-enter suspend after a PCM timer-only wake-up until this many sleeps (default 1)");
+
+static unsigned int pcm_flags;
+module_param(pcm_flags, hexint, 0644);
+MODULE_PARM_DESC(pcm_flags, "SPM_SW_FLAG override, 0 = default (plain WFI, no VCORE DVS)");
+
+static unsigned int wake_src = WAKE_SRC_DEFAULT;
+module_param(wake_src, hexint, 0644);
+MODULE_PARM_DESC(wake_src, "PCM R12 wake source mask");
+
+/* platform_suspend_ops callbacks carry no context. */
+static struct mt6797_spm *mt6797_spm_sleep;
+
+/*
+ * For read_poll_timeout_atomic(), which unlike
+ * regmap_read_poll_timeout_atomic() does not use ktime_get(): the suspend
+ * entry runs with timekeeping suspended.
+ */
+static u32 mt6797_spm_read(struct mt6797_spm *spm, unsigned int reg)
+{
+	u32 val;
+
+	regmap_read(spm->regmap, reg, &val);
+
+	return val;
+}
 
 /* mt_spm_internal.c:371-382 */
 static int mt6797_spm_reset_pcm(struct mt6797_spm *spm)
@@ -97,14 +322,54 @@ static int mt6797_spm_reset_pcm(struct mt6797_spm *spm)
 
 	regmap_write(spm->regmap, SPM_PCM_CON0,
 		     SPM_REGWR_CFG_KEY | PCM_CK_EN | PCM_SW_RESET);
-	ret = regmap_read_poll_timeout(spm->regmap, SPM_PCM_FSM_STA, val,
+	ret = read_poll_timeout_atomic(mt6797_spm_read, val,
 				       (val & PCM_FSM_STA_MASK) == PCM_FSM_STA_DEF,
-				       1, 5000);
+				       1, 5000, false, spm, SPM_PCM_FSM_STA);
 	regmap_write(spm->regmap, SPM_PCM_CON0, SPM_REGWR_CFG_KEY | PCM_CK_EN);
 	if (ret)
 		dev_err(spm->dev, "PCM reset timed out, FSM_STA %#x\n", val);
 
 	return ret;
+}
+
+/*
+ * Reset the PCM and make the IM fetch @words program words from @addr:
+ * __spm_reset_and_init_pcm() and __spm_kick_im_to_fetch(),
+ * mt_spm_internal.c:371-397 and 434-459.
+ */
+static int mt6797_spm_load_im(struct mt6797_spm *spm, u32 addr,
+			      unsigned int words, bool replace)
+{
+	struct regmap *map = spm->regmap;
+	u32 con1, fsm;
+	int ret;
+
+	ret = mt6797_spm_reset_pcm(spm);
+	if (ret)
+		return ret;
+
+	regmap_write(map, SPM_PCM_CON0,
+		     SPM_REGWR_CFG_KEY | PCM_CK_EN | EN_IM_SLEEP_DVS);
+	regmap_read(map, SPM_PCM_CON1, &con1);
+	regmap_write(map, SPM_PCM_CON1, SPM_REGWR_CFG_KEY |
+		     (con1 & (PCM_WDT_WAKE_MODE | PCM_WDT_EN)) |
+		     EVENT_LOCK_EN | SPM_SRAM_ISOINT_B | SPM_SRAM_SLEEP_B |
+		     (replace ? 0 : IM_NONRP_EN) |
+		     MIF_APBEN | SCP_APB_INTERNAL_EN);
+
+	regmap_write(map, SPM_PCM_IM_PTR, addr);
+	regmap_write(map, SPM_PCM_IM_LEN, words - 1);
+	regmap_write(map, SPM_PCM_CON0, SPM_REGWR_CFG_KEY | PCM_CK_EN |
+		     EN_IM_SLEEP_DVS | IM_KICK_L);
+	regmap_write(map, SPM_PCM_CON0, SPM_REGWR_CFG_KEY | PCM_CK_EN |
+		     EN_IM_SLEEP_DVS);
+
+	if (read_poll_timeout_atomic(mt6797_spm_read, fsm,
+				     FIELD_GET(PCM_FSM_IM_STATE, fsm) == PCM_FSM_IM_READY,
+				     10, 10000, false, spm, SPM_PCM_FSM_STA))
+		dev_warn(spm->dev, "IM fetch not ready, FSM_STA %#x\n", fsm);
+
+	return 0;
 }
 
 /*
@@ -135,6 +400,11 @@ static int mt6797_spm_im_addr(struct mt6797_spm *spm, dma_addr_t dma,
 	*addr = dma;
 
 	return 0;
+}
+
+static bool mt6797_spm_pcm_in_use(u32 fsm, u32 io, u32 r1)
+{
+	return (fsm & PCM_FSM_PCM_KICK) || io || r1 == PCM_REG1_VCOREFS;
 }
 
 /*
@@ -170,7 +440,7 @@ static int mt6797_spm_load_verify(struct mt6797_spm *spm,
 	dev_info(dev, "CONFIG_EN %#x CON0 %#x CON1 %#x IM %#x/%#x PWR_IO_EN %#x R1 %#x FSM %#x\n",
 		 cfg, con0, con1, ptr, im_len, io, r1, fsm);
 
-	if ((fsm & PCM_FSM_PCM_KICK) || io || r1 == PCM_REG1_VCOREFS) {
+	if (mt6797_spm_pcm_in_use(fsm, io, r1)) {
 		dev_err(dev, "PCM is in use, not loading\n");
 		return -EBUSY;
 	}
@@ -197,29 +467,9 @@ static int mt6797_spm_load_verify(struct mt6797_spm *spm,
 		regmap_write(map, SPM_POWERON_CONFIG_EN,
 			     SPM_REGWR_CFG_KEY | SPM_BCLK_CG_EN);
 
-	ret = mt6797_spm_reset_pcm(spm);
+	ret = mt6797_spm_load_im(spm, addr, img->code_words, img->replace);
 	if (ret)
 		goto restore;
-
-	regmap_write(map, SPM_PCM_CON0,
-		     SPM_REGWR_CFG_KEY | PCM_CK_EN | EN_IM_SLEEP_DVS);
-	regmap_write(map, SPM_PCM_CON1, SPM_REGWR_CFG_KEY |
-		     (con1 & (PCM_WDT_WAKE_MODE | PCM_WDT_EN)) |
-		     EVENT_LOCK_EN | SPM_SRAM_ISOINT_B | SPM_SRAM_SLEEP_B |
-		     (img->replace ? 0 : IM_NONRP_EN) |
-		     MIF_APBEN | SCP_APB_INTERNAL_EN);
-
-	regmap_write(map, SPM_PCM_IM_PTR, addr);
-	regmap_write(map, SPM_PCM_IM_LEN, img->code_words - 1);
-	regmap_write(map, SPM_PCM_CON0, SPM_REGWR_CFG_KEY | PCM_CK_EN |
-		     EN_IM_SLEEP_DVS | IM_KICK_L);
-	regmap_write(map, SPM_PCM_CON0, SPM_REGWR_CFG_KEY | PCM_CK_EN |
-		     EN_IM_SLEEP_DVS);
-
-	if (regmap_read_poll_timeout(map, SPM_PCM_FSM_STA, fsm,
-				     FIELD_GET(PCM_FSM_IM_STATE, fsm) == PCM_FSM_IM_READY,
-				     10, 10000))
-		dev_warn(dev, "IM fetch not ready, FSM_STA %#x\n", fsm);
 
 	/* The IM host port is defined in the vendor register map but unused. */
 	for (i = 0; i < img->code_words; i++) {
@@ -254,68 +504,540 @@ release_mem:
 	return ret;
 }
 
-/*
- * System suspend entry: NOT IMPLEMENTED and not wired to suspend_set_ops().
- *
- * The vendor kernel enters suspend-to-RAM from platform_suspend_ops.enter
- * (spm_v2/mt_sleep.c:294, registered at :482) through spm_go_to_sleep()
- * (spm_v2/mt_spm_sleep.c:805), or spm_go_to_sleep_dpidle() (:373) when 26 MHz
- * must stay on. With the secondary CPUs already offline it does, in order:
- *
- *  1. Pick pcm_suspend.bin for a CPU in cluster 0, pcm_suspend_by_mp1.bin
- *     otherwise (mt_spm_sleep.c:843), and set the PCM timer to
- *     seconds * 32768 (:863, 32 kHz clock).
- *  2. Let TOPRGU accept SPM reset requests and notify the watchdog
- *     (:868-870).
- *  3. PMIC preparation (spm_suspend_pre_process(), :482-580): VCORE low-IQ and
- *     sleep voltage commands in the PMIC wrapper SUSPEND phase table, wrapper
- *     phase switch, clock buffer AFC DAC, BSI/PMIC clock power-down when
- *     MD1/C2K/CONN are off.
- *  4. Under the SPM lock with IRQs off: mask every GIC interrupt except SPM
- *     IRQ0, keep edge-triggered ones visible to SYS_CIRQ, clone the GIC into
- *     SYS_CIRQ and enable it (:884-895), set the SYSCLK settle time (:897,
- *     :605-618) and ask the UART to sleep (:902).
- *  5. __spm_reset_and_init_pcm(), __spm_kick_im_to_fetch(),
- *     __spm_init_pcm_register() (r0/r7 from POWER_ON_VAL0/1) and
- *     __spm_init_event_vector() (:906-912, mt_spm_internal.c:305-497). The IM
- *     load part of this is mt6797_spm_load_verify() above.
- *  6. __spm_set_power_control() (mt_spm_internal.c:623) from suspend_ctrl
- *     (mt_spm_sleep.c:356): SPM_AP_STANDBY_CON WFI/idle masks, SPM_SRC_REQ
- *     and source masks, per-CPU WFI enables for MP0/MP1/MP2.
- *  7. __spm_set_wakeup_event() (mt_spm_internal.c:778): PCM_TIMER_VAL,
- *     PCM_CON1.PCM_TIMER_EN, SPM_WAKEUP_EVENT_MASK = ~WAKE_SRC_FOR_SUSPEND
- *     (mt_spm_sleep.c:166; R12 bits in include/spm_v2/pcm_def_mt6797.h:188,
- *     PCM_TIMER bit 0, EINT bit 6, SYS_CIRQ bit 22) and SPM_IRQ_MASK.
- *  8. __spm_kick_pcm_to_run() (mt_spm_internal.c:837, via
- *     mt_spm_sleep.c:621): SPM_SW_FLAG = pcm_flags (defaults
- *     spm_v2/mt_sleep.c:95), SPM_SW_RSV_0, PCM_PWR_IO_EN r0/r7, pulse
- *     PCM_KICK.
- *  9. spm_trigger_wfi_for_sleep() (mt_spm_sleep.c:636): with CPU power-down
- *     in pcm_flags, mt_cpu_dormant(CPU_SHUTDOWN_MODE)
- *     (cpuidle_v1/mt_cpuidle.c:862) saves the CPU context and calls
- *     cpu_suspend(2) (:886). The vendor arm64 PSCI glue
- *     (arch/arm64/kernel/psci.c:914) maps that to PSCI CPU_SUSPEND with the
- *     second idle state, cluster-sleep-0, power_state 0x1010000
- *     (arch/arm64/boot/dts/mt6797.dtsi:260-262), entry point cpu_resume. The
- *     closed ATF powers the CPU and cluster down; the already running PCM
- *     program sees the WFI/standby signals and sequences the rest of the
- *     system. Without CPU power-down the CPU sets ACINACTM in the MP0/1/2
- *     AXI_CONFIG registers and executes plain WFI.
- * 10. On wake: __spm_get_wakeup_status() (mt_spm_internal.c:864),
- *     __spm_clean_after_wakeup() (:893), UART wake, SYS_CIRQ flush and
- *     disable, GIC mask restore, PMIC wrapper NORMAL phase
- *     (mt_spm_sleep.c:946-974), watchdog restore (:976-984).
- * 11. Re-kick the VCORE DVFS program if it was running (:991-1013); not
- *     applicable while no VCORE DVFS program is loaded.
- *
- * An earlier one-CPU idle test of plain PSCI CPU_SUSPEND 0x1010000, without
- * any PCM program, ended in a watchdog reset. Whether the closed ATF relies on
- * the kicked PCM program of step 8 is not known. The SoC DT describes PSCI
- * 0.2, and PSCI SYSTEM_SUSPEND support has not been probed.
- */
-static int __maybe_unused mt6797_spm_suspend_enter(struct mt6797_spm *spm)
+/* is_md_c2k_conn_power_off(), mt_spm_internal.c:1267-1292 */
+static bool mt6797_spm_md_conn_off(struct regmap *map)
 {
-	return -EOPNOTSUPP;
+	static const unsigned int pwr_con[] = {
+		SPM_MD1_PWR_CON, SPM_C2K_PWR_CON, SPM_CONN_PWR_CON,
+	};
+	unsigned int i;
+	u32 val;
+
+	for (i = 0; i < ARRAY_SIZE(pwr_con); i++) {
+		regmap_read(map, pwr_con[i], &val);
+		if ((val & 0x1f) != 0x12)
+			return false;
+	}
+
+	return true;
+}
+
+/*
+ * PMIC_WRAP_PHASE_SUSPEND (mt_spm_pmic_wrap.c:220-238) with the read-modify
+ * entries of spm_suspend_pre_process() (mt_spm_sleep.c:540-556).
+ */
+static void mt6797_spm_pwrap_suspend(struct mt6797_spm *spm, u32 vsram,
+				     u32 lq, u32 vsleep)
+{
+	const u32 cmds[PWRAP_DVFS_CMDS][2] = {
+		{ MT6351_BUCK_VCORE_CON5, MT6351_VSEL(1000000) },	/* VCORE_HPM */
+		{ MT6351_BUCK_VCORE_CON5, MT6351_VSEL(983330) },	/* VCORE_TRANS1 */
+		{ MT6351_BUCK_VCORE_CON5, MT6351_VSEL(966660) },	/* VCORE_TRANS2 */
+		{ MT6351_BUCK_VCORE_CON5, MT6351_VSEL(949990) },	/* VCORE_TRANS3 */
+		{ MT6351_BUCK_VCORE_CON5, MT6351_VSEL(933330) },	/* VCORE_TRANS4 */
+		{ MT6351_BUCK_VCORE_CON5, MT6351_VSEL(916660) },	/* VCORE_TRANS5 */
+		{ MT6351_BUCK_VCORE_CON5, MT6351_VSEL(900000) },	/* VCORE_LPM */
+		{ MT6351_BUCK_VCORE_CON6, MT6351_VSEL(600000) },	/* VCORE_VOSEL_0P6V */
+		{ MT6351_SMPS_ANA_CON9, vsleep | RG_VCORE_VSLEEP_SEL },	/* VSLEEP_SEL_0P6V */
+		{ MT6351_BUCK_VCORE_CON5, MT6351_VSEL(770000) },	/* VCORE_DPIDLE_SODI */
+		{ vsram, MT6351_VSEL(1000000) },			/* VSRAM_CORE_1P0V */
+		{ vsram, MT6351_VSEL(1100000) },			/* VSRAM_CORE_1P1V */
+		{ MT6351_VCORE_ANA_CON7, lq | RG_VCORE_VDIFF_ENLOWIQ },	/* VCORE_LQ_EN */
+		{ MT6351_VCORE_ANA_CON7, lq & ~RG_VCORE_VDIFF_ENLOWIQ },	/* VCORE_LQ_DIS */
+		{ MT6351_BUCK_VCORE_CON6, MT6351_VSEL(700000) },	/* VCORE_VOSEL_0P7V */
+		{ MT6351_SMPS_ANA_CON9, vsleep & ~RG_VCORE_VSLEEP_SEL },	/* VSLEEP_SEL_0P7V */
+	};
+	unsigned int i;
+
+	for (i = 0; i < PWRAP_DVFS_CMDS; i++) {
+		spm->pwrap_saved[i][0] = readl(spm->pwrap + PWRAP_DVFS_ADR(i));
+		spm->pwrap_saved[i][1] = readl(spm->pwrap + PWRAP_DVFS_WDATA(i));
+		writel(cmds[i][0], spm->pwrap + PWRAP_DVFS_ADR(i));
+		writel(cmds[i][1], spm->pwrap + PWRAP_DVFS_WDATA(i));
+	}
+}
+
+/* PMIC part of spm_suspend_pre_process(), mt_spm_sleep.c:482-580 */
+static int mt6797_spm_suspend_prepare(void)
+{
+	struct mt6797_spm *spm = mt6797_spm_sleep;
+	struct regmap *pmic = spm->pmic;
+	u32 hwcid, lq, vsleep;
+	int ret;
+
+	ret = regmap_read(pmic, MT6351_HWCID, &hwcid) ?:
+	      regmap_read(pmic, MT6351_VCORE_ANA_CON7, &lq) ?:
+	      regmap_read(pmic, MT6351_SMPS_ANA_CON9, &vsleep) ?:
+	      regmap_read(pmic, MT6351_STRUP_CON4, &spm->pmic_strup4) ?:
+	      regmap_read(pmic, MT6351_STRUP_CON6, &spm->pmic_strup6) ?:
+	      regmap_read(pmic, MT6351_VGPU_ANA_CON7, &spm->pmic_vgpu7);
+	if (ret)
+		return ret;
+	spm->prepared = true;
+
+	/* __spm_pmic_low_iq_mode(1), __spm_pmic_pg_force_on(), mt_spm_internal.c:1384-1445 */
+	ret = regmap_set_bits(pmic, MT6351_VGPU_ANA_CON7, VGPU_LOW_IQ) ?:
+	      regmap_set_bits(pmic, MT6351_STRUP_CON4, STRUP_DIG_IO_PG_FORCE) ?:
+	      regmap_set_bits(pmic, MT6351_STRUP_CON6, RG_STRUP_VIO18_PG_ENB);
+	if (ret)
+		return ret;
+
+	/* mt_spm_update_pmic_wrap() for HWCID 0x5140, mt_spm.c:1456-1458 */
+	mt6797_spm_pwrap_suspend(spm, hwcid == 0x5140 ? MT6351_BUCK_VSRAM_PROC_CON5 :
+				 MT6351_BUCK_VSRAM_PROC_CON4, lq, vsleep);
+
+	return 0;
+}
+
+/* PMIC part of spm_suspend_post_process(), mt_spm_sleep.c:584-603 */
+static void mt6797_spm_suspend_finish(void)
+{
+	struct mt6797_spm *spm = mt6797_spm_sleep;
+	unsigned int i;
+
+	if (!spm->prepared)
+		return;
+	spm->prepared = false;
+
+	for (i = 0; i < PWRAP_DVFS_CMDS; i++) {
+		writel(spm->pwrap_saved[i][0], spm->pwrap + PWRAP_DVFS_ADR(i));
+		writel(spm->pwrap_saved[i][1], spm->pwrap + PWRAP_DVFS_WDATA(i));
+	}
+	regmap_update_bits(spm->pmic, MT6351_VGPU_ANA_CON7, VGPU_LOW_IQ,
+			   spm->pmic_vgpu7);
+	regmap_update_bits(spm->pmic, MT6351_STRUP_CON4, STRUP_DIG_IO_PG_FORCE,
+			   spm->pmic_strup4);
+	regmap_update_bits(spm->pmic, MT6351_STRUP_CON6, RG_STRUP_VIO18_PG_ENB,
+			   spm->pmic_strup6);
+}
+
+static void mt6797_spm_gic_wait_rwp(struct mt6797_spm *spm)
+{
+	u32 ctlr;
+
+	if (readl_relaxed_poll_timeout_atomic(spm->gicd + GICD_CTLR, ctlr,
+					      !(ctlr & GICD_CTLR_RWP), 1, 1000))
+		dev_warn(spm->dev, "GICD_CTLR.RWP stuck\n");
+}
+
+/* mt_irq_mask_all() and mt_irq_unmask_for_sleep(SPM IRQ0), mt_spm_sleep.c:884-885 */
+static void mt6797_spm_gic_mask(struct mt6797_spm *spm)
+{
+	unsigned int i;
+
+	for (i = 1; i < spm->gic_regs; i++) {
+		spm->gic_enable[i] = readl_relaxed(spm->gicd + GICD_ISENABLER + 4 * i);
+		writel_relaxed(~0U, spm->gicd + GICD_ICENABLER + 4 * i);
+	}
+	mt6797_spm_gic_wait_rwp(spm);
+	writel_relaxed(BIT(spm->spm_intid % 32),
+		       spm->gicd + GICD_ISENABLER + 4 * (spm->spm_intid / 32));
+}
+
+static void mt6797_spm_gic_restore(struct mt6797_spm *spm)
+{
+	unsigned int i;
+
+	for (i = 1; i < spm->gic_regs; i++) {
+		writel_relaxed(~spm->gic_enable[i], spm->gicd + GICD_ICENABLER + 4 * i);
+		writel_relaxed(spm->gic_enable[i], spm->gicd + GICD_ISENABLER + 4 * i);
+	}
+	mt6797_spm_gic_wait_rwp(spm);
+}
+
+static void mt6797_spm_guard_arm(struct mt6797_spm *spm)
+{
+	spm->wdt_mode = readl(spm->wdt + WDT_MODE);
+	spm->wdt_length = readl(spm->wdt + WDT_LENGTH);
+	writel(((MT6797_SPM_GUARD_SEC * 64) << 5) | WDT_LENGTH_KEY,
+	       spm->wdt + WDT_LENGTH);
+	writel(WDT_RST_RELOAD, spm->wdt + WDT_RST);
+	writel((spm->wdt_mode & ~(WDT_MODE_IRQ_EN | WDT_MODE_DUAL_EN)) |
+	       WDT_MODE_EN | WDT_MODE_KEY, spm->wdt + WDT_MODE);
+}
+
+static void mt6797_spm_guard_disarm(struct mt6797_spm *spm)
+{
+	writel(spm->wdt_mode | WDT_MODE_KEY, spm->wdt + WDT_MODE);
+	writel((spm->wdt_length & GENMASK(15, 5)) | WDT_LENGTH_KEY,
+	       spm->wdt + WDT_LENGTH);
+	writel(WDT_RST_RELOAD, spm->wdt + WDT_RST);
+}
+
+static const char * const mt6797_spm_wake_names[32] = {
+	"PCM_TIMER", "MD32_WDT", "KP", "APWDT", "APXGPT1", "CONN2AP", "EINT",
+	"CONN_WDT", "CCIF0", "LOWBATTERY", "MD32_SPM", "26M_WAKE", "26M_SLEEP",
+	"PCM_WDT", "USB_CDSC", "USB_POWERDWN", "C2K_WDT", "EINT_SECURE",
+	"CCIF1", "UART0", "AFE", "THERM", "SYS_CIRQ", "MD2_WDT", "CSYSPWREQ",
+	"MD1_WDT", "CLDMA", "SEJ", "ALL_MD32", "CPU_IRQ", "APSRC_WAKE",
+	"APSRC_SLEEP",
+};
+
+/*
+ * Suspend-to-RAM through the PCM suspend program, following spm_go_to_sleep()
+ * (mt_spm_sleep.c:805-1017) on its path without CPU power-down: the boot CPU
+ * (the other CPUs are offline) waits in WFI with ACINACTM set while the PCM
+ * program sequences the rest of the system, and wakes on SPM IRQ0 when the
+ * program returns. Differences from the vendor sequence:
+ *
+ * - SPM_FLAG_DIS_CPU_PDN and SPM_FLAG_DIS_INFRA_PDN are set: the CPU and
+ *   MCUSYS stay powered, and the vendor refuses infra power-down without CPU
+ *   power-down (mt_sleep.c:352). SPM_FLAG_DIS_VCORE_DVS stays set, unlike
+ *   in the vendor (mt_spm_sleep.c:931), because the MT6351 sleep modes of
+ *   spm_pmic_power_mode() (mt_spm.c:2022) are not programmed. The pcm_flags
+ *   parameter overrides the whole flag word.
+ * - No SYS_CIRQ, UART sleep handshake, AFC DAC, BSI or PMIC clock power-down,
+ *   thermal ADC flag or VCORE DVFS re-kick: nothing here uses them.
+ * - A TOPRGU guard over the whole entry, so the PCM timer is capped below it.
+ */
+static int mt6797_spm_suspend_enter(suspend_state_t state)
+{
+	struct mt6797_spm *spm = mt6797_spm_sleep;
+	struct regmap *map = spm->regmap;
+	u32 timer = clamp_val(suspend_timer, 1, MT6797_SPM_GUARD_SEC - 6) * 32768;
+	u32 flags = pcm_flags ?: spm->base_flags;
+	u32 val, md_settle;
+	struct mt6797_spm_wake w;
+	char names[192] = "";
+	unsigned int i, len = 0;
+	u64 t0, t1;
+	int ret;
+
+	spm->last_r12 = 0;
+
+	/* pcm_suspend.bin is the program for a CPU in cluster 0, mt_spm_sleep.c:843 */
+	if (smp_processor_id() >= 4)
+		return -EINVAL;
+
+	mt6797_spm_guard_arm(spm);
+
+	regmap_read(map, SPM_POWERON_CONFIG_EN, &val);
+	if (!(val & SPM_BCLK_CG_EN))
+		regmap_write(map, SPM_POWERON_CONFIG_EN,
+			     SPM_REGWR_CFG_KEY | SPM_BCLK_CG_EN);
+
+	/* A stale IRQ0 would end the WFI before the PCM program does. */
+	regmap_write(map, SPM_IRQ_STA, ISRS_PCM_RETURN);
+	regmap_write(map, SPM_SW_INT_CLEAR, PCM_SW_INT_ALL);
+	regmap_write(map, SPM_CPU_WAKEUP_EVENT, 0);
+
+	mt6797_spm_gic_mask(spm);
+
+	/* spm_set_sysclk_settle(), mt_spm_sleep.c:605-618 */
+	regmap_set_bits(map, SPM_CLK_CON, SYS_SETTLE_SEL);
+	regmap_write(map, SPM_CLK_SETTLE, 0);
+	regmap_read(map, SPM_CLK_SETTLE, &md_settle);
+	regmap_write(map, SPM_CLK_SETTLE, SPM_SYSCLK_SETTLE - md_settle);
+
+	ret = mt6797_spm_load_im(spm, spm->im_addr, spm->code_words, spm->replace);
+	if (ret)
+		goto out;
+	regmap_write(map, SPM_SW_INT_CLEAR, PCM_SW_INT0);
+
+	/* __spm_init_pcm_register(), mt_spm_internal.c:461-472 */
+	regmap_read(map, SPM_POWER_ON_VAL0, &val);
+	regmap_write(map, SPM_PCM_REG_DATA_INI, val);
+	regmap_write(map, SPM_PCM_PWR_IO_EN, PCM_RF_SYNC_R0);
+	regmap_write(map, SPM_PCM_PWR_IO_EN, 0);
+	regmap_read(map, SPM_POWER_ON_VAL1, &val);
+	regmap_write(map, SPM_PCM_REG_DATA_INI, val);
+	regmap_write(map, SPM_PCM_PWR_IO_EN, PCM_RF_SYNC_R7);
+	regmap_write(map, SPM_PCM_PWR_IO_EN, 0);
+
+	/* __spm_init_event_vector(), mt_spm_internal.c:474-497 */
+	for (i = 0; i < MT6797_PCM_VECTOR_COUNT; i++)
+		regmap_write(map, SPM_PCM_EVENT_VECTOR(i), spm->vectors[i]);
+
+	/* __spm_check_md_pdn_power_control(), mt_spm_internal.c:1044-1050 */
+	if (mt6797_spm_md_conn_off(map))
+		flags |= SPM_FLAG_DIS_MD_INFRA_PDN;
+	else
+		flags &= ~SPM_FLAG_DIS_MD_INFRA_PDN;
+
+	/* __spm_set_power_control(), mt_spm_internal.c:623-777 */
+	regmap_update_bits(map, SPM_AP_STANDBY_CON, (u32)~SRCCLKENI_MASK_B,
+			   SUSPEND_AP_STANDBY_CON);
+	regmap_write(map, SPM_SRC_REQ, SUSPEND_SRC_REQ);
+	regmap_write(map, SPM_SRC_MASK, SUSPEND_SRC_MASK);
+	regmap_write(map, SPM_SRC2_MASK, SUSPEND_SRC2_MASK);
+	regmap_set_bits(map, SPM_CLK_CON, CC_SRCLKENA_MASK_0);
+	for (i = 0; i < 10; i++)
+		regmap_write(map, SPM_CPU_WFI_EN(i), 1);
+
+	/* __spm_set_wakeup_event(), mt_spm_internal.c:787-835 */
+	regmap_write(map, SPM_PCM_TIMER_VAL, timer);
+	regmap_read(map, SPM_PCM_CON1, &val);
+	regmap_write(map, SPM_PCM_CON1,
+		     SPM_REGWR_CFG_KEY | (val & 0xffff) | PCM_TIMER_EN);
+	regmap_write(map, SPM_WAKEUP_EVENT_MASK, ~wake_src);
+	regmap_read(map, SPM_IRQ_MASK, &val);
+	regmap_write(map, SPM_IRQ_MASK, (val & ISRM_TWAM) | ISRM_RET_IRQ_AUX);
+
+	/* __spm_set_pcm_wdt(1), mt_spm_internal.c:1447-1460 */
+	regmap_read(map, SPM_PCM_CON1, &val);
+	val &= 0xffff & ~(PCM_WDT_WAKE_MODE | PCM_WDT_EN);
+	regmap_write(map, SPM_PCM_CON1, SPM_REGWR_CFG_KEY | val);
+	regmap_write(map, SPM_PCM_WDT_VAL, timer + PCM_WDT_TIMEOUT);
+	regmap_write(map, SPM_PCM_CON1, SPM_REGWR_CFG_KEY | val | PCM_WDT_EN);
+
+	/* __spm_kick_pcm_to_run(), mt_spm_internal.c:837-862 */
+	regmap_write(map, SPM_MAS_PAUSE_MASK_B, ~0U);
+	regmap_write(map, SPM_MAS_PAUSE2_MASK_B, ~0U);
+	regmap_write(map, SPM_PCM_REG_DATA_INI, 0);
+	regmap_write(map, SPM_SW_FLAG, flags);
+	regmap_write(map, SPM_SW_RSV_0, 0);
+	regmap_set_bits(map, SPM_CLK_CON, SPM_LOCK_INFRA_DCM);
+	regmap_write(map, SPM_PCM_PWR_IO_EN, PCM_PWRIO_EN_R0 | PCM_PWRIO_EN_R7);
+	regmap_read(map, SPM_PCM_CON0, &val);
+	val &= 0xffff & ~(IM_KICK_L | PCM_KICK_L);
+	regmap_write(map, SPM_PCM_CON0,
+		     SPM_REGWR_CFG_KEY | val | PCM_CK_EN | PCM_KICK_L);
+	regmap_write(map, SPM_PCM_CON0, SPM_REGWR_CFG_KEY | val | PCM_CK_EN);
+
+	/* spm_trigger_wfi_for_sleep() without CPU power-down, mt_spm_sleep.c:655-664 */
+	t0 = __arch_counter_get_cntvct();
+	writel(readl(spm->mcucfg + MP0_AXI_CONFIG) | ACINACTM, spm->mcucfg + MP0_AXI_CONFIG);
+	writel(readl(spm->mcucfg + MP1_AXI_CONFIG) | ACINACTM, spm->mcucfg + MP1_AXI_CONFIG);
+	writel(readl(spm->mcucfg + MP2_AXI_CONFIG) | ACINACTM | BIT(0),
+	       spm->mcucfg + MP2_AXI_CONFIG);
+	dsb(sy);
+	wfi();
+	writel(readl(spm->mcucfg + MP0_AXI_CONFIG) & ~ACINACTM, spm->mcucfg + MP0_AXI_CONFIG);
+	writel(readl(spm->mcucfg + MP1_AXI_CONFIG) & ~ACINACTM, spm->mcucfg + MP1_AXI_CONFIG);
+	writel(readl(spm->mcucfg + MP2_AXI_CONFIG) & ~(ACINACTM | BIT(0)),
+	       spm->mcucfg + MP2_AXI_CONFIG);
+	t1 = __arch_counter_get_cntvct();
+
+	/* __spm_get_wakeup_status(), mt_spm_internal.c:864-891 */
+	regmap_read(map, SPM_PCM_REG_DATA_INI, &w.assert_pc);
+	regmap_read(map, SPM_SW_RSV_0, &w.r12);
+	regmap_read(map, SPM_PCM_REG12_EXT_DATA, &w.r12_ext);
+	regmap_read(map, SPM_WAKEUP_STA, &w.raw_sta);
+	regmap_read(map, SPM_WAKEUP_EXT_STA, &w.raw_ext_sta);
+	regmap_read(map, SPM_BSI_D0_SR, &w.wake_misc);
+	regmap_read(map, SPM_BSI_D1_SR, &w.timer_out);
+	regmap_read(map, SPM_PCM_REG13_DATA, &w.r13);
+	regmap_read(map, SPM_SUBSYS_IDLE_STA, &w.idle_sta);
+	regmap_read(map, SPM_SW_DEBUG, &w.debug_flag);
+	regmap_read(map, SPM_BSI_D2_SR, &w.event_reg);
+	regmap_read(map, SPM_IRQ_STA, &w.isr);
+	regmap_read(map, SPM_PCM_REG0_DATA, &w.r0);
+	regmap_read(map, SPM_PCM_REG7_DATA, &w.r7);
+
+	/* spm_clean_after_wakeup() and __spm_clean_after_wakeup(), mt_spm_internal.c:893-918 */
+	regmap_read(map, SPM_PCM_CON1, &val);
+	regmap_write(map, SPM_PCM_CON1, SPM_REGWR_CFG_KEY |
+		     (val & 0xffff & ~(PCM_WDT_EN | PCM_TIMER_EN)));
+	regmap_write(map, SPM_CPU_WAKEUP_EVENT, 0);
+	regmap_write(map, SPM_WAKEUP_EVENT_MASK, ~0U);
+	regmap_set_bits(map, SPM_IRQ_MASK, ISRM_RET_IRQ_AUX);
+	regmap_write(map, SPM_IRQ_STA, ISRS_PCM_RETURN);
+	regmap_write(map, SPM_SW_INT_CLEAR, PCM_SW_INT_ALL);
+
+	/*
+	 * Leave the SPM as at boot: hand the power IOs back to POWER_ON_VAL0/1,
+	 * keeping the r0 clock and memory control bits as the vendor does
+	 * before it resets a running PCM (mt_spm_internal.c:347-355), and
+	 * reset the PCM. The vendor keeps the finished program in control
+	 * until the next PCM user takes over.
+	 */
+	regmap_write(map, SPM_POWER_ON_VAL0, w.r0);
+	regmap_write(map, SPM_PCM_PWR_IO_EN, 0);
+	mt6797_spm_reset_pcm(spm);
+out:
+	mt6797_spm_gic_restore(spm);
+	mt6797_spm_guard_disarm(spm);
+	if (ret)
+		return ret;
+
+	for (i = 0; i < 32; i++)
+		if (w.r12 & BIT(i))
+			len += scnprintf(names + len, sizeof(names) - len, " %s",
+					 mt6797_spm_wake_names[i]);
+	if (w.assert_pc)
+		dev_err(spm->dev, "PCM assert at %u\n", w.assert_pc);
+	else
+		spm->last_r12 = w.r12;
+
+	dev_info(spm->dev, "wake-up by%s: r12 %#x r12_ext %#x raw %#x/%#x misc %#x isr %#x\n",
+		 names, w.r12, w.r12_ext, w.raw_sta, w.raw_ext_sta,
+		 w.wake_misc, w.isr);
+	dev_info(spm->dev, "slept %u ms (PCM timer), %llu ms (arch counter); r13 %#x idle %#x debug %#x event %#x r0 %#x r7 %#x flags %#x md_settle %u\n",
+		 (u32)(mul_u32_u32(w.timer_out, 1000) >> 15),
+		 div_u64((t1 - t0) * 1000, arch_timer_get_cntfrq()),
+		 w.r13, w.idle_sta, w.debug_flag, w.event_reg, w.r0, w.r7,
+		 flags, md_settle);
+
+	return 0;
+}
+
+static int mt6797_spm_suspend_begin(suspend_state_t state)
+{
+	mt6797_spm_sleep->cycle = 0;
+
+	return 0;
+}
+
+/* Sleep again after a PCM timer wake-up, up to suspend_cycles sleeps. */
+static bool mt6797_spm_suspend_again(void)
+{
+	struct mt6797_spm *spm = mt6797_spm_sleep;
+
+	return (spm->last_r12 & wake_src) == WAKE_SRC_PCM_TIMER &&
+	       ++spm->cycle < suspend_cycles && !pm_wakeup_pending();
+}
+
+static const struct platform_suspend_ops mt6797_spm_suspend_ops = {
+	.valid = suspend_valid_only_mem,
+	.begin = mt6797_spm_suspend_begin,
+	.prepare = mt6797_spm_suspend_prepare,
+	.enter = mt6797_spm_suspend_enter,
+	.finish = mt6797_spm_suspend_finish,
+	.suspend_again = mt6797_spm_suspend_again,
+};
+
+/*
+ * Never enabled through the IRQ core: the suspend entry enables the line at
+ * the GIC directly. Requesting it makes SYS_IRQ program its low polarity.
+ */
+static irqreturn_t mt6797_spm_irq(int irq, void *data)
+{
+	struct mt6797_spm *spm = data;
+
+	regmap_write(spm->regmap, SPM_IRQ_STA, ISRS_PCM_RETURN);
+
+	return IRQ_HANDLED;
+}
+
+static void mt6797_spm_suspend_unregister(void *data)
+{
+	suspend_set_ops(NULL);
+	mt6797_spm_sleep = NULL;
+}
+
+static void mt6797_spm_put_device(void *data)
+{
+	put_device(data);
+}
+
+static void mt6797_spm_release_mem(void *data)
+{
+	of_reserved_mem_device_release(data);
+}
+
+static void __iomem *mt6797_spm_map_compatible(struct device *dev,
+					       const char *compatible)
+{
+	struct device_node *np;
+	struct resource res;
+	int ret;
+
+	np = of_find_compatible_node(NULL, NULL, compatible);
+	if (!np)
+		return NULL;
+	ret = of_address_to_resource(np, 0, &res);
+	of_node_put(np);
+	if (ret)
+		return NULL;
+
+	return devm_ioremap(dev, res.start, resource_size(&res));
+}
+
+static int mt6797_spm_suspend_init(struct platform_device *pdev,
+				   struct mt6797_spm *spm,
+				   const struct mt6797_pcm_image *img)
+{
+	size_t len = img->code_words * sizeof(u32);
+	struct device *dev = spm->dev;
+	struct platform_device *pwrap;
+	struct device_node *np;
+	struct irq_data *d;
+	void __iomem *ver;
+	u32 fsm, io, r1, hw_ver;
+	dma_addr_t dma;
+	void *buf;
+	int irq, ret;
+
+	regmap_read(spm->regmap, SPM_PCM_FSM_STA, &fsm);
+	regmap_read(spm->regmap, SPM_PCM_PWR_IO_EN, &io);
+	regmap_read(spm->regmap, SPM_PCM_REG1_DATA, &r1);
+	if (mt6797_spm_pcm_in_use(fsm, io, r1))
+		return dev_err_probe(dev, -EBUSY, "PCM is in use\n");
+
+	ret = of_reserved_mem_device_init(dev);
+	if (ret)
+		return dev_err_probe(dev, ret, "no PCM program memory\n");
+	ret = devm_add_action_or_reset(dev, mt6797_spm_release_mem, dev);
+	if (ret)
+		return ret;
+
+	buf = dmam_alloc_coherent(dev, len, &dma, GFP_KERNEL);
+	if (!buf)
+		return -ENOMEM;
+	ret = mt6797_spm_im_addr(spm, dma, len, &spm->im_addr);
+	if (ret)
+		return dev_err_probe(dev, ret, "PCM program at %pad is out of SPM reach\n",
+				     &dma);
+	memcpy(buf, img->code, len);
+	spm->code_words = img->code_words;
+	spm->replace = img->replace;
+	memcpy(spm->vectors, img->vectors, sizeof(spm->vectors));
+
+	irq = platform_get_irq(pdev, 0);
+	if (irq < 0)
+		return irq;
+	ret = devm_request_irq(dev, irq, mt6797_spm_irq, IRQF_NO_AUTOEN,
+			       dev_name(dev), spm);
+	if (ret)
+		return ret;
+	for (d = irq_get_irq_data(irq); d->parent_data; d = d->parent_data)
+		;
+	spm->spm_intid = irqd_to_hwirq(d);
+
+	spm->gicd = mt6797_spm_map_compatible(dev, "arm,gic-v3");
+	spm->wdt = mt6797_spm_map_compatible(dev, "mediatek,mt6797-wdt");
+	spm->pwrap = mt6797_spm_map_compatible(dev, "mediatek,mt6797-pwrap");
+	spm->mcucfg = devm_ioremap(dev, MT6797_MCUCFG_BASE, MT6797_MCUCFG_SIZE);
+	if (!spm->gicd || !spm->wdt || !spm->pwrap || !spm->mcucfg)
+		return dev_err_probe(dev, -ENODEV,
+				     "cannot map the GIC, TOPRGU, PMIC wrapper or MCUCFG\n");
+	spm->gic_regs = GICD_TYPER_SPIS(readl(spm->gicd + GICD_TYPER)) / 32;
+
+	np = of_find_compatible_node(NULL, NULL, "mediatek,mt6797-pwrap");
+	pwrap = of_find_device_by_node(np);
+	of_node_put(np);
+	if (!pwrap)
+		return -EPROBE_DEFER;
+	ret = devm_add_action_or_reset(dev, mt6797_spm_put_device, &pwrap->dev);
+	if (ret)
+		return ret;
+	spm->pmic = dev_get_regmap(&pwrap->dev, NULL);
+	if (!spm->pmic)
+		return -EPROBE_DEFER;
+
+	ver = ioremap(MT6797_APHW_VER, sizeof(u32));
+	if (!ver)
+		return -ENOMEM;
+	hw_ver = readl(ver);
+	iounmap(ver);
+
+	/* slp_spm_flags (mt_sleep.c:95-108) with the changes listed above */
+	spm->base_flags = SPM_FLAG_DIS_CPU_PDN | SPM_FLAG_DIS_INFRA_PDN |
+			  SPM_FLAG_DIS_VCORE_DVS | SPM_FLAG_DIS_VCORE_DFS |
+			  SPM_FLAG_DIS_DPD | SPM_FLAG_DIS_SYSRAM_SLEEP;
+	if (hw_ver == MT6797_HW_VER_CA01)
+		spm->base_flags |= SPM_FLAG_EN_SEGMENT2;
+
+	mt6797_spm_sleep = spm;
+	suspend_set_ops(&mt6797_spm_suspend_ops);
+	ret = devm_add_action_or_reset(dev, mt6797_spm_suspend_unregister, NULL);
+	if (ret)
+		return ret;
+
+	dev_info(dev, "suspend-to-RAM registered: HW %#x, flags %#x, wake sources %#x, IRQ0 = INTID %u\n",
+		 hw_ver, spm->base_flags, wake_src, spm->spm_intid);
+
+	return 0;
 }
 
 static int mt6797_spm_probe(struct platform_device *pdev)
@@ -362,8 +1084,10 @@ static int mt6797_spm_probe(struct platform_device *pdev)
 
 	if (load_verify)
 		ret = mt6797_spm_load_verify(spm, &image);
-	else
-		dev_info(dev, "hardware access disabled (load_verify=0)\n");
+	if (!ret && suspend_mem)
+		ret = mt6797_spm_suspend_init(pdev, spm, &image);
+	if (!load_verify && !suspend_mem)
+		dev_info(dev, "hardware access disabled (load_verify=0, suspend_mem=0)\n");
 
 out:
 	release_firmware(fw);
