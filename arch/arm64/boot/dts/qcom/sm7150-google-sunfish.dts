@@ -1188,10 +1188,17 @@
 				regulator-max-microvolt = <1050000>;
 			};
 
+			/*
+			 * cam_vio. The chip reports the LDO on as soon as its
+			 * enable bit is set; the rail then needs its turn-on time
+			 * (0.2 ms typical, no maximum given) before the devices on
+			 * it answer.
+			 */
 			slg51000_ldo7: ldo7 {
 				regulator-name = "slg51000_ldo7";
 				regulator-min-microvolt = <1800000>;
 				regulator-max-microvolt = <1800000>;
+				regulator-enable-ramp-delay = <1000>;
 			};
 		};
 	};
