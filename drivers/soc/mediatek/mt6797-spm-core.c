@@ -149,6 +149,7 @@
 #define SPM_FLAG_DIS_VCORE_DFS		BIT(4)
 #define SPM_FLAG_DIS_DPD		BIT(5)
 #define SPM_FLAG_DIS_MD_INFRA_PDN	BIT(7)
+#define SPM_FLAG_DIS_VPROC_VSRAM_DVS	BIT(9)
 #define SPM_FLAG_DIS_SYSRAM_SLEEP	BIT(16)
 #define SPM_FLAG_EN_SEGMENT2		BIT(18)
 
@@ -723,6 +724,10 @@ static const char * const mt6797_spm_wake_names[32] = {
  *   in the vendor (mt_spm_sleep.c:931), because the MT6351 sleep modes of
  *   spm_pmic_power_mode() (mt_spm.c:2022) are not programmed. The pcm_flags
  *   parameter overrides the whole flag word.
+ * - SPM_FLAG_DIS_VPROC_VSRAM_DVS is set: without it the suspend program
+ *   turns the DA9214 buck A off over I2C6 on entry (and on again on exit),
+ *   which the vendor only does with the CPUs powered down. Its debug flag
+ *   set for a suspend with powered CPUs sets it too (mt_sleep.c:97-103).
  * - No SYS_CIRQ, UART sleep handshake, AFC DAC, BSI or PMIC clock power-down,
  *   thermal ADC flag or VCORE DVFS re-kick: nothing here uses them.
  * - A TOPRGU guard from .prepare to .finish, so the PCM timer is capped
@@ -1067,7 +1072,8 @@ static int mt6797_spm_suspend_init(struct platform_device *pdev,
 	/* slp_spm_flags (mt_sleep.c:95-108) with the changes listed above */
 	spm->base_flags = SPM_FLAG_DIS_CPU_PDN | SPM_FLAG_DIS_INFRA_PDN |
 			  SPM_FLAG_DIS_VCORE_DVS | SPM_FLAG_DIS_VCORE_DFS |
-			  SPM_FLAG_DIS_DPD | SPM_FLAG_DIS_SYSRAM_SLEEP;
+			  SPM_FLAG_DIS_DPD | SPM_FLAG_DIS_VPROC_VSRAM_DVS |
+			  SPM_FLAG_DIS_SYSRAM_SLEEP;
 	if (hw_ver == MT6797_HW_VER_CA01)
 		spm->base_flags |= SPM_FLAG_EN_SEGMENT2;
 
