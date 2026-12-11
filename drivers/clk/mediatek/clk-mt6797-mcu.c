@@ -26,7 +26,9 @@
 #include <dt-bindings/clock/mt6797-clk.h>
 #include <linux/arm-smccc.h>
 #include <linux/bitops.h>
+#include <linux/clk.h>
 #include <linux/clk-provider.h>
+#include <linux/cpuhotplug.h>
 #include <linux/delay.h>
 #include <linux/io.h>
 #include <linux/module.h>
@@ -34,6 +36,9 @@
 #include <linux/slab.h>
 #include <linux/soc/mediatek/mtk_sip_svc.h>
 #include <linux/units.h>
+
+#include <asm/cputype.h>
+#include <asm/smp_plat.h>
 
 #include "clk-cpumux.h"
 #include "clk-mtk.h"
@@ -155,8 +160,15 @@ static const struct mtk_pll_data mcu_plls[] = {
  * until the first .set_rate -- the cache starts at 0 (reported honestly, rather
  * than inventing a boot rate) and the mediatek-cpufreq driver programs a real
  * OPP at policy .init, so a CPU clock backing a live A72 policy is never read
- * back as 0. The only thing that changes the rate under Linux is .set_rate, so
- * from then on the cache mirrors the hardware.
+ * back as 0. While an A72 is online the only thing that changes the rate is
+ * .set_rate, so the cache mirrors the hardware.
+ *
+ * It stops doing so when the last A72 goes offline: the stock BL31 then powers
+ * the cluster off, and on the next CPU_ON relocks the PLL at its own power-on
+ * rate (about 750 MHz). A cpuhp callback below programs the cached rate back
+ * before cpufreq sees the cluster again. The clock is CLK_GET_RATE_NOCACHE so
+ * that, should that fail, the callback can return the cache to the unknown
+ * state (0) and have the clock core re-read it.
  */
 struct mt6797_armpll_b {
 	struct clk_hw	hw;
@@ -224,12 +236,67 @@ static const struct clk_ops mt6797_armpll_b_ops = {
 	.set_rate	= mt6797_armpll_b_set_rate,
 };
 
+/* Cortex-A72 cores are cpu@200 and cpu@201 (MPIDR Aff1 == 2). */
+#define MT6797_ARMPLL_B_CPU_AFF1	2
+
+static struct mt6797_armpll_b *armpll_b_hotplug;
+static struct clk *armpll_b_clk;
+static struct clk *armpll_b_mux;
+static struct clk *armpll_b_park;
+static int armpll_b_cpuhp_state;
+
+static bool mt6797_cpu_is_a72(unsigned int cpu)
+{
+	return MPIDR_AFFINITY_LEVEL(cpu_logical_map(cpu), 1) ==
+	       MT6797_ARMPLL_B_CPU_AFF1;
+}
+
+/*
+ * Incoming CPU, after CPU_ON. If it is the only A72 online, the cluster was
+ * powered off and firmware has just relocked ARMPLL_B at its power-on rate, so
+ * program the cached rate back, parked on clk26m as cpufreq does. The clock
+ * core would skip an equal-rate clk_set_rate(), hence the direct .set_rate.
+ * No regulator is touched: this also runs when CPUs are thawed on resume,
+ * before the I2C bus behind the A72 supply is resumed. On failure forget the
+ * rate, so that mediatek-cpufreq programs an OPP at policy .init as at boot.
+ */
+static int mt6797_armpll_b_cpu_online(unsigned int cpu)
+{
+	unsigned long rate = armpll_b_hotplug->rate;
+	unsigned int other;
+	int ret;
+
+	if (!rate || !mt6797_cpu_is_a72(cpu))
+		return 0;
+
+	for_each_online_cpu(other)
+		if (other != cpu && mt6797_cpu_is_a72(other))
+			return 0;
+
+	ret = clk_set_parent(armpll_b_mux, armpll_b_park);
+	if (!ret)
+		ret = mt6797_armpll_b_set_rate(&armpll_b_hotplug->hw, rate, 0);
+
+	if (clk_set_parent(armpll_b_mux, armpll_b_clk))
+		pr_err("mt6797-mcu: failed to switch the A72 back to armpll_b\n");
+
+	if (ret) {
+		pr_warn("mt6797-mcu: failed to restore the A72 PLL rate: %d\n",
+			ret);
+		armpll_b_hotplug->rate = 0;
+		clk_get_rate(armpll_b_clk);
+	}
+
+	return 0;
+}
+
 static int mt6797_register_armpll_b(struct device *dev,
 				    struct clk_hw_onecell_data *clk_data)
 {
 	static const struct clk_init_data init = {
 		.name		= "armpll_b",
 		.ops		= &mt6797_armpll_b_ops,
+		.flags		= CLK_GET_RATE_NOCACHE,
 		.num_parents	= 0,
 	};
 	struct mt6797_armpll_b *armpll;
@@ -254,6 +321,11 @@ static int mt6797_register_armpll_b(struct device *dev,
 	ret = devm_clk_hw_register(dev, &armpll->hw);
 	if (ret)
 		return ret;
+
+	armpll_b_clk = devm_clk_hw_get_clk(dev, &armpll->hw, "hotplug");
+	if (IS_ERR(armpll_b_clk))
+		return PTR_ERR(armpll_b_clk);
+	armpll_b_hotplug = armpll;
 
 	clk_data->hws[CLK_MCU_ARMPLL_B] = &armpll->hw;
 
@@ -319,14 +391,42 @@ static int clk_mt6797_mcu_probe(struct platform_device *pdev)
 	if (ret)
 		goto unregister_plls;
 
+	armpll_b_mux = devm_clk_hw_get_clk(&pdev->dev,
+					   clk_data->hws[CLK_MCU_ARMPLLDIV_B],
+					   "hotplug");
+	if (IS_ERR(armpll_b_mux)) {
+		ret = PTR_ERR(armpll_b_mux);
+		goto unregister_cpumuxes;
+	}
+
+	armpll_b_park = devm_clk_get(&pdev->dev, "clk26m");
+	if (IS_ERR(armpll_b_park)) {
+		ret = PTR_ERR(armpll_b_park);
+		goto unregister_cpumuxes;
+	}
+
+	/*
+	 * Before the provider: mediatek-cpufreq cannot probe, and add its own
+	 * "cpufreq:online" state, until the CPU clocks exist, so this state
+	 * gets the lower slot and restores the PLL before the A72 policy .init.
+	 */
+	ret = cpuhp_setup_state_nocalls(CPUHP_AP_ONLINE_DYN,
+					"clk/mt6797-armpll-b:online",
+					mt6797_armpll_b_cpu_online, NULL);
+	if (ret < 0)
+		goto unregister_cpumuxes;
+	armpll_b_cpuhp_state = ret;
+
 	ret = of_clk_add_hw_provider(node, of_clk_hw_onecell_get, clk_data);
 	if (ret)
-		goto unregister_cpumuxes;
+		goto remove_cpuhp_state;
 
 	platform_set_drvdata(pdev, clk_data);
 
 	return 0;
 
+remove_cpuhp_state:
+	cpuhp_remove_state_nocalls(armpll_b_cpuhp_state);
 unregister_cpumuxes:
 	mtk_clk_unregister_cpumuxes(cpu_muxes, ARRAY_SIZE(cpu_muxes), clk_data);
 unregister_plls:
@@ -343,6 +443,7 @@ static void clk_mt6797_mcu_remove(struct platform_device *pdev)
 	struct device_node *node = pdev->dev.of_node;
 
 	of_clk_del_provider(node);
+	cpuhp_remove_state_nocalls(armpll_b_cpuhp_state);
 	mtk_clk_unregister_cpumuxes(cpu_muxes, ARRAY_SIZE(cpu_muxes), clk_data);
 	mtk_clk_unregister_plls(mcu_plls, ARRAY_SIZE(mcu_plls), clk_data);
 	mtk_free_clk_data(clk_data);
