@@ -21,6 +21,7 @@ struct pmic_typec {
 			  struct tcpm_port *tcpm_port);
 	void (*port_stop)(struct pmic_typec *tcpm);
 	void (*port_disable)(struct pmic_typec *tcpm);
+	void (*port_set_wake)(struct pmic_typec *tcpm, bool on);
 };
 
 #define tcpc_to_tcpm(_tcpc_) container_of(_tcpc_, struct pmic_typec, tcpc)
