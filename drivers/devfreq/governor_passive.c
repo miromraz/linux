@@ -58,6 +58,57 @@ get_parent_cpu_data(struct devfreq_passive_data *p_data,
 	return NULL;
 }
 
+/*
+ * Add @policy to the parents when it is first seen: its CPUs may have come
+ * online after the governor started. Not before cpufreq has read its
+ * frequency, and not once the governor is being stopped.
+ */
+static struct devfreq_cpu_data *
+add_parent_cpu_data(struct devfreq *devfreq, struct cpufreq_policy *policy)
+{
+	struct devfreq_passive_data *p_data =
+				(struct devfreq_passive_data *)devfreq->data;
+	unsigned int cpu = cpumask_first(policy->related_cpus);
+	struct devfreq_cpu_data *parent_cpu_data;
+	struct opp_table *opp_table;
+	struct device *cpu_dev;
+
+	lockdep_assert_held(&devfreq->lock);
+
+	if (!policy->cur || !p_data->nb.notifier_call)
+		return NULL;
+
+	cpu_dev = get_cpu_device(cpu);
+	if (!cpu_dev) {
+		dev_warn_once(&devfreq->dev, "failed to get cpu%u device\n", cpu);
+		return NULL;
+	}
+
+	opp_table = dev_pm_opp_get_opp_table(cpu_dev);
+	if (IS_ERR(opp_table)) {
+		dev_warn_once(&devfreq->dev, "failed to get opp_table of cpu%u: %ld\n",
+			      cpu, PTR_ERR(opp_table));
+		return NULL;
+	}
+
+	parent_cpu_data = kzalloc_obj(*parent_cpu_data);
+	if (!parent_cpu_data) {
+		dev_pm_opp_put_opp_table(opp_table);
+		return NULL;
+	}
+
+	parent_cpu_data->dev = cpu_dev;
+	parent_cpu_data->opp_table = opp_table;
+	parent_cpu_data->first_cpu = cpu;
+	parent_cpu_data->cur_freq = policy->cur;
+	parent_cpu_data->min_freq = policy->cpuinfo.min_freq;
+	parent_cpu_data->max_freq = policy->cpuinfo.max_freq;
+
+	list_add_tail(&parent_cpu_data->node, &p_data->cpu_data_list);
+
+	return parent_cpu_data;
+}
+
 static void delete_parent_cpu_data(struct devfreq_passive_data *p_data)
 {
 	struct devfreq_cpu_data *parent_cpu_data, *tmp;
@@ -120,6 +171,8 @@ static int get_target_freq_with_cpufreq(struct devfreq *devfreq,
 			continue;
 
 		parent_cpu_data = get_parent_cpu_data(p_data, policy);
+		if (!parent_cpu_data)
+			parent_cpu_data = add_parent_cpu_data(devfreq, policy);
 		if (!parent_cpu_data) {
 			cpufreq_cpu_put(policy);
 			continue;
@@ -233,28 +286,31 @@ static int cpufreq_passive_notifier_call(struct notifier_block *nb,
 	struct devfreq_cpu_data *parent_cpu_data;
 	struct cpufreq_freqs *freqs = ptr;
 	unsigned int cur_freq;
-	int ret;
+	int ret = 0;
 
 	if (event != CPUFREQ_POSTCHANGE || !freqs)
 		return 0;
 
+	mutex_lock(&devfreq->lock);
 	parent_cpu_data = get_parent_cpu_data(p_data, freqs->policy);
+	if (!parent_cpu_data)
+		parent_cpu_data = add_parent_cpu_data(devfreq, freqs->policy);
 	if (!parent_cpu_data || parent_cpu_data->cur_freq == freqs->new)
-		return 0;
+		goto out_unlock;
 
 	cur_freq = parent_cpu_data->cur_freq;
 	parent_cpu_data->cur_freq = freqs->new;
 
-	mutex_lock(&devfreq->lock);
 	ret = devfreq_update_target(devfreq, freqs->new);
-	mutex_unlock(&devfreq->lock);
 	if (ret) {
 		parent_cpu_data->cur_freq = cur_freq;
 		dev_err(&devfreq->dev, "failed to update the frequency.\n");
-		return ret;
 	}
 
-	return 0;
+out_unlock:
+	mutex_unlock(&devfreq->lock);
+
+	return ret;
 }
 
 static int cpufreq_passive_unregister_notifier(struct devfreq *devfreq)
@@ -270,7 +326,11 @@ static int cpufreq_passive_unregister_notifier(struct devfreq *devfreq)
 			return ret;
 	}
 
+	mutex_lock(&devfreq->lock);
+	/* add_parent_cpu_data() adds no policy from now on */
+	p_data->nb.notifier_call = NULL;
 	delete_parent_cpu_data(p_data);
+	mutex_unlock(&devfreq->lock);
 
 	return 0;
 }
@@ -280,66 +340,31 @@ static int cpufreq_passive_register_notifier(struct devfreq *devfreq)
 	struct devfreq_passive_data *p_data
 			= (struct devfreq_passive_data *)devfreq->data;
 	struct device *dev = devfreq->dev.parent;
-	struct opp_table *opp_table = NULL;
-	struct devfreq_cpu_data *parent_cpu_data;
 	struct cpufreq_policy *policy;
-	struct device *cpu_dev;
 	unsigned int cpu;
 	int ret;
 
 	p_data->cpu_data_list
 		= (struct list_head)LIST_HEAD_INIT(p_data->cpu_data_list);
 
+	/*
+	 * Wait only for the policies of the online CPUs: a CPU that is offline,
+	 * or was never brought up (maxcpus=), may never have an active policy.
+	 * The policies are added to the parents when they are first seen.
+	 */
+	for_each_online_cpu(cpu) {
+		policy = cpufreq_cpu_get(cpu);
+		if (!policy)
+			return -EPROBE_DEFER;
+		cpufreq_cpu_put(policy);
+	}
+
 	p_data->nb.notifier_call = cpufreq_passive_notifier_call;
 	ret = cpufreq_register_notifier(&p_data->nb, CPUFREQ_TRANSITION_NOTIFIER);
 	if (ret) {
 		dev_err(dev, "failed to register cpufreq notifier\n");
 		p_data->nb.notifier_call = NULL;
-		goto err;
-	}
-
-	for_each_possible_cpu(cpu) {
-		policy = cpufreq_cpu_get(cpu);
-		if (!policy) {
-			ret = -EPROBE_DEFER;
-			goto err;
-		}
-
-		parent_cpu_data = get_parent_cpu_data(p_data, policy);
-		if (parent_cpu_data) {
-			cpufreq_cpu_put(policy);
-			continue;
-		}
-
-		parent_cpu_data = kzalloc_obj(*parent_cpu_data);
-		if (!parent_cpu_data) {
-			ret = -ENOMEM;
-			goto err_put_policy;
-		}
-
-		cpu_dev = get_cpu_device(cpu);
-		if (!cpu_dev) {
-			dev_err(dev, "failed to get cpu device\n");
-			ret = -ENODEV;
-			goto err_free_cpu_data;
-		}
-
-		opp_table = dev_pm_opp_get_opp_table(cpu_dev);
-		if (IS_ERR(opp_table)) {
-			dev_err(dev, "failed to get opp_table of cpu%d\n", cpu);
-			ret = PTR_ERR(opp_table);
-			goto err_free_cpu_data;
-		}
-
-		parent_cpu_data->dev = cpu_dev;
-		parent_cpu_data->opp_table = opp_table;
-		parent_cpu_data->first_cpu = cpumask_first(policy->related_cpus);
-		parent_cpu_data->cur_freq = policy->cur;
-		parent_cpu_data->min_freq = policy->cpuinfo.min_freq;
-		parent_cpu_data->max_freq = policy->cpuinfo.max_freq;
-
-		list_add_tail(&parent_cpu_data->node, &p_data->cpu_data_list);
-		cpufreq_cpu_put(policy);
+		return ret;
 	}
 
 	mutex_lock(&devfreq->lock);
@@ -347,14 +372,6 @@ static int cpufreq_passive_register_notifier(struct devfreq *devfreq)
 	mutex_unlock(&devfreq->lock);
 	if (ret)
 		dev_err(dev, "failed to update the frequency\n");
-
-	return ret;
-
-err_free_cpu_data:
-	kfree(parent_cpu_data);
-err_put_policy:
-	cpufreq_cpu_put(policy);
-err:
 
 	return ret;
 }
