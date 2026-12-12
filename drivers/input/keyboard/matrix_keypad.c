@@ -216,16 +216,21 @@ static void matrix_keypad_scan(struct work_struct *work)
 	matrix_keypad_read_state(keypad, confirm);
 	if (memcmp(state, confirm, sizeof(state))) {
 		activate_all_cols(keypad, true);
-		guard(mutex)(&keypad->lock);
-		if (likely(!keypad->stopped))
-			schedule_delayed_work(&keypad->work,
-					      msecs_to_jiffies(keypad->debounce_ms));
-		return;
+		scoped_guard(mutex, &keypad->lock) {
+			if (likely(!keypad->stopped)) {
+				schedule_delayed_work(&keypad->work,
+					msecs_to_jiffies(keypad->debounce_ms));
+				return;
+			}
+		}
+		/* Balance the disabled rows before stop disables them again. */
+		goto out_enable_irqs;
 	}
 
 	matrix_keypad_report_state(keypad, state);
 	activate_all_cols(keypad, true);
 
+out_enable_irqs:
 	/* Enable IRQs again */
 	scoped_guard(mutex, &keypad->lock) {
 		keypad->scan_pending = false;
