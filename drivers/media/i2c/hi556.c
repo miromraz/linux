@@ -1283,11 +1283,12 @@ static int hi556_suspend(struct device *dev)
 {
 	struct v4l2_subdev *sd = dev_get_drvdata(dev);
 	struct hi556 *hi556 = to_hi556(sd);
+	unsigned int i;
 
 	gpiod_set_value_cansleep(hi556->reset_gpio, 1);
 	gpiod_set_value_cansleep(hi556->powerdown_gpio, 1);
-	regulator_bulk_disable(ARRAY_SIZE(hi556_supply_names),
-			       hi556->supplies);
+	for (i = ARRAY_SIZE(hi556_supply_names); i--;)
+		regulator_disable(hi556->supplies[i].consumer);
 	clk_disable_unprepare(hi556->clk);
 	return 0;
 }
@@ -1296,18 +1297,24 @@ static int hi556_resume(struct device *dev)
 {
 	struct v4l2_subdev *sd = dev_get_drvdata(dev);
 	struct hi556 *hi556 = to_hi556(sd);
+	unsigned int i;
 	int ret;
 
 	ret = clk_prepare_enable(hi556->clk);
 	if (ret)
 		return ret;
 
-	ret = regulator_bulk_enable(ARRAY_SIZE(hi556_supply_names),
-				    hi556->supplies);
-	if (ret) {
-		dev_err(dev, "failed to enable regulators: %d", ret);
-		clk_disable_unprepare(hi556->clk);
-		return ret;
+	/* One at a time, in the order of the names: I/O, analog, core. */
+	for (i = 0; i < ARRAY_SIZE(hi556_supply_names); i++) {
+		ret = regulator_enable(hi556->supplies[i].consumer);
+		if (ret) {
+			dev_err(dev, "failed to enable %s: %d\n",
+				hi556_supply_names[i], ret);
+			while (i--)
+				regulator_disable(hi556->supplies[i].consumer);
+			clk_disable_unprepare(hi556->clk);
+			return ret;
+		}
 	}
 
 	if (hi556->powerdown_gpio) {
