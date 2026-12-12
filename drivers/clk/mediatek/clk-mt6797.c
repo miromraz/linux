@@ -9,6 +9,7 @@
 
 #include "clk-gate.h"
 #include "clk-mtk.h"
+#include "clk-mux.h"
 #include "clk-pll.h"
 #include "reset.h"
 
@@ -334,14 +335,6 @@ static const struct mtk_composite top_muxes[] = {
 	MUX_GATE(CLK_TOP_MUX_PWM, "pwm_sel", pwm_parents, 0x0050, 0, 3, 7),
 	MUX_GATE(CLK_TOP_MUX_VDEC, "vdec_sel", vdec_parents, 0x0050, 8, 3, 15),
 	MUX_GATE(CLK_TOP_MUX_VENC, "venc_sel", venc_parents, 0x0050, 16, 2, 23),
-	/*
-	 * Keep mfg_sel on its assigned parent (mfgpll_ck) across rate changes:
-	 * a GPU devfreq clk_set_rate() must retune MFGPLL, not reparent to
-	 * syspll_d3/univpll_d3, which would retune the critical MAINPLL/UNIVPLL
-	 * and hang the SoC.
-	 */
-	MUX_GATE_FLAGS(CLK_TOP_MUX_MFG, "mfg_sel", mfg_parents, 0x0050, 24, 2, 31,
-		       CLK_SET_RATE_PARENT | CLK_SET_RATE_NO_REPARENT),
 	MUX_GATE(CLK_TOP_MUX_CAMTG, "camtg_sel", camtg, 0x0060, 0, 2, 7),
 	MUX_GATE(CLK_TOP_MUX_UART, "uart_sel", uart_parents, 0x0060, 8, 1, 15),
 	MUX_GATE(CLK_TOP_MUX_SPI, "spi_sel", spi_parents, 0x0060, 16, 2, 23),
@@ -387,11 +380,26 @@ static const struct mtk_composite top_muxes[] = {
 	    0x0104, 1, 2),
 };
 
+static const struct mtk_mux top_mtk_muxes[] = {
+	/*
+	 * A new mfg_sel selection takes effect only after mfg_ck_update
+	 * (CLK_CFG_UPDATE bit 7) is written, so use the clr/set/upd mux ops.
+	 * Keep mfg_sel on its assigned parent (mfgpll_ck) across rate changes:
+	 * a GPU devfreq clk_set_rate() must retune MFGPLL, not reparent to
+	 * syspll_d3/univpll_d3, which would retune the critical MAINPLL/UNIVPLL
+	 * and hang the SoC.
+	 */
+	MUX_GATE_CLR_SET_UPD_FLAGS(CLK_TOP_MUX_MFG, "mfg_sel", mfg_parents,
+				   0x0050, 0x0054, 0x0058, 24, 2, 31, 0x0004, 7,
+				   CLK_SET_RATE_PARENT | CLK_SET_RATE_NO_REPARENT),
+};
+
 static int mtk_topckgen_init(struct platform_device *pdev)
 {
 	struct clk_hw_onecell_data *clk_data;
 	void __iomem *base;
 	struct device_node *node = pdev->dev.of_node;
+	int ret;
 
 	base = devm_platform_ioremap_resource(pdev, 0);
 	if (IS_ERR(base))
@@ -407,6 +415,12 @@ static int mtk_topckgen_init(struct platform_device *pdev)
 	mtk_clk_register_composites(&pdev->dev, top_muxes,
 				    ARRAY_SIZE(top_muxes), base,
 				    &mt6797_clk_lock, clk_data);
+
+	ret = mtk_clk_register_muxes(&pdev->dev, top_mtk_muxes,
+				     ARRAY_SIZE(top_mtk_muxes), node,
+				     &mt6797_clk_lock, clk_data);
+	if (ret)
+		return ret;
 
 	return of_clk_add_hw_provider(node, of_clk_hw_onecell_get, clk_data);
 }
