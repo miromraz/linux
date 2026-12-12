@@ -51,6 +51,7 @@
 
 #include "s5kgw1p_modes.h"
 #include "s5kgw1p_mode_4624x2604.h"
+#include "s5kgw1p_mode_4000x3000.h"
 
 struct s5kgw1p_mode {
 	u32 width;
@@ -62,17 +63,20 @@ struct s5kgw1p_mode {
 	const struct cci_reg_sequence *regs;
 	unsigned int num_regs;
 	bool fast_1g;		/* also write s5kgw1p_fast_1g */
+	u8 link_freq_index;
 	struct v4l2_rect crop;	/* analogue crop, 2x2-binned array units */
 };
 
 /*
- * C-PHY symbol rate: 19.2 MHz / 3 * op_pll_mult (0x0310) / 0x0312, 1001.6 MHz
- * in vendor mode[1]. The vendor 4x4 mode runs its link at 1708.8 MHz, which
+ * C-PHY symbol rate: 19.2 MHz / 3 * op_pll_mult (0x0310) / 0x0312:
+ * 1001.6 MHz for mode[1]/[5] and fast_1g, 960 MHz for mode[4]. Report
+ * the exact rates instead of rounding the existing modes to 1 GHz.
+ * The vendor 4x4 mode runs its link at 1708.8 MHz, which
  * camss rejects ("Pixel clock is too high for CSIPHY"), so it is moved onto
  * the mode[1] output PLL. Its VT pixel rate is then 864 MP/s, measured:
  * 4160 x 20000 -> 10.38 fps, 8324 x 6920 -> 15.01 fps, 8324 x 14968 -> 6.94 fps.
  */
-static const s64 s5kgw1p_link_freq_menu[] = { 1000000000 };
+static const s64 s5kgw1p_link_freq_menu[] = { 1001600000, 960000000 };
 
 static const struct cci_reg_sequence s5kgw1p_fast_1g[] = {
 	{ CCI_REG16(0x030c), 0x0001 }, { CCI_REG16(0x0310), 0x0139 },
@@ -109,6 +113,14 @@ static const struct s5kgw1p_mode s5kgw1p_modes[] = {
 		/* The complete PLL tuple matches the proven full-FOV mode[1]. */
 		.crop = { 0, 432, 4624, 2604 },
 	},
+	{	/* vendor mode[4]: 2x2 binned 4:3 crop, about 30 fps */
+		.width = 4000, .height = 3000, .llp = 13984, .fll = 3430,
+		.fll_def = 3430, .pixel_rate = 1440000000,
+		.regs = s5kgw1p_mode_4000x3000_regs,
+		.num_regs = ARRAY_SIZE(s5kgw1p_mode_4000x3000_regs),
+		.link_freq_index = 1,
+		.crop = { 312, 234, 4000, 3000 },
+	},
 };
 
 static const char * const s5kgw1p_supply_names[] = {
@@ -132,6 +144,7 @@ struct s5kgw1p {
 	const struct s5kgw1p_mode *mode;
 	struct v4l2_ctrl_handler ctrls;
 	struct v4l2_ctrl *pixel_rate;
+	struct v4l2_ctrl *link_freq;
 	struct v4l2_ctrl *exposure;
 	struct v4l2_ctrl *vblank;
 	struct v4l2_ctrl *hblank;
@@ -417,6 +430,7 @@ static int s5kgw1p_set_fmt(struct v4l2_subdev *sd,
 		goto out;
 	}
 	s->mode = mode;
+	v4l2_ctrl_s_ctrl(s->link_freq, mode->link_freq_index);
 	v4l2_ctrl_s_ctrl_int64(s->pixel_rate, mode->pixel_rate);
 	v4l2_ctrl_modify_range(s->hblank, mode->llp - mode->width,
 			       mode->llp - mode->width, 1,
@@ -497,15 +511,16 @@ static int s5kgw1p_init_ctrls(struct s5kgw1p *s)
 	struct v4l2_ctrl_handler *h = &s->ctrls;
 	struct i2c_client *c = v4l2_get_subdevdata(&s->sd);
 	struct v4l2_fwnode_device_properties props;
-	struct v4l2_ctrl *ctrl;
 	int ret;
 
 	v4l2_ctrl_handler_init(h, 13);
 
-	ctrl = v4l2_ctrl_new_int_menu(h, NULL, V4L2_CID_LINK_FREQ, 0, 0,
-				      s5kgw1p_link_freq_menu);
-	if (ctrl)
-		ctrl->flags |= V4L2_CTRL_FLAG_READ_ONLY;
+	s->link_freq = v4l2_ctrl_new_int_menu(h, NULL, V4L2_CID_LINK_FREQ,
+					 ARRAY_SIZE(s5kgw1p_link_freq_menu) - 1,
+					 s->mode->link_freq_index,
+					 s5kgw1p_link_freq_menu);
+	if (s->link_freq)
+		s->link_freq->flags |= V4L2_CTRL_FLAG_READ_ONLY;
 
 	s->pixel_rate = v4l2_ctrl_new_std(h, NULL, V4L2_CID_PIXEL_RATE, 1,
 					  INT_MAX * 2LL, 1, s->mode->pixel_rate);
