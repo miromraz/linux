@@ -115,7 +115,8 @@ static int mtk_vcodec_get_reg_bases(struct mtk_vcodec_dec_dev *dev)
 		"hwd",
 		"hwq",
 		"hwb",
-		"hwg"
+		"hwg",
+		"hevc"
 	};
 
 	/*
