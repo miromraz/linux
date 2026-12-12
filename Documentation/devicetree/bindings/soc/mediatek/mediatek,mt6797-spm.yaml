@@ -1,0 +1,62 @@
+# SPDX-License-Identifier: (GPL-2.0-only OR BSD-2-Clause)
+%YAML 1.2
+---
+$id: http://devicetree.org/schemas/soc/mediatek/mediatek,mt6797-spm.yaml#
+$schema: http://devicetree.org/meta-schemas/core.yaml#
+
+title: MediaTek MT6797 System Power Manager (SPM)
+
+maintainers:
+  - Miroslav Mraz <miroslav.mraz@techmania.cz>
+
+description: |
+  The System Power Manager is an always-on block that sequences the system
+  low-power states (suspend, deep idle) with a small PCM microcontroller. The
+  PCM fetches its program from DRAM into an internal 8 KiB instruction memory.
+
+  The SPM registers are shared with the power domain controller, so this node
+  is a child of the mediatek,mt6797-scpsys syscon and has no reg property of
+  its own.
+
+  When the SoC runs in its 4 GiB DRAM mode, the SPM sees DRAM at a 1 GiB offset
+  and can only fetch its program from the physical range
+  0x40000000-0xbfffffff. The program buffer therefore comes from a dedicated
+  reserved memory region allocated in that range. The DRAM mode is read from
+  the INFRACFG_AO block.
+
+properties:
+  compatible:
+    const: mediatek,mt6797-spm
+
+  interrupts:
+    maxItems: 1
+    description: SPM IRQ0, raised by the PCM program.
+
+  memory-region:
+    maxItems: 1
+    description: Reserved memory for the PCM program, within
+      0x40000000-0xbfffffff.
+
+  mediatek,infracfg:
+    $ref: /schemas/types.yaml#/definitions/phandle
+    description: INFRACFG_AO syscon holding the DRAM 4 GiB mode status.
+
+required:
+  - compatible
+  - interrupts
+  - memory-region
+  - mediatek,infracfg
+
+additionalProperties: false
+
+examples:
+  - |
+    #include <dt-bindings/interrupt-controller/arm-gic.h>
+    #include <dt-bindings/interrupt-controller/irq.h>
+
+    spm {
+        compatible = "mediatek,mt6797-spm";
+        interrupts = <GIC_SPI 180 IRQ_TYPE_LEVEL_LOW>;
+        memory-region = <&spm_pcm_memory>;
+        mediatek,infracfg = <&infrasys>;
+    };
