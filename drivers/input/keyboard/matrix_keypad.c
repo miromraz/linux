@@ -16,6 +16,7 @@
 #include <linux/interrupt.h>
 #include <linux/jiffies.h>
 #include <linux/module.h>
+#include <linux/mutex.h>
 #include <linux/input/matrix_keypad.h>
 #include <linux/slab.h>
 #include <linux/of.h>
@@ -41,7 +42,7 @@ struct matrix_keypad {
 
 	uint32_t last_key_state[MATRIX_MAX_COLS];
 	struct delayed_work work;
-	spinlock_t lock;
+	struct mutex lock;
 	bool scan_pending;
 	bool stopped;
 };
@@ -169,7 +170,7 @@ static void matrix_keypad_scan(struct work_struct *work)
 	activate_all_cols(keypad, true);
 
 	/* Enable IRQs again */
-	scoped_guard(spinlock_irq, &keypad->lock) {
+	scoped_guard(mutex, &keypad->lock) {
 		keypad->scan_pending = false;
 		enable_row_irqs(keypad);
 	}
@@ -177,7 +178,7 @@ static void matrix_keypad_scan(struct work_struct *work)
 	/* read new row state and detect if value has changed */
 	new_row_state = read_row_state(keypad);
 	if (init_row_state != new_row_state) {
-		guard(spinlock_irq)(&keypad->lock);
+		guard(mutex)(&keypad->lock);
 		if (unlikely(keypad->scan_pending || keypad->stopped))
 			return;
 		disable_row_irqs(keypad);
@@ -191,7 +192,7 @@ static irqreturn_t matrix_keypad_interrupt(int irq, void *id)
 {
 	struct matrix_keypad *keypad = id;
 
-	guard(spinlock_irqsave)(&keypad->lock);
+	guard(mutex)(&keypad->lock);
 
 	/*
 	 * See if another IRQ beaten us to it and scheduled the
@@ -214,8 +215,9 @@ static int matrix_keypad_start(struct input_dev *dev)
 {
 	struct matrix_keypad *keypad = input_get_drvdata(dev);
 
-	keypad->stopped = false;
-	mb();
+	scoped_guard(mutex, &keypad->lock) {
+		keypad->stopped = false;
+	}
 
 	/*
 	 * Schedule an immediate key scan to capture current key state;
@@ -230,7 +232,7 @@ static void matrix_keypad_stop(struct input_dev *dev)
 {
 	struct matrix_keypad *keypad = input_get_drvdata(dev);
 
-	scoped_guard(spinlock_irq, &keypad->lock) {
+	scoped_guard(mutex, &keypad->lock) {
 		keypad->stopped = true;
 	}
 
@@ -380,11 +382,11 @@ static int matrix_keypad_setup_interrupts(struct platform_device *pdev,
 			return err;
 		}
 
-		err = devm_request_any_context_irq(&pdev->dev, irq,
-						   matrix_keypad_interrupt,
-						   IRQF_TRIGGER_RISING |
-							IRQF_TRIGGER_FALLING,
-						   "matrix-keypad", keypad);
+		err = devm_request_threaded_irq(&pdev->dev, irq, NULL,
+						matrix_keypad_interrupt,
+						IRQF_ONESHOT | IRQF_TRIGGER_RISING |
+						IRQF_TRIGGER_FALLING,
+						"matrix-keypad", keypad);
 		if (err < 0) {
 			dev_err(&pdev->dev,
 				"Unable to acquire interrupt for row %i: %d\n",
@@ -419,7 +421,7 @@ static int matrix_keypad_probe(struct platform_device *pdev)
 	keypad->input_dev = input_dev;
 	keypad->stopped = true;
 	INIT_DELAYED_WORK(&keypad->work, matrix_keypad_scan);
-	spin_lock_init(&keypad->lock);
+	mutex_init(&keypad->lock);
 
 	keypad->drive_inactive_cols =
 		device_property_read_bool(&pdev->dev, "drive-inactive-cols");
