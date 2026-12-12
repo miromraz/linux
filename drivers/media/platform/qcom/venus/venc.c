@@ -4,6 +4,7 @@
  * Copyright (C) 2017 Linaro Ltd.
  */
 #include <linux/clk.h>
+#include <linux/of.h>
 #include <linux/module.h>
 #include <linux/platform_device.h>
 #include <linux/pm_runtime.h>
@@ -171,6 +172,39 @@ static int venc_enum_fmt(struct file *file, void *fh, struct v4l2_fmtdesc *f)
 	return 0;
 }
 
+struct venus_venc_inst {
+	struct venus_inst inst;
+	u32 capture_user_size;
+};
+
+static struct venus_venc_inst *to_venc_inst(struct venus_inst *inst)
+{
+	return container_of(inst, struct venus_venc_inst, inst);
+}
+
+static u32 venc_capture_min_size(struct venus_inst *inst)
+{
+	return venus_helper_get_framesz(inst->fmt_cap->pixfmt,
+					ALIGN(inst->width, 128),
+					ALIGN(inst->height, 32));
+}
+
+static bool venc_fw_capture_size(struct venus_inst *inst)
+{
+	return of_device_is_compatible(inst->core->dev->of_node,
+				       "qcom,sc7180-venus");
+}
+
+static bool venc_queues_busy(struct venus_inst *inst)
+{
+	return vb2_is_busy(v4l2_m2m_get_src_vq(inst->m2m_ctx)) ||
+	       vb2_is_busy(v4l2_m2m_get_dst_vq(inst->m2m_ctx));
+}
+
+static int venc_query_capture_size(struct venus_inst *inst,
+				   const struct venus_format *fmt,
+				   u32 width, u32 height, u32 *size);
+
 static const struct venus_format *
 venc_try_fmt_common(struct venus_inst *inst, struct v4l2_format *f)
 {
@@ -227,9 +261,26 @@ venc_try_fmt_common(struct venus_inst *inst, struct v4l2_format *f)
 static int venc_try_fmt(struct file *file, void *fh, struct v4l2_format *f)
 {
 	struct venus_inst *inst = to_inst(file);
+	struct v4l2_pix_format_mplane *pixmp = &f->fmt.pix_mp;
+	const struct venus_format *fmt;
 
-	venc_try_fmt_common(inst, f);
+	guard(mutex)(&inst->ctx_q_lock);
+	fmt = venc_try_fmt_common(inst, f);
+	if (!fmt)
+		return -EINVAL;
 
+	if (f->type == V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE &&
+	    venc_fw_capture_size(inst)) {
+		u32 *size = &pixmp->plane_fmt[0].sizeimage;
+
+		if (venc_queues_busy(inst) && fmt == inst->fmt_cap &&
+		    pixmp->width == ALIGN(inst->width, 128) &&
+		    pixmp->height == ALIGN(inst->height, 32))
+			*size = max(*size, inst->output_buf_size);
+		else
+			return venc_query_capture_size(inst, fmt, pixmp->width,
+						       pixmp->height, size);
+	}
 	return 0;
 }
 
@@ -242,10 +293,13 @@ static int venc_s_fmt(struct file *file, void *fh, struct v4l2_format *f)
 	struct v4l2_format format;
 	u32 pixfmt_out = 0, pixfmt_cap = 0;
 	struct vb2_queue *q;
+	int ret;
 
+	guard(mutex)(&inst->ctx_q_lock);
 	q = v4l2_m2m_get_vq(inst->m2m_ctx, f->type);
 
-	if (vb2_is_busy(q))
+	if (vb2_is_busy(q) ||
+	    (venc_fw_capture_size(inst) && venc_queues_busy(inst)))
 		return -EBUSY;
 
 	orig_pixmp = *pixmp;
@@ -260,6 +314,13 @@ static int venc_s_fmt(struct file *file, void *fh, struct v4l2_format *f)
 	} else if (f->type == V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE) {
 		pixfmt_cap = pixmp->pixelformat;
 		pixfmt_out = inst->fmt_out->pixfmt;
+		if (venc_fw_capture_size(inst)) {
+			ret = venc_query_capture_size(inst, fmt, pixmp->width,
+						      pixmp->height,
+						      &pixmp->plane_fmt[0].sizeimage);
+			if (ret)
+				return ret;
+		}
 	}
 
 	memset(&format, 0, sizeof(format));
@@ -295,6 +356,7 @@ static int venc_s_fmt(struct file *file, void *fh, struct v4l2_format *f)
 	else if (f->type == V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE) {
 		inst->fmt_cap = fmt;
 		inst->output_buf_size = pixmp->plane_fmt[0].sizeimage;
+		to_venc_inst(inst)->capture_user_size = orig_pixmp.plane_fmt[0].sizeimage;
 	}
 
 	return 0;
@@ -306,6 +368,7 @@ static int venc_g_fmt(struct file *file, void *fh, struct v4l2_format *f)
 	struct venus_inst *inst = to_inst(file);
 	const struct venus_format *fmt;
 
+	guard(mutex)(&inst->ctx_q_lock);
 	if (f->type == V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE)
 		fmt = inst->fmt_cap;
 	else if (f->type == V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE)
@@ -322,12 +385,22 @@ static int venc_g_fmt(struct file *file, void *fh, struct v4l2_format *f)
 		pixmp->ycbcr_enc = inst->ycbcr_enc;
 		pixmp->quantization = inst->quantization;
 		pixmp->xfer_func = inst->xfer_func;
+		pixmp->plane_fmt[0].sizeimage = to_venc_inst(inst)->capture_user_size;
 	} else if (f->type == V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE) {
 		pixmp->width = inst->out_width;
 		pixmp->height = inst->out_height;
 	}
 
 	venc_try_fmt_common(inst, f);
+
+	if (f->type == V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE &&
+	    venc_fw_capture_size(inst)) {
+		if (venc_queues_busy(inst))
+			pixmp->plane_fmt[0].sizeimage = inst->output_buf_size;
+		else
+			return venc_query_capture_size(inst, fmt, inst->width, inst->height,
+						       &pixmp->plane_fmt[0].sizeimage);
+	}
 
 	return 0;
 }
@@ -368,6 +441,10 @@ venc_s_selection(struct file *file, void *fh, struct v4l2_selection *s)
 	if (s->type != V4L2_BUF_TYPE_VIDEO_OUTPUT)
 		return -EINVAL;
 
+	guard(mutex)(&inst->ctx_q_lock);
+	if (venc_fw_capture_size(inst) && venc_queues_busy(inst))
+		return -EBUSY;
+
 	if (s->r.width > inst->out_width ||
 	    s->r.height > inst->out_height)
 		return -EINVAL;
@@ -400,6 +477,7 @@ static int venc_s_parm(struct file *file, void *fh, struct v4l2_streamparm *a)
 	    a->type != V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE)
 		return -EINVAL;
 
+	guard(mutex)(&inst->ctx_q_lock);
 	memset(out->reserved, 0, sizeof(out->reserved));
 
 	if (!timeperframe->denominator)
@@ -1064,6 +1142,73 @@ deinit:
 	return ret;
 }
 
+static void venc_query_event_notify(struct venus_inst *inst, u32 event,
+				    struct hfi_event_data *data)
+{
+	if (event == EVT_SESSION_ERROR)
+		inst->session_error = true;
+}
+
+static const struct hfi_inst_ops venc_query_hfi_ops = {
+	.event_notify = venc_query_event_notify,
+};
+
+/*
+ * SC7180 has no host-side HFI buffer sizing callback. Query a short-lived
+ * session, with the same format and properties as a streaming session.
+ * In particular, TRY_FMT must not change the file's session.
+ */
+static int venc_query_capture_size(struct venus_inst *inst,
+				   const struct venus_format *fmt,
+				   u32 width, u32 height, u32 *size)
+{
+	struct hfi_buffer_requirements bufreq;
+	struct venus_inst *query;
+	int ret, end;
+
+	query = kzalloc_obj(*query);
+	if (!query)
+		return -ENOMEM;
+
+	query->core = inst->core;
+	query->session_type = VIDC_SESSION_TYPE_ENC;
+	query->fmt_cap = fmt;
+	query->fmt_out = inst->fmt_out;
+	query->width = width;
+	query->height = height;
+	query->out_width = max(inst->out_width, ALIGN(width, 128));
+	query->out_height = max(inst->out_height, ALIGN(height, 32));
+	query->fps = inst->fps;
+	scoped_guard(mutex, inst->ctrl_handler.lock)
+		query->controls.enc = inst->controls.enc;
+
+	ret = hfi_session_create(query, &venc_query_hfi_ops);
+	if (ret)
+		goto free_query;
+	ret = venc_pm_get(query);
+	if (ret)
+		goto destroy_query;
+
+	ret = venc_init_session(query);
+	if (!ret)
+		ret = venus_helper_get_bufreq(query, HFI_BUFFER_OUTPUT, &bufreq);
+
+	end = hfi_session_deinit(query);
+	if (end || query->session_error)
+		hfi_session_abort(query);
+	if (!ret)
+		ret = end ?: (query->session_error ? -EIO : 0);
+
+	venc_pm_put(query, true);
+	if (!ret)
+		*size = max(*size, bufreq.size);
+destroy_query:
+	hfi_session_destroy(query);
+free_query:
+	kfree(query);
+	return ret;
+}
+
 static int venc_out_num_buffers(struct venus_inst *inst, unsigned int *num)
 {
 	struct hfi_buffer_requirements bufreq;
@@ -1084,8 +1229,21 @@ static int venc_queue_setup(struct vb2_queue *q,
 {
 	struct venus_inst *inst = vb2_get_drv_priv(q);
 	struct venus_core *core = inst->core;
+	struct hfi_buffer_requirements bufreq;
 	unsigned int num, min = 4;
 	int ret;
+
+	if (*num_planes && q->type == V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE &&
+	    venc_fw_capture_size(inst) && !venc_queues_busy(inst)) {
+		u32 size = max(venc_capture_min_size(inst),
+			       ALIGN(to_venc_inst(inst)->capture_user_size, SZ_4K));
+
+		ret = venc_query_capture_size(inst, inst->fmt_cap, inst->width,
+					      inst->height, &size);
+		if (ret)
+			return ret;
+		inst->output_buf_size = size;
+	}
 
 	if (*num_planes) {
 		if (q->type == V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE &&
@@ -1121,9 +1279,20 @@ static int venc_queue_setup(struct vb2_queue *q,
 	if (ret)
 		return ret;
 
-	mutex_lock(&inst->lock);
-	ret = venc_init_session(inst);
-	mutex_unlock(&inst->lock);
+	scoped_guard(mutex, inst->ctrl_handler.lock) {
+		guard(mutex)(&inst->lock);
+		ret = venc_init_session(inst);
+		if (!ret && venc_fw_capture_size(inst)) {
+			ret = venus_helper_get_bufreq(inst, HFI_BUFFER_OUTPUT, &bufreq);
+			if (!ret) {
+				u32 user_size = to_venc_inst(inst)->capture_user_size;
+				u32 size = max(venc_capture_min_size(inst),
+					       ALIGN(user_size, SZ_4K));
+
+				inst->output_buf_size = max(size, bufreq.size);
+			}
+		}
+	}
 
 	if (ret)
 		goto put_power;
@@ -1462,12 +1631,14 @@ static void venc_inst_init(struct venus_inst *inst)
 static int venc_open(struct file *file)
 {
 	struct venus_core *core = video_drvdata(file);
+	struct venus_venc_inst *venc;
 	struct venus_inst *inst;
 	int ret;
 
-	inst = kzalloc_obj(*inst);
-	if (!inst)
+	venc = kzalloc_obj(*venc);
+	if (!venc)
 		return -ENOMEM;
+	inst = &venc->inst;
 
 	INIT_LIST_HEAD(&inst->dpbbufs);
 	INIT_LIST_HEAD(&inst->registeredbufs);
@@ -1528,7 +1699,7 @@ err_m2m_dev_release:
 err_ctrl_deinit:
 	v4l2_ctrl_handler_free(&inst->ctrl_handler);
 err_free:
-	kfree(inst);
+	kfree(venc);
 	return ret;
 }
 
