@@ -1399,6 +1399,13 @@ static int venc_verify_conf(struct venus_inst *inst)
 	if (ret)
 		return ret;
 
+	/*
+	 * Controls may be applied again at STREAMON. If they raised the
+	 * firmware minimum, require userspace to reallocate CAPTURE.
+	 */
+	if (venc_fw_capture_size(inst) && inst->output_buf_size < bufreq.size)
+		return -ENOSPC;
+
 	if (inst->num_output_bufs < bufreq.count_actual ||
 	    inst->num_output_bufs < hfi_bufreq_get_count_min(&bufreq, ver))
 		return -EINVAL;
@@ -1419,6 +1426,7 @@ static int venc_start_streaming(struct vb2_queue *q, unsigned int count)
 	struct venus_inst *inst = vb2_get_drv_priv(q);
 	int ret;
 
+	guard(mutex)(inst->ctrl_handler.lock);
 	mutex_lock(&inst->lock);
 
 	if (q->type == V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE)
