@@ -53,7 +53,7 @@
 #define HI556_EXPOSURE_STEP		1
 
 /* Analog gain controls from sensor */
-#define HI556_REG_ANALOG_GAIN		0x0077
+#define HI556_REG_ANALOG_GAIN		0x0076
 #define HI556_ANAL_GAIN_MIN		0
 #define HI556_ANAL_GAIN_MAX		240
 #define HI556_ANAL_GAIN_STEP		1
