@@ -259,7 +259,7 @@ static irqreturn_t matrix_keypad_interrupt(int irq, void *id)
 	guard(mutex)(&keypad->lock);
 
 	if (keypad->wake_armed)
-		pm_wakeup_event(keypad->input_dev->dev.parent, 0);
+		pm_wakeup_hard_event(keypad->input_dev->dev.parent);
 
 	/*
 	 * See if another IRQ beaten us to it and scheduled the
@@ -396,7 +396,7 @@ static int matrix_keypad_suspend(struct device *dev)
 	 * inputs) again. A held key must also abort this suspend attempt.
 	 */
 	if (device_may_wakeup(dev) && read_row_state(keypad))
-		pm_wakeup_event(dev, 0);
+		pm_wakeup_hard_event(dev);
 
 	return 0;
 }
