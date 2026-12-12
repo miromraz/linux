@@ -873,12 +873,17 @@ static const struct v4l2_ctrl_ops hi556_ctrl_ops = {
 
 static int hi556_init_controls(struct hi556 *hi556)
 {
+	struct v4l2_fwnode_device_properties props;
 	struct v4l2_ctrl_handler *ctrl_hdlr;
 	s64 exposure_max, h_blank;
 	int ret;
 
+	ret = v4l2_fwnode_device_parse(hi556->dev, &props);
+	if (ret)
+		return ret;
+
 	ctrl_hdlr = &hi556->ctrl_handler;
-	ret = v4l2_ctrl_handler_init(ctrl_hdlr, 9);
+	ret = v4l2_ctrl_handler_init(ctrl_hdlr, 11);
 	if (ret)
 		return ret;
 
@@ -934,6 +939,7 @@ static int hi556_init_controls(struct hi556 *hi556)
 				     V4L2_CID_TEST_PATTERN,
 				     ARRAY_SIZE(hi556_test_pattern_menu) - 1,
 				     0, 0, hi556_test_pattern_menu);
+	v4l2_ctrl_new_fwnode_properties(ctrl_hdlr, &hi556_ctrl_ops, &props);
 	if (ctrl_hdlr->error)
 		return ctrl_hdlr->error;
 
