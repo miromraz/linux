@@ -2191,7 +2191,7 @@ static void pix_test_bg_source_qualification(struct kunit *test)
 		MEDIA_BUS_FMT_SBGGR10_1X10, MEDIA_BUS_FMT_SGBRG10_1X10,
 	};
 	static const u32 sizes[][2] = {
-		{ 2016, 1512 }, { 4032, 3024 }, { 2000, 1128 },
+		{ 2016, 1512 }, { 4032, 3024 }, { 2000, 1128 }, { 3280, 2464 },
 	};
 	struct pix_test *t = test->priv;
 	struct vfe_stats *stats = &pix_line(t)->stats;
@@ -2204,15 +2204,20 @@ static void pix_test_bg_source_qualification(struct kunit *test)
 	KUNIT_ASSERT_NOT_NULL(test, dst);
 	KUNIT_ASSERT_NOT_NULL(test, raw);
 	t->camss.res = &pixel_res;
-	KUNIT_EXPECT_EQ(test, vfe_bg_source(&t->camss), VFE_BG_SOURCE_UNVERIFIED);
+	KUNIT_EXPECT_EQ(test, vfe_bg_source(&t->camss), VFE_BG_SOURCE_SM7150);
 	for (j = 0; j < ARRAY_SIZE(sizes); j++) {
 		for (i = 0; i < ARRAY_SIZE(codes); i++) {
+			/* Only the measured RGGB full modes of the two sensors. */
+			bool measured = codes[i] == MEDIA_BUS_FMT_SRGGB10_1X10 &&
+				(sizes[j][0] == 4032 || sizes[j][0] == 3280);
+
 			vfe_bg_capture_snapshot(stats, vfe_bg_source(&t->camss),
 						codes[i], sizes[j][0], sizes[j][1]);
 			memset(dst, 0, VFE_BG_BLOCK_SIZE);
 			vfe_bg_serialize(dst, raw, stats, CAMSS_STATS_AWB_BG_EXPERIMENTAL);
-			KUNIT_EXPECT_EQ(test, dst->sample_bits, 0);
-			KUNIT_EXPECT_EQ(test, dst->config_flags, CAMSS_AWB_BG_SCALE_UNVERIFIED);
+			KUNIT_EXPECT_EQ(test, dst->sample_bits, measured ? 14 : 0);
+			KUNIT_EXPECT_EQ(test, dst->config_flags,
+					measured ? 0 : CAMSS_AWB_BG_SCALE_UNVERIFIED);
 			KUNIT_EXPECT_EQ(test, dst->mbus_code, codes[i]);
 		}
 	}
