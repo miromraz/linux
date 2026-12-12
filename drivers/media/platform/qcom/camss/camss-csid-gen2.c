@@ -597,6 +597,20 @@ static void csid_configure_stream(struct csid_device *csid, u8 enable)
 			if (tg->enabled)
 				__csid_configure_testgen(csid, enable, i, 0);
 
+			/*
+			 * Stop as cam_ife_csid_disable_rdi_path() and
+			 * cam_ife_csid_disable_pxl_path() do: halt the path at
+			 * the next frame boundary and leave the path and
+			 * receiver configuration alone.
+			 */
+			if (!enable) {
+				if (csid_port_is_ipp(csid, i))
+					__csid_ctrl_ipp(csid, 0);
+				else
+					__csid_ctrl_rdi(csid, 0, i);
+				continue;
+			}
+
 			if (csid_port_is_ipp(csid, i)) {
 				__csid_configure_ipp_stream(csid, enable, 0);
 				__csid_configure_rx(csid, &csid->phy, 0);

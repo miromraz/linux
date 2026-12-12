@@ -796,11 +796,11 @@ static int csid_set_stream(struct v4l2_subdev *sd, int enable)
 		csid->res->hw_ops->set_stream_irq_diag(csid, false);
 
 	/*
-	 * A PIX stop or start unwind must halt the IPP; configure again on
-	 * the next start.
+	 * A stop or start unwind must halt every enabled path, RDI and PIX,
+	 * so that no frame reaches the VFE after it stopped; configure again
+	 * on the next start.
 	 */
-	if (!enable && csid->res->has_ipp && camss_titan170_pix &&
-	    (csid->phy.en_vc & BIT(3))) {
+	if (!enable) {
 		csid->res->hw_ops->configure_stream(csid, 0);
 		csid->phy.need_vc_update = true;
 		return 0;
