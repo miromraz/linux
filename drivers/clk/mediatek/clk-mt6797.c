@@ -340,14 +340,6 @@ static const struct mtk_composite top_muxes[] = {
 	MUX_GATE(CLK_TOP_MUX_PWM, "pwm_sel", pwm_parents, 0x0050, 0, 3, 7),
 	MUX_GATE(CLK_TOP_MUX_VDEC, "vdec_sel", vdec_parents, 0x0050, 8, 3, 15),
 	MUX_GATE(CLK_TOP_MUX_VENC, "venc_sel", venc_parents, 0x0050, 16, 2, 23),
-	/*
-	 * Keep mfg_sel on its assigned parent (mfgpll_ck) across rate changes:
-	 * a GPU devfreq clk_set_rate() must retune MFGPLL, not reparent to
-	 * syspll_d3/univpll_d3, which would retune the critical MAINPLL/UNIVPLL
-	 * and hang the SoC.
-	 */
-	MUX_GATE_FLAGS(CLK_TOP_MUX_MFG, "mfg_sel", mfg_parents, 0x0050, 24, 2, 31,
-		       CLK_SET_RATE_PARENT | CLK_SET_RATE_NO_REPARENT),
 	MUX_GATE(CLK_TOP_MUX_CAMTG, "camtg_sel", camtg, 0x0060, 0, 2, 7),
 	MUX_GATE(CLK_TOP_MUX_UART, "uart_sel", uart_parents, 0x0060, 8, 1, 15),
 	MUX_GATE(CLK_TOP_MUX_SPI, "spi_sel", spi_parents, 0x0060, 16, 2, 23),
@@ -393,6 +385,20 @@ static const struct mtk_composite top_muxes[] = {
 	    0x0104, 1, 2),
 };
 
+static const struct mtk_mux top_mtk_muxes[] = {
+	/*
+	 * A new mfg_sel selection takes effect only after mfg_ck_update
+	 * (CLK_CFG_UPDATE bit 7) is written, so use the clr/set/upd mux ops.
+	 * Keep mfg_sel on its assigned parent (mfgpll_ck) across rate changes:
+	 * a GPU devfreq clk_set_rate() must retune MFGPLL, not reparent to
+	 * syspll_d3/univpll_d3, which would retune the critical MAINPLL/UNIVPLL
+	 * and hang the SoC.
+	 */
+	MUX_GATE_CLR_SET_UPD_FLAGS(CLK_TOP_MUX_MFG, "mfg_sel", mfg_parents,
+				   0x0050, 0x0054, 0x0058, 24, 2, 31, 0x0004, 7,
+				   CLK_SET_RATE_PARENT | CLK_SET_RATE_NO_REPARENT),
+};
+
 /*
  * Register a clk mux notifier for the MFG mux.
  *
@@ -402,21 +408,16 @@ static const struct mtk_composite top_muxes[] = {
  * (mfg_parents[0]), and switched back afterwards. This matches the vendor
  * gpufreq driver, which parks the mux on its clk_sub_parent (clk26m) while
  * modifying MFGPLL_CON1.
- *
- * mfg_sel is registered as an mtk_composite, so feed the common mux notifier
- * the composite's own clk_ops; the notifier callback drives get_parent() and
- * set_parent() on the mux clk it is registered on.
  */
 static int clk_mt6797_reg_mfg_mux_notifier(struct device *dev, struct clk *clk)
 {
-	struct clk_composite *composite = to_clk_composite(__clk_get_hw(clk));
 	struct mtk_mux_nb *mfg_mux_nb;
 
 	mfg_mux_nb = devm_kzalloc(dev, sizeof(*mfg_mux_nb), GFP_KERNEL);
 	if (!mfg_mux_nb)
 		return -ENOMEM;
 
-	mfg_mux_nb->ops = &composite->ops;
+	mfg_mux_nb->ops = &mtk_mux_gate_clr_set_upd_ops;
 	mfg_mux_nb->bypass_index = 0; /* Bypass to 26M crystal */
 
 	return devm_mtk_clk_mux_notifier_register(dev, clk, mfg_mux_nb);
@@ -443,6 +444,12 @@ static int mtk_topckgen_init(struct platform_device *pdev)
 	mtk_clk_register_composites(&pdev->dev, top_muxes,
 				    ARRAY_SIZE(top_muxes), base,
 				    &mt6797_clk_lock, clk_data);
+
+	ret = mtk_clk_register_muxes(&pdev->dev, top_mtk_muxes,
+				     ARRAY_SIZE(top_mtk_muxes), node,
+				     &mt6797_clk_lock, clk_data);
+	if (ret)
+		return ret;
 
 	ret = of_clk_add_hw_provider(node, of_clk_hw_onecell_get, clk_data);
 	if (ret)
