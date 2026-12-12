@@ -1,0 +1,36 @@
+# SPDX-License-Identifier: GPL-2.0 OR BSD-2-Clause
+%YAML 1.2
+---
+$id: http://devicetree.org/schemas/sound/qcom,q6voice-dais.yaml#
+$schema: http://devicetree.org/meta-schemas/core.yaml#
+
+title: Qualcomm Q6 modem voice front end DAIs
+
+maintainers:
+  - Srinivas Kandagatla <srinivas.kandagatla@linaro.org>
+
+description:
+  Hostless front end DAIs of the Q6 voice services (MVM and CVP). A voice
+  DAI connects a modem voice session to the AFE back ends its mixers select.
+  The DAI IDs are in include/dt-bindings/sound/qcom,q6voice.h. The node is a
+  child of the MVM APR service.
+
+properties:
+  compatible:
+    const: qcom,q6voice-dais
+
+  "#sound-dai-cells":
+    const: 1
+
+required:
+  - compatible
+  - "#sound-dai-cells"
+
+additionalProperties: false
+
+examples:
+  - |
+    dais {
+        compatible = "qcom,q6voice-dais";
+        #sound-dai-cells = <1>;
+    };
