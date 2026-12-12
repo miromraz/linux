@@ -50,6 +50,7 @@
 #define S5KGW1P_DGAIN_MAX	0xfff
 
 #include "s5kgw1p_modes.h"
+#include "s5kgw1p_mode_4624x2604.h"
 
 struct s5kgw1p_mode {
 	u32 width;
@@ -99,6 +100,14 @@ static const struct s5kgw1p_mode s5kgw1p_modes[] = {
 		.fast_1g = true,
 		/* x 0x0280..0x21bf, y 0x04c0..0x165f, relative to mode[1] */
 		.crop = { 312, 608, 4000, 2256 },
+	},
+	{	/* vendor mode[5]: 2x2 binned 16:9 crop, 30.01 fps */
+		.width = 4624, .height = 2604, .llp = 13696, .fll = 3504,
+		.fll_def = 3504, .pixel_rate = 1440000000,
+		.regs = s5kgw1p_mode_4624x2604_regs,
+		.num_regs = ARRAY_SIZE(s5kgw1p_mode_4624x2604_regs),
+		/* The complete PLL tuple matches the proven full-FOV mode[1]. */
+		.crop = { 0, 432, 4624, 2604 },
 	},
 };
 
