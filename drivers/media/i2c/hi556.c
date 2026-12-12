@@ -20,7 +20,9 @@
 #define HI556_REG_VALUE_24BIT		3
 
 #define HI556_LINK_FREQ_437MHZ		437000000ULL
+#define HI556_LINK_FREQ_440MHZ		440000000ULL
 #define HI556_MCLK			19200000
+#define HI556_MCLK_24MHZ		24000000
 #define HI556_DATA_LANES		2
 #define HI556_RGB_DEPTH			10
 
@@ -30,6 +32,10 @@
 #define HI556_REG_MODE_SELECT		0x0a00
 #define HI556_MODE_STANDBY		0x0000
 #define HI556_MODE_STREAMING		0x0100
+
+/* The PLL setting that differs for a 24 MHz input clock: 880 Mbps per lane */
+#define HI556_REG_PLL_CFG		0x0f30
+#define HI556_PLL_CFG_24MHZ		0x6e25
 
 /* vertical-timings from sensor */
 #define HI556_REG_FLL			0x0006
@@ -77,6 +83,7 @@
 
 enum {
 	HI556_LINK_FREQ_437MHZ_INDEX,
+	HI556_LINK_FREQ_440MHZ_INDEX,
 };
 
 struct hi556_reg {
@@ -111,9 +118,6 @@ struct hi556_mode {
 
 	/* Min vertical timining size */
 	u32 fll_min;
-
-	/* Link frequency needed for this resolution */
-	u32 link_freq_index;
 
 	/* Sensor register settings for this resolution */
 	const struct hi556_reg_list reg_list;
@@ -539,6 +543,7 @@ static const char * const hi556_test_pattern_menu[] = {
 
 static const s64 link_freq_menu_items[] = {
 	HI556_LINK_FREQ_437MHZ,
+	HI556_LINK_FREQ_440MHZ,
 };
 
 static const struct hi556_link_freq_config link_freq_configs[] = {
@@ -547,7 +552,14 @@ static const struct hi556_link_freq_config link_freq_configs[] = {
 			.num_of_regs = ARRAY_SIZE(mipi_data_rate_874mbps),
 			.regs = mipi_data_rate_874mbps,
 		}
-	}
+	},
+	/* The same table, with HI556_PLL_CFG_24MHZ written after the mode's */
+	[HI556_LINK_FREQ_440MHZ_INDEX] = {
+		.reg_list = {
+			.num_of_regs = ARRAY_SIZE(mipi_data_rate_874mbps),
+			.regs = mipi_data_rate_874mbps,
+		}
+	},
 };
 
 static const struct hi556_mode supported_modes[] = {
@@ -567,7 +579,6 @@ static const struct hi556_mode supported_modes[] = {
 			.num_of_regs = ARRAY_SIZE(mode_2592x1944_regs),
 			.regs = mode_2592x1944_regs,
 		},
-		.link_freq_index = HI556_LINK_FREQ_437MHZ_INDEX,
 	},
 	{
 		.width = HI556_PIXEL_ARRAY_WIDTH,
@@ -585,7 +596,6 @@ static const struct hi556_mode supported_modes[] = {
 			.num_of_regs = ARRAY_SIZE(mode_2592x1444_regs),
 			.regs = mode_2592x1444_regs,
 		},
-		.link_freq_index = HI556_LINK_FREQ_437MHZ_INDEX,
 	},
 	{
 		.width = 1296,
@@ -603,7 +613,6 @@ static const struct hi556_mode supported_modes[] = {
 			.num_of_regs = ARRAY_SIZE(mode_1296x972_regs),
 			.regs = mode_1296x972_regs,
 		},
-		.link_freq_index = HI556_LINK_FREQ_437MHZ_INDEX,
 	},
 	{
 		.width = 1296,
@@ -621,7 +630,6 @@ static const struct hi556_mode supported_modes[] = {
 			.num_of_regs = ARRAY_SIZE(mode_1296x722_regs),
 			.regs = mode_1296x722_regs,
 		},
-		.link_freq_index = HI556_LINK_FREQ_437MHZ_INDEX,
 	},
 };
 
@@ -659,6 +667,9 @@ struct hi556 {
 
 	/* True if the device has been identified */
 	bool identified;
+
+	/* The link frequency the input clock gives */
+	u32 link_freq_index;
 };
 
 static u64 to_pixel_rate(u32 f_index)
@@ -861,16 +872,17 @@ static int hi556_init_controls(struct hi556 *hi556)
 	hi556->link_freq = v4l2_ctrl_new_int_menu(ctrl_hdlr, &hi556_ctrl_ops,
 						  V4L2_CID_LINK_FREQ,
 					ARRAY_SIZE(link_freq_menu_items) - 1,
-					0, link_freq_menu_items);
+					hi556->link_freq_index,
+					link_freq_menu_items);
 	if (hi556->link_freq)
 		hi556->link_freq->flags |= V4L2_CTRL_FLAG_READ_ONLY;
 
 	hi556->pixel_rate = v4l2_ctrl_new_std
 			    (ctrl_hdlr, &hi556_ctrl_ops,
 			     V4L2_CID_PIXEL_RATE, 0,
-			     to_pixel_rate(HI556_LINK_FREQ_437MHZ_INDEX),
+			     to_pixel_rate(hi556->link_freq_index),
 			     1,
-			     to_pixel_rate(HI556_LINK_FREQ_437MHZ_INDEX));
+			     to_pixel_rate(hi556->link_freq_index));
 	hi556->vblank = v4l2_ctrl_new_std(ctrl_hdlr, &hi556_ctrl_ops,
 					  V4L2_CID_VBLANK,
 					  hi556->cur_mode->fll_min -
@@ -1001,14 +1013,13 @@ static int hi556_get_selection(struct v4l2_subdev *sd,
 static int hi556_start_streaming(struct hi556 *hi556)
 {
 	const struct hi556_reg_list *reg_list;
-	int link_freq_index, ret;
+	int ret;
 
 	ret = hi556_identify_module(hi556);
 	if (ret)
 		return ret;
 
-	link_freq_index = hi556->cur_mode->link_freq_index;
-	reg_list = &link_freq_configs[link_freq_index].reg_list;
+	reg_list = &link_freq_configs[hi556->link_freq_index].reg_list;
 	ret = hi556_write_reg_list(hi556, reg_list);
 	if (ret) {
 		dev_err(hi556->dev, "failed to set plls\n");
@@ -1020,6 +1031,16 @@ static int hi556_start_streaming(struct hi556 *hi556)
 	if (ret) {
 		dev_err(hi556->dev, "failed to set mode\n");
 		return ret;
+	}
+
+	if (hi556->link_freq_index == HI556_LINK_FREQ_440MHZ_INDEX) {
+		ret = hi556_write_reg(hi556, HI556_REG_PLL_CFG,
+				      HI556_REG_VALUE_16BIT,
+				      HI556_PLL_CFG_24MHZ);
+		if (ret) {
+			dev_err(hi556->dev, "failed to set the 24 MHz PLL\n");
+			return ret;
+		}
 	}
 
 	ret = __v4l2_ctrl_handler_setup(hi556->sd.ctrl_handler);
@@ -1092,9 +1113,9 @@ static int hi556_set_format(struct v4l2_subdev *sd,
 		*v4l2_subdev_state_get_format(sd_state, fmt->pad) = fmt->format;
 	} else {
 		hi556->cur_mode = mode;
-		__v4l2_ctrl_s_ctrl(hi556->link_freq, mode->link_freq_index);
+		__v4l2_ctrl_s_ctrl(hi556->link_freq, hi556->link_freq_index);
 		__v4l2_ctrl_s_ctrl_int64(hi556->pixel_rate,
-					 to_pixel_rate(mode->link_freq_index));
+					 to_pixel_rate(hi556->link_freq_index));
 
 		/* Update limits and set FPS to default */
 		vblank_def = mode->fll_def - mode->height;
@@ -1209,7 +1230,7 @@ static const struct v4l2_subdev_internal_ops hi556_internal_ops = {
 	.open = hi556_open,
 };
 
-static int hi556_check_hwcfg(struct device *dev)
+static int hi556_check_hwcfg(struct device *dev, u32 link_freq_index)
 {
 	struct fwnode_handle *ep;
 	struct fwnode_handle *fwnode = dev_fwnode(dev);
@@ -1217,7 +1238,7 @@ static int hi556_check_hwcfg(struct device *dev)
 		.bus_type = V4L2_MBUS_CSI2_DPHY
 	};
 	int ret = 0;
-	unsigned int i, j;
+	unsigned int j;
 
 	/*
 	 * Sometimes the fwnode graph is initialized by the bridge driver,
@@ -1246,19 +1267,17 @@ static int hi556_check_hwcfg(struct device *dev)
 		goto check_hwcfg_error;
 	}
 
-	for (i = 0; i < ARRAY_SIZE(link_freq_menu_items); i++) {
-		for (j = 0; j < bus_cfg.nr_of_link_frequencies; j++) {
-			if (link_freq_menu_items[i] ==
-				bus_cfg.link_frequencies[j])
-				break;
-		}
+	for (j = 0; j < bus_cfg.nr_of_link_frequencies; j++) {
+		if (link_freq_menu_items[link_freq_index] ==
+		    bus_cfg.link_frequencies[j])
+			break;
+	}
 
-		if (j == bus_cfg.nr_of_link_frequencies) {
-			dev_err(dev, "no link frequency %lld supported\n",
-				link_freq_menu_items[i]);
-			ret = -EINVAL;
-			goto check_hwcfg_error;
-		}
+	if (j == bus_cfg.nr_of_link_frequencies) {
+		dev_err(dev, "no link frequency %lld supported\n",
+			link_freq_menu_items[link_freq_index]);
+		ret = -EINVAL;
+		goto check_hwcfg_error;
 	}
 
 check_hwcfg_error:
@@ -1339,10 +1358,6 @@ static int hi556_probe(struct i2c_client *client)
 	bool full_power;
 	int i, ret;
 
-	ret = hi556_check_hwcfg(&client->dev);
-	if (ret)
-		return ret;
-
 	hi556 = devm_kzalloc_obj(&client->dev, *hi556);
 	if (!hi556)
 		return -ENOMEM;
@@ -1369,10 +1384,18 @@ static int hi556_probe(struct i2c_client *client)
 				     "failed to get clock\n");
 
 	freq = clk_get_rate(hi556->clk);
-	if (freq != HI556_MCLK)
+	if (freq == HI556_MCLK)
+		hi556->link_freq_index = HI556_LINK_FREQ_437MHZ_INDEX;
+	else if (freq == HI556_MCLK_24MHZ)
+		hi556->link_freq_index = HI556_LINK_FREQ_440MHZ_INDEX;
+	else
 		return dev_err_probe(hi556->dev, -EINVAL,
 				     "external clock %lu is not supported\n",
 				     freq);
+
+	ret = hi556_check_hwcfg(hi556->dev, hi556->link_freq_index);
+	if (ret)
+		return ret;
 
 	for (i = 0; i < ARRAY_SIZE(hi556_supply_names); i++)
 		hi556->supplies[i].supply = hi556_supply_names[i];
