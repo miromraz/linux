@@ -457,19 +457,23 @@ static irqreturn_t aw9523_irq_thread_func(int irq, void *dev_id)
 	unsigned long changed_gpio;
 	unsigned int tmp, port_pin, i, ret;
 
+	mutex_lock(&awi->i2c_lock);
 	for (i = 0; i < AW9523_NUM_PORTS; i++) {
 		port_pin = i * AW9523_PINS_PER_PORT;
 		ret = regmap_read(awi->regmap,
 				  AW9523_REG_IN_STATE(port_pin),
 				  &tmp);
-		if (ret)
-			return ret;
+		if (ret) {
+			mutex_unlock(&awi->i2c_lock);
+			return IRQ_NONE;
+		}
 		val |= (u8)tmp << (i * 8);
 	}
 
 	/* Handle GPIO input release interrupt as well */
 	changed_gpio = awi->irq->cached_gpio ^ val;
 	awi->irq->cached_gpio = val;
+	mutex_unlock(&awi->i2c_lock);
 
 	/*
 	 * To avoid up to four *slow* i2c reads from any driver hooked
@@ -496,6 +500,7 @@ static void aw9523_irq_bus_lock(struct irq_data *d)
 	struct aw9523 *awi = gpiochip_get_data(irq_data_get_irq_chip_data(d));
 
 	mutex_lock(&awi->irq->lock);
+	mutex_lock(&awi->i2c_lock);
 	regcache_cache_only(awi->regmap, true);
 }
 
@@ -509,9 +514,13 @@ static void aw9523_irq_bus_lock(struct irq_data *d)
 static void aw9523_irq_bus_sync_unlock(struct irq_data *d)
 {
 	struct aw9523 *awi = gpiochip_get_data(irq_data_get_irq_chip_data(d));
+	int ret;
 
 	regcache_cache_only(awi->regmap, false);
-	regcache_sync(awi->regmap);
+	ret = regcache_sync(awi->regmap);
+	if (ret)
+		dev_err_ratelimited(awi->dev, "Failed to sync IRQ masks: %d\n", ret);
+	mutex_unlock(&awi->i2c_lock);
 	mutex_unlock(&awi->irq->lock);
 }
 
