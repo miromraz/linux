@@ -381,8 +381,14 @@ static void sii902x_bridge_mode_set(struct drm_bridge *bridge,
 	buf[6] = adj->vdisplay;
 	buf[7] = adj->vdisplay >> 8;
 	buf[8] = SII902X_TPI_CLK_RATIO_1X | SII902X_TPI_AVI_PIXEL_REP_NONE;
-	/* A 12-bit bus carries each pixel in two halves, on both clock edges. */
-	if (sii902x->bus_width != 12)
+	/*
+	 * A 12-bit bus carries each pixel in two halves, on both clock edges;
+	 * latch the first half on the rising edge, as the MediaTek vendor
+	 * driver for the MT6797 12-bit bus does.
+	 */
+	if (sii902x->bus_width == 12)
+		buf[8] |= SII902X_TPI_AVI_PIXEL_REP_RISING_EDGE;
+	else
 		buf[8] |= SII902X_TPI_AVI_PIXEL_REP_BUS_24BIT;
 	buf[9] = SII902X_TPI_AVI_INPUT_RANGE_AUTO |
 		 SII902X_TPI_AVI_INPUT_COLORSPACE_RGB;
