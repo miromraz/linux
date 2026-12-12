@@ -311,16 +311,6 @@ static void matrix_keypad_stop(struct input_dev *dev)
 	disable_row_irqs(keypad);
 }
 
-static void matrix_keypad_cancel_work(void *data)
-{
-	struct matrix_keypad *keypad = data;
-
-	scoped_guard(mutex, &keypad->lock) {
-		keypad->stopped = true;
-	}
-	cancel_delayed_work_sync(&keypad->work);
-}
-
 static int matrix_keypad_disable_wakeup(struct matrix_keypad *keypad)
 {
 	int i, ret, error = 0;
@@ -335,6 +325,23 @@ static int matrix_keypad_disable_wakeup(struct matrix_keypad *keypad)
 		__clear_bit(i, keypad->wakeup_enabled_irqs);
 	}
 	return error;
+}
+
+static void matrix_keypad_cancel_work(void *data)
+{
+	struct matrix_keypad *keypad = data;
+	int ret;
+
+	scoped_guard(mutex, &keypad->lock) {
+		keypad->stopped = true;
+	}
+	cancel_delayed_work_sync(&keypad->work);
+
+	/* free_irq() does not release consumer wake references. */
+	ret = matrix_keypad_disable_wakeup(keypad);
+	if (ret)
+		dev_err(keypad->input_dev->dev.parent,
+			"Failed to release wake IRQs: %d\n", ret);
 }
 
 static int matrix_keypad_enable_wakeup(struct matrix_keypad *keypad)
