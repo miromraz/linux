@@ -150,6 +150,7 @@ struct mtk_dpi_factor {
  *		     for DPI registers access.
  * @output_1pixel: Enable outputting one pixel per round; if the input is two pixel per
  *                 round, the DPI hardware will internally transform it to 1T1P.
+ * @ddr_ck_rising: Clock a 12-bit DDR output on the rising edge.
  */
 struct mtk_dpi_conf {
 	const struct mtk_dpi_factor *dpi_factor;
@@ -172,6 +173,7 @@ struct mtk_dpi_conf {
 	bool edge_cfg_in_mmsys;
 	bool clocked_by_hdmi;
 	bool output_1pixel;
+	bool ddr_ck_rising;
 };
 
 static void mtk_dpi_mask(struct mtk_dpi *dpi, u32 offset, u32 val, u32 mask)
@@ -616,6 +618,10 @@ static int mtk_dpi_set_display_mode(struct mtk_dpi *dpi,
 		mtk_dpi_set_pixel_clk(dpi, &vm, mode->clock);
 
 	dpi_pol.ck_pol = MTK_DPI_POLARITY_FALLING;
+	if (dpi->conf->ddr_ck_rising &&
+	    (dpi->output_fmt == MEDIA_BUS_FMT_RGB888_2X12_LE ||
+	     dpi->output_fmt == MEDIA_BUS_FMT_RGB888_2X12_BE))
+		dpi_pol.ck_pol = MTK_DPI_POLARITY_RISING;
 	dpi_pol.de_pol = MTK_DPI_POLARITY_RISING;
 	dpi_pol.hsync_pol = vm.flags & DISPLAY_FLAGS_HSYNC_HIGH ?
 			    MTK_DPI_POLARITY_FALLING : MTK_DPI_POLARITY_RISING;
@@ -1173,6 +1179,8 @@ static const struct mtk_dpi_conf mt6797_conf = {
 	.channel_swap_shift = CH_SWAP,
 	.yuv422_en_bit = YUV422_EN,
 	.csc_enable_bit = CSC_ENABLE,
+	/* The only setup the vendor SiI9022A driver runs (1080p60). */
+	.ddr_ck_rising = true,
 };
 
 static const struct mtk_dpi_conf mt2701_conf = {
