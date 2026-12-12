@@ -122,16 +122,15 @@
 		regulator-max-microvolt = <5000000>;
 		gpio = <&pio 94 GPIO_ACTIVE_HIGH>;
 		enable-active-high;
-		vin-supply = <&usb_p1_sw7226>;
 	};
 
 	/*
 	 * SW7226 load switch in front of the right USB-C VBUS. The vendor
-	 * Type-C flow turns it on (sw7226_en, GPIO72 high) together with
-	 * DRVVBUS when a device attaches in USB source role
-	 * (usb_typec.c:146, "usb1 OTG mode" branch), and off again on
-	 * detach (usb_typec.c:101). Model it as the input supply of
-	 * usb_p1_vbus so both switches follow the host's VBUS enable.
+	 * Type-C flow turns it on (sw7226_en, GPIO72 high) after DRVVBUS when
+	 * a device attaches in USB source role (usb_typec.c:146, "usb1 OTG
+	 * mode" branch), keeps it off for the HDMI accessory (usb_typec.c:
+	 * 126-139) and turns it off on detach (usb_typec.c:101). The HDMI
+	 * lane switch below, which tells the two apart, owns it.
 	 */
 	usb_p1_sw7226: regulator-usb-p1-sw7226 {
 		compatible = "regulator-fixed";
@@ -502,11 +501,9 @@
 	 * Lane switch between the SiI9022 output and the right USB-C
 	 * receptacle: sw_en (GPIO70, active low) and sw_sel (GPIO71, high for
 	 * CC2). GPIO89 (vendor sil9022_hpd_int) is high while the HDMI
-	 * accessory is plugged.
-	 *
-	 * TODO: in HDMI mode the vendor keeps the SW7226 VBUS switch (GPIO72)
-	 * off; here the FUSB301A sources VBUS to the accessory like to any
-	 * sink.
+	 * accessory is plugged. The FUSB301A sources VBUS (DRVVBUS) to every
+	 * sink partner; the switch adds the SW7226 VBUS switch for USB
+	 * devices only and keeps it off for the HDMI accessory.
 	 */
 	hdmi-switch {
 		compatible = "planet,gemini-hdmi-switch";
@@ -515,6 +512,8 @@
 		enable-gpios = <&pio 70 GPIO_ACTIVE_LOW>;
 		select-gpios = <&pio 71 GPIO_ACTIVE_HIGH>;
 		detect-gpios = <&pio 89 GPIO_ACTIVE_HIGH>;
+		vbus-supply = <&usb_p1_vbus>;
+		vbus-switch-supply = <&usb_p1_sw7226>;
 		orientation-switch;
 
 		port {
