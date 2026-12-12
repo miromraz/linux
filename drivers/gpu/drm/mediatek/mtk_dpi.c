@@ -176,6 +176,14 @@ struct mtk_dpi_conf {
 	bool ddr_ck_rising;
 };
 
+/*
+ * TEMPORARY, not for upstream: 12-bit DDR clock polarity A/B for the first
+ * HDMI monitor tests on MT6797: -1 per-SoC rule, 0 rising, 1 falling.
+ */
+static int ddr_ck_pol = -1;
+module_param(ddr_ck_pol, int, 0644);
+MODULE_PARM_DESC(ddr_ck_pol, "TEMPORARY: DDR CK_POL override (-1 auto, 0 rising, 1 falling)");
+
 static void mtk_dpi_mask(struct mtk_dpi *dpi, u32 offset, u32 val, u32 mask)
 {
 	u32 tmp = readl(dpi->regs + offset) & ~mask;
@@ -622,6 +630,9 @@ static int mtk_dpi_set_display_mode(struct mtk_dpi *dpi,
 	    (dpi->output_fmt == MEDIA_BUS_FMT_RGB888_2X12_LE ||
 	     dpi->output_fmt == MEDIA_BUS_FMT_RGB888_2X12_BE))
 		dpi_pol.ck_pol = MTK_DPI_POLARITY_RISING;
+	if (dpi->conf->ddr_ck_rising && ddr_ck_pol >= 0)
+		dpi_pol.ck_pol = ddr_ck_pol ? MTK_DPI_POLARITY_FALLING :
+					      MTK_DPI_POLARITY_RISING;
 	dpi_pol.de_pol = MTK_DPI_POLARITY_RISING;
 	dpi_pol.hsync_pol = vm.flags & DISPLAY_FLAGS_HSYNC_HIGH ?
 			    MTK_DPI_POLARITY_FALLING : MTK_DPI_POLARITY_RISING;

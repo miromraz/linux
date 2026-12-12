@@ -178,6 +178,17 @@
  */
 #define SII902X_MAX_DDR_PIXEL_CLOCK_KHZ		82500
 
+/*
+ * TEMPORARY, not for upstream: knobs for the first tests with an HDMI
+ * monitor on the Gemini PDA (out-of-spec 1080p60, first-half edge A/B).
+ */
+static unsigned int ddr_max_clock_khz = SII902X_MAX_DDR_PIXEL_CLOCK_KHZ;
+module_param(ddr_max_clock_khz, uint, 0644);
+MODULE_PARM_DESC(ddr_max_clock_khz, "TEMPORARY: 12-bit input clock limit (kHz)");
+static bool ddr_rising_edge = true;
+module_param(ddr_rising_edge, bool, 0644);
+MODULE_PARM_DESC(ddr_rising_edge, "TEMPORARY: first 12-bit half on the rising edge");
+
 struct sii902x {
 	struct i2c_client *i2c;
 	struct regmap *regmap;
@@ -394,7 +405,7 @@ static void sii902x_bridge_mode_set(struct drm_bridge *bridge,
 	 * driver for the MT6797 12-bit bus does.
 	 */
 	if (sii902x->bus_width == 12)
-		buf[8] |= SII902X_TPI_AVI_PIXEL_REP_RISING_EDGE;
+		buf[8] |= ddr_rising_edge ? SII902X_TPI_AVI_PIXEL_REP_RISING_EDGE : 0;
 	else
 		buf[8] |= SII902X_TPI_AVI_PIXEL_REP_BUS_24BIT;
 	buf[9] = SII902X_TPI_AVI_INPUT_RANGE_AUTO |
@@ -528,8 +539,10 @@ static u32 *sii902x_bridge_atomic_get_input_bus_fmts(struct drm_bridge *bridge,
 
 static int sii902x_max_pixel_clock_khz(struct sii902x *sii902x)
 {
-	return sii902x->bus_width == 12 ? SII902X_MAX_DDR_PIXEL_CLOCK_KHZ :
-					  SII902X_MAX_PIXEL_CLOCK_KHZ;
+	return sii902x->bus_width == 12 ?
+	       clamp_t(int, ddr_max_clock_khz, SII902X_MIN_PIXEL_CLOCK_KHZ,
+		       SII902X_MAX_PIXEL_CLOCK_KHZ) :
+	       SII902X_MAX_PIXEL_CLOCK_KHZ;
 }
 
 static int sii902x_bridge_atomic_check(struct drm_bridge *bridge,
