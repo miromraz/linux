@@ -1128,16 +1128,38 @@ static int vfe_bg_geometry(struct vfe_bg_geometry *grid, u32 width, u32 height)
 enum vfe_bg_source {
 	VFE_BG_SOURCE_UNVERIFIED,
 	VFE_BG_SOURCE_SC7180,
+	VFE_BG_SOURCE_SM7150,
 };
 
 static enum vfe_bg_source vfe_bg_source(const struct camss *camss)
 {
-	/* No Bayer phase of SM7150 has a measured statistics domain yet. */
 	if (camss->res->version == CAMSS_7150)
-		return VFE_BG_SOURCE_UNVERIFIED;
+		return VFE_BG_SOURCE_SM7150;
 	if (of_device_is_compatible(camss->dev->of_node, "qcom,sc7180-camss"))
 		return VFE_BG_SOURCE_SC7180;
 	return VFE_BG_SOURCE_UNVERIFIED;
+}
+
+/*
+ * Source modes whose grid was measured against a sensor colour-bar pattern:
+ * 14-bit samples after BLS, semantic R/B/Gr/Gb channels for this Bayer code.
+ */
+static bool vfe_bg_mode_verified(enum vfe_bg_source source, u32 code,
+				 u32 width, u32 height)
+{
+	switch (source) {
+	case VFE_BG_SOURCE_SC7180:
+		/* The A52 2000x1128 mode, measured with bars and fade. */
+		return code == MEDIA_BUS_FMT_SGRBG10_1X10 &&
+		       width == 2000 && height == 1128;
+	case VFE_BG_SOURCE_SM7150:
+		/* Pixel 4a IMX363 4032x3024 and IMX355 3280x2464 full modes. */
+		return code == MEDIA_BUS_FMT_SRGGB10_1X10 &&
+		       ((width == 4032 && height == 3024) ||
+			(width == 3280 && height == 2464));
+	default:
+		return false;
+	}
 }
 
 static void vfe_bg_capture_snapshot(struct vfe_stats *stats,
@@ -1145,10 +1167,8 @@ static void vfe_bg_capture_snapshot(struct vfe_stats *stats,
 				    u32 code, u32 width, u32 height)
 {
 	stats->bg_mbus_code = code;
-	/* Only this exact A52 source/mode was measured with bars and fade. */
-	stats->bg_scale_verified = source == VFE_BG_SOURCE_SC7180 &&
-		!vfe170_3a && code == MEDIA_BUS_FMT_SGRBG10_1X10 &&
-		width == 2000 && height == 1128;
+	stats->bg_scale_verified = !vfe170_3a &&
+		vfe_bg_mode_verified(source, code, width, height);
 }
 
 static void vfe_bg_serialize(struct camss_stats_awb_bg *dst, const u8 *src,
