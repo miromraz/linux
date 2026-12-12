@@ -8,6 +8,7 @@
 #define SNAPSHOT_IPP_CTRL	0x208
 #define SNAPSHOT_RDI_CFG0		0x300
 #define SNAPSHOT_RDI_CTRL		0x308
+#define SNAPSHOT_TPG_CTRL		0x600
 #define SNAPSHOT_TPG_CFG0		0x604
 
 struct csid_snapshot_test {
@@ -176,8 +177,11 @@ static void csid_snapshot_test_configured_stop_order(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, t->seen[1].rdi_cfg0[0], 0xabcdef00);
 	KUNIT_EXPECT_EQ(test, t->tpg_cfg0[1], 0x13572468);
 	KUNIT_EXPECT_EQ(test, t->rdi_ctrl[1], 0x76543210);
-	KUNIT_EXPECT_EQ(test, readl_relaxed(t->csid.base + SNAPSHOT_RX_CFG1), BIT(0) | BIT(6));
+	/* The stop halts the RDI; path and receiver configuration stay. */
+	KUNIT_EXPECT_EQ(test, readl_relaxed(t->csid.base + SNAPSHOT_RX_CFG1), 0x13579bdf);
+	KUNIT_EXPECT_EQ(test, readl_relaxed(t->csid.base + SNAPSHOT_RDI_CFG0), 0xabcdef00);
 	KUNIT_EXPECT_EQ(test, readl_relaxed(t->csid.base + SNAPSHOT_RDI_CTRL), 0);
+	KUNIT_EXPECT_TRUE(test, t->csid.phy.need_vc_update);
 }
 
 static void csid_snapshot_test_cached_rdi_stop(struct kunit *test)
@@ -198,13 +202,24 @@ static void csid_snapshot_test_cached_rdi_stop(struct kunit *test)
 	KUNIT_ASSERT_NOT_NULL(test, before);
 	memcpy(before, (void *)t->csid.base, 0x800);
 
-	/* Normal RDI stop skips configure_stream after the first start. */
+	/*
+	 * A normal RDI stop, without a pending VC update, still halts the
+	 * RDI at the frame boundary and the test generator; nothing else
+	 * below the TPG block changes. The snapshot sees the running state.
+	 */
+	KUNIT_EXPECT_EQ(test, readl_relaxed(t->csid.base + SNAPSHOT_RDI_CTRL), 1);
 	KUNIT_ASSERT_EQ(test, csid_set_stream(&t->csid.subdev, false), 0);
 	KUNIT_ASSERT_EQ(test, t->count, 2);
 	KUNIT_EXPECT_FALSE(test, t->seen[1].enable);
 	KUNIT_EXPECT_EQ(test, t->seen[1].rdi_mask, BIT(0));
 	KUNIT_EXPECT_EQ(test, t->seen[1].packets, 0x12345678);
-	KUNIT_EXPECT_MEMEQ(test, before, (void *)t->csid.base, 0x800);
+	KUNIT_EXPECT_EQ(test, t->rdi_ctrl[1], 1);
+	KUNIT_EXPECT_EQ(test, readl_relaxed(t->csid.base + SNAPSHOT_RDI_CTRL), 0);
+	KUNIT_EXPECT_EQ(test, readl_relaxed(t->csid.base + SNAPSHOT_TPG_CTRL) & BIT(0), 0);
+	KUNIT_EXPECT_TRUE(test, t->csid.phy.need_vc_update);
+	writel_relaxed(1, (void *)before + SNAPSHOT_RDI_CTRL);
+	writel_relaxed(1, t->csid.base + SNAPSHOT_RDI_CTRL);
+	KUNIT_EXPECT_MEMEQ(test, before, (void *)t->csid.base, SNAPSHOT_TPG_CTRL);
 }
 
 static void csid_snapshot_restore_pix(void *data)
