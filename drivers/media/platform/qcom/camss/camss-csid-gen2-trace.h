@@ -23,6 +23,29 @@ struct csid_gen2_rx_snapshot {
 	u32 rdi_bytes[6];
 };
 
+enum csid_gen2_pkt_event {
+	CSID_PKT_START,
+	CSID_PKT_IRQ,
+	CSID_PKT_STOP,
+};
+
+struct csid_gen2_pkt {
+	u64 timestamp_ns;
+	u8 csid;
+	u8 event;
+	u8 port;
+	u32 rx_status;
+	u32 short_pkt;
+	u32 short_ecc;
+	u32 long_hdr;
+	u32 long_ecc;
+	u32 long_ftr;
+	u32 packets;
+	u32 ecc;
+	u32 crc;
+	u32 measure;
+};
+
 #if IS_ENABLED(CONFIG_VIDEO_QCOM_CAMSS_SM7150_IRQ_DIAG)
 enum csid_gen2_irq_reason {
 	CSID_IRQ_DIAG_START,
@@ -119,6 +142,62 @@ TRACE_EVENT(camss_csid_rx_snapshot,
 		  __print_array(__entry->rdi_misr, 12, sizeof(u32)),
 		  __print_array(__entry->rdi_format, 9, sizeof(u32)),
 		  __print_array(__entry->rdi_bytes, 6, sizeof(u32)))
+);
+
+/*
+ * event: 0 stream start, 1 IRQ, 2 stream stop. rx is the CSI-2 RX IRQ status
+ * (sampled before clear for an IRQ). short is the captured short packet
+ * (VC [31:22], DT [20:16], data [15:0]: the frame number of a Frame Start or
+ * End), valid if rx bit 9 is set. long/ftr are the captured long packet
+ * header (VC [31:22], DT [21:16], word count [15:0]) and its CRC (computed
+ * [31:16], received [15:0]), valid if rx bit 8 is set; secc/lecc are the
+ * captured ECC words. The capture holds the first matching packet after
+ * it was armed; each short packet interrupt re-arms it. packets, ecc and crc
+ * are the RX packet, ECC statistics and CRC error counters; measure is the
+ * RDI format measure (lines [31:16], width [15:0]) of the traced port. All
+ * reads are sequential and unlatched.
+ */
+TRACE_EVENT(camss_csid_pkt,
+	TP_PROTO(const struct csid_gen2_pkt *p),
+	TP_ARGS(p),
+	TP_STRUCT__entry(
+		__field(u64, ts)
+		__field(u8, csid)
+		__field(u8, event)
+		__field(u8, port)
+		__field(u32, rx)
+		__field(u32, short_pkt)
+		__field(u32, short_ecc)
+		__field(u32, long_hdr)
+		__field(u32, long_ecc)
+		__field(u32, long_ftr)
+		__field(u32, packets)
+		__field(u32, ecc)
+		__field(u32, crc)
+		__field(u32, measure)
+	),
+	TP_fast_assign(
+		__entry->ts = p->timestamp_ns;
+		__entry->csid = p->csid;
+		__entry->event = p->event;
+		__entry->port = p->port;
+		__entry->rx = p->rx_status;
+		__entry->short_pkt = p->short_pkt;
+		__entry->short_ecc = p->short_ecc;
+		__entry->long_hdr = p->long_hdr;
+		__entry->long_ecc = p->long_ecc;
+		__entry->long_ftr = p->long_ftr;
+		__entry->packets = p->packets;
+		__entry->ecc = p->ecc;
+		__entry->crc = p->crc;
+		__entry->measure = p->measure;
+	),
+	TP_printk("csid=%u event=%u port=%u ts=%llu rx=0x%08x short=0x%08x secc=0x%08x long=0x%08x lecc=0x%08x ftr=0x%08x packets=%u ecc=0x%08x crc=%u measure=0x%08x",
+		  __entry->csid, __entry->event, __entry->port, __entry->ts,
+		  __entry->rx, __entry->short_pkt, __entry->short_ecc,
+		  __entry->long_hdr, __entry->long_ecc, __entry->long_ftr,
+		  __entry->packets, __entry->ecc, __entry->crc,
+		  __entry->measure)
 );
 
 #if IS_ENABLED(CONFIG_VIDEO_QCOM_CAMSS_SM7150_IRQ_DIAG)

@@ -92,14 +92,34 @@
 #define			CGC_MODE_ALWAYS_ON		1
 
 /* Full Titan 170 receiver diagnostics; not the Lite register layout. */
+#define CSID_CSI2_RX_CAPTURE_CTRL	0x108
+#define		RX_CAPTURE_LONG_PKT_EN		0
+#define		RX_CAPTURE_SHORT_PKT_EN		1
+#define		RX_CAPTURE_LONG_PKT_DT		4
+#define		RX_CAPTURE_LONG_PKT_VC		10
+#define		RX_CAPTURE_SHORT_PKT_VC		15
+#define CSID_CSI2_RX_RST_STROBES	0x110
+#define		RX_RST_STROBES_CAPTURE		GENMASK(2, 0)
+#define CSID_CSI2_RX_CAPTURED_SHORT_PKT	0x128
+#define CSID_CSI2_RX_CAPTURED_SHORT_PKT_ECC	0x12c
+#define CSID_CSI2_RX_CAPTURED_LONG_PKT_HDR	0x130
+#define CSID_CSI2_RX_CAPTURED_LONG_PKT_ECC	0x134
+#define CSID_CSI2_RX_CAPTURED_LONG_PKT_FTR	0x138
 #define CSID_CSI2_RX_LANE_MISR(lane)	(0x150 + 4 * (lane))
 #define CSID_CSI2_RX_TOTAL_PACKETS	0x160
 #define CSID_CSI2_RX_STATS_ECC		0x164
 #define CSID_CSI2_RX_TOTAL_CRC_ERRORS	0x168
 #define CSID_RDI_MISR(rdi, index)		(0x354 + 0x100 * (rdi) + 4 * (index))
+#define CSID_RDI_FORMAT_MEASURE_CFG0(rdi)	(0x370 + 0x100 * (rdi))
+#define		FORMAT_MEASURE_PIXEL_LINE_CNT_EN	0x3
+#define CSID_RDI_FORMAT_MEASURE_CFG1(rdi)	(0x374 + 0x100 * (rdi))
 #define CSID_RDI_FORMAT_MEASURE(rdi, index)	(0x378 + 0x100 * (rdi) + 4 * (index))
 #define CSID_RDI_BYTE_COUNTER(rdi, index)	(0x3e0 + 0x100 * (rdi) + 4 * (index))
 
+#define CSID_RX_IRQ_LONG_PKT_CAPTURED	BIT(8)
+#define CSID_RX_IRQ_SHORT_PKT_CAPTURED	BIT(9)
+/* Lane FIFO overflows, CRC, ECC, stream underflow and unbounded frame */
+#define CSID_RX_IRQ_PKT_ERRORS		(GENMASK(20, 15) | BIT(23) | BIT(24))
 #define CSID_RX_IRQ_CRC		BIT(19)
 #define CSID_RDI_IRQ_INPUT_SOF	BIT(12)
 #define CSID_RDI_IRQ_INPUT_EOF	BIT(9)
@@ -403,6 +423,127 @@ static void csid_trace_rx_snapshot(struct csid_device *csid, bool enable)
 	trace_camss_csid_rx_snapshot(&s);
 }
 
+static void csid_pkt_trace(struct csid_device *csid, u8 event, u32 rx)
+{
+	struct csid_gen2_pkt p = {
+		.timestamp_ns = ktime_get_ns(),
+		.csid = csid->id,
+		.event = event,
+		.port = csid->pkt_trace.port,
+		.rx_status = rx,
+	};
+
+	if (rx & CSID_RX_IRQ_SHORT_PKT_CAPTURED) {
+		p.short_pkt = readl_relaxed(csid->base + CSID_CSI2_RX_CAPTURED_SHORT_PKT);
+		p.short_ecc = readl_relaxed(csid->base + CSID_CSI2_RX_CAPTURED_SHORT_PKT_ECC);
+	}
+	if (rx & CSID_RX_IRQ_LONG_PKT_CAPTURED) {
+		p.long_hdr = readl_relaxed(csid->base + CSID_CSI2_RX_CAPTURED_LONG_PKT_HDR);
+		p.long_ecc = readl_relaxed(csid->base + CSID_CSI2_RX_CAPTURED_LONG_PKT_ECC);
+		p.long_ftr = readl_relaxed(csid->base + CSID_CSI2_RX_CAPTURED_LONG_PKT_FTR);
+	}
+	p.packets = readl_relaxed(csid->base + CSID_CSI2_RX_TOTAL_PACKETS);
+	p.ecc = readl_relaxed(csid->base + CSID_CSI2_RX_STATS_ECC);
+	p.crc = readl_relaxed(csid->base + CSID_CSI2_RX_TOTAL_CRC_ERRORS);
+	p.measure = readl_relaxed(csid->base + CSID_RDI_FORMAT_MEASURE(p.port, 0));
+	trace_camss_csid_pkt(&p);
+
+	/*
+	 * The capture holds its first packet. Re-arm it for the next one:
+	 * toggle the enables and pulse the RX reset strobes that measured as
+	 * restarting the short and long packet captures without resetting
+	 * the receiver counters.
+	 */
+	if (event == CSID_PKT_IRQ && rx & CSID_RX_IRQ_SHORT_PKT_CAPTURED) {
+		writel_relaxed(0, csid->base + CSID_CSI2_RX_CAPTURE_CTRL);
+		writel_relaxed(csid->pkt_trace.capture,
+			       csid->base + CSID_CSI2_RX_CAPTURE_CTRL);
+		writel_relaxed(RX_RST_STROBES_CAPTURE,
+			       csid->base + CSID_CSI2_RX_RST_STROBES);
+	}
+}
+
+/*
+ * While the camss_csid_pkt tracepoint is enabled at stream start, capture
+ * every Frame Start/End short packet and a long packet of the first RDI's
+ * data type, and trace them with the receiver counters from the short
+ * packet and error interrupts, and count the RDI's lines and bytes per
+ * frame (format measure). The capture keeps the first matching packet, so
+ * each short packet interrupt re-arms it. Register layout as in the Titan
+ * 175 CSID (cam_ife_csid175_200.h), hence SM7150 only.
+ */
+/*
+ * The capture of the next Frame Start is re-armed from the Frame End
+ * interrupt, and on sunfish the vertical blanking between them is 1.5 ms.
+ * A CPU waking from power collapse (SM7150 exit latency 901-1854 us, more
+ * for the cluster states) delayed that interrupt by up to 3 ms and the
+ * Frame Start was lost, so keep the CPUs out of deep idle while tracing.
+ */
+#define CSID_PKT_TRACE_CPU_LATENCY_US	30
+
+static void csid_pkt_trace_arm(struct csid_device *csid)
+{
+	const struct csid_format_info *format;
+	struct v4l2_mbus_framefmt *fmt;
+	u8 port;
+	u32 val;
+
+	if (csid->pkt_trace.armed || !trace_camss_csid_pkt_enabled() ||
+	    csid->camss->res->version != CAMSS_7150 || csid_is_lite(csid))
+		return;
+
+	for (port = 0; port < MSM_CSID_MAX_SRC_STREAMS; port++)
+		if ((csid->phy.en_vc & BIT(port)) && !csid_port_is_ipp(csid, port))
+			break;
+	if (port == MSM_CSID_MAX_SRC_STREAMS)
+		return;
+	fmt = &csid->fmt[MSM_CSID_PAD_FIRST_SRC + port];
+	format = csid_get_fmt_entry(csid->res->formats->formats,
+				    csid->res->formats->nformats, fmt->code);
+
+	/* Expected lines and payload bytes, then the pixel and line counters */
+	val = (fmt->height & 0xffff) << 16;
+	val |= (fmt->width * format->bpp / 8) & 0xffff;
+	writel_relaxed(val, csid->base + CSID_RDI_FORMAT_MEASURE_CFG1(port));
+	writel_relaxed(FORMAT_MEASURE_PIXEL_LINE_CNT_EN,
+		       csid->base + CSID_RDI_FORMAT_MEASURE_CFG0(port));
+
+	/* The RDIs receive virtual channel 0, see csid_configure_stream(). */
+	val = 1 << RX_CAPTURE_LONG_PKT_EN | 1 << RX_CAPTURE_SHORT_PKT_EN;
+	val |= format->data_type << RX_CAPTURE_LONG_PKT_DT;
+	val |= 0 << RX_CAPTURE_LONG_PKT_VC | 0 << RX_CAPTURE_SHORT_PKT_VC;
+	writel_relaxed(val, csid->base + CSID_CSI2_RX_CAPTURE_CTRL);
+
+	csid->pkt_trace.capture = val;
+	csid->pkt_trace.port = port;
+	csid->pkt_trace.rx_mask = readl_relaxed(csid->base + CSID_CSI2_RX_IRQ_MASK);
+	cpu_latency_qos_add_request(&csid->pkt_trace.qos,
+				    CSID_PKT_TRACE_CPU_LATENCY_US);
+	csid_pkt_trace(csid, CSID_PKT_START,
+		       readl_relaxed(csid->base + CSID_CSI2_RX_IRQ_STATUS));
+	WRITE_ONCE(csid->pkt_trace.armed, true);
+	writel(csid->pkt_trace.rx_mask | CSID_RX_IRQ_SHORT_PKT_CAPTURED |
+	       CSID_RX_IRQ_PKT_ERRORS, csid->base + CSID_CSI2_RX_IRQ_MASK);
+}
+
+static void csid_pkt_trace_disarm(struct csid_device *csid)
+{
+	if (!csid->pkt_trace.armed)
+		return;
+
+	/* Keep the ISR from tracing and re-arming the capture from here on. */
+	WRITE_ONCE(csid->pkt_trace.armed, false);
+	synchronize_irq(csid->irq);
+
+	writel_relaxed(csid->pkt_trace.rx_mask, csid->base + CSID_CSI2_RX_IRQ_MASK);
+	writel_relaxed(0, csid->base + CSID_CSI2_RX_CAPTURE_CTRL);
+	writel_relaxed(0, csid->base +
+		       CSID_RDI_FORMAT_MEASURE_CFG0(csid->pkt_trace.port));
+	csid_pkt_trace(csid, CSID_PKT_STOP,
+		       readl(csid->base + CSID_CSI2_RX_IRQ_STATUS));
+	cpu_latency_qos_remove_request(&csid->pkt_trace.qos);
+}
+
 static void __csid_ctrl_rdi(struct csid_device *csid, int enable, u8 rdi)
 {
 	int val;
@@ -622,6 +763,11 @@ static void csid_configure_stream(struct csid_device *csid, u8 enable)
 			__csid_configure_rx(csid, &csid->phy, 0);
 			__csid_ctrl_rdi(csid, enable, i);
 		}
+
+	if (enable)
+		csid_pkt_trace_arm(csid);
+	else
+		csid_pkt_trace_disarm(csid);
 }
 
 static int csid_configure_testgen_pattern(struct csid_device *csid, s32 val)
@@ -662,6 +808,9 @@ static irqreturn_t csid_isr(int irq, void *dev)
 #if IS_ENABLED(CONFIG_VIDEO_QCOM_CAMSS_SM7150_IRQ_DIAG)
 	csid_irq_diag_observe(csid, ts, top, rx, status[0]);
 #endif
+	if (READ_ONCE(csid->pkt_trace.armed) &&
+	    (rx & (CSID_RX_IRQ_SHORT_PKT_CAPTURED | CSID_RX_IRQ_PKT_ERRORS)))
+		csid_pkt_trace(csid, CSID_PKT_IRQ, rx);
 	/* Acknowledge exactly the captured values, in the existing bank order. */
 	writel_relaxed(top, csid->base + CSID_TOP_IRQ_CLEAR);
 	writel_relaxed(rx, csid->base + CSID_CSI2_RX_IRQ_CLEAR);
