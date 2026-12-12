@@ -171,6 +171,13 @@
 #define SII902X_MIN_PIXEL_CLOCK_KHZ		25000
 #define SII902X_MAX_PIXEL_CLOCK_KHZ		165000
 
+/*
+ * A 12-bit half-pixel (dual-edge) input is specified up to 82.5 MHz at
+ * IOVCC 1.8 V; only the 72-pin QFN part at IOVCC 3.3 V goes higher
+ * (SiI9022A/SiI9024A data sheet, Table 3.12 and its note 8).
+ */
+#define SII902X_MAX_DDR_PIXEL_CLOCK_KHZ		82500
+
 struct sii902x {
 	struct i2c_client *i2c;
 	struct regmap *regmap;
@@ -519,13 +526,21 @@ static u32 *sii902x_bridge_atomic_get_input_bus_fmts(struct drm_bridge *bridge,
 	return input_fmts;
 }
 
+static int sii902x_max_pixel_clock_khz(struct sii902x *sii902x)
+{
+	return sii902x->bus_width == 12 ? SII902X_MAX_DDR_PIXEL_CLOCK_KHZ :
+					  SII902X_MAX_PIXEL_CLOCK_KHZ;
+}
+
 static int sii902x_bridge_atomic_check(struct drm_bridge *bridge,
 				       struct drm_bridge_state *bridge_state,
 				       struct drm_crtc_state *crtc_state,
 				       struct drm_connector_state *conn_state)
 {
+	struct sii902x *sii902x = bridge_to_sii902x(bridge);
+
 	if (crtc_state->mode.clock < SII902X_MIN_PIXEL_CLOCK_KHZ ||
-	    crtc_state->mode.clock > SII902X_MAX_PIXEL_CLOCK_KHZ)
+	    crtc_state->mode.clock > sii902x_max_pixel_clock_khz(sii902x))
 		return -EINVAL;
 
 	/*
@@ -542,10 +557,12 @@ sii902x_bridge_mode_valid(struct drm_bridge *bridge,
 			  const struct drm_display_info *info,
 			  const struct drm_display_mode *mode)
 {
+	struct sii902x *sii902x = bridge_to_sii902x(bridge);
+
 	if (mode->clock < SII902X_MIN_PIXEL_CLOCK_KHZ)
 		return MODE_CLOCK_LOW;
 
-	if (mode->clock > SII902X_MAX_PIXEL_CLOCK_KHZ)
+	if (mode->clock > sii902x_max_pixel_clock_khz(sii902x))
 		return MODE_CLOCK_HIGH;
 
 	return MODE_OK;
