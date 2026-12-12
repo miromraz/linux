@@ -869,7 +869,6 @@ static int aw9523_init_irq(struct aw9523 *awi, int irq)
 {
 	struct device *dev = awi->dev;
 	struct gpio_irq_chip *girq;
-	int ret;
 
 	if (!device_property_read_bool(dev, "interrupt-controller"))
 		return 0;
@@ -879,11 +878,6 @@ static int aw9523_init_irq(struct aw9523 *awi, int irq)
 		return -ENOMEM;
 
 	mutex_init(&awi->irq->lock);
-
-	ret = devm_request_threaded_irq(dev, irq, NULL, aw9523_irq_thread_func,
-					IRQF_ONESHOT, dev_name(dev), awi);
-	if (ret)
-		return dev_err_probe(dev, ret, "Failed to request irq %d\n", irq);
 
 	awi->parent_irq = irq;
 
@@ -1016,6 +1010,38 @@ static int aw9523_hw_init(struct aw9523 *awi)
 	return regmap_reinit_cache(awi->regmap, &aw9523_regmap);
 }
 
+static void aw9523_release_wake(void *data)
+{
+	struct aw9523 *awi = data;
+	int pin, ret;
+
+	guard(mutex)(&awi->irq->lock);
+	guard(mutex)(&awi->i2c_lock);
+	for (pin = 0; pin < awi->gpio.ngpio; pin++) {
+		if (!(awi->irq->wake_mask & BIT(pin)))
+			continue;
+		ret = irq_set_irq_wake(awi->parent_irq, 0);
+		if (ret)
+			dev_err(awi->dev, "Failed to release wake reference: %d\n", ret);
+		else
+			awi->irq->wake_mask &= ~BIT(pin);
+	}
+}
+
+static void aw9523_reset_action(void *data)
+{
+	struct aw9523 *awi = data;
+	int ret;
+
+	if (awi->vio_vreg != -ENODEV)
+		return;
+
+	guard(mutex)(&awi->i2c_lock);
+	ret = aw9523_hw_init(awi);
+	if (ret)
+		dev_warn(awi->dev, "Failed to reset on release: %d\n", ret);
+}
+
 static int aw9523_probe(struct i2c_client *client)
 {
 	struct device *dev = &client->dev;
@@ -1057,6 +1083,11 @@ static int aw9523_probe(struct i2c_client *client)
 	if (ret)
 		return ret;
 
+	/* Released after the parent IRQ, GPIO domain and pin controller. */
+	ret = devm_add_action_or_reset(dev, aw9523_reset_action, awi);
+	if (ret)
+		return ret;
+
 	pdesc->name = dev_name(dev);
 	pdesc->owner = THIS_MODULE;
 	pdesc->pctlops = &aw9523_pinctrl_ops;
@@ -1080,24 +1111,24 @@ static int aw9523_probe(struct i2c_client *client)
 		return dev_err_probe(dev, PTR_ERR(awi->pctl),
 				     "Cannot register pinctrl");
 
-	return devm_gpiochip_add_data(dev, &awi->gpio, awi);
-}
+	ret = devm_gpiochip_add_data(dev, &awi->gpio, awi);
+	if (ret)
+		return ret;
 
-static void aw9523_remove(struct i2c_client *client)
-{
-	struct aw9523 *awi = i2c_get_clientdata(client);
+	/* The domain must exist before the parent can dispatch nested IRQs. */
+	if (awi->irq) {
+		ret = devm_request_threaded_irq(dev, client->irq, NULL,
+						aw9523_irq_thread_func, IRQF_ONESHOT,
+						dev_name(dev), awi);
+		if (ret)
+			return dev_err_probe(dev, ret, "Failed to request parent IRQ\n");
 
-	/*
-	 * If the chip VIO is connected to a regulator that we can turn
-	 * off, life is easy... otherwise, reinitialize the chip and
-	 * set the pins to hardware defaults before removing the driver
-	 * to leave it in a clean, safe and predictable state.
-	 */
-	if (awi->vio_vreg == -ENODEV) {
-		mutex_lock(&awi->i2c_lock);
-		aw9523_hw_init(awi);
-		mutex_unlock(&awi->i2c_lock);
+		ret = devm_add_action_or_reset(dev, aw9523_release_wake, awi);
+		if (ret)
+			return ret;
 	}
+
+	return 0;
 }
 
 static int aw9523_suspend(struct device *dev)
@@ -1155,7 +1186,6 @@ static struct i2c_driver aw9523_driver = {
 		.pm = pm_sleep_ptr(&aw9523_pm_ops),
 	},
 	.probe = aw9523_probe,
-	.remove = aw9523_remove,
 	.id_table = aw9523_i2c_id_table,
 };
 module_i2c_driver(aw9523_driver);
