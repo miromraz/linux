@@ -45,6 +45,8 @@ struct matrix_keypad {
 	struct mutex lock;
 	bool scan_pending;
 	bool stopped;
+	bool resume_running;
+	bool wake_armed;
 };
 
 /*
@@ -194,6 +196,9 @@ static irqreturn_t matrix_keypad_interrupt(int irq, void *id)
 
 	guard(mutex)(&keypad->lock);
 
+	if (keypad->wake_armed)
+		pm_wakeup_hard_event(keypad->input_dev->dev.parent);
+
 	/*
 	 * See if another IRQ beaten us to it and scheduled the
 	 * scan already. In that case we should not try to
@@ -244,57 +249,108 @@ static void matrix_keypad_stop(struct input_dev *dev)
 	disable_row_irqs(keypad);
 }
 
-static void matrix_keypad_enable_wakeup(struct matrix_keypad *keypad)
+static int matrix_keypad_disable_wakeup(struct matrix_keypad *keypad)
 {
-	int i;
-
-	for_each_clear_bit(i, keypad->wakeup_enabled_irqs,
-			   keypad->num_row_gpios)
-		if (enable_irq_wake(keypad->row_irqs[i]) == 0)
-			__set_bit(i, keypad->wakeup_enabled_irqs);
-}
-
-static void matrix_keypad_disable_wakeup(struct matrix_keypad *keypad)
-{
-	int i;
+	int i, ret, error = 0;
 
 	for_each_set_bit(i, keypad->wakeup_enabled_irqs,
 			 keypad->num_row_gpios) {
-		disable_irq_wake(keypad->row_irqs[i]);
+		ret = disable_irq_wake(keypad->row_irqs[i]);
+		if (ret) {
+			error = ret;
+			continue;
+		}
 		__clear_bit(i, keypad->wakeup_enabled_irqs);
 	}
+	return error;
+}
+
+static void matrix_keypad_cancel_work(void *data)
+{
+	struct matrix_keypad *keypad = data;
+	int ret;
+
+	scoped_guard(mutex, &keypad->lock) {
+		keypad->stopped = true;
+	}
+	cancel_delayed_work_sync(&keypad->work);
+
+	/* free_irq() does not release consumer wake references. */
+	ret = matrix_keypad_disable_wakeup(keypad);
+	if (ret)
+		dev_err(keypad->input_dev->dev.parent,
+			"Failed to release wake IRQs: %d\n", ret);
+}
+
+static int matrix_keypad_enable_wakeup(struct matrix_keypad *keypad)
+{
+	int i, ret;
+
+	for_each_clear_bit(i, keypad->wakeup_enabled_irqs,
+			   keypad->num_row_gpios) {
+		ret = enable_irq_wake(keypad->row_irqs[i]);
+		if (ret)
+			return ret;
+		__set_bit(i, keypad->wakeup_enabled_irqs);
+	}
+	return 0;
 }
 
 static int matrix_keypad_suspend(struct device *dev)
 {
-	struct platform_device *pdev = to_platform_device(dev);
-	struct matrix_keypad *keypad = platform_get_drvdata(pdev);
+	struct matrix_keypad *keypad = dev_get_drvdata(dev);
+	int ret, unwind;
 
 	guard(mutex)(&keypad->input_dev->mutex);
 
-	if (input_device_enabled(keypad->input_dev))
+	/* Arm before stopping scans so a transition cannot silently lose wake. */
+	if (device_may_wakeup(dev)) {
+		scoped_guard(mutex, &keypad->lock)
+			keypad->wake_armed = true;
+
+		ret = matrix_keypad_enable_wakeup(keypad);
+		if (ret) {
+			unwind = matrix_keypad_disable_wakeup(keypad);
+			if (unwind)
+				dev_err(dev, "Failed to unwind wake IRQs: %d\n", unwind);
+			scoped_guard(mutex, &keypad->lock)
+				keypad->wake_armed = false;
+			return ret;
+		}
+	}
+
+	scoped_guard(mutex, &keypad->lock)
+		keypad->resume_running = !keypad->stopped;
+	if (keypad->resume_running)
 		matrix_keypad_stop(keypad->input_dev);
 
-	if (device_may_wakeup(&pdev->dev))
-		matrix_keypad_enable_wakeup(keypad);
+	/*
+	 * Scans leave all columns active; a closed device has the same idle
+	 * configuration from GPIO setup. Do not scan (and acknowledge expander
+	 * inputs) again. A held key must also abort this suspend attempt.
+	 */
+	if (device_may_wakeup(dev) && read_row_state(keypad))
+		pm_wakeup_hard_event(dev);
 
 	return 0;
 }
 
 static int matrix_keypad_resume(struct device *dev)
 {
-	struct platform_device *pdev = to_platform_device(dev);
-	struct matrix_keypad *keypad = platform_get_drvdata(pdev);
+	struct matrix_keypad *keypad = dev_get_drvdata(dev);
+	int ret;
 
 	guard(mutex)(&keypad->input_dev->mutex);
 
-	if (device_may_wakeup(&pdev->dev))
-		matrix_keypad_disable_wakeup(keypad);
+	/* Use recorded successful arms even if wake policy has changed. */
+	ret = matrix_keypad_disable_wakeup(keypad);
+	scoped_guard(mutex, &keypad->lock)
+		keypad->wake_armed = false;
 
-	if (input_device_enabled(keypad->input_dev))
+	if (keypad->resume_running)
 		matrix_keypad_start(keypad->input_dev);
 
-	return 0;
+	return ret;
 }
 
 static DEFINE_SIMPLE_DEV_PM_OPS(matrix_keypad_pm_ops,
@@ -461,6 +517,11 @@ static int matrix_keypad_probe(struct platform_device *pdev)
 
 	input_set_capability(input_dev, EV_MSC, MSC_SCAN);
 	input_set_drvdata(input_dev, keypad);
+
+	err = devm_add_action_or_reset(&pdev->dev, matrix_keypad_cancel_work,
+				       keypad);
+	if (err)
+		return err;
 
 	err = input_register_device(keypad->input_dev);
 	if (err)
