@@ -614,6 +614,10 @@ static void mtk_vcodec_dec_fill_h265_level(struct v4l2_ctrl_config *cfg,
 	case MTK_VDEC_MT8188:
 		cfg->max = V4L2_MPEG_VIDEO_HEVC_LEVEL_5_1;
 		break;
+	case MTK_VDEC_MT6797:
+		/* The vendor capability query reports level 5. */
+		cfg->max = V4L2_MPEG_VIDEO_HEVC_LEVEL_5;
+		break;
 	case MTK_VDEC_MT8195:
 		cfg->max = V4L2_MPEG_VIDEO_HEVC_LEVEL_5_2;
 		break;
@@ -630,6 +634,9 @@ static void mtk_vcodec_dec_fill_h265_profile(struct v4l2_ctrl_config *cfg,
 	case MTK_VDEC_MT8188:
 	case MTK_VDEC_MT8195:
 		cfg->max = V4L2_MPEG_VIDEO_HEVC_PROFILE_MAIN_10;
+		break;
+	case MTK_VDEC_MT6797:
+		cfg->max = V4L2_MPEG_VIDEO_HEVC_PROFILE_MAIN;
 		break;
 	default:
 		cfg->max = V4L2_MPEG_VIDEO_HEVC_PROFILE_MAIN_STILL_PICTURE;
@@ -893,6 +900,9 @@ static void mtk_init_vdec_params(struct mtk_vcodec_dec_ctx *ctx)
 	if (!ctx->dev->vdec_pdata->is_subdev_supported)
 		ctx->dev->dec_capability |=
 			MTK_VDEC_FORMAT_H264_SLICE | MTK_VDEC_FORMAT_MM21;
+	/* MT6797 decodes HEVC through the "hevc" register range. */
+	if (ctx->dev->chip_name == MTK_VDEC_MT6797 && ctx->dev->reg_base[VDEC_HEVC])
+		ctx->dev->dec_capability |= MTK_VDEC_FORMAT_HEVC_FRAME;
 	mtk_vcodec_get_supported_formats(ctx);
 
 	/* Support request api for output plane */
