@@ -54,3 +54,17 @@
 		opp-supported-hw = <0x0f>;
 	};
 };
+
+&soc {
+	/*
+	 * TZ configures the RNG (vendor qrng@793000 has qcom,no-qrng-config),
+	 * so Linux only reads it. GCC_PRNG_AHB_CLK is its interface clock,
+	 * as in the vendor atoll DT.
+	 */
+	rng@793000 {
+		compatible = "qcom,sm7125-trng", "qcom,trng";
+		reg = <0x0 0x00793000 0x0 0x1000>;
+		clocks = <&gcc GCC_PRNG_AHB_CLK>;
+		clock-names = "core";
+	};
+};
