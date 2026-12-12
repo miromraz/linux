@@ -34,11 +34,6 @@
 
 #define VSS_NUM_CHANNELS_MAX		32
 
-/* The board's AFE port format, as set by the sm8250 machine driver fixup. */
-#define Q6CVP_CHANNELS			2
-#define Q6CVP_BITS_PER_SAMPLE		16
-#define Q6CVP_SAMPLE_RATE		48000
-
 /* V2 and V3 share this layout; only the opcode differs. */
 struct vss_ivocproc_cmd_create_full_control_session {
 	struct apr_hdr hdr;
@@ -101,32 +96,34 @@ static int q6cvp_set_param(struct q6voice_session *cvp, struct vss_icommon_cmd_s
 	return q6voice_session_send(cvp, (struct apr_pkt *)cmd);
 }
 
-static int q6cvp_send_channel_info(struct q6voice_session *cvp, u32 param_id)
+static int q6cvp_send_channel_info(struct q6voice_session *cvp, u32 param_id,
+				   const struct q6voice_port *port)
 {
 	struct vss_icommon_cmd_set_param_v2 cmd = {};
 	struct vss_param_vocproc_dev_channel_info *info = &cmd.channel_info;
 	int ret;
 
-	info->num_channels = Q6CVP_CHANNELS;
-	info->bits_per_sample = Q6CVP_BITS_PER_SAMPLE;
-	ret = q6dsp_map_channels(info->channel_mapping, Q6CVP_CHANNELS);
+	info->num_channels = port->channels;
+	info->bits_per_sample = port->bits;
+	ret = q6dsp_map_channels(info->channel_mapping, port->channels);
 	if (ret)
 		return ret;
 
 	return q6cvp_set_param(cvp, &cmd, param_id, sizeof(*info));
 }
 
-static int q6cvp_send_media_format(struct q6voice_session *cvp, u16 port_id, bool tx)
+static int q6cvp_send_media_format(struct q6voice_session *cvp, u16 port_id, bool tx,
+				   const struct q6voice_port *port)
 {
 	struct vss_icommon_cmd_set_param_v2 cmd = {};
 	struct vss_param_endpoint_media_format_info *info = &cmd.media_format;
 	int ret;
 
 	info->port_id = port_id;
-	info->num_channels = Q6CVP_CHANNELS;
-	info->bits_per_sample = Q6CVP_BITS_PER_SAMPLE;
-	info->sample_rate = Q6CVP_SAMPLE_RATE;
-	ret = q6dsp_map_channels(info->channel_mapping, Q6CVP_CHANNELS);
+	info->num_channels = port->channels;
+	info->bits_per_sample = port->bits;
+	info->sample_rate = port->rate;
+	ret = q6dsp_map_channels(info->channel_mapping, port->channels);
 	if (ret)
 		return ret;
 
@@ -146,11 +143,13 @@ static int q6cvp_topology_commit(struct q6voice_session *cvp)
 }
 
 /*
- * Create the vocproc on the AFE DAIs @tx_port and @rx_port. Without
- * calibration data the topologies are the vendor driver's defaults.
+ * Create the vocproc on the AFE ports @tx and @rx in the formats their back
+ * ends run. Without calibration data the topologies are the vendor driver's
+ * defaults.
  */
-struct q6voice_session *q6cvp_session_create(enum q6voice_path_type path,
-					     unsigned int cvd, int tx_port, int rx_port)
+struct q6voice_session *q6cvp_session_create(enum q6voice_path_type path, unsigned int cvd,
+					     const struct q6voice_port *tx,
+					     const struct q6voice_port *rx)
 {
 	struct vss_ivocproc_cmd_create_full_control_session cmd = {
 		.hdr.pkt_size = sizeof(cmd),
@@ -167,8 +166,8 @@ struct q6voice_session *q6cvp_session_create(enum q6voice_path_type path,
 	struct q6voice_session *cvp;
 	int tx_id, rx_id, ret;
 
-	tx_id = q6afe_get_port_id(tx_port);
-	rx_id = q6afe_get_port_id(rx_port);
+	tx_id = q6afe_get_port_id(tx->id);
+	rx_id = q6afe_get_port_id(rx->id);
 	if (tx_id < 0 || rx_id < 0)
 		return ERR_PTR(-EINVAL);
 
@@ -184,15 +183,15 @@ struct q6voice_session *q6cvp_session_create(enum q6voice_path_type path,
 	 * The V3 vocproc takes its device format before the topology commit;
 	 * the echo reference has the RX device format.
 	 */
-	ret = q6cvp_send_channel_info(cvp, VSS_PARAM_VOCPROC_RX_CHANNEL_INFO);
+	ret = q6cvp_send_channel_info(cvp, VSS_PARAM_VOCPROC_RX_CHANNEL_INFO, rx);
 	if (!ret)
-		ret = q6cvp_send_channel_info(cvp, VSS_PARAM_VOCPROC_TX_CHANNEL_INFO);
+		ret = q6cvp_send_channel_info(cvp, VSS_PARAM_VOCPROC_TX_CHANNEL_INFO, tx);
 	if (!ret)
-		ret = q6cvp_send_channel_info(cvp, VSS_PARAM_VOCPROC_EC_REF_CHANNEL_INFO);
+		ret = q6cvp_send_channel_info(cvp, VSS_PARAM_VOCPROC_EC_REF_CHANNEL_INFO, rx);
 	if (!ret && cvd >= Q6VOICE_CVD(2, 3))
-		ret = q6cvp_send_media_format(cvp, rx_id, false);
+		ret = q6cvp_send_media_format(cvp, rx_id, false, rx);
 	if (!ret && cvd >= Q6VOICE_CVD(2, 3))
-		ret = q6cvp_send_media_format(cvp, tx_id, true);
+		ret = q6cvp_send_media_format(cvp, tx_id, true, tx);
 	if (!ret)
 		ret = q6cvp_topology_commit(cvp);
 	if (ret) {

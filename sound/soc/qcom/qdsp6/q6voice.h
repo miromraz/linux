@@ -30,6 +30,14 @@ enum q6voice_path_type {
 
 struct q6voice_service;
 
+/* An AFE port of a vocproc: its DAI ID and the format its back end runs. */
+struct q6voice_port {
+	int id;
+	unsigned int rate;
+	unsigned int channels;
+	unsigned int bits;
+};
+
 struct q6voice_session {
 	struct q6voice_service *svc;
 	struct device *dev;
@@ -69,8 +77,9 @@ extern struct apr_driver q6cvp_driver;
 /* CVD firmware version, as compared by the vendor driver. */
 #define Q6VOICE_CVD(major, minor)	((major) * 100 + (minor))
 
-struct q6voice_session *q6cvp_session_create(enum q6voice_path_type path,
-					     unsigned int cvd, int tx_port, int rx_port);
+struct q6voice_session *q6cvp_session_create(enum q6voice_path_type path, unsigned int cvd,
+					     const struct q6voice_port *tx,
+					     const struct q6voice_port *rx);
 int q6cvp_enable(struct q6voice_session *cvp, bool enable);
 
 #endif /* __Q6VOICE_H__ */

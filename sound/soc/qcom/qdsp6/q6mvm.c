@@ -9,6 +9,7 @@
 #include <linux/device.h>
 #include <linux/jiffies.h>
 #include <linux/of.h>
+#include <linux/of_platform.h>
 #include <linux/string.h>
 #include <linux/unaligned.h>
 #include "q6voice.h"
@@ -227,7 +228,18 @@ static int q6mvm_callback(struct apr_device *adev, const struct apr_resp_pkt *da
 
 static int q6mvm_probe(struct apr_device *adev)
 {
-	return q6voice_service_probe(adev, Q6VOICE_SERVICE_MVM);
+	int ret;
+
+	ret = q6voice_service_probe(adev, Q6VOICE_SERVICE_MVM);
+	if (ret)
+		return ret;
+
+	/* The voice front end DAIs. */
+	ret = devm_of_platform_populate(&adev->dev);
+	if (ret)
+		q6voice_service_remove(adev);
+
+	return ret;
 }
 
 static const struct of_device_id q6mvm_match[] = {
