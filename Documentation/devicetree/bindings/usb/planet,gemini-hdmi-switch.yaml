@@ -14,9 +14,10 @@ description:
   high-speed pins of one USB-C receptacle, through a GPIO-controlled analog
   switch. The HDMI accessory is not a DisplayPort alternate mode partner;
   it is recognised by a detect line that is high while it is plugged. When
-  a partner attaches with the detect line high, the switch is enabled and
-  its select line follows the cable orientation; otherwise it stays
-  disabled.
+  a partner attaches with the detect line high (sampled at the attach and
+  on each rising edge), the switch is enabled and its select line follows
+  the cable orientation until the detach; otherwise it stays disabled and
+  a partner that is given VBUS gets the VBUS load switch turned on.
 
 allOf:
   - $ref: usb-switch.yaml#
@@ -38,6 +39,16 @@ properties:
     maxItems: 1
     description: HDMI accessory detect input, asserted while it is plugged.
 
+  vbus-supply:
+    description:
+      VBUS source of the receptacle, read to tell a partner that is given
+      VBUS from one that supplies it.
+
+  vbus-switch-supply:
+    description:
+      VBUS load switch of the receptacle, turned on for partners other than
+      the HDMI accessory while they are given VBUS.
+
   orientation-switch: true
 
   port: true
@@ -47,6 +58,8 @@ required:
   - enable-gpios
   - select-gpios
   - detect-gpios
+  - vbus-supply
+  - vbus-switch-supply
   - orientation-switch
   - port
 
@@ -61,6 +74,8 @@ examples:
         enable-gpios = <&pio 70 GPIO_ACTIVE_LOW>;
         select-gpios = <&pio 71 GPIO_ACTIVE_HIGH>;
         detect-gpios = <&pio 89 GPIO_ACTIVE_HIGH>;
+        vbus-supply = <&usb_p1_vbus>;
+        vbus-switch-supply = <&usb_p1_sw7226>;
         orientation-switch;
 
         port {
