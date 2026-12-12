@@ -12,6 +12,7 @@
 
 #include <linux/clk.h>
 #include <linux/interrupt.h>
+#include <linux/pm_qos.h>
 #include <media/media-entity.h>
 #include <media/v4l2-ctrls.h>
 #include <media/v4l2-device.h>
@@ -179,6 +180,14 @@ struct csid_device {
 	struct v4l2_ctrl_handler ctrls;
 	struct v4l2_ctrl *testgen_mode;
 	const struct csid_subdev_resources *res;
+	/* CSI-2 packet capture for the camss_csid_pkt tracepoint (gen2) */
+	struct {
+		bool armed;
+		u8 port;
+		u32 rx_mask;
+		u32 capture;
+		struct pm_qos_request qos;
+	} pkt_trace;
 #if IS_ENABLED(CONFIG_VIDEO_QCOM_CAMSS_SM7150_IRQ_DIAG)
 	/* Start/stop serialize with the ISR by disabling this device's IRQ. */
 	struct {
