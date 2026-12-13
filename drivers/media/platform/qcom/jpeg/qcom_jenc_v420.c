@@ -585,6 +585,10 @@ static int jpeg_store_fe_next(struct jenc_context *ectx, struct vb2_buffer *vb2)
 		if (!buff->plns[pln].dma)
 			return -EINVAL;
 
+		/* The fetch engine reads the plane linearly from its first segment */
+		if (sg_dma_len(buff->plns[pln].sgt->sgl) < q->vf.plane_fmt[pln].sizeimage)
+			return -EINVAL;
+
 		buff->plns[pln].size = vb2_plane_size(vb2, pln);
 		if (!buff->plns[pln].size)
 			return -EINVAL;
@@ -878,6 +882,10 @@ static int jpeg_store_we_next(struct jenc_context *ectx, struct vb2_buffer *vb2)
 
 	dma = sg_dma_address(sgt->sgl);
 	if (!dma)
+		return -EINVAL;
+
+	/* The write engine writes the plane linearly from its first segment */
+	if (sg_dma_len(sgt->sgl) < q->vf.plane_fmt[0].sizeimage)
 		return -EINVAL;
 
 	if (!vb2_plane_vaddr(vb2, 0))
