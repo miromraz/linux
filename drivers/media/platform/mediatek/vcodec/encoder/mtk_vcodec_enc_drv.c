@@ -86,27 +86,34 @@ static irqreturn_t mtk_vcodec_enc_irq_handler(int irq, void *priv)
 	struct mtk_vcodec_enc_ctx *ctx;
 	unsigned long flags;
 	void __iomem *addr;
+	unsigned int irq_status;
 	int core_id;
+
+	core_id = dev->venc_pdata->core_id;
+	if (core_id < 0 || core_id >= NUM_MAX_VCODEC_REG_BASE) {
+		dev_err(&dev->plat_dev->dev, "Invalid core id: %d", core_id);
+		return IRQ_HANDLED;
+	}
+
+	addr = dev->reg_base[core_id] + MTK_VENC_IRQ_ACK_OFFSET;
+	irq_status = readl(dev->reg_base[core_id] + MTK_VENC_IRQ_STATUS_OFFSET);
+	clean_irq_status(irq_status, addr);
 
 	spin_lock_irqsave(&dev->irqlock, flags);
 	ctx = dev->curr_ctx;
 	spin_unlock_irqrestore(&dev->irqlock, flags);
 
-	core_id = dev->venc_pdata->core_id;
-	if (core_id < 0 || core_id >= NUM_MAX_VCODEC_REG_BASE) {
-		mtk_v4l2_venc_err(ctx, "Invalid core id: %d, ctx id: %d", core_id, ctx->id);
+	/* An encode that timed out has nobody left to wake: ack and drop it. */
+	if (!ctx) {
+		dev_warn_ratelimited(&dev->plat_dev->dev,
+				     "encoder IRQ without a context, status 0x%x\n",
+				     irq_status);
 		return IRQ_HANDLED;
 	}
 
 	mtk_v4l2_venc_dbg(1, ctx, "id: %d, core id: %d", ctx->id, core_id);
 
-	addr = dev->reg_base[core_id] + MTK_VENC_IRQ_ACK_OFFSET;
-
-	ctx->irq_status = readl(dev->reg_base[core_id] +
-				(MTK_VENC_IRQ_STATUS_OFFSET));
-
-	clean_irq_status(ctx->irq_status, addr);
-
+	ctx->irq_status = irq_status;
 	wake_up_enc_ctx(ctx, MTK_INST_IRQ_RECEIVED, 0);
 	return IRQ_HANDLED;
 }
