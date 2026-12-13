@@ -18,6 +18,7 @@ properties:
   compatible:
     enum:
       - qcom,sc7280-jpeg-enc
+      - qcom,sm7150-jpeg-enc
       - qcom,sm8250-jpeg-enc
 
   reg:
@@ -80,7 +81,9 @@ allOf:
       properties:
         compatible:
           contains:
-            const: qcom,sc7280-jpeg-enc
+            enum:
+              - qcom,sc7280-jpeg-enc
+              - qcom,sm7150-jpeg-enc
     then:
       properties:
         power-domains:
