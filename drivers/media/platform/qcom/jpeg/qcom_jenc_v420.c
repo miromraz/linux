@@ -550,6 +550,30 @@ static int jpeg_deinit(struct qcom_jenc_dev *jenc)
 	return 0;
 }
 
+/*
+ * Stop a job that is still running without masking the interrupts or
+ * powering down, so that the next job can run after it.
+ */
+static int jpeg_abort(struct qcom_jenc_dev *jenc)
+{
+	unsigned long rtime;
+
+	reinit_completion(&jenc->stop_complete);
+
+	jpeg_io_write(jenc, JPEG_V420_REG_HW_CMD, FIELD_PREP(JPEG_V420_CMD_HW_STOP, 1));
+
+	rtime = wait_for_completion_timeout(&jenc->stop_complete,
+					    msecs_to_jiffies(JPEG_STOP_TIMEOUT_MS));
+	if (!rtime) {
+		dev_err(jenc->dev, "encoder HW abort timeout\n");
+		return -ETIME;
+	}
+
+	jpeg_clear_planes_queues(jenc);
+
+	return 0;
+}
+
 static void jpeg_apply_fe_addr(struct jenc_context *ectx, struct qcom_jenc_queue *q,
 			       struct vb2_buffer *vb)
 {
@@ -1537,6 +1561,31 @@ out_unlock:
 	mutex_unlock(&jenc->hw_ref_lock);
 
 	return rc;
+}
+
+/*
+ * qcom_jenc_v420_abort - stop the running job of a context
+ *
+ * Returns true if the job was still running: it is stopped and the caller
+ * completes it. Returns false if the interrupt handler has taken the job
+ * (it completes it) or the job never started.
+ */
+bool qcom_jenc_v420_abort(struct jenc_context *ectx)
+{
+	struct qcom_jenc_dev *jenc = ectx->jenc;
+	unsigned long flags;
+	bool running;
+
+	spin_lock_irqsave(&jenc->hw_lock, flags);
+	running = jenc->actx == ectx;
+	if (running)
+		jenc->actx = NULL;
+	spin_unlock_irqrestore(&jenc->hw_lock, flags);
+
+	if (running)
+		jpeg_abort(jenc);
+
+	return running;
 }
 
 int qcom_jenc_v420_resume(struct qcom_jenc_dev *jenc)

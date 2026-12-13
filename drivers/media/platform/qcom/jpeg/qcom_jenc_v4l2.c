@@ -764,8 +764,29 @@ err_stop:
 	mutex_unlock(&jenc->dev_mutex);
 }
 
+/*
+ * Called by v4l2_m2m_cancel_job() on STREAMOFF and close, which then wait
+ * for v4l2_m2m_job_finish(): a job whose interrupt never comes would block
+ * them forever.
+ */
+static void mop_jpeg_m2m_job_abort(void *priv)
+{
+	struct jenc_context *ectx = priv;
+	struct qcom_jenc_dev *jenc = ectx->jenc;
+	bool running;
+
+	/* device_run() holds dev_mutex until it has started the job */
+	mutex_lock(&jenc->dev_mutex);
+	running = qcom_jenc_v420_abort(ectx);
+	mutex_unlock(&jenc->dev_mutex);
+
+	if (running)
+		jpeg_v4l2_process_cb(ectx, VB2_BUF_STATE_ERROR, 0);
+}
+
 static const struct v4l2_m2m_ops qcom_jpeg_v4l2_m2m_ops = {
 	.device_run	= mop_jpeg_m2m_job_run,
+	.job_abort	= mop_jpeg_m2m_job_abort,
 };
 
 static int iop_jpeg_querycap(struct file *file, void *priv, struct v4l2_capability *cap)
