@@ -8,7 +8,7 @@
 #include <dt-bindings/gce/mediatek,mt6797-gce.h>
 #include <dt-bindings/interrupt-controller/irq.h>
 #include <dt-bindings/interrupt-controller/arm-gic.h>
-#include <dt-bindings/memory/mt6797-larb-port.h>
+#include <dt-bindings/memory/mediatek,mt6797-memory-port.h>
 #include <dt-bindings/pinctrl/mt6797-pinfunc.h>
 #include <dt-bindings/power/mt6797-power.h>
 #include <dt-bindings/phy/phy.h>
@@ -2231,7 +2231,7 @@
 	};
 
 	larb2: larb@1a001000 {
-		compatible = "mediatek,mt6797-smi-larb";
+		compatible = "mediatek,mt6797-smi-larb", "mediatek,mt8167-smi-larb";
 		reg = <0 0x1a001000 0 0x1000>;
 		mediatek,smi = <&smi_common>;
 		power-domains = <&scpsys MT6797_POWER_DOMAIN_ISP>;
@@ -2239,5 +2239,55 @@
 			 <&camsys CLK_CAM_LARB2>;
 		clock-names = "apb", "smi";
 		status = "disabled";
+	};
+
+	seninf: seninf@1a040000 {
+		compatible = "mediatek,mt6797-seninf";
+		reg = <0 0x1a040000 0 0x4000>, <0 0x10217000 0 0x2000>;
+		reg-names = "seninf", "mipi-rx";
+		clocks = <&camsys CLK_CAM_CAMSYS>,
+			 <&camsys CLK_CAM_SENINF>,
+			 <&camsys CLK_CAM_CAMTG>;
+		clock-names = "camsys", "seninf", "camtg";
+		assigned-clocks = <&topckgen CLK_TOP_MUX_CAMTG>;
+		assigned-clock-parents = <&topckgen CLK_TOP_UNIVPLL_D26>;
+		power-domains = <&scpsys MT6797_POWER_DOMAIN_ISP>;
+		#clock-cells = <1>;
+		status = "disabled";
+
+		ports {
+			#address-cells = <1>;
+			#size-cells = <0>;
+
+			seninf_csi1: port@1 {
+				reg = <1>;
+			};
+
+			port@4 {
+				reg = <4>;
+
+				seninf_out: endpoint {
+					remote-endpoint = <&camsv0_in>;
+				};
+			};
+		};
+	};
+
+	camsv0: camsv@1a050000 {
+		compatible = "mediatek,mt6797-camsv";
+		reg = <0 0x1a050000 0 0x1000>;
+		interrupts = <GIC_SPI 252 IRQ_TYPE_LEVEL_LOW>;
+		clocks = <&camsys CLK_CAM_CAMSYS>,
+			 <&camsys CLK_CAM_CAMSV0>;
+		clock-names = "camsys", "camsv";
+		power-domains = <&scpsys MT6797_POWER_DOMAIN_ISP>;
+		iommus = <&m4u M4U_PORT_CAM_SV0>;
+		status = "disabled";
+
+		port {
+			camsv0_in: endpoint {
+				remote-endpoint = <&seninf_out>;
+			};
+		};
 	};
 };
