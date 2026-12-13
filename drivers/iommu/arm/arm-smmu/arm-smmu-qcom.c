@@ -6,6 +6,7 @@
 #include <linux/acpi.h>
 #include <linux/adreno-smmu-priv.h>
 #include <linux/delay.h>
+#include <linux/moduleparam.h>
 #include <linux/of_device.h>
 #include <linux/firmware/qcom/qcom_scm.h>
 #include <linux/platform_device.h>
@@ -430,6 +431,58 @@ static const struct of_device_id qcom_smmu_client_of_match[] __maybe_unused = {
 	{ }
 };
 
+/*
+ * Debug knob (a52q C1): ACTLR of the sc7180-camss context bank. Downstream
+ * (msm-arm-smmu-atoll.dtsi) sets 0x103 (PREFETCH_DEEP | CPRE | CMTLB) for
+ * SIDs 0x800-0xfff; mainline leaves the reset value. -1 = leave it. Writing
+ * the parameter applies it at once (the default domain is attached at boot
+ * and never re-attached); reading it returns the live register.
+ */
+static int qcom_camss_actlr = -1;
+/* ponytail: the camss default domain lives as long as the DT device, i.e. forever */
+static struct arm_smmu_domain *qcom_camss_domain;
+
+/* ponytail: no runtime PM on the sc7180 apps SMMU (no power-domains), so no rpm_get */
+static void qcom_smmu_camss_actlr_apply(struct arm_smmu_domain *smmu_domain)
+{
+	struct arm_smmu_device *smmu = smmu_domain->smmu;
+	int cbndx = smmu_domain->cfg.cbndx;
+	u32 old = arm_smmu_cb_read(smmu, cbndx, ARM_SMMU_CB_ACTLR);
+
+	arm_smmu_cb_write(smmu, cbndx, ARM_SMMU_CB_ACTLR, qcom_camss_actlr);
+	dev_info(smmu->dev, "camss cb%d ACTLR %#x -> %#x\n", cbndx, old,
+		 arm_smmu_cb_read(smmu, cbndx, ARM_SMMU_CB_ACTLR));
+}
+
+static int qcom_camss_actlr_set(const char *val, const struct kernel_param *kp)
+{
+	struct arm_smmu_domain *smmu_domain = READ_ONCE(qcom_camss_domain);
+	int ret = param_set_int(val, kp);
+
+	if (!ret && smmu_domain && qcom_camss_actlr >= 0)
+		qcom_smmu_camss_actlr_apply(smmu_domain);
+	return ret;
+}
+
+static int qcom_camss_actlr_get(char *buf, const struct kernel_param *kp)
+{
+	struct arm_smmu_domain *smmu_domain = READ_ONCE(qcom_camss_domain);
+
+	if (!smmu_domain)
+		return param_get_int(buf, kp);
+	return scnprintf(buf, PAGE_SIZE, "%d cb%d ACTLR %#x\n", qcom_camss_actlr,
+			 smmu_domain->cfg.cbndx,
+			 arm_smmu_cb_read(smmu_domain->smmu, smmu_domain->cfg.cbndx,
+					  ARM_SMMU_CB_ACTLR));
+}
+
+static const struct kernel_param_ops qcom_camss_actlr_ops = {
+	.set = qcom_camss_actlr_set,
+	.get = qcom_camss_actlr_get,
+};
+module_param_cb(qcom_camss_actlr, &qcom_camss_actlr_ops, &qcom_camss_actlr, 0644);
+MODULE_PARM_DESC(qcom_camss_actlr, "debug: ACTLR of the sc7180-camss context bank (-1 = leave)");
+
 static int qcom_smmu_init_context(struct arm_smmu_domain *smmu_domain,
 		struct io_pgtable_cfg *pgtbl_cfg, struct device *dev)
 {
@@ -444,6 +497,12 @@ static int qcom_smmu_init_context(struct arm_smmu_domain *smmu_domain,
 
 	if (client_match)
 		qcom_smmu_set_actlr_dev(dev, smmu, cbndx, client_match);
+
+	if (dev && of_device_is_compatible(dev->of_node, "qcom,sc7180-camss")) {
+		WRITE_ONCE(qcom_camss_domain, smmu_domain);
+		if (qcom_camss_actlr >= 0)
+			qcom_smmu_camss_actlr_apply(smmu_domain);
+	}
 
 	return 0;
 }
