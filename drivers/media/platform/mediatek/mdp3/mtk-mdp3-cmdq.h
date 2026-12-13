@@ -24,6 +24,7 @@ struct mdp_cmdq_param {
 
 struct mdp_cmdq_cmd {
 	struct work_struct auto_release_work;
+	struct delayed_work timeout_work;
 	int sta;
 	struct cmdq_pkt pkt;
 	s32 *event;
