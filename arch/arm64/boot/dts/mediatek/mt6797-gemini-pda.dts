@@ -1402,6 +1402,10 @@
 	};
 };
 
+&cam {
+	status = "okay";
+};
+
 &camsv0 {
 	status = "okay";
 };
