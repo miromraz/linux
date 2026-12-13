@@ -100,6 +100,15 @@ static struct mtk_jpeg_fmt mtk_jpeg_dec_formats[] = {
 		.v_align	= 3,
 		.flags		= MTK_JPEG_FMT_FLAG_CAPTURE,
 	},
+	{
+		.fourcc		= V4L2_PIX_FMT_GREY,
+		.h_sample	= {4},
+		.v_sample	= {4},
+		.colplanes	= 1,
+		.h_align	= 5,
+		.v_align	= 3,
+		.flags		= MTK_JPEG_FMT_FLAG_CAPTURE,
+	},
 };
 
 #define MTK_JPEG_ENC_NUM_FORMATS ARRAY_SIZE(mtk_jpeg_enc_formats)
@@ -1055,6 +1064,8 @@ static int mtk_jpeg_set_dec_dst(struct mtk_jpeg_ctx *ctx,
 		return -EINVAL;
 	}
 
+	/* A grayscale frame has no chroma planes: keep their DMA addresses 0. */
+	memset(fb, 0, sizeof(*fb));
 	for (i = 0; i < dst_buf->num_planes; i++) {
 		if (vb2_plane_size(dst_buf, i) < param->comp_size[i]) {
 			dev_err(ctx->jpeg->dev,
