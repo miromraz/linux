@@ -497,6 +497,23 @@ static int q6voice_reg_write(struct snd_soc_component *component, unsigned int r
 	return 0;
 }
 
+/* DT names the front end by its VOICEMMODE1/CS_VOICE id, not by its index in q6voice_dais[]. */
+static int q6voice_of_xlate_dai_name(struct snd_soc_component *component,
+				     const struct of_phandle_args *args,
+				     const char **dai_name)
+{
+	int i;
+
+	for (i = 0; i < ARRAY_SIZE(q6voice_dais); i++) {
+		if (q6voice_dais[i].id == args->args[0]) {
+			*dai_name = q6voice_dais[i].name;
+			return 0;
+		}
+	}
+
+	return -EINVAL;
+}
+
 static const struct snd_soc_component_driver q6voice_dai_component = {
 	.name = "q6voice-dai",
 	.open = q6voice_pcm_open,
@@ -506,6 +523,7 @@ static const struct snd_soc_component_driver q6voice_dai_component = {
 	.num_dapm_routes = ARRAY_SIZE(q6voice_dapm_routes),
 	.read = q6voice_reg_read,
 	.write = q6voice_reg_write,
+	.of_xlate_dai_name = q6voice_of_xlate_dai_name,
 	/* The routes need the q6afe-dai widgets. */
 	.probe_order = SND_SOC_COMP_ORDER_LATE,
 };
