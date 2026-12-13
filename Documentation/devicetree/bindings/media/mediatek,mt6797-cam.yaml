@@ -1,0 +1,113 @@
+# SPDX-License-Identifier: (GPL-2.0-only OR BSD-2-Clause)
+%YAML 1.2
+---
+$id: http://devicetree.org/schemas/media/mediatek,mt6797-cam.yaml#
+$schema: http://devicetree.org/meta-schemas/core.yaml#
+
+title: MediaTek MT6797 camera ISP pass 1
+
+maintainers:
+  - Julien Etienne <julien.etienne@gmail.com>
+
+description:
+  The ISP pass 1 (CAM_A) takes a sensor interface mux output through its
+  timing generator, and writes the raw frame (IMGO), a resized raw frame
+  (RRZO) and the AE/AWB statistics (AAO) to memory. The shared CAM top
+  block (UNI) next to it holds the flicker statistics DMA (FLKO) and the
+  other DMA engines the two pass 1 blocks share.
+
+properties:
+  compatible:
+    const: mediatek,mt6797-cam
+
+  reg:
+    items:
+      - description: CAM_A registers
+      - description: CAM top (UNI) registers
+
+  reg-names:
+    items:
+      - const: cam
+      - const: uni
+
+  interrupts:
+    items:
+      - description: CAM_A interrupt
+      - description: CAM top (UNI) interrupt
+
+  interrupt-names:
+    items:
+      - const: cam
+      - const: uni
+
+  clocks:
+    items:
+      - description: CAMSYS clock, which clocks the ISP pass 1
+
+  clock-names:
+    items:
+      - const: camsys
+
+  power-domains:
+    maxItems: 1
+
+  iommus:
+    minItems: 1
+    maxItems: 13
+    description:
+      The larb 2 ports of the pass 1 DMA engines, see
+      include/dt-bindings/memory/mediatek,mt6797-memory-port.h. The SMI
+      larb translates only the ports some device lists, and the port the
+      UNI DMA engines use is not known, so list every larb 2 port that is
+      not CAMSV0's.
+
+  port:
+    $ref: /schemas/graph.yaml#/properties/port
+    description: Input from the sensor interface.
+
+required:
+  - compatible
+  - reg
+  - reg-names
+  - interrupts
+  - interrupt-names
+  - clocks
+  - clock-names
+  - power-domains
+  - iommus
+  - port
+
+additionalProperties: false
+
+examples:
+  - |
+    #include <dt-bindings/clock/mt6797-clk.h>
+    #include <dt-bindings/interrupt-controller/arm-gic.h>
+    #include <dt-bindings/interrupt-controller/irq.h>
+    #include <dt-bindings/memory/mediatek,mt6797-memory-port.h>
+    #include <dt-bindings/power/mt6797-power.h>
+
+    soc {
+        #address-cells = <2>;
+        #size-cells = <2>;
+
+        isp@1a004000 {
+            compatible = "mediatek,mt6797-cam";
+            reg = <0 0x1a004000 0 0x1000>, <0 0x1a003000 0 0x1000>;
+            reg-names = "cam", "uni";
+            interrupts = <GIC_SPI 248 IRQ_TYPE_LEVEL_LOW>,
+                         <GIC_SPI 247 IRQ_TYPE_LEVEL_LOW>;
+            interrupt-names = "cam", "uni";
+            clocks = <&camsys CLK_CAM_CAMSYS>;
+            clock-names = "camsys";
+            power-domains = <&scpsys MT6797_POWER_DOMAIN_ISP>;
+            iommus = <&m4u M4U_PORT_CAM_IMGO>, <&m4u M4U_PORT_CAM_RRZO>,
+                     <&m4u M4U_PORT_CAM_AAO>;
+
+            port {
+                cam_in: endpoint {
+                    remote-endpoint = <&seninf_isp_out>;
+                };
+            };
+        };
+    };
