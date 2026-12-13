@@ -1,0 +1,86 @@
+# SPDX-License-Identifier: (GPL-2.0-only OR BSD-2-Clause)
+%YAML 1.2
+---
+$id: http://devicetree.org/schemas/media/mediatek,mt6797-dip.yaml#
+$schema: http://devicetree.org/meta-schemas/core.yaml#
+
+title: MediaTek MT6797 camera ISP pass 2 (DIP)
+
+maintainers:
+  - Julien Etienne <julien.etienne@gmail.com>
+
+description:
+  The DIP (digital image processor, ISP pass 2) is a memory-to-memory
+  engine. It reads a raw Bayer frame (IMGI), runs it through the raw,
+  demosaic, colour, noise reduction and edge blocks, and writes YUV frames
+  through its IMG3O and IMG2O (after the CRZ resizer) DMA engines. Frames
+  wider than its line buffers run in vertical tiles, described by a tile
+  table (TDR) the DIP reads from memory, and its registers can be loaded
+  from memory by its command queue (CQ).
+
+properties:
+  compatible:
+    const: mediatek,mt6797-dip
+
+  reg:
+    maxItems: 1
+
+  interrupts:
+    maxItems: 1
+
+  clocks:
+    items:
+      - description: DIP clock in IMGSYS
+
+  clock-names:
+    items:
+      - const: dip
+
+  power-domains:
+    maxItems: 1
+
+  iommus:
+    minItems: 1
+    maxItems: 8
+    description:
+      The SMI larb 6 ports of the DIP DMA engines, from IMGI to RB (see
+      include/dt-bindings/memory/mediatek,mt6797-memory-port.h). Which
+      port the command queue and the tile table reads go through is not
+      known, so the list should hold every one of them.
+
+required:
+  - compatible
+  - reg
+  - interrupts
+  - clocks
+  - clock-names
+  - power-domains
+  - iommus
+
+additionalProperties: false
+
+examples:
+  - |
+    #include <dt-bindings/clock/mt6797-clk.h>
+    #include <dt-bindings/interrupt-controller/arm-gic.h>
+    #include <dt-bindings/interrupt-controller/irq.h>
+    #include <dt-bindings/memory/mediatek,mt6797-memory-port.h>
+    #include <dt-bindings/power/mt6797-power.h>
+
+    soc {
+        #address-cells = <2>;
+        #size-cells = <2>;
+
+        dip@15022000 {
+            compatible = "mediatek,mt6797-dip";
+            reg = <0 0x15022000 0 0x4500>;
+            interrupts = <GIC_SPI 260 IRQ_TYPE_LEVEL_LOW>;
+            clocks = <&imgsys CLK_IMG_DIP>;
+            clock-names = "dip";
+            power-domains = <&scpsys MT6797_POWER_DOMAIN_ISP>;
+            iommus = <&m4u M4U_PORT_CAM_IMGI>, <&m4u M4U_PORT_CAM_IMG2O>,
+                     <&m4u M4U_PORT_CAM_IMG3O>, <&m4u M4U_PORT_CAM_VIPI>,
+                     <&m4u M4U_PORT_CAM_LCEI>, <&m4u M4U_PORT_CAM_RP>,
+                     <&m4u M4U_PORT_CAM_WR>, <&m4u M4U_PORT_CAM_RB>;
+        };
+    };
