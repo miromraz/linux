@@ -703,6 +703,8 @@
 			regulator-min-microvolt = <2960000>;
 			regulator-max-microvolt = <3304000>;
 			regulator-initial-mode = <RPMH_REGULATOR_MODE_HPM>;
+			/* PAC1934 AVDD; its binding has no supply property */
+			regulator-always-on;
 		};
 
 		vreg_l7c_3p0: ldo7 {
@@ -1008,7 +1010,36 @@
 	status= "okay";
 	clock-frequency = <400000>;
 
-	/* microchip,pac1934 power-monitor@10 */
+	power-monitor@10 {
+		compatible = "microchip,pac1934";
+		reg = <0x10>;
+		#address-cells = <1>;
+		#size-cells = <0>;
+
+		channel@1 {
+			reg = <1>;
+			shunt-resistor-micro-ohms = <10000>;
+			label = "VPH_PWR_S2C_S3C";
+		};
+
+		channel@2 {
+			reg = <2>;
+			shunt-resistor-micro-ohms = <10000>;
+			label = "VPH_PWR_S4C";
+		};
+
+		channel@3 {
+			reg = <3>;
+			shunt-resistor-micro-ohms = <10000>;
+			label = "VPH_PWR_S5C_S6C";
+		};
+
+		channel@4 {
+			reg = <4>;
+			shunt-resistor-micro-ohms = <10000>;
+			label = "VPH_PWR_OLED";
+		};
+	};
 
 	cs35l41_l: speaker-amp@40 { /* EAR */
 		compatible = "cirrus,cs35l41";
