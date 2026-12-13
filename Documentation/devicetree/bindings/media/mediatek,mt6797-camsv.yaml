@@ -1,0 +1,84 @@
+# SPDX-License-Identifier: (GPL-2.0-only OR BSD-2-Clause)
+%YAML 1.2
+---
+$id: http://devicetree.org/schemas/media/mediatek,mt6797-camsv.yaml#
+$schema: http://devicetree.org/meta-schemas/core.yaml#
+
+title: MediaTek MT6797 camera SV
+
+maintainers:
+  - Julien Etienne <julien.etienne@gmail.com>
+
+description:
+  A camera SV (CAMSV) block writes the raw frames of one sensor interface
+  output to memory, without image processing.
+
+properties:
+  compatible:
+    const: mediatek,mt6797-camsv
+
+  reg:
+    maxItems: 1
+
+  interrupts:
+    maxItems: 1
+
+  clocks:
+    items:
+      - description: CAMSYS register clock
+      - description: CAMSV clock
+
+  clock-names:
+    items:
+      - const: camsys
+      - const: camsv
+
+  power-domains:
+    maxItems: 1
+
+  iommus:
+    maxItems: 1
+
+  port:
+    $ref: /schemas/graph.yaml#/properties/port
+    description: Input from the sensor interface.
+
+required:
+  - compatible
+  - reg
+  - interrupts
+  - clocks
+  - clock-names
+  - power-domains
+  - iommus
+  - port
+
+additionalProperties: false
+
+examples:
+  - |
+    #include <dt-bindings/clock/mt6797-clk.h>
+    #include <dt-bindings/interrupt-controller/arm-gic.h>
+    #include <dt-bindings/memory/mediatek,mt6797-memory-port.h>
+    #include <dt-bindings/power/mt6797-power.h>
+
+    soc {
+        #address-cells = <2>;
+        #size-cells = <2>;
+
+        camsv@1a050000 {
+            compatible = "mediatek,mt6797-camsv";
+            reg = <0 0x1a050000 0 0x1000>;
+            interrupts = <GIC_SPI 252 IRQ_TYPE_LEVEL_LOW>;
+            clocks = <&camsys CLK_CAM_CAMSYS>, <&camsys CLK_CAM_CAMSV0>;
+            clock-names = "camsys", "camsv";
+            power-domains = <&scpsys MT6797_POWER_DOMAIN_ISP>;
+            iommus = <&m4u M4U_PORT_CAM_SV0>;
+
+            port {
+                endpoint {
+                    remote-endpoint = <&seninf_out>;
+                };
+            };
+        };
+    };
