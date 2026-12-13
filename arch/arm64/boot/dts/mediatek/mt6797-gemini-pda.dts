@@ -369,6 +369,14 @@
 	status = "okay";
 };
 
+&cam {
+	status = "okay";
+};
+
+&camsv0 {
+	status = "okay";
+};
+
 /*
  * The CCI shares the DA9214 buck A rail with the Cortex-A53 clusters and
  * requests the voltage its own frequency needs.
@@ -649,6 +657,34 @@
 	pinctrl-names = "default";
 	pinctrl-0 = <&i2c3_pins_a>;
 	status = "okay";
+
+	/*
+	 * Front camera: Hynix Hi-556 ("SP5509" in the vendor tree), 2 CSI-2
+	 * lanes into the second sensor interface, master clock CMMCLK1.
+	 */
+	camera@20 {
+		compatible = "hynix,hi556";
+		reg = <0x20>;
+		pinctrl-names = "default";
+		pinctrl-0 = <&camera_front_pins>;
+		clocks = <&seninf 1>;
+		clock-names = "clk";
+		dovdd-supply = <&mt6351_vcamio_reg>;
+		avdd-supply = <&mt6351_vcama_reg>;
+		dvdd-supply = <&mt6351_vcamd_reg>;
+		reset-gpios = <&pio 33 GPIO_ACTIVE_LOW>;
+		powerdown-gpios = <&pio 29 GPIO_ACTIVE_LOW>;
+		orientation = <0>;
+		rotation = <0>;
+
+		port {
+			hi556_out: endpoint {
+				remote-endpoint = <&seninf_csi1_in>;
+				data-lanes = <1 2>;
+				link-frequencies = /bits/ 64 <440000000>;
+			};
+		};
+	};
 
 	/*
 	 * Awinic AW9120 20-channel constant-current LED controller on I2C3
@@ -962,6 +998,10 @@
 	status = "okay";
 };
 
+&larb2 {
+	status = "okay";
+};
+
 &mfg_async {
 	/*
 	 * Keep the GPU (MFG) rail up while the MFG_ASYNC/MFG power domains
@@ -1093,6 +1133,28 @@
 		regulator-max-microvolt = <950000>;
 		regulator-boot-on;
 		regulator-always-on;
+	};
+
+	/* Front camera (Hi-556): off until its driver powers it. */
+	mt6351_vcama_reg: ldo-vcama {
+		regulator-name = "vcama";
+		regulator-min-microvolt = <2800000>;
+		regulator-max-microvolt = <2800000>;
+		regulator-enable-ramp-delay = <264>;
+	};
+
+	mt6351_vcamd_reg: ldo-vcamd {
+		regulator-name = "vcamd";
+		regulator-min-microvolt = <1210000>;
+		regulator-max-microvolt = <1210000>;
+		regulator-enable-ramp-delay = <264>;
+	};
+
+	mt6351_vcamio_reg: ldo-vcamio {
+		regulator-name = "vcamio";
+		regulator-min-microvolt = <1800000>;
+		regulator-max-microvolt = <1800000>;
+		regulator-enable-ramp-delay = <220>;
 	};
 };
 
@@ -1246,6 +1308,17 @@
 		};
 	};
 
+	camera_front_pins: camera-front-pins {
+		pins-mclk {
+			pinmux = <MT6797_GPIO31__FUNC_CMMCLK1>;
+		};
+
+		pins-ctrl {
+			pinmux = <MT6797_GPIO29__FUNC_GPIO29>,
+				 <MT6797_GPIO33__FUNC_GPIO33>;
+		};
+	};
+
 	panel_pins: panel-pins {
 		pins-reset {
 			pinmux = <MT6797_GPIO180__FUNC_GPIO180>;
@@ -1339,6 +1412,17 @@
 
 	/* U-Boot falls back to another boot entry when this is not cleared. */
 	mediatek,bootcount;
+};
+
+&seninf {
+	status = "okay";
+};
+
+&seninf_csi1 {
+	seninf_csi1_in: endpoint {
+		remote-endpoint = <&hi556_out>;
+		data-lanes = <1 2>;
+	};
 };
 
 &ssusb {
