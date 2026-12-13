@@ -1144,7 +1144,9 @@ irqreturn_t qcom_jenc_v420_irq_bot(int irq, void *data)
 
 	irq_status = READ_ONCE(jenc->pending_irq_status);
 
-	if (FIELD_GET(JPEG_V420_IRQ_STATUS_SESSION_DONE, irq_status)) {
+	/* A session error with SESSION_DONE is reported by the error path below */
+	if (FIELD_GET(JPEG_V420_IRQ_STATUS_SESSION_DONE, irq_status) &&
+	    !FIELD_GET(JPEG_V420_IRQ_STATUS_SESION_ERROR_MSK, irq_status)) {
 		struct jenc_context *ctx;
 
 		spin_lock_irqsave(&jenc->hw_lock, flags);
