@@ -108,7 +108,9 @@ static int config_rdma_frame(struct mdp_comp_ctx *ctx,
 	/* Setup smi control */
 	MM_REG_WRITE_MASK(cmd, subsys_id, base, MDP_RDMA_GMCIF_CON,
 			  (7 <<  4) + //burst type to 8
-			  (1 << 16),  //enable pre-ultra
+			  (1 << 16) + //enable pre-ultra
+			  //command divider for MT6797
+			  (mdp_cfg && mdp_cfg->rdma_mt6797_dmabuf ? BIT(0) : 0),
 			  0x00030071);
 
 	/* Setup source frame info */
@@ -216,6 +218,22 @@ static int config_rdma_frame(struct mdp_comp_ctx *ctx,
 		reg = CFG_COMP(MT8195, ctx->param, rdma.transform);
 	MM_REG_WRITE_MASK(cmd, subsys_id, base, MDP_RDMA_TRANSFORM_0,
 			  reg, 0x0F110000);
+
+	if (mdp_cfg && mdp_cfg->rdma_mt6797_dmabuf) {
+		/* the same for every format and size */
+		MM_REG_WRITE(cmd, subsys_id, base, MT6797_RDMA_DMAULTRA_CON_0,
+			     0x08080808);
+		MM_REG_WRITE(cmd, subsys_id, base, MT6797_RDMA_DMAULTRA_CON_1,
+			     0x04040404);
+		MM_REG_WRITE(cmd, subsys_id, base, MT6797_RDMA_DMAULTRA_CON_2,
+			     0x04040404);
+		MM_REG_WRITE_MASK(cmd, subsys_id, base, MT6797_RDMA_DMABUF_CON_0,
+				  0x07000024, 0x0700007f);
+		MM_REG_WRITE_MASK(cmd, subsys_id, base, MT6797_RDMA_DMABUF_CON_1,
+				  0x03000013, 0x0700003f);
+		MM_REG_WRITE_MASK(cmd, subsys_id, base, MT6797_RDMA_DMABUF_CON_2,
+				  0x03000013, 0x0700001f);
+	}
 
 	if (!mdp_cfg || !mdp_cfg->rdma_esl_setting)
 		goto rdma_config_done;
@@ -446,7 +464,9 @@ static int config_rsz_frame(struct mdp_comp_ctx *ctx,
 		reg = CFG_COMP(MT8183, ctx->param, rsz.control2);
 	else if (CFG_CHECK(MT8195, p_id))
 		reg = CFG_COMP(MT8195, ctx->param, rsz.control2);
-	MM_REG_WRITE_MASK(cmd, subsys_id, base, PRZ_CONTROL_2, reg, 0x0FFFC290);
+	if (!mdp_cfg || !mdp_cfg->rsz_no_control2)
+		MM_REG_WRITE_MASK(cmd, subsys_id, base, PRZ_CONTROL_2, reg,
+				  0x0FFFC290);
 
 	if (CFG_CHECK(MT8183, p_id))
 		reg = CFG_COMP(MT8183, ctx->param, rsz.coeff_step_x);
@@ -479,7 +499,9 @@ static int config_rsz_subfrm(struct mdp_comp_ctx *ctx,
 		reg = CFG_COMP(MT8183, ctx->param, rsz.subfrms[index].control2);
 	else if (CFG_CHECK(MT8195, p_id))
 		reg = CFG_COMP(MT8195, ctx->param, rsz.subfrms[index].control2);
-	MM_REG_WRITE_MASK(cmd, subsys_id, base, PRZ_CONTROL_2, reg, 0x00003800);
+	if (!mdp_cfg || !mdp_cfg->rsz_no_control2)
+		MM_REG_WRITE_MASK(cmd, subsys_id, base, PRZ_CONTROL_2, reg,
+				  0x00003800);
 
 	if (CFG_CHECK(MT8183, p_id))
 		reg = CFG_COMP(MT8183, ctx->param, rsz.subfrms[index].src);
@@ -703,6 +725,9 @@ static int config_wrot_frame(struct mdp_comp_ctx *ctx,
 		reg = CFG_COMP(MT8195, ctx->param, wrot.pre_ultra);
 		MM_REG_WRITE_MASK(cmd, subsys_id, base, VIDO_DMA_PREULTRA, reg,
 				  0x00FFFFFF);
+	} else if (mdp_cfg && mdp_cfg->wrot_mt6797_preultra) {
+		/* high 0x60, low 0x5c */
+		MM_REG_WRITE(cmd, subsys_id, base, VIDO_DMA_PREULTRA, 0x6005c);
 	}
 
 	/* Write frame Y pitch */
@@ -1480,6 +1505,9 @@ static const struct mdp_comp_ops *mdp_comp_ops[MDP_COMP_TYPE_COUNT] = {
 
 static const struct of_device_id mdp_comp_dt_ids[] __maybe_unused = {
 	{
+		.compatible = "mediatek,mt6797-mdp3-rdma",
+		.data = (void *)MDP_COMP_TYPE_RDMA,
+	}, {
 		.compatible = "mediatek,mt8183-mdp3-rdma",
 		.data = (void *)MDP_COMP_TYPE_RDMA,
 	}, {
