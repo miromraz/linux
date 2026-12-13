@@ -68,6 +68,7 @@
 #define		STATUS_0_RESET_ACK			BIT(31)
 
 #define VFE_IRQ_STATUS_1				(0x070)
+#define		STATUS_1_RDI_OVERFLOW			GENMASK(5, 2)
 #define		STATUS_1_VIOLATION			BIT(7)
 #define		STATUS_1_BUS_BDG_HALT_ACK		BIT(8)
 #define		STATUS_1_RDI_SOF(n)			BIT((n) + 27)
@@ -347,6 +348,18 @@ static irqreturn_t vfe_isr(int irq, void *dev)
 
 	writel_relaxed(CMD_GLOBAL_CLEAR, vfe->base + VFE_IRQ_CMD);
 	writel_relaxed(1, vfe->base + VFE_BUS_IRQ_CLEAR_GLOBAL);
+
+	/*
+	 * An RDI overflow (IRQ_STATUS_1 bits 2-5, the downstream driver's
+	 * rdi_overflow_mask 0x3c) re-asserts after every clear while the write
+	 * master is stalled, millions of times a second, and starves the CPU
+	 * into a watchdog reset. Nothing here handles it, so mask it until the
+	 * next start re-enables every interrupt (vfe_enable_irq_common()).
+	 */
+	if (status1 & STATUS_1_RDI_OVERFLOW)
+		writel_relaxed(readl_relaxed(vfe->base + VFE_IRQ_MASK_1) &
+			       ~(status1 & STATUS_1_RDI_OVERFLOW),
+			       vfe->base + VFE_IRQ_MASK_1);
 
 	if (status0 & STATUS_0_RESET_ACK)
 		vfe->isr_ops.reset_ack(vfe);
