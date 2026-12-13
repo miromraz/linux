@@ -1479,6 +1479,7 @@
 
 			power-controller {
 				compatible = "mediatek,mt6351-pwrc";
+				#power-domain-cells = <0>;
 			};
 
 			rtc: rtc {
