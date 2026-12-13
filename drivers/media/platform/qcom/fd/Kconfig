@@ -1,0 +1,18 @@
+# SPDX-License-Identifier: GPL-2.0-only
+config VIDEO_QCOM_FD
+	tristate "Qualcomm camera face detector"
+	depends on V4L_MEM2MEM_DRIVERS
+	depends on VIDEO_DEV
+	depends on ARCH_QCOM || COMPILE_TEST
+	depends on COMMON_CLK && OF && PM
+	select PM_OPP
+	select VIDEOBUF2_DMA_CONTIG
+	select V4L2_MEM2MEM_DEV
+	help
+	  Memory-to-memory driver for the face detector (FD 5.0.1) in the
+	  camera subsystem of Qualcomm SM7150 SoCs: finds faces in an 8-bit
+	  luma frame and returns their position, size, angle and pose in a
+	  driver-private metadata format.
+
+	  To compile this driver as a module, choose M here: the module
+	  will be called qcom-fd.

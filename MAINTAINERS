@@ -22969,6 +22969,14 @@ F:	drivers/bluetooth/btqca.[ch]
 F:	drivers/bluetooth/btqcomsmd.c
 F:	drivers/bluetooth/hci_qca.c
 
+QUALCOMM CAMERA FACE DETECTOR DRIVER
+M:	Miroslav Mráz <mraz.miro@seznam.cz>
+L:	linux-media@vger.kernel.org
+L:	linux-arm-msm@vger.kernel.org
+S:	Maintained
+F:	Documentation/devicetree/bindings/media/qcom,sm7150-fd.yaml
+F:	drivers/media/platform/qcom/fd/
+
 QUALCOMM CAMERA SUBSYSTEM DRIVER
 M:	Bryan O'Donoghue <bryan.odonoghue@linaro.org>
 R:	Vladimir Zapolskiy <vladimir.zapolskiy@linaro.org>
