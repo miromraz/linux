@@ -1522,3 +1522,7 @@
 &vcodec_dec {
 	status = "okay";
 };
+
+&vcodec_enc {
+	status = "okay";
+};
