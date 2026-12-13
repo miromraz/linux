@@ -1422,6 +1422,18 @@
 	status = "okay";
 };
 
+&larb3 {
+	status = "okay";
+};
+
+&jpeg_encoder {
+	status = "okay";
+};
+
+&jpeg_decoder {
+	status = "okay";
+};
+
 &{/} {
 	hall_gpio_keys: gpio-keys {
 		compatible = "gpio-keys";
