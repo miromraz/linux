@@ -900,6 +900,7 @@ struct v4l2_pix_format {
 /* Vendor specific - used for the MediaTek MT6797 ISP */
 #define V4L2_META_FMT_MT6797_ISP_STATS	v4l2_fourcc('M', '6', '7', 'S') /* MediaTek MT6797 ISP 3A Statistics */
 #define V4L2_META_FMT_MT6797_ISP_PARAMS	v4l2_fourcc('M', 'P', '1', 'P') /* MediaTek MT6797 ISP Pass 1 Parameters */
+#define V4L2_META_FMT_MT6797_DIP_PARAMS	v4l2_fourcc('M', '6', '7', 'P') /* MediaTek MT6797 DIP Parameters */
 
 #ifdef __KERNEL__
 /*
