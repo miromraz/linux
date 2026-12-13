@@ -130,7 +130,8 @@ void mdp_video_device_release(struct video_device *vdev)
 		if (mdp->cmdq_clt[i])
 			cmdq_mbox_destroy(mdp->cmdq_clt[i]);
 
-	scp_put(mdp->scp);
+	if (mdp->scp)
+		scp_put(mdp->scp);
 
 	destroy_workqueue(mdp->job_wq);
 	destroy_workqueue(mdp->clock_wq);
@@ -150,7 +151,10 @@ void mdp_video_device_release(struct video_device *vdev)
 			mtk_mutex_put(m);
 	}
 
-	mdp_vpu_shared_mem_free(&mdp->vpu);
+	if (mdp->mdp_data->gen_config)
+		kvfree(mdp->vpu.config);
+	else
+		mdp_vpu_shared_mem_free(&mdp->vpu);
 	v4l2_m2m_release(mdp->m2m_dev);
 	video_device_release(vdev);
 	kfree(mdp);
@@ -284,24 +288,37 @@ static int mdp_probe(struct platform_device *pdev)
 		goto err_destroy_job_wq;
 	}
 
-	mdp->scp = scp_get(pdev);
-	if (!mdp->scp) {
-		mm_pdev = __get_pdev_by_id(pdev, NULL, MDP_INFRA_SCP);
-		if (WARN_ON(!mm_pdev)) {
-			dev_err(&pdev->dev, "Could not get scp device\n");
-			ret = -ENODEV;
+	if (mdp->mdp_data->gen_config) {
+		/* filled by gen_config() for each job, read by the CPU only */
+		mdp->vpu.config_size = sizeof(struct img_config);
+		mdp->vpu.config = kvzalloc(mdp->vpu.config_size, GFP_KERNEL);
+		if (!mdp->vpu.config) {
+			ret = -ENOMEM;
 			goto err_destroy_clock_wq;
 		}
-		mdp->scp = platform_get_drvdata(mm_pdev);
-	}
+	} else {
+		mdp->scp = scp_get(pdev);
+		if (!mdp->scp) {
+			mm_pdev = __get_pdev_by_id(pdev, NULL, MDP_INFRA_SCP);
+			if (WARN_ON(!mm_pdev)) {
+				dev_err(&pdev->dev, "Could not get scp device\n");
+				ret = -ENODEV;
+				goto err_destroy_clock_wq;
+			}
+			mdp->scp = platform_get_drvdata(mm_pdev);
+			/* otherwise scp_put() drops this reference */
+			if (!mdp->scp)
+				put_device(&mm_pdev->dev);
+		}
 
-	if (!mdp->scp) {
-		ret = -EPROBE_DEFER;
-		goto err_destroy_clock_wq;
-	}
+		if (!mdp->scp) {
+			ret = -EPROBE_DEFER;
+			goto err_destroy_clock_wq;
+		}
 
-	mdp->rproc_handle = scp_get_rproc(mdp->scp);
-	dev_dbg(&pdev->dev, "MDP rproc_handle: %p", mdp->rproc_handle);
+		mdp->rproc_handle = scp_get_rproc(mdp->scp);
+		dev_dbg(&pdev->dev, "MDP rproc_handle: %p", mdp->rproc_handle);
+	}
 
 	mutex_init(&mdp->vpu_lock);
 	mutex_init(&mdp->m2m_lock);
@@ -344,7 +361,9 @@ err_unregister_device:
 err_mbox_destroy:
 	while (--i >= 0)
 		cmdq_mbox_destroy(mdp->cmdq_clt[i]);
-	scp_put(mdp->scp);
+	if (mdp->scp)
+		scp_put(mdp->scp);
+	kvfree(mdp->vpu.config);
 err_destroy_clock_wq:
 	destroy_workqueue(mdp->clock_wq);
 err_destroy_job_wq:
