@@ -237,6 +237,7 @@ int icp_hfi_match_session_response(const void *buf, size_t size, u32 type,
 	struct icp_hfi_session_result value = {};
 	size_t payload_size, user_arg_offset;
 	bool opaque_payload = false;
+	u32 error;
 
 	if (!result || !cookie1 || !cookie2)
 		return -EINVAL;
@@ -283,14 +284,15 @@ int icp_hfi_match_session_response(const void *buf, size_t size, u32 type,
 			return -EAGAIN;
 		if (opaque_payload && size != sizeof(struct icp_hfi_async_ack) + payload_size)
 			return -EPROTO;
+		error = get_unaligned_le32(data + 28);
 		/* A firmware error may have no command-specific result payload. */
-		if (get_unaligned_le32(data + 28))
+		if (error && (opcode != ICP_HFI_OP_IPE_ABORT || error != ICP_HFI_ERR_ABORTED))
 			return -EREMOTEIO;
 		if (size != sizeof(struct icp_hfi_async_ack) + payload_size)
 			return -EPROTO;
 		if (!opaque_payload) {
 			data += sizeof(struct icp_hfi_async_ack);
-			if (get_unaligned_le32(data))
+			if (get_unaligned_le32(data) != (error ? ICP_HFI_STATUS_ABORTED : 0))
 				return -EREMOTEIO;
 			if (get_unaligned_le64(data + user_arg_offset))
 				return -EPROTO;
