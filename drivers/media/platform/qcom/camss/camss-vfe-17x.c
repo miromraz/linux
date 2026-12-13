@@ -9,6 +9,7 @@
 
 #include <linux/interrupt.h>
 #include <linux/io.h>
+#include <linux/iommu.h>
 #include <linux/iopoll.h>
 
 #include "camss.h"
@@ -294,6 +295,51 @@ static void vfe_enable_irq_common(struct vfe_device *vfe)
 	writel_relaxed(~0u, vfe->base + VFE_BUS_IRQ_MASK(2));
 }
 
+/*
+ * A stalled RDI start (SM7125, C1) makes the write master issue writes at
+ * IOVA 0, and each such start faults the camss SMMU context bank. The DMA
+ * API never allocates IOVA 0; map a zeroed page there so a stalled start
+ * costs no context fault.
+ */
+struct vfe_iova0_guard {
+	struct iommu_domain *domain;
+	struct page *page;
+};
+
+static void vfe_iova0_guard_release(void *data)
+{
+	struct vfe_iova0_guard *g = data;
+
+	iommu_unmap(g->domain, 0, PAGE_SIZE);
+	__free_page(g->page);
+}
+
+static void vfe_iova0_guard(struct device *dev)
+{
+	struct iommu_domain *domain = iommu_get_domain_for_dev(dev);
+	struct vfe_iova0_guard *g;
+
+	/* Once per camss device: the second VFE finds it mapped */
+	if (!domain || iommu_iova_to_phys(domain, 0))
+		return;
+
+	g = devm_kzalloc(dev, sizeof(*g), GFP_KERNEL);
+	if (!g)
+		return;
+	g->domain = domain;
+	g->page = alloc_page(GFP_KERNEL | __GFP_ZERO);
+	if (!g->page)
+		return;
+	if (iommu_map(domain, 0, page_to_phys(g->page), PAGE_SIZE,
+		      IOMMU_READ | IOMMU_WRITE, GFP_KERNEL)) {
+		__free_page(g->page);
+		dev_warn(dev, "IOVA 0 guard page not mapped\n");
+		return;
+	}
+	if (devm_add_action_or_reset(dev, vfe_iova0_guard_release, g))
+		dev_warn(dev, "IOVA 0 guard page not kept\n");
+}
+
 static void vfe_isr_halt_ack(struct vfe_device *vfe)
 {
 	complete(&vfe->halt_complete);
@@ -546,6 +592,8 @@ static void vfe_subdev_init(struct device *dev, struct vfe_device *vfe)
 {
 	vfe->isr_ops = vfe_isr_ops_170;
 	vfe->video_ops = vfe_video_ops_170;
+
+	vfe_iova0_guard(dev);
 }
 
 const struct vfe_hw_ops vfe_ops_170 = {
