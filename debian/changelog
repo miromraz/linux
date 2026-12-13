@@ -1,0 +1,181 @@
+linux-sunfish (7.2.8-sm7150-camera2-20261112.11) unstable; urgency=medium
+
+  * Add bounded, next-start SM7150 CRC/frame IRQ observation.
+
+ -- Miroslav Mraz <miro@cotg.cz>  Thu, 12 Nov 2026 03:35:00 +0000
+
+linux-sunfish (7.2.8-sm7150-camera2-20261112.10) unstable; urgency=medium
+
+  * Build the private, next-start SM7150 PHY auxiliary comparison.
+
+ -- Miroslav Mraz <miro@cotg.cz>  Thu, 12 Nov 2026 02:30:00 +0000
+
+linux-sunfish (7.2.8-sm7150-camera2-20261112.9) unstable; urgency=medium
+
+  * Observe actual RDI STREAMOFF without changing receiver configuration.
+
+ -- Miroslav Mraz <miro@cotg.cz>  Thu, 12 Nov 2026 01:10:00 +0000
+
+linux-sunfish (7.2.8-sm7150-camera2-20261112.8) trixie; urgency=medium
+
+  * Add opt-in read-only Titan 170 CSI receiver snapshots for PN9 data-integrity
+    investigation, without changing interrupts, timing or statistics trust.
+  * Record packet/ECC/CRC counters and lane/RDI observations around streaming;
+    limit register access to the validated full SM7150 CSID layout.
+  * Exercise actual trace callbacks, disabled/layout gates and stream ordering.
+
+ -- Miroslav Mraz <mraz.miro@seznam.cz>  Thu, 12 Nov 2026 00:45:00 +0000
+
+linux-sunfish (7.2.8-sm7150-camera2-20261111.7) trixie; urgency=medium
+
+  * Allocate Titan 170 PIX staging as noncontiguous pages with a contiguous
+    device address, avoiding the full-resolution dependency on the CMA pool.
+  * Synchronize each CPU scatterlist entry and its kernel mapping, preserving
+    the original allocation table through completion, cleanup and quarantine.
+  * Exercise allocation failures, DMA address bounds and merged scatterlists
+    through the DMA framework; retain unverified statistics and the IFE path.
+
+ -- Miroslav Mraz <mraz.miro@seznam.cz>  Wed, 11 Nov 2026 23:20:00 +0000
+
+linux-sunfish (7.2.8-sm7150-camera2-20261111.6) trixie; urgency=medium
+
+  * Reject active sensor-format changes while streaming, preserving TRY state.
+  * Cache idle control/mode changes and apply them during stream-on, avoiding
+    partial format programming while runtime PM still reports active.
+  * Preserve stream/PM state on failed startup and duplicate stream requests.
+  * Refresh exposure limits after mode changes even when the numeric VBLANK
+    stays unchanged, and verify the real V4L2/CCI startup and error paths.
+
+ -- Miroslav Mraz <mraz.miro@seznam.cz>  Wed, 11 Nov 2026 15:20:00 +0000
+
+linux-sunfish (7.2.8-sm7150-camera2-20261111.5) trixie; urgency=medium
+
+  * Cluster main-sensor exposure and gains under the stock group-hold sequence,
+    preserving the dynamic exposure range and committed VBLANK snapshots.
+  * Propagate nested clamp/transfer errors and always attempt hold release.
+  * Bound the initial exposure control to the configured frame length.
+  * Add actual V4L2/CCI fault and range tests; retain the disabled ICP provider
+    and combined voice/modem/fingerprint baseline. Hardware remains unqualified.
+
+ -- Miroslav Mraz <mraz.miro@seznam.cz>  Wed, 11 Nov 2026 14:40:00 +0000
+
+linux-sunfish (7.2.8-sm7150-camera2-20261111.4) trixie; urgency=medium
+
+  * Correct IMX363 analogue limits to the stock 512/(512-code), 0..448 model.
+  * Use stock Q8.8 digital gain: 256..4096, with unity 256 at startup rather
+    than the inherited 1024 default that applied an unreported 4x gain.
+  * Pair with the corrected IMX363 libcamera helper and startup gain contract;
+    the earlier experimental camera packages are superseded for deployment.
+
+ -- Miroslav Mraz <mraz.miro@seznam.cz>  Wed, 11 Nov 2026 14:00:00 +0000
+
+linux-sunfish (7.2.8-sm7150-camera2-20261111.3) trixie; urgency=medium
+
+  * Package the SM7150 A5 firmware/HFI provider as a module, with the device
+    tree node disabled until boot, shutdown and IFE coexistence are measured.
+  * Split ICP stream ownership from CAMSS and hold clock, power and voltage
+    resources coherently across firmware boot and bounded shutdown.
+  * Keep this experiment in a camera2 module namespace, separate from the
+    staged camera1 main-sensor candidate and working voice/fingerprint fallback.
+
+ -- Miroslav Mraz <mraz.miro@seznam.cz>  Wed, 11 Nov 2026 13:30:00 +0000
+
+linux-sunfish (7.2.8-sm7150-camera1-20261111.2) trixie; urgency=medium
+
+  * Report the accessible sensor array and distinguish its VT timing clock
+    from the CSI-2 output clock; keep the endpoint link frequency in sync.
+  * Restrict the sensor configuration to the implemented four-lane mode.
+  * Keep all SM7150 Bayer phases unverified for AWB statistics until measured;
+    a sensor flip must not inherit another board's qualification.
+
+ -- Miroslav Mraz <mraz.miro@seznam.cz>  Wed, 11 Nov 2026 13:00:00 +0000
+
+linux-sunfish (7.2.8-sm7150-camera1-20261111.1) trixie; urgency=medium
+
+  * Add the experimental Titan 170 typed ISP parameters and statistics path,
+    preserving the combined voice, modem and fingerprint fixes.
+  * Match the stock IMX363 test-pattern preparation sequence.
+  * Use a separate camera1 kernel/module namespace so staging this experiment
+    cannot overwrite the retained working kernel's modules.
+  * Validate packaged release identity against the declared packaging release.
+
+ -- Miroslav Mraz <mraz.miro@seznam.cz>  Wed, 11 Nov 2026 12:30:00 +0000
+
+linux-sunfish (7.2.8-sm7150-20261107.2+combined1) trixie; urgency=medium
+
+  * Combine tested q6voice APR services, sunfish routing and CVD 2.3 support
+    with the fingerprint trustlet-shutdown and QRTR early-packet fixes.
+  * Enable voice modules in sunfish_defconfig for packaged builds.
+  * Publish the measured sunfish modem SMEM record before MPSS registration.
+  * Propagate CVD setup errors and release partially configured CVP sessions.
+
+ -- Miroslav Mraz <mraz.miro@seznam.cz>  Sat, 07 Nov 2026 22:00:00 +0000
+
+linux-sunfish (7.2.8-sm7150-20261107.1+git9a66fdc0d7fd) trixie; urgency=medium
+
+  * misc: fpc1020: shut the trustlet down on remove. Adds
+    qcom_scm_qseecom_app_shutdown(); without it the FPC TA stays resident
+    after rmmod and the next load fails with -22 until a reboot.
+    Hardware-tested on a Pixel 4a: load, rmmod, reload works.
+  * Includes 20261106.3 (QRTR early-packet fix).
+
+ -- Miroslav Mraz <mraz.miro@seznam.cz>  Sat, 07 Nov 2026 00:00:00 +0000
+
+linux-sunfish (7.2.8-sm7150-20261106.3+git9a66fdc0d7fd) trixie; urgency=medium
+
+  * net: qrtr: smd: queue packets that arrive before probe completes. A
+    remote that speaks as soon as its channel opens could lose its first
+    packets; on a Pixel 4a one boot came up without the ADSP audio services
+    (no sound card). Hardware-tested: 4 clean boots, and a qrtr_smd reload
+    storm queued (not dropped) an early modem packet; services recovered.
+  * Includes 20261106.1 (FastRPC fixes, Titan 170 PIX path + controls).
+
+ -- Miroslav Mraz <mraz.miro@seznam.cz>  Fri, 06 Nov 2026 00:00:00 +0000
+
+linux-sunfish (7.2.8-sm7150-20261106.1+git9a66fdc0d7fd) trixie; urgency=medium
+
+  * CAMSS Titan 170 PIX: red/blue white-balance and gamma controls on the
+    PIX video node (defaults keep the fixed unity/linear pipeline).
+    Hardware-tested on a Pixel 4a: grey-world gains + gamma 2.2 give a
+    neutral, correctly toned frame; no faults.
+  * Includes 20261105.2 (FastRPC fixes, PIX path; both hardware-tested).
+
+ -- Miroslav Mraz <mraz.miro@seznam.cz>  Fri, 06 Nov 2026 00:00:00 +0000
+
+linux-sunfish (7.2.8-sm7150-20261105.2+git9a66fdc0d7fd) trixie; urgency=medium
+
+  * FastRPC: sync fd-backed buffers around invocations and fall back to the
+    legacy INIT_MMAP (both from the A52q port) for CDSP offload.
+  * CAMSS: experimental Titan 170 PIX path (CSID IPP -> VFE NV12), enabled
+    for SM7150 behind qcom_camss.titan170_pix (default off).
+  * Test build: not yet verified on hardware.
+
+ -- Miroslav Mraz <mraz.miro@seznam.cz>  Thu, 05 Nov 2026 00:00:00 +0000
+
+linux-sunfish (7.2.8-sm7150-20261105.1+git9a66fdc0d7fd) trixie; urgency=medium
+
+  * Rebase onto stable v7.2.8, the kernel BengalOS ships for its other qcom
+    devices. Kernel release, package names and kernel-base follow it.
+  * Test build: not yet verified on hardware.
+
+ -- Miroslav Mraz <mraz.miro@seznam.cz>  Thu, 05 Nov 2026 00:00:00 +0000
+
+linux-sunfish (7.1.0-sm7150-20261026.3+git473d9fb95156) trixie; urgency=medium
+
+  * Align OBS with release/sunfish-0.26.1024.1, including all five lens and
+    charger fixes missing from the previous OBS branch.
+  * Require GCC 14 for both target and host tools and reject another compiler
+    major before compiling. Keep the kernel release at 7.1.0-sm7150.
+  * Preserve the GCC 14 selection when rebuilding installed header helpers
+    for the target architecture during cross-packaging, and declare the
+    target libc development headers needed by those helper programs.
+  * Use a release-specific package version and include source, compiler and
+    artifact provenance in each binary package.
+
+ -- Miroslav Mraz <mraz.miro@seznam.cz>  Mon, 26 Oct 2026 00:00:00 +0000
+
+linux-sunfish (7.1.0-sm7150-1) trixie; urgency=low
+
+  * Custom built Linux kernel.
+
+ -- Miroslav Mraz <mraz.miro@seznam.cz>  Fri, 28 Aug 2026 22:39:27 +0200
