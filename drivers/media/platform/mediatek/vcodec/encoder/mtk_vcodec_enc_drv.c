@@ -45,6 +45,15 @@ static const struct mtk_video_fmt mtk_video_formats_output[] = {
 	},
 };
 
+/* The MT6797 hardware path takes NV12 only. */
+static const struct mtk_video_fmt mtk_video_formats_output_mt6797[] = {
+	{
+		.fourcc = V4L2_PIX_FMT_NV12,
+		.type = MTK_FMT_FRAME,
+		.num_planes = 1,
+	},
+};
+
 static const struct mtk_video_fmt mtk_video_formats_capture_h264[] =  {
 	{
 		.fourcc = V4L2_PIX_FMT_H264,
@@ -405,6 +414,17 @@ err_enc_pm:
 	return ret;
 }
 
+static const struct mtk_vcodec_enc_pdata mt6797_pdata = {
+	.capture_formats = mtk_video_formats_capture_h264,
+	.num_capture_formats = ARRAY_SIZE(mtk_video_formats_capture_h264),
+	.output_formats = mtk_video_formats_output_mt6797,
+	.num_output_formats = ARRAY_SIZE(mtk_video_formats_output_mt6797),
+	.min_bitrate = 64,
+	.max_bitrate = 40000000,
+	.core_id = VENC_SYS,
+	.no_firmware = true,
+};
+
 static const struct mtk_vcodec_enc_pdata mt8173_avc_pdata = {
 	.capture_formats = mtk_video_formats_capture_h264,
 	.num_capture_formats = ARRAY_SIZE(mtk_video_formats_capture_h264),
@@ -471,6 +491,7 @@ static const struct mtk_vcodec_enc_pdata mt8195_pdata = {
 };
 
 static const struct of_device_id mtk_vcodec_enc_match[] = {
+	{.compatible = "mediatek,mt6797-vcodec-enc", .data = &mt6797_pdata},
 	{.compatible = "mediatek,mt8173-vcodec-enc",
 			.data = &mt8173_avc_pdata},
 	{.compatible = "mediatek,mt8173-vcodec-enc-vp8",
