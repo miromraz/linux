@@ -897,6 +897,10 @@ struct v4l2_pix_format {
 #define V4L2_META_FMT_RPPX1_PARAMS	v4l2_fourcc('D', 'R', '1', 'P') /* Dreamchip RPP-X1 Parameters */
 #define V4L2_META_FMT_RPPX1_STATS	v4l2_fourcc('D', 'R', '1', 'S') /* Dreamchip RPP-X1 Statistics */
 
+/* Vendor specific - used for the MediaTek MT6797 ISP */
+#define V4L2_META_FMT_MT6797_ISP_STATS	v4l2_fourcc('M', '6', '7', 'S') /* MediaTek MT6797 ISP 3A Statistics */
+#define V4L2_META_FMT_MT6797_ISP_PARAMS	v4l2_fourcc('M', 'P', '1', 'P') /* MediaTek MT6797 ISP Pass 1 Parameters */
+
 #ifdef __KERNEL__
 /*
  * Line-based metadata formats. Remember to update v4l_fill_fmtdesc() when
