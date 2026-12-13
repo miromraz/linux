@@ -1391,6 +1391,10 @@
 	status = "okay";
 };
 
+&larb6 {
+	status = "okay";
+};
+
 &seninf {
 	status = "okay";
 };
@@ -1407,6 +1411,10 @@
 };
 
 &camsv0 {
+	status = "okay";
+};
+
+&dip {
 	status = "okay";
 };
 
