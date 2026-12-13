@@ -1431,6 +1431,8 @@ static int icp_system_suspend(struct device *dev)
 	struct icp_ipe_session *session;
 	int ret;
 
+	if (!icp)
+		return 0;
 	mutex_lock(&icp->session_lock);
 	icp->system_suspending = true;
 	icp_drop_session_pm(icp);
@@ -1449,6 +1451,14 @@ static int icp_system_suspend(struct device *dev)
 	icp->system_suspending = false;
 	mutex_unlock(&icp->session_lock);
 	return ret;
+}
+
+static int icp_system_resume(struct device *dev)
+{
+	/* An idle provider never called pm_runtime_force_suspend(). */
+	if (!dev_get_drvdata(dev))
+		return 0;
+	return pm_runtime_force_resume(dev);
 }
 
 static void icp_keep_resources(struct icp_a5 *icp)
@@ -1633,11 +1643,21 @@ static int icp_require_cold_domains(struct device * const domains[3])
 	return 0;
 }
 
+static bool enable;
+module_param(enable, bool, 0444);
+MODULE_PARM_DESC(enable, "Acquire resources and boot the A5 at probe (default: bind idle)");
+
 static int icp_probe(struct platform_device *pdev)
 {
 	struct icp_a5 *icp;
 	int ret;
 
+	/* Bind without touching resources, power, SMMU, firmware or the A5,
+	 * so that the suppliers' sync_state() is not held back. Tests reload
+	 * the module with enable=1 to run the provider.
+	 */
+	if (!enable)
+		return 0;
 	icp = kzalloc(sizeof(*icp), GFP_KERNEL);
 	if (!icp)
 		return -ENOMEM;
@@ -1712,6 +1732,8 @@ static void icp_remove(struct platform_device *pdev)
 {
 	struct icp_a5 *icp = platform_get_drvdata(pdev);
 
+	if (!icp)
+		return;
 	icp_hw_test_cancel(&pdev->dev);
 	mutex_lock(&icp->session_lock);
 	icp->removing = true;
@@ -1731,6 +1753,8 @@ static void icp_shutdown(struct platform_device *pdev)
 {
 	struct icp_a5 *icp = platform_get_drvdata(pdev);
 
+	if (!icp)
+		return;
 	icp_hw_test_cancel(&pdev->dev);
 	mutex_lock(&icp->session_lock);
 	icp->removing = true;
@@ -1744,7 +1768,7 @@ static void icp_shutdown(struct platform_device *pdev)
 
 static const struct dev_pm_ops icp_pm_ops = {
 	RUNTIME_PM_OPS(icp_runtime_suspend, icp_runtime_resume, NULL)
-	SYSTEM_SLEEP_PM_OPS(icp_system_suspend, pm_runtime_force_resume)
+	SYSTEM_SLEEP_PM_OPS(icp_system_suspend, icp_system_resume)
 };
 
 static const struct of_device_id icp_match[] = {

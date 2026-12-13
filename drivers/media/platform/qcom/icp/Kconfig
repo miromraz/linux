@@ -13,7 +13,8 @@ config VIDEO_QCOM_ICP
 	  NV12 jobs. No media node or userspace command interface is provided.
 	  The optional private hardware smoke client is separately configured
 	  and requires explicit opt-in.
-	  The SM7150 device-tree node remains disabled until hardware validation.
+	  The provider binds idle and touches no hardware unless the qcom-icp
+	  enable module parameter is set.
 
 	  If unsure, say N.
 
@@ -29,10 +30,9 @@ config VIDEO_QCOM_ICP_HW_TEST
 	select CRC32
 	help
 	  Build a private, synthetic 128x96 NV12 IPE smoke client. It runs once
-	  only when the qcom-icp hw_test module parameter is explicitly enabled.
+	  only when the qcom-icp enable and hw_test module parameters are both set.
 	  No DMA-BUF file descriptors, image node or reusable userspace buffers
 	  are exposed. A failed transaction can retain its buffers and power
 	  until a cold reset; this is not an image-engine recovery mechanism.
-	  Neither this option nor the parameter enables the disabled ICP DT node.
 
 	  If unsure, say N.
