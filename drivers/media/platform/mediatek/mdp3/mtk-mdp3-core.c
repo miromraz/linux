@@ -332,6 +332,12 @@ static int mdp_probe(struct platform_device *pdev)
 		goto err_unregister_device;
 	}
 
+	mdp->last_pkt.data = devm_kzalloc(dev, SZ_16K, GFP_KERNEL);
+	if (mdp->last_pkt.data) {
+		mdp->debugfs = debugfs_create_dir(dev_name(dev), NULL);
+		debugfs_create_blob("last_pkt", 0400, mdp->debugfs, &mdp->last_pkt);
+	}
+
 success_return:
 	dev_dbg(dev, "mdp-%d registered successfully\n", pdev->id);
 	return 0;
@@ -370,6 +376,7 @@ static void mdp_remove(struct platform_device *pdev)
 {
 	struct mdp_dev *mdp = platform_get_drvdata(pdev);
 
+	debugfs_remove_recursive(mdp->debugfs);
 	v4l2_device_unregister(&mdp->v4l2_dev);
 
 	dev_dbg(&pdev->dev, "%s driver unloaded\n", pdev->name);
