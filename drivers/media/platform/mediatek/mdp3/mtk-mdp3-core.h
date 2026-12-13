@@ -59,6 +59,10 @@ struct mdp_platform_config {
 	u32	tdshp_hist_num;
 	bool	tdshp_constrain;
 	bool	tdshp_contour;
+	/* clear the mutex MOD bits of a job when it ends */
+	bool	mutex_mod_clear;
+	/* abort a GCE job that has not finished after this time, 0: never */
+	u32	job_timeout_ms;
 };
 
 /* indicate which mutex is used by each pipepline */
