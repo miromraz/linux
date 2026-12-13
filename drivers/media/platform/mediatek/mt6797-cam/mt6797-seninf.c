@@ -135,8 +135,18 @@
  */
 #define SENINF_SETTLE			5
 
-/* Graph ports: 0 to 3 are the interfaces' CSI-2 inputs. */
+/*
+ * Graph ports: 0 to 3 are the interfaces' CSI-2 inputs. The output port's
+ * endpoint 0 goes to CAMSV0, endpoint 1 to the ISP pass 1 (CAM_A).
+ */
 #define SENINF_PORT_OUTPUT		4
+#define SENINF_NUM_OUTPUTS		2
+
+/*
+ * The CAM mux inputs fed from this interface's mux: CAM_A's TG (0) and
+ * CAMSV0 to CAMSV5 (2 to 7). Input 1 is CAM_B's TG, only used in twin mode.
+ */
+#define SENINF_CAM_MUX_INPUTS		(BIT(0) | GENMASK(7, 2))
 
 #define SENINF_PAD_SINK			0
 #define SENINF_PAD_SOURCE		1
@@ -174,7 +184,8 @@ struct mt6797_seninf {
 	struct media_device mdev;
 	struct v4l2_device v4l2_dev;
 	struct v4l2_async_notifier notifier;
-	struct v4l2_async_connection *output_asc;
+	struct v4l2_async_connection *sensor_asc;
+	struct v4l2_async_connection *output_asc[SENINF_NUM_OUTPUTS];
 	struct v4l2_subdev sd;
 	struct media_pad pads[SENINF_NUM_PADS];
 };
@@ -386,14 +397,17 @@ static void seninf_rx_start(struct mt6797_seninf *seninf)
 	seninf_update(seninf, SENINF_TOP_MUX, SENINF_TOP_MUX_SEL(SENINF_RX_IF),
 		      SENINF_RX_IF << (4 * SENINF_RX_IF));
 	/*
-	 * ... and that mux feeds every CAMSV input. This is the routing that
-	 * delivered frames to CAMSV0; the vendor library instead leaves this
-	 * register at its reset value and routes through the top mux.
+	 * ... and that mux feeds CAM_A's TG and every CAMSV input; the media
+	 * links pick the one that captures. This is the routing that delivered
+	 * frames to CAMSV0; the vendor library instead leaves this register at
+	 * its reset value (input n from mux n) and routes the interface into
+	 * mux 0 for CAM_A and mux 2 for CAMSV0 through the top mux.
 	 */
 	val = readl(seninf->base + SENINF_TOP_CAM_MUX);
-	for (i = 2; i < 8; i++)
-		val = (val & ~SENINF_TOP_CAM_MUX_SEL(i)) |
-		      (SENINF_RX_IF << (4 * i));
+	for (i = 0; i < 8; i++)
+		if (SENINF_CAM_MUX_INPUTS & BIT(i))
+			val = (val & ~SENINF_TOP_CAM_MUX_SEL(i)) |
+			      (SENINF_RX_IF << (4 * i));
 	writel(val, seninf->base + SENINF_TOP_CAM_MUX);
 	spin_unlock_irqrestore(&seninf->lock, flags);
 }
@@ -591,7 +605,26 @@ static int seninf_get_fwnode_pad(struct media_entity *entity,
 	}
 }
 
+/* The receiver streams to one capture block at a time. */
+static int seninf_link_setup(struct media_entity *entity,
+			     const struct media_pad *local,
+			     const struct media_pad *remote, u32 flags)
+{
+	struct media_link *link;
+
+	if (!(local->flags & MEDIA_PAD_FL_SOURCE) ||
+	    !(flags & MEDIA_LNK_FL_ENABLED))
+		return 0;
+
+	for_each_media_entity_data_link(entity, link)
+		if (link->source == local && link->sink != remote &&
+		    (link->flags & MEDIA_LNK_FL_ENABLED))
+			return -EBUSY;
+	return 0;
+}
+
 static const struct media_entity_operations seninf_entity_ops = {
+	.link_setup = seninf_link_setup,
 	.link_validate = v4l2_subdev_link_validate,
 	.get_fwnode_pad = seninf_get_fwnode_pad,
 };
@@ -606,14 +639,17 @@ static int seninf_notifier_bound(struct v4l2_async_notifier *notifier,
 {
 	struct mt6797_seninf *seninf =
 		container_of(notifier, struct mt6797_seninf, notifier);
-	const u32 flags = MEDIA_LNK_FL_ENABLED | MEDIA_LNK_FL_IMMUTABLE;
 	unsigned int i;
+	u32 flags;
 	int ret;
 
-	if (asc != seninf->output_asc)
+	if (asc == seninf->sensor_asc)
 		return v4l2_create_fwnode_links_to_pad(sd,
-				&seninf->pads[SENINF_PAD_SINK], flags);
+				&seninf->pads[SENINF_PAD_SINK],
+				MEDIA_LNK_FL_ENABLED | MEDIA_LNK_FL_IMMUTABLE);
 
+	/* CAMSV0 captures by default; the ISP link is enabled instead. */
+	flags = asc == seninf->output_asc[0] ? MEDIA_LNK_FL_ENABLED : 0;
 	for (i = 0; i < sd->entity.num_pads; i++) {
 		if (!(sd->entity.pads[i].flags & MEDIA_PAD_FL_SINK))
 			continue;
@@ -649,16 +685,16 @@ static const struct v4l2_async_notifier_operations seninf_notifier_ops = {
 };
 
 static int seninf_add_remote(struct mt6797_seninf *seninf, unsigned int port,
+			     unsigned int id,
 			     struct v4l2_async_connection **asc_out)
 {
 	struct v4l2_async_connection *asc;
 	struct fwnode_handle *ep;
 
-	ep = fwnode_graph_get_endpoint_by_id(dev_fwnode(seninf->dev), port, 0,
+	ep = fwnode_graph_get_endpoint_by_id(dev_fwnode(seninf->dev), port, id,
 					     0);
 	if (!ep)
-		return dev_err_probe(seninf->dev, -ENODEV,
-				     "no endpoint on port %u\n", port);
+		return -ENODEV;
 
 	asc = v4l2_async_nf_add_fwnode_remote(&seninf->notifier, ep,
 					      struct v4l2_async_connection);
@@ -666,8 +702,7 @@ static int seninf_add_remote(struct mt6797_seninf *seninf, unsigned int port,
 	if (IS_ERR(asc))
 		return PTR_ERR(asc);
 
-	if (asc_out)
-		*asc_out = asc;
+	*asc_out = asc;
 	return 0;
 }
 
@@ -679,6 +714,7 @@ static int seninf_rx_init(struct mt6797_seninf *seninf)
 {
 	struct platform_device *pdev = to_platform_device(seninf->dev);
 	struct device *dev = seninf->dev;
+	unsigned int i, outputs = 0;
 	int ret;
 
 	if (!fwnode_graph_get_endpoint_count(dev_fwnode(dev), 0))
@@ -723,13 +759,26 @@ static int seninf_rx_init(struct mt6797_seninf *seninf)
 
 	v4l2_async_nf_init(&seninf->notifier, &seninf->v4l2_dev);
 	seninf->notifier.ops = &seninf_notifier_ops;
-	ret = seninf_add_remote(seninf, SENINF_RX_IF, NULL);
-	if (ret)
+	ret = seninf_add_remote(seninf, SENINF_RX_IF, 0, &seninf->sensor_asc);
+	if (ret) {
+		dev_err_probe(dev, ret, "no endpoint on port %u\n",
+			      SENINF_RX_IF);
 		goto err_nf;
-	ret = seninf_add_remote(seninf, SENINF_PORT_OUTPUT,
-				&seninf->output_asc);
-	if (ret)
+	}
+	for (i = 0; i < SENINF_NUM_OUTPUTS; i++) {
+		ret = seninf_add_remote(seninf, SENINF_PORT_OUTPUT, i,
+					&seninf->output_asc[i]);
+		if (ret == -ENODEV)
+			continue;
+		if (ret)
+			goto err_nf;
+		outputs++;
+	}
+	if (!outputs) {
+		ret = dev_err_probe(dev, -ENODEV, "no endpoint on port %u\n",
+				    SENINF_PORT_OUTPUT);
 		goto err_nf;
+	}
 	ret = v4l2_async_nf_register(&seninf->notifier);
 	if (ret)
 		goto err_nf;
