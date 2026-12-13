@@ -72,7 +72,10 @@ properties:
     properties:
       port@4:
         $ref: /schemas/graph.yaml#/properties/port
-        description: Output to the camera DMA engines.
+        description:
+          Output to the camera DMA engines. Endpoint 0 goes to CAMSV0,
+          endpoint 1 to the ISP pass 1 (CAM_A); the media links select the
+          one that captures.
 
     required:
       - port@4
