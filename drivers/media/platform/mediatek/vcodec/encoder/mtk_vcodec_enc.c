@@ -279,12 +279,26 @@ static struct mtk_q_data *mtk_venc_get_q_data(struct mtk_vcodec_enc_ctx *ctx,
 	return &ctx->q_data[MTK_Q_DATA_DST];
 }
 
-static void vidioc_try_fmt_cap(struct v4l2_format *f)
+static void vidioc_try_fmt_cap(struct mtk_vcodec_enc_ctx *ctx,
+			       struct v4l2_format *f)
 {
-	f->fmt.pix_mp.field = V4L2_FIELD_NONE;
-	f->fmt.pix_mp.num_planes = 1;
-	f->fmt.pix_mp.plane_fmt[0].bytesperline = 0;
-	f->fmt.pix_mp.flags = 0;
+	struct v4l2_pix_format_mplane *pix = &f->fmt.pix_mp;
+	struct mtk_q_data *q_data_src = &ctx->q_data[MTK_Q_DATA_SRC];
+	u32 min_size;
+
+	pix->field = V4L2_FIELD_NONE;
+	pix->num_planes = 1;
+	pix->plane_fmt[0].bytesperline = 0;
+	pix->flags = 0;
+
+	/*
+	 * Nothing else sizes the bitstream buffer: ask for at least one byte
+	 * per pixel of the capture or the source size, whichever is larger.
+	 */
+	min_size = max(min(pix->width, MTK_VENC_4K_MAX_W) *
+		       min(pix->height, MTK_VENC_4K_MAX_H),
+		       q_data_src->coded_width * q_data_src->coded_height);
+	pix->plane_fmt[0].sizeimage = max(pix->plane_fmt[0].sizeimage, min_size);
 }
 
 /* V4L2 specification suggests the driver corrects the format struct if any of
@@ -434,7 +448,7 @@ static int vidioc_venc_s_fmt_cap(struct file *file, void *priv,
 	}
 
 	q_data->fmt = fmt;
-	vidioc_try_fmt_cap(f);
+	vidioc_try_fmt_cap(ctx, f);
 
 	q_data->coded_width = f->fmt.pix_mp.width;
 	q_data->coded_height = f->fmt.pix_mp.height;
@@ -555,7 +569,7 @@ static int vidioc_try_fmt_vid_cap_mplane(struct file *file, void *priv,
 	f->fmt.pix_mp.quantization = ctx->quantization;
 	f->fmt.pix_mp.xfer_func = ctx->xfer_func;
 
-	vidioc_try_fmt_cap(f);
+	vidioc_try_fmt_cap(ctx, f);
 
 	return 0;
 }
