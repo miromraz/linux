@@ -54,6 +54,12 @@
 #define ICP_HFI_OP_IPE_ABORT		7
 #define ICP_HFI_OP_IPE_DESTROY		8
 /*
+ * A successful IPE ABORT completes with callback status 0xa0006, which the
+ * Pixel ReleaseCallbackData translates to header error 10 (CAMERAICP_EABORTED).
+ */
+#define ICP_HFI_ERR_ABORTED		10
+#define ICP_HFI_STATUS_ABORTED		0x000a0006
+/*
  * Map regions into the A5's own MMU (ASYNC_DIRECT). Payload: u64 user
  * data, u32 count, then count x {u32 start, u32 len}; start 4 KiB aligned.
  */
