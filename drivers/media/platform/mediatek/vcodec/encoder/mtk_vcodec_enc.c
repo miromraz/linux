@@ -176,6 +176,12 @@ static int vidioc_enum_framesizes(struct file *file, void *fh,
 	else
 		fsize->stepwise = mtk_venc_hd_framesizes;
 
+	/* The backend crops the macroblock-aligned picture in 4:2:0 units. */
+	if (ctx->dev->venc_pdata->no_firmware) {
+		fsize->stepwise.step_width = 2;
+		fsize->stepwise.step_height = 2;
+	}
+
 	return 0;
 }
 
@@ -203,7 +209,9 @@ static int mtk_vcodec_enc_get_chip_name(struct mtk_vcodec_enc_ctx *ctx)
 {
 	struct device *dev = &ctx->dev->plat_dev->dev;
 
-	if (of_device_is_compatible(dev->of_node, "mediatek,mt8173-vcodec-enc"))
+	if (of_device_is_compatible(dev->of_node, "mediatek,mt6797-vcodec-enc"))
+		return 6797;
+	else if (of_device_is_compatible(dev->of_node, "mediatek,mt8173-vcodec-enc"))
 		return 8173;
 	else if (of_device_is_compatible(dev->of_node, "mediatek,mt8183-vcodec-enc"))
 		return 8183;
@@ -301,6 +309,21 @@ static void vidioc_try_fmt_cap(struct mtk_vcodec_enc_ctx *ctx,
 	pix->plane_fmt[0].sizeimage = max(pix->plane_fmt[0].sizeimage, min_size);
 }
 
+/*
+ * NV12 in one buffer, for MT6797. The encoder reads whole macroblock rows in
+ * units of 128 bytes. What it reads behind luma is chroma, so only chroma
+ * needs room behind it and the picture height needs no padding.
+ */
+static void mtk_venc_fill_nv12(struct v4l2_plane_pix_format *plane,
+			       u32 width, u32 height)
+{
+	u32 stride = ALIGN(width, 16);
+
+	plane->bytesperline = stride;
+	plane->sizeimage = stride * height + stride * ALIGN(height, 16) / 2 +
+			   ALIGN(stride, 128) - stride;
+}
+
 /* V4L2 specification suggests the driver corrects the format struct if any of
  * the dimensions is unsupported
  */
@@ -323,6 +346,16 @@ static int vidioc_try_fmt_out(struct mtk_vcodec_enc_ctx *ctx, struct v4l2_format
 
 	pix_fmt_mp->height = clamp(pix_fmt_mp->height, MTK_VENC_MIN_H, max_height);
 	pix_fmt_mp->width = clamp(pix_fmt_mp->width, MTK_VENC_MIN_W, max_width);
+	pix_fmt_mp->num_planes = fmt->num_planes;
+	pix_fmt_mp->flags = 0;
+
+	if (pix_fmt_mp->num_planes == 1) {
+		pix_fmt_mp->width = ALIGN(pix_fmt_mp->width, 2);
+		pix_fmt_mp->height = ALIGN(pix_fmt_mp->height, 2);
+		mtk_venc_fill_nv12(&pix_fmt_mp->plane_fmt[0],
+				   pix_fmt_mp->width, pix_fmt_mp->height);
+		return 0;
+	}
 
 	/* find next closer width align 16, height align 32, size align
 	 * 64 rectangle
@@ -348,7 +381,6 @@ static int vidioc_try_fmt_out(struct mtk_vcodec_enc_ctx *ctx, struct v4l2_format
 			  pix_fmt_mp->plane_fmt[0].sizeimage,
 			  pix_fmt_mp->plane_fmt[1].sizeimage);
 
-	pix_fmt_mp->num_planes = fmt->num_planes;
 	pix_fmt_mp->plane_fmt[0].sizeimage =
 			pix_fmt_mp->width * pix_fmt_mp->height +
 			((ALIGN(pix_fmt_mp->width, 16) * 2) * 16);
@@ -372,8 +404,6 @@ static int vidioc_try_fmt_out(struct mtk_vcodec_enc_ctx *ctx, struct v4l2_format
 			pix_fmt_mp->width / 2;
 	}
 
-	pix_fmt_mp->flags = 0;
-
 	return 0;
 }
 
@@ -390,6 +420,7 @@ static void mtk_venc_set_param(struct mtk_vcodec_enc_ctx *ctx,
 	case V4L2_PIX_FMT_YVU420M:
 		param->input_yuv_fmt = VENC_YUV_FORMAT_YV12;
 		break;
+	case V4L2_PIX_FMT_NV12:
 	case V4L2_PIX_FMT_NV12M:
 		param->input_yuv_fmt = VENC_YUV_FORMAT_NV12;
 		break;
@@ -1322,6 +1353,15 @@ void mtk_vcodec_enc_set_default_params(struct mtk_vcodec_enc_ctx *ctx)
 		(q_data->coded_width * q_data->coded_height) / 2 +
 		(ALIGN(q_data->coded_width, 16) * 16);
 	q_data->bytesperline[1] = q_data->coded_width;
+	if (q_data->fmt->num_planes == 1) {
+		struct v4l2_plane_pix_format plane;
+
+		q_data->coded_height = DFT_CFG_HEIGHT;
+		mtk_venc_fill_nv12(&plane, q_data->coded_width,
+				   q_data->coded_height);
+		q_data->bytesperline[0] = plane.bytesperline;
+		q_data->sizeimage[0] = plane.sizeimage;
+	}
 
 	q_data = &ctx->q_data[MTK_Q_DATA_DST];
 	memset(q_data, 0, sizeof(struct mtk_q_data));
@@ -1342,6 +1382,13 @@ int mtk_vcodec_enc_ctrls_setup(struct mtk_vcodec_enc_ctx *ctx)
 	const struct v4l2_ctrl_ops *ops = &mtk_vcodec_enc_ctrl_ops;
 	struct v4l2_ctrl_handler *handler = &ctx->ctrl_hdl;
 	u8 h264_max_level;
+	u8 header_mode;
+
+	/* One CAPTURE buffer per frame, as GStreamer expects. */
+	if (ctx->dev->venc_pdata->no_firmware)
+		header_mode = V4L2_MPEG_VIDEO_HEADER_MODE_JOINED_WITH_1ST_FRAME;
+	else
+		header_mode = V4L2_MPEG_VIDEO_HEADER_MODE_SEPARATE;
 
 	if (ctx->dev->enc_capability & MTK_VENC_4K_CAPABILITY_ENABLE)
 		h264_max_level = V4L2_MPEG_VIDEO_H264_LEVEL_5_1;
@@ -1372,7 +1419,7 @@ int mtk_vcodec_enc_ctrls_setup(struct mtk_vcodec_enc_ctx *ctx)
 	v4l2_ctrl_new_std_menu(handler, ops,
 			V4L2_CID_MPEG_VIDEO_HEADER_MODE,
 			V4L2_MPEG_VIDEO_HEADER_MODE_JOINED_WITH_1ST_FRAME,
-			0, V4L2_MPEG_VIDEO_HEADER_MODE_SEPARATE);
+			0, header_mode);
 	v4l2_ctrl_new_std_menu(handler, ops, V4L2_CID_MPEG_VIDEO_H264_PROFILE,
 			V4L2_MPEG_VIDEO_H264_PROFILE_HIGH,
 			~((1 << V4L2_MPEG_VIDEO_H264_PROFILE_BASELINE) |
