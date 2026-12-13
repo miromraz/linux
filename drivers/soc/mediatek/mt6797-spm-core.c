@@ -12,14 +12,19 @@
  * (IM) and reads it back without starting it. Unless suspend_mem=0, and only
  * if every online CPU but the boot CPU can go offline, it registers a
  * suspend-to-RAM ("mem") entry that runs the PCM suspend program while the
- * boot CPU waits in plain WFI.
+ * boot CPU waits in plain WFI. With that entry and pcm_sodi.bin it also
+ * registers an experimental, default-disabled SODI cpuidle state for CPU0.
  */
 
 #include <linux/bitfield.h>
 #include <linux/bits.h>
 #include <linux/cpu.h>
+#include <linux/cpu_pm.h>
+#include <linux/cpuidle.h>
+#include <linux/debugfs.h>
 #include <linux/dma-mapping.h>
 #include <linux/firmware.h>
+#include <linux/i2c.h>
 #include <linux/interrupt.h>
 #include <linux/io.h>
 #include <linux/iopoll.h>
@@ -32,7 +37,9 @@
 #include <linux/of_platform.h>
 #include <linux/of_reserved_mem.h>
 #include <linux/platform_device.h>
+#include <linux/psci.h>
 #include <linux/regmap.h>
+#include <linux/seq_file.h>
 #include <linux/sizes.h>
 #include <linux/string_choices.h>
 #include <linux/suspend.h>
@@ -43,6 +50,7 @@
 #include "mt6797-spm-pcm.h"
 
 #define MT6797_SPM_FW_SUSPEND		"mediatek/mt6797/pcm_suspend.bin"
+#define MT6797_SPM_FW_SODI		"mediatek/mt6797/pcm_sodi.bin"
 
 /*
  * References to the vendor 3.18 kernel below are relative to its
@@ -93,6 +101,7 @@
 #define SPM_SW_INT_CLEAR		0x094
 #define  PCM_SW_INT0			BIT(0)
 #define  PCM_SW_INT_ALL			GENMASK(9, 0)
+#define SPM_SCP_MAILBOX			0x098
 #define SPM_CPU_WAKEUP_EVENT		0x0b0
 #define SPM_IRQ_MASK			0x0b4
 #define  ISRM_TWAM			BIT(2)
@@ -115,6 +124,8 @@
 #define  PCM_FSM_STA_MASK		GENMASK(22, 0)
 #define  PCM_FSM_IM_STATE		GENMASK(9, 7)
 #define  PCM_FSM_PCM_KICK		BIT(21)
+#define SPM_CPU_PWR_STATUS		0x188
+#define SPM_CPU_PWR_STATUS_2ND		0x18c
 #define SPM_MD1_PWR_CON			0x320
 #define SPM_C2K_PWR_CON			0x328
 #define SPM_CONN_PWR_CON		0x32c
@@ -127,6 +138,7 @@
 #define SPM_SW_FLAG			0x600
 #define SPM_SW_DEBUG			0x604
 #define SPM_SW_RSV_0			0x608
+#define SPM_PASR_DPD_3			0x63c
 
 /* PCM_FSM_STA after a PCM reset, include/spm_v2/mt_spm_internal.h:39 */
 #define PCM_FSM_STA_DEF			0x48490
@@ -185,6 +197,70 @@
 #define SUSPEND_SRC_REQ			BIT(6)
 #define SUSPEND_SRC_MASK		0x10aa007e
 #define SUSPEND_SRC2_MASK		0x00f1001f
+
+/*
+ * mt_cpu_dormant() (mt_spm_sodi.c:331-332 for SODI) is cpu_suspend(2) on
+ * arm64 (cpuidle_v1/mt_cpuidle.c:885), i.e. PSCI CPU_SUSPEND with the second
+ * idle state of the vendor DT: cluster_sleep_0, power-down at affinity level 1
+ * (vendor arch/arm64/boot/dts/mt6797.dtsi:260-262).
+ */
+#define MT6797_PSCI_CLUSTER_PDN		0x1010000
+
+/*
+ * Experimental SODI (screen-on/off deep idle) of CPU0 alone, ported from
+ * ixoo's device-tested out-of-tree mt6797-spm-sleep.c (GPL-2.0-only,
+ * gemini-pda-mainline ac53e6ef9570, "F:n" = line n of its final file).
+ *
+ * SODI_FLAGS: ixoo's S1 flags 0x000902b1 (F:193) without DIS_MD_INFRA_PDN
+ * (bit 7), with DIS_VCORE_DVS (bit 3), CG_MODE (bit 12) and KEEP_26M (bit 15)
+ * (F:252-265, F:2589-2606), DIS_CPU_PDN (bit 0) clear. DIS_VPROC_VSRAM_DVS
+ * (bit 9) must stay set: without it the program drives the DA9214 over I2C6.
+ */
+#define SODI_FLAGS			0x00099238
+/* SODI_WAKE_SRC 0x0f57c5f5 (F:205) without APXGPT and CONN2AP (F:684) */
+#define SODI_WAKE_SRC			0x0f57c5c5
+/* SODI_SRC2_MASK (F:294), without the display mask of F:2456 */
+#define SODI_SRC2_MASK			0x08ff009f
+/* F:1377, also the vendor suspend value of ixoo's S9 */
+#define SODI_AP_STANDBY_CON		0x04080011
+/* WFI_EN for MP0 and MP1 only (sc->wfi_count, F:1382-1383, lane-D port map) */
+#define SODI_WFI_EN_COUNT		8
+/* SODI_PDN_EXIT_US and SODI_PDN_MIN_US, F:1971-1972 */
+#define SODI_EXIT_US			2000
+#define SODI_MIN_US			20000
+/* sodi_idle_max_ms upper clamp, F:2442-2446 */
+#define SODI_MAX_US			(2 * USEC_PER_SEC)
+/* SODI_SHORT_RUN and SODI_BACKOFF_MS, F:1979-1980 */
+#define SODI_SHORT_RUN			8
+#define SODI_BACKOFF_MS			1000
+/* CPU_PWR_OTHERS, CPU_PWR2_OTHERS: CPU1-9, MP2 and MP1 power (F:722-735) */
+#define SODI_CPU_PWR_OTHERS		(GENMASK(14, 6) | BIT(17) | BIT(18))
+#define SODI_CPU_PWR2_OTHERS		(SODI_CPU_PWR_OTHERS & ~GENMASK(7, 0))
+/*
+ * INFRACFG_AO clock gate set/clear/status (a set status bit is gated),
+ * F:518-532 and drivers/clk/mediatek/clk-mt6797.c infra0/1/2_cg_regs, and the
+ * SODI admission masks of F:1910-1933.
+ */
+#define INFRA_CG0_SET			0x080
+#define INFRA_CG0_CLR			0x084
+#define INFRA_CG1_SET			0x088
+#define INFRA_CG1_CLR			0x08c
+#define INFRA_CG0_STA			0x090
+#define INFRA_CG1_STA			0x094
+#define INFRA_CG2_SET			0x0a8
+#define INFRA_CG2_CLR			0x0ac
+#define INFRA_CG2_STA			0x0b0
+#define  INFRA_CG0_GCE			BIT(9)
+#define  INFRA_CG1_AUXADC		BIT(10)
+#define  INFRA_CG2_I2C_APPM		BIT(1)
+#define  INFRA_CG1_AP_DMA		BIT(18)
+#define  INFRA_CG1_MSDC			(BIT(2) | BIT(4))
+#define  INFRA_CG2_SSUSB		(BIT(9) | BIT(18) | BIT(24))
+#define INFRA_SODI_CG0			0x03aff900
+#define INFRA_SODI_CG1			0x00440802
+#define INFRA_SODI_CG2			0x21fe36fd
+/* The PCM programs soft-reset I2C6 (F:1865-1877) */
+#define MT6797_I2C6_PATH		"/i2c@1100e000"
 
 /* 3 ms of 32 kHz cycles, mt_spm_sleep.c:96 */
 #define SPM_SYSCLK_SETTLE		99
@@ -266,6 +342,20 @@ struct mt6797_spm_prog {
 	u32 im_addr, vectors[MT6797_PCM_VECTOR_COUNT];
 	u16 code_words;
 	u8 replace;
+	bool sodi;
+};
+
+/* SODI idle counters, updated by CPU0 in its idle loop only */
+struct mt6797_spm_sodi_stats {
+	u64 entries, wakes, errors;
+	u64 refused_cpus, refused_busy, refused_short, refused_backoff;
+	/* refused_busy split by guard */
+	u64 refused_clk, refused_pcm, refused_modem, refused_i2c, refused_irq;
+	/* periods after which an infra gate the program flipped was put back */
+	u64 gates_restored;
+	u64 ticks, backoff_end;
+	u32 last_wake_sta;
+	unsigned int short_run;
 };
 
 struct mt6797_spm {
@@ -282,6 +372,14 @@ struct mt6797_spm {
 	u32 pwrap_saved[PWRAP_DVFS_CMDS][2];
 	u32 pmic_strup4, pmic_strup6, pmic_vgpu7;
 	struct mt6797_spm_prog suspend;
+	/* Experimental SODI idle state, only with pcm_sodi.bin */
+	struct mt6797_spm_prog sodi;
+	struct mt6797_spm_sodi_stats sodi_stats;
+	struct i2c_adapter *i2c6;
+	struct notifier_block pm_nb;
+	bool sodi_suspending, sodi_broken;
+	/* Serialises the PCM between the suspend entry and the SODI state */
+	raw_spinlock_t pcm_lock;
 	u32 base_flags, suspend_flags;
 	bool prepared;
 	bool pmic_saved;
@@ -788,12 +886,14 @@ static int mt6797_spm_kick(struct mt6797_spm *spm,
 
 	/* __spm_set_power_control(), mt_spm_internal.c:623-777 */
 	regmap_update_bits(map, SPM_AP_STANDBY_CON, (u32)~SRCCLKENI_MASK_B,
-			   SUSPEND_AP_STANDBY_CON);
-	regmap_write(map, SPM_SRC_REQ, SUSPEND_SRC_REQ);
+			   prog->sodi ? SODI_AP_STANDBY_CON : SUSPEND_AP_STANDBY_CON);
+	/* SODI: SRC_REQ 0 (sc->src_req, F:1378, lane-D port map) */
+	regmap_write(map, SPM_SRC_REQ, prog->sodi ? 0 : SUSPEND_SRC_REQ);
 	regmap_write(map, SPM_SRC_MASK, SUSPEND_SRC_MASK);
-	regmap_write(map, SPM_SRC2_MASK, SUSPEND_SRC2_MASK);
+	regmap_write(map, SPM_SRC2_MASK,
+		     prog->sodi ? SODI_SRC2_MASK : SUSPEND_SRC2_MASK);
 	regmap_set_bits(map, SPM_CLK_CON, CC_SRCLKENA_MASK_0);
-	for (i = 0; i < 10; i++)
+	for (i = 0; i < (prog->sodi ? SODI_WFI_EN_COUNT : 10); i++)
 		regmap_write(map, SPM_CPU_WFI_EN(i), 1);
 
 	/* __spm_set_wakeup_event(), mt_spm_internal.c:787-835 */
@@ -801,16 +901,26 @@ static int mt6797_spm_kick(struct mt6797_spm *spm,
 	regmap_read(map, SPM_PCM_CON1, &val);
 	regmap_write(map, SPM_PCM_CON1,
 		     SPM_REGWR_CFG_KEY | (val & 0xffff) | PCM_TIMER_EN);
-	regmap_write(map, SPM_WAKEUP_EVENT_MASK, ~wake_src);
+	regmap_write(map, SPM_WAKEUP_EVENT_MASK,
+		     prog->sodi ? ~SODI_WAKE_SRC : ~wake_src);
 	regmap_read(map, SPM_IRQ_MASK, &val);
 	regmap_write(map, SPM_IRQ_MASK, (val & ISRM_TWAM) | ISRM_RET_IRQ_AUX);
+	if (prog->sodi) {
+		/* The program's timer-wake loop compares these, F:1399-1401 */
+		regmap_write(map, SPM_SCP_MAILBOX, 1);
+		regmap_write(map, SPM_PASR_DPD_3, 0);
+	}
 
-	/* __spm_set_pcm_wdt(1), mt_spm_internal.c:1447-1460 */
+	/*
+	 * __spm_set_pcm_wdt(1), mt_spm_internal.c:1447-1460; ixoo leaves the
+	 * PCM watchdog off for SODI (sodi_pcm_wdt default off).
+	 */
 	regmap_read(map, SPM_PCM_CON1, &val);
 	val &= 0xffff & ~(PCM_WDT_WAKE_MODE | PCM_WDT_EN);
 	regmap_write(map, SPM_PCM_CON1, SPM_REGWR_CFG_KEY | val);
 	regmap_write(map, SPM_PCM_WDT_VAL, timer + PCM_WDT_TIMEOUT);
-	regmap_write(map, SPM_PCM_CON1, SPM_REGWR_CFG_KEY | val | PCM_WDT_EN);
+	if (!prog->sodi)
+		regmap_write(map, SPM_PCM_CON1, SPM_REGWR_CFG_KEY | val | PCM_WDT_EN);
 
 	/* __spm_kick_pcm_to_run(), mt_spm_internal.c:837-862 */
 	regmap_write(map, SPM_MAS_PAUSE_MASK_B, ~0U);
@@ -929,6 +1039,7 @@ static int mt6797_spm_suspend_enter(suspend_state_t state)
 	if (smp_processor_id() >= 4)
 		return -EINVAL;
 
+	raw_spin_lock(&spm->pcm_lock);
 	mt6797_spm_gic_mask(spm);
 	do {
 		ret = mt6797_spm_sleep_once(spm, spm->suspend_flags, timer, &w);
@@ -947,6 +1058,7 @@ static int mt6797_spm_suspend_enter(suspend_state_t state)
 		 (!suspend_cycles || sleeps < suspend_cycles) &&
 		 !pm_wakeup_pending());
 	mt6797_spm_gic_restore(spm);
+	raw_spin_unlock(&spm->pcm_lock);
 	/* A full guard period for the CPU hotplug and noirq resume phases. */
 	mt6797_spm_guard_kick(spm);
 	if (ret)
@@ -1024,19 +1136,42 @@ static void __iomem *mt6797_spm_map_compatible(struct device *dev,
 	return devm_ioremap(dev, res.start, resource_size(&res));
 }
 
+/* Copy a parsed PCM program into its own slot of the PCM program memory. */
+static int mt6797_spm_prog_load(struct mt6797_spm *spm,
+				const struct mt6797_pcm_image *img,
+				struct mt6797_spm_prog *prog)
+{
+	size_t len = img->code_words * sizeof(u32);
+	struct device *dev = spm->dev;
+	dma_addr_t dma;
+	void *buf;
+	int ret;
+
+	buf = dmam_alloc_coherent(dev, len, &dma, GFP_KERNEL);
+	if (!buf)
+		return -ENOMEM;
+	ret = mt6797_spm_im_addr(spm, dma, len, &prog->im_addr);
+	if (ret)
+		return dev_err_probe(dev, ret, "PCM program at %pad is out of SPM reach\n",
+				     &dma);
+	memcpy(buf, img->code, len);
+	prog->code_words = img->code_words;
+	prog->replace = img->replace;
+	memcpy(prog->vectors, img->vectors, sizeof(prog->vectors));
+
+	return 0;
+}
+
 static int mt6797_spm_suspend_init(struct platform_device *pdev,
 				   struct mt6797_spm *spm,
 				   const struct mt6797_pcm_image *img)
 {
-	size_t len = img->code_words * sizeof(u32);
 	struct device *dev = spm->dev;
 	struct platform_device *pwrap;
 	struct device_node *np;
 	struct irq_data *d;
 	void __iomem *ver;
 	u32 fsm, io, r1, hw_ver;
-	dma_addr_t dma;
-	void *buf;
 	int irq, ret;
 
 	regmap_read(spm->regmap, SPM_PCM_FSM_STA, &fsm);
@@ -1052,17 +1187,9 @@ static int mt6797_spm_suspend_init(struct platform_device *pdev,
 	if (ret)
 		return ret;
 
-	buf = dmam_alloc_coherent(dev, len, &dma, GFP_KERNEL);
-	if (!buf)
-		return -ENOMEM;
-	ret = mt6797_spm_im_addr(spm, dma, len, &spm->suspend.im_addr);
+	ret = mt6797_spm_prog_load(spm, img, &spm->suspend);
 	if (ret)
-		return dev_err_probe(dev, ret, "PCM program at %pad is out of SPM reach\n",
-				     &dma);
-	memcpy(buf, img->code, len);
-	spm->suspend.code_words = img->code_words;
-	spm->suspend.replace = img->replace;
-	memcpy(spm->suspend.vectors, img->vectors, sizeof(spm->suspend.vectors));
+		return ret;
 
 	irq = platform_get_irq(pdev, 0);
 	if (irq < 0)
@@ -1138,6 +1265,429 @@ static bool mt6797_spm_cpus_removable(struct device *dev)
 	return true;
 }
 
+/*
+ * Experimental SODI idle state of CPU0, see SODI_FLAGS. The cpuidle state
+ * callbacks carry no driver context.
+ */
+static struct mt6797_spm *mt6797_spm_sodi;
+
+/* Counter ticks to the earliest armed local timer, U64_MAX if none (F:2317-2336) */
+static u64 mt6797_sodi_timer_left(void)
+{
+	u64 left = U64_MAX, now, cval;
+	u32 ctl;
+
+	isb();
+	ctl = read_sysreg(cntv_ctl_el0);
+	if ((ctl & ARCH_TIMER_CTRL_ENABLE) && !(ctl & ARCH_TIMER_CTRL_IT_MASK)) {
+		now = read_sysreg(cntvct_el0);
+		cval = read_sysreg(cntv_cval_el0);
+		left = min(left, cval > now ? cval - now : 0);
+	}
+	ctl = read_sysreg(cntp_ctl_el0);
+	if ((ctl & ARCH_TIMER_CTRL_ENABLE) && !(ctl & ARCH_TIMER_CTRL_IT_MASK)) {
+		now = read_sysreg(cntpct_el0);
+		cval = read_sysreg(cntp_cval_el0);
+		left = min(left, cval > now ? cval - now : 0);
+	}
+
+	return left;
+}
+
+/* CPU0 must be the only powered core, MCUSYS goes off with it (F:1243-1266) */
+static bool mt6797_sodi_cpus_alone(struct mt6797_spm *spm)
+{
+	if (num_online_cpus() != 1 || smp_processor_id())
+		return false;
+
+	return !(mt6797_spm_read(spm, SPM_CPU_PWR_STATUS) & SODI_CPU_PWR_OTHERS) &&
+	       !(mt6797_spm_read(spm, SPM_CPU_PWR_STATUS_2ND) & SODI_CPU_PWR2_OTHERS);
+}
+
+/*
+ * The SODI admission checks of F:1246-1251 and sodi_busy(), F:1919-1935:
+ * returns the refused_busy sub-counter of the first busy guard, or NULL.
+ */
+static u64 *mt6797_sodi_busy(struct mt6797_spm *spm)
+{
+	struct mt6797_spm_sodi_stats *st = &spm->sodi_stats;
+	u32 cg0, cg1, cg2;
+
+	/* PCM idle after a reset and not running the VCORE DVFS program */
+	if ((mt6797_spm_read(spm, SPM_PCM_FSM_STA) & PCM_FSM_STA_MASK) != PCM_FSM_STA_DEF ||
+	    mt6797_spm_read(spm, SPM_PCM_REG1_DATA) == PCM_REG1_VCOREFS)
+		return &st->refused_pcm;
+	/* MD1 and C2K off, spm_off() F:1044-1047 */
+	if ((mt6797_spm_read(spm, SPM_MD1_PWR_CON) & 0x1f) != 0x12 ||
+	    (mt6797_spm_read(spm, SPM_C2K_PWR_CON) & 0x1f) != 0x12)
+		return &st->refused_modem;
+
+	regmap_read(spm->infracfg, INFRA_CG0_STA, &cg0);
+	regmap_read(spm->infracfg, INFRA_CG1_STA, &cg1);
+	regmap_read(spm->infracfg, INFRA_CG2_STA, &cg2);
+
+	if (!(cg1 & INFRA_CG1_AP_DMA) || (~cg2 & INFRA_CG2_SSUSB) ||
+	    (~cg1 & INFRA_CG1_MSDC) || (~cg0 & INFRA_SODI_CG0) ||
+	    (~cg1 & INFRA_SODI_CG1) || (~cg2 & INFRA_SODI_CG2))
+		return &st->refused_clk;
+	/* An interrupt already pending at CPU0 (ISR_EL1.I/F) would wait up to 2 s */
+	if (read_sysreg(isr_el1) & (BIT(7) | BIT(6)))
+		return &st->refused_irq;
+
+	return NULL;
+}
+
+static void mt6797_sodi_gates_read(struct mt6797_spm *spm, u32 cg[3])
+{
+	regmap_read(spm->infracfg, INFRA_CG0_STA, &cg[0]);
+	regmap_read(spm->infracfg, INFRA_CG1_STA, &cg[1]);
+	regmap_read(spm->infracfg, INFRA_CG2_STA, &cg[2]);
+}
+
+/* Put back a gate the program flipped; a set status bit means gated. */
+static bool mt6797_sodi_gate_restore(struct mt6797_spm *spm, u32 before,
+				     u32 after, u32 bit, u32 set, u32 clr)
+{
+	if (!((before ^ after) & bit))
+		return false;
+	regmap_write(spm->infracfg, (before & bit) ? set : clr, bit);
+
+	return true;
+}
+
+/*
+ * The SODI program flips the GCE, AUXADC and I2C_APPM gates; ixoo's
+ * spm_gates_restore(), F:1019-1042. Returns whether any was put back.
+ */
+static bool mt6797_sodi_gates_restore(struct mt6797_spm *spm, const u32 *b,
+				      const u32 *a)
+{
+	bool r;
+
+	r = mt6797_sodi_gate_restore(spm, b[0], a[0], INFRA_CG0_GCE,
+				     INFRA_CG0_SET, INFRA_CG0_CLR);
+	r |= mt6797_sodi_gate_restore(spm, b[1], a[1], INFRA_CG1_AUXADC,
+				      INFRA_CG1_SET, INFRA_CG1_CLR);
+	r |= mt6797_sodi_gate_restore(spm, b[2], a[2], INFRA_CG2_I2C_APPM,
+				      INFRA_CG2_SET, INFRA_CG2_CLR);
+
+	return r;
+}
+
+/* cpu_do_idle() without pseudo-NMI handling, which is not exported */
+static void __cpuidle mt6797_sodi_wfi(void)
+{
+	dsb(sy);
+	wfi();
+}
+
+/* Count the refusal and wait in WFI; the SODI state handles RCU itself */
+static int __cpuidle mt6797_sodi_refuse(u64 *counter)
+{
+	(*counter)++;
+	ct_cpuidle_enter();
+	mt6797_sodi_wfi();
+	ct_cpuidle_exit();
+
+	return 0;
+}
+
+static int mt6797_sodi_refuse_busy(struct mt6797_spm_sodi_stats *st, u64 *why)
+{
+	(*why)++;
+
+	return mt6797_sodi_refuse(&st->refused_busy);
+}
+
+static int __cpuidle mt6797_sodi_wfi_enter(struct cpuidle_device *dev,
+					   struct cpuidle_driver *drv, int index)
+{
+	mt6797_sodi_wfi();
+
+	return index;
+}
+
+/*
+ * One SODI period: sodi_idle_enter() and spm_run(), F:2403-2475 and
+ * F:1240-1560, without ixoo's test knobs, display/backlight/audio checks and
+ * SYS_CIRQ clone. Interrupts are off. The PCM timer ends the period
+ * SODI_EXIT_US before the next local timer event, at most SODI_MAX_US.
+ */
+static int mt6797_sodi_enter(struct cpuidle_device *dev,
+			     struct cpuidle_driver *drv, int index)
+{
+	struct mt6797_spm *spm = mt6797_spm_sodi;
+	struct mt6797_spm_sodi_stats *st = &spm->sodi_stats;
+	u64 t0 = __arch_counter_get_cntvct(), left, us, end, cntv_cval, cntp_cval;
+	u32 cntv, cntp, ticks, val, flags = SODI_FLAGS;
+	struct mt6797_spm_wake w = { };
+	u32 cg[3], cg_after[3];
+	u64 *busy;
+	int ret;
+
+	if (!mt6797_sodi_cpus_alone(spm))
+		return mt6797_sodi_refuse(&st->refused_cpus);
+	if (READ_ONCE(spm->sodi_suspending) || spm->sodi_broken)
+		return mt6797_sodi_refuse_busy(st, &st->refused_pcm);
+	if (t0 < st->backoff_end)
+		return mt6797_sodi_refuse(&st->refused_backoff);
+
+	left = mt6797_sodi_timer_left();
+	us = left == U64_MAX ? U64_MAX :
+	     mul_u64_u64_div_u64(left, USEC_PER_SEC, arch_timer_get_cntfrq());
+	if (us < SODI_MIN_US)
+		return mt6797_sodi_refuse(&st->refused_short);
+
+	if (!i2c_trylock_bus(spm->i2c6, I2C_LOCK_ROOT_ADAPTER))
+		return mt6797_sodi_refuse_busy(st, &st->refused_i2c);
+	if (!raw_spin_trylock(&spm->pcm_lock)) {
+		i2c_unlock_bus(spm->i2c6, I2C_LOCK_ROOT_ADAPTER);
+		return mt6797_sodi_refuse_busy(st, &st->refused_pcm);
+	}
+	busy = mt6797_sodi_busy(spm);
+	if (busy) {
+		raw_spin_unlock(&spm->pcm_lock);
+		i2c_unlock_bus(spm->i2c6, I2C_LOCK_ROOT_ADAPTER);
+		return mt6797_sodi_refuse_busy(st, busy);
+	}
+
+	/* 32768 Hz PCM timer ticks, F:2442-2446 */
+	us = min_t(u64, us - SODI_EXIT_US, SODI_MAX_US);
+	ticks = max_t(u64, div_u64(us * 32768, USEC_PER_SEC), 1);
+	if (spm->base_flags & SPM_FLAG_EN_SEGMENT2)
+		flags |= SPM_FLAG_EN_SEGMENT2;
+
+	/*
+	 * The local timers must not end the WFI, and a powered-down CPU0
+	 * comes back with its timer registers reset (F:2160-2172).
+	 */
+	cntv = read_sysreg(cntv_ctl_el0);
+	cntp = read_sysreg(cntp_ctl_el0);
+	cntv_cval = read_sysreg(cntv_cval_el0);
+	cntp_cval = read_sysreg(cntp_cval_el0);
+	write_sysreg(cntv | ARCH_TIMER_CTRL_IT_MASK, cntv_ctl_el0);
+	write_sysreg(cntp | ARCH_TIMER_CTRL_IT_MASK, cntp_ctl_el0);
+	isb();
+
+	mt6797_sodi_gates_read(spm, cg);
+	mt6797_spm_gic_mask(spm);
+	ret = mt6797_spm_kick(spm, &spm->sodi, flags, ticks, &w);
+	if (ret)
+		goto out;
+	st->entries++;
+	t0 = __arch_counter_get_cntvct();
+	/*
+	 * PSCI power-down entry as in F:1517-1531, always: with CPU0 powered
+	 * the program's master pause can hang at a low operating point
+	 * (F:277-283, F:2597-2603). If it fails, the kicked program still
+	 * waits for CPU0's standby with DIS_CPU_PDN clear: no WFI until
+	 * mt6797_spm_collect() resets the PCM. The program raises its
+	 * interrupt after powering CPU0 back on: give it up to 5 ms.
+	 */
+	dsb(sy);
+	ret = cpu_pm_enter();
+	if (!ret) {
+		ret = psci_cpu_suspend_enter(MT6797_PSCI_CLUSTER_PDN);
+		cpu_pm_exit();
+	}
+	end = __arch_counter_get_cntvct() + arch_timer_get_cntfrq() / 200;
+	while (!ret && !(mt6797_spm_read(spm, SPM_IRQ_STA) & ISRS_PCM_RETURN) &&
+	       __arch_counter_get_cntvct() < end)
+		cpu_relax();
+	w.ticks = __arch_counter_get_cntvct() - t0;
+	val = mt6797_spm_read(spm, SPM_IRQ_STA);
+	if (!ret && !(val & ISRS_PCM_RETURN))
+		ret = -ETIMEDOUT;
+	ret = mt6797_spm_collect(spm, &w, ret);
+	if (!ret && w.assert_pc)
+		ret = -EIO;
+	mt6797_sodi_gates_read(spm, cg_after);
+	if (mt6797_sodi_gates_restore(spm, cg, cg_after))
+		st->gates_restored++;
+out:
+	mt6797_spm_gic_restore(spm);
+	write_sysreg(cntv_cval, cntv_cval_el0);
+	write_sysreg(cntp_cval, cntp_cval_el0);
+	write_sysreg(cntv, cntv_ctl_el0);
+	write_sysreg(cntp, cntp_ctl_el0);
+	isb();
+	raw_spin_unlock(&spm->pcm_lock);
+	i2c_unlock_bus(spm->i2c6, I2C_LOCK_ROOT_ADAPTER);
+
+	if (ret) {
+		/* Stop using the state after any PCM, PSCI or timeout failure. */
+		st->errors++;
+		spm->sodi_broken = true;
+		return 0;
+	}
+	st->wakes++;
+	st->ticks += w.ticks;
+	st->last_wake_sta = w.r12;
+	/* Back off after SODI_SHORT_RUN short sleeps in a row (F:2370-2382) */
+	if (w.ticks < mul_u64_u64_div_u64(SODI_MIN_US, arch_timer_get_cntfrq(),
+					  USEC_PER_SEC)) {
+		if (++st->short_run >= SODI_SHORT_RUN) {
+			st->short_run = 0;
+			st->backoff_end = __arch_counter_get_cntvct() +
+				mul_u64_u64_div_u64(SODI_BACKOFF_MS,
+						    arch_timer_get_cntfrq(),
+						    MSEC_PER_SEC);
+		}
+	} else {
+		st->short_run = 0;
+	}
+
+	return index;
+}
+
+/* ixoo's sodi_idle_driver, F:2480-2502 */
+static struct cpuidle_driver mt6797_sodi_driver = {
+	.name = "mt6797_sodi",
+	.owner = THIS_MODULE,
+	.states = {
+		{
+			.enter = mt6797_sodi_wfi_enter,
+			.exit_latency = 1,
+			.target_residency = 1,
+			.name = "WFI",
+			.desc = "ARM WFI",
+		},
+		{
+			.enter = mt6797_sodi_enter,
+			.exit_latency = SODI_EXIT_US,
+			.target_residency = SODI_MIN_US,
+			.flags = CPUIDLE_FLAG_RCU_IDLE | CPUIDLE_FLAG_OFF,
+			.name = "SODI",
+			.desc = "MT6797 SPM SODI (experimental)",
+		},
+	},
+	.state_count = 2,
+	.safe_state_index = 0,
+};
+
+static int mt6797_sodi_show(struct seq_file *m, void *data)
+{
+	struct mt6797_spm *spm = dev_get_drvdata(m->private);
+	const struct mt6797_spm_sodi_stats *st = &spm->sodi_stats;
+	u32 sta = READ_ONCE(st->last_wake_sta);
+
+	seq_printf(m, "entries %llu\nwakes %llu\nerrors %llu\n",
+		   st->entries, st->wakes, st->errors);
+	seq_printf(m, "refused_cpus %llu\nrefused_busy %llu\n",
+		   st->refused_cpus, st->refused_busy);
+	seq_printf(m, "refused_clk %llu\nrefused_pcm %llu\nrefused_modem %llu\n",
+		   st->refused_clk, st->refused_pcm, st->refused_modem);
+	seq_printf(m, "refused_i2c %llu\nrefused_irq %llu\n",
+		   st->refused_i2c, st->refused_irq);
+	seq_printf(m, "refused_short %llu\nrefused_backoff %llu\n",
+		   st->refused_short, st->refused_backoff);
+	seq_printf(m, "last_wake_sta %#x\nlast_wake_reason %s\n", sta,
+		   sta ? mt6797_spm_wake_names[__ffs(sta)] : "none");
+	seq_printf(m, "gates_restored %llu\n", st->gates_restored);
+	seq_printf(m, "pcm_time_us %llu\n",
+		   mul_u64_u64_div_u64(st->ticks, USEC_PER_SEC,
+				       arch_timer_get_cntfrq()));
+
+	return 0;
+}
+
+/* Refuse SODI from PM_SUSPEND_PREPARE to PM_POST_SUSPEND (ixoo 0871) */
+static int mt6797_sodi_pm_notifier(struct notifier_block *nb,
+				   unsigned long action, void *data)
+{
+	struct mt6797_spm *spm = container_of(nb, struct mt6797_spm, pm_nb);
+
+	if (action == PM_SUSPEND_PREPARE)
+		WRITE_ONCE(spm->sodi_suspending, true);
+	else if (action == PM_POST_SUSPEND)
+		WRITE_ONCE(spm->sodi_suspending, false);
+
+	return NOTIFY_OK;
+}
+
+static void mt6797_sodi_unregister(void *data)
+{
+	struct mt6797_spm *spm = data;
+
+	cpuidle_unregister(&mt6797_sodi_driver);
+	unregister_pm_notifier(&spm->pm_nb);
+	mt6797_spm_sodi = NULL;
+}
+
+static void mt6797_sodi_put_i2c(void *data)
+{
+	i2c_put_adapter(data);
+}
+
+static void mt6797_sodi_debugfs_remove(void *data)
+{
+	debugfs_remove_recursive(data);
+}
+
+/*
+ * Load pcm_sodi.bin into its own slot and register the CPU0 cpuidle driver
+ * with the SODI state off. Every failure leaves the suspend entry working.
+ */
+static void mt6797_spm_sodi_init(struct mt6797_spm *spm)
+{
+	struct device *dev = spm->dev;
+	struct mt6797_pcm_image img;
+	const struct firmware *fw;
+	struct device_node *np;
+	struct dentry *dir;
+	int ret;
+
+	if (firmware_request_nowarn(&fw, MT6797_SPM_FW_SODI, dev)) {
+		dev_info(dev, "no %s, no SODI idle state\n", MT6797_SPM_FW_SODI);
+		return;
+	}
+	ret = mt6797_pcm_parse(fw->data, fw->size, &img) ?:
+	      mt6797_spm_prog_load(spm, &img, &spm->sodi);
+	if (ret)
+		dev_err(dev, "cannot load %s (%d)\n", MT6797_SPM_FW_SODI, ret);
+	else
+		dev_info(dev, "%s: %s, %u words\n", MT6797_SPM_FW_SODI,
+			 img.version, img.code_words);
+	release_firmware(fw);
+	if (ret)
+		return;
+	spm->sodi.sodi = true;
+	dev_set_drvdata(dev, spm);
+
+	np = of_find_node_by_path(MT6797_I2C6_PATH);
+	spm->i2c6 = of_find_i2c_adapter_by_node(np);
+	of_node_put(np);
+	if (!spm->i2c6) {
+		dev_info(dev, "no I2C6 adapter, no SODI idle state\n");
+		return;
+	}
+	if (devm_add_action_or_reset(dev, mt6797_sodi_put_i2c, spm->i2c6))
+		return;
+
+	spm->pm_nb.notifier_call = mt6797_sodi_pm_notifier;
+	ret = register_pm_notifier(&spm->pm_nb);
+	if (ret)
+		return;
+	mt6797_spm_sodi = spm;
+	mt6797_sodi_driver.cpumask = (struct cpumask *)cpumask_of(0);
+	ret = cpuidle_register(&mt6797_sodi_driver, NULL);
+	if (ret) {
+		dev_err(dev, "cannot register the SODI cpuidle driver (%d)\n", ret);
+		unregister_pm_notifier(&spm->pm_nb);
+		mt6797_spm_sodi = NULL;
+		return;
+	}
+	if (devm_add_action_or_reset(dev, mt6797_sodi_unregister, spm))
+		return;
+
+	dir = debugfs_create_dir("mt6797_spm", NULL);
+	debugfs_create_devm_seqfile(dev, "sodi", dir, mt6797_sodi_show);
+	if (devm_add_action_or_reset(dev, mt6797_sodi_debugfs_remove, dir))
+		return;
+
+	dev_info(dev, "experimental SODI idle state registered for CPU0, disabled\n");
+}
+
 static int mt6797_spm_probe(struct platform_device *pdev)
 {
 	struct device *dev = &pdev->dev;
@@ -1151,6 +1701,7 @@ static int mt6797_spm_probe(struct platform_device *pdev)
 	if (!spm)
 		return -ENOMEM;
 	spm->dev = dev;
+	raw_spin_lock_init(&spm->pcm_lock);
 
 	spm->regmap = syscon_node_to_regmap(dev->parent->of_node);
 	if (IS_ERR(spm->regmap))
@@ -1182,8 +1733,11 @@ static int mt6797_spm_probe(struct platform_device *pdev)
 
 	if (load_verify)
 		ret = mt6797_spm_load_verify(spm, &image);
-	if (!ret && suspend_mem && mt6797_spm_cpus_removable(dev))
+	if (!ret && suspend_mem && mt6797_spm_cpus_removable(dev)) {
 		ret = mt6797_spm_suspend_init(pdev, spm, &image);
+		if (!ret)
+			mt6797_spm_sodi_init(spm);
+	}
 	if (!load_verify && !suspend_mem)
 		dev_info(dev, "hardware access disabled (load_verify=0, suspend_mem=0)\n");
 
@@ -1208,5 +1762,6 @@ static struct platform_driver mt6797_spm_driver = {
 module_platform_driver(mt6797_spm_driver);
 
 MODULE_FIRMWARE(MT6797_SPM_FW_SUSPEND);
+MODULE_FIRMWARE(MT6797_SPM_FW_SODI);
 MODULE_DESCRIPTION("MediaTek MT6797 System Power Manager driver");
 MODULE_LICENSE("GPL");

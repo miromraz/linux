@@ -48,7 +48,7 @@ config MTK_INFRACFG
 config MTK_MT6797_SPM
 	tristate "MediaTek MT6797 System Power Manager"
 	depends on ARM64 && (ARCH_MEDIATEK || COMPILE_TEST)
-	depends on OF && SUSPEND
+	depends on OF && SUSPEND && CPU_IDLE && I2C
 	select MFD_SYSCON
 	select FW_LOADER
 	help
@@ -57,6 +57,10 @@ config MTK_MT6797_SPM
 	  firmware and, when every secondary CPU can go offline, offers an
 	  experimental suspend-to-RAM entry that runs the PCM suspend
 	  program with the CPU in WFI.
+
+	  With the pcm_sodi.bin firmware it also registers an experimental
+	  SODI cpuidle state for CPU0 alone. The state is disabled at boot;
+	  enable it through cpu0/cpuidle/state1/disable for testing only.
 
 config MTK_MT6797_CPU_CL2
 	bool "MediaTek MT6797 Cortex-A72 cluster hotplug sequencing"
