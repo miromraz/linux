@@ -41,3 +41,20 @@ config VIDEO_MT6797_CAM_P1
 
 	  To compile this driver as a module, choose M here: the module
 	  will be called mt6797-cam-p1.
+
+config VIDEO_MT6797_DIP
+	tristate "MediaTek MT6797 ISP pass 2 (DIP)"
+	depends on V4L_PLATFORM_DRIVERS
+	depends on ARCH_MEDIATEK || COMPILE_TEST
+	depends on COMMON_CLK && OF && PM
+	depends on VIDEO_DEV
+	select MEDIA_CONTROLLER
+	select VIDEOBUF2_DMA_CONTIG
+	select V4L2_ISP
+	help
+	  Support for the DIP (ISP pass 2) of the MediaTek MT6797. It turns
+	  a raw Bayer frame in memory into YUV, through the IOMMU, with the
+	  parameters of its processing blocks set by userspace.
+
+	  To compile this driver as a module, choose M here: the module
+	  will be called mt6797-dip.
