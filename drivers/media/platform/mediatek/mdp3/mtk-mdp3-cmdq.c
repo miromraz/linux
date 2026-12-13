@@ -465,6 +465,41 @@ static int mdp_path_config(struct mdp_dev *mdp, struct mdp_cmdq_cmd *cmd,
 	return 0;
 }
 
+/* mdp_path_subfrm_require() only sets MOD bits; drop them when the job ends */
+static void mdp_cmdq_mod_clear(struct mdp_dev *mdp, struct mdp_cmdq_cmd *cmd,
+			       struct mtk_mutex *mutex)
+{
+	const struct mdp_platform_config *mdp_cfg = mdp->mdp_data->mdp_cfg;
+	const u32 *idx = mdp->mdp_data->mdp_mutex_table_idx;
+	int i;
+
+	if (!mdp_cfg || !mdp_cfg->mutex_mod_clear)
+		return;
+
+	for (i = 0; i < cmd->num_comps; i++)
+		if (cmd->comps[i].mdp_dev)
+			mtk_mutex_write_mod(mutex, idx[cmd->comps[i].public_id], true);
+}
+
+static void mdp_cmdq_timeout_work(struct work_struct *work)
+{
+	struct mdp_cmdq_cmd *cmd = container_of(to_delayed_work(work),
+						struct mdp_cmdq_cmd, timeout_work);
+	struct mdp_dev *mdp = cmd->mdp;
+	struct device *dev = &mdp->pdev->dev;
+	int ret;
+
+	dev_err(dev, "GCE job timed out after %u ms, aborting it\n",
+		mdp->mdp_data->mdp_cfg->job_timeout_ms);
+	/*
+	 * Aborts the job (callback with -ECONNABORTED) if the GCE thread waits
+	 * for an event. cmd may be freed once this returns.
+	 */
+	ret = mbox_flush(mdp->cmdq_clt[cmd->pp_idx]->chan, 2000);
+	if (ret)
+		dev_err(dev, "GCE thread is not waiting for an event, cannot abort: %d\n", ret);
+}
+
 static void mdp_auto_release_work(struct work_struct *work)
 {
 	struct mdp_cmdq_cmd *cmd;
@@ -475,11 +510,13 @@ static void mdp_auto_release_work(struct work_struct *work)
 	cmd = container_of(work, struct mdp_cmdq_cmd, auto_release_work);
 	mdp = cmd->mdp;
 
+	cancel_delayed_work_sync(&cmd->timeout_work);
 	if (cmd->sta)
 		dev_err(&mdp->pdev->dev, "GCE job failed: %d\n", cmd->sta);
 
 	pipe_id = __get_pipe(mdp, cmd->comps[0].public_id);
 	mutex = __get_mutex(mdp, &mdp->mdp_data->pipe_info[pipe_id]);
+	mdp_cmdq_mod_clear(mdp, cmd, mutex);
 	mtk_mutex_unprepare(mutex);
 	mdp_comp_clocks_off(&mdp->pdev->dev, cmd->comps,
 			    cmd->num_comps);
@@ -531,6 +568,7 @@ static void mdp_handle_cmdq_callback(struct mbox_client *cl, void *mssg)
 		struct mtk_mutex *mutex;
 
 		dev_err(dev, "%s:queue_work fail!\n", __func__);
+		cancel_delayed_work(&cmd->timeout_work);
 		pipe_id = __get_pipe(mdp, cmd->comps[0].public_id);
 		mutex = __get_mutex(mdp, &mdp->mdp_data->pipe_info[pipe_id]);
 		mtk_mutex_unprepare(mutex);
@@ -574,6 +612,7 @@ static struct mdp_cmdq_cmd *mdp_cmdq_prepare(struct mdp_dev *mdp,
 		ret = -ENOMEM;
 		goto err_uninit;
 	}
+	INIT_DELAYED_WORK(&cmd->timeout_work, mdp_cmdq_timeout_work);
 
 	ret = cmdq_pkt_create(mdp->cmdq_clt[pp_idx], &cmd->pkt, SZ_16K);
 	if (ret)
@@ -677,6 +716,7 @@ err_uninit:
 
 int mdp_cmdq_send(struct mdp_dev *mdp, struct mdp_cmdq_param *param)
 {
+	const struct mdp_platform_config *mdp_cfg = mdp->mdp_data->mdp_cfg;
 	struct mdp_cmdq_cmd *cmd[MDP_PP_MAX] = {NULL};
 	struct device *dev = &mdp->pdev->dev;
 	int i, ret;
@@ -707,8 +747,13 @@ int mdp_cmdq_send(struct mdp_dev *mdp, struct mdp_cmdq_param *param)
 					   cmd[i]->pkt.pa_base, cmd[i]->pkt.cmd_buf_size,
 					   DMA_TO_DEVICE);
 
+		/* armed before sending: the job may end before mbox_send_message() returns */
+		if (mdp_cfg && mdp_cfg->job_timeout_ms)
+			queue_delayed_work(mdp->job_wq, &cmd[i]->timeout_work,
+					   msecs_to_jiffies(mdp_cfg->job_timeout_ms));
 		ret = mbox_send_message(mdp->cmdq_clt[i]->chan, &cmd[i]->pkt);
 		if (ret < 0) {
+			cancel_delayed_work_sync(&cmd[i]->timeout_work);
 			dev_err(dev, "mbox send message fail %d!\n", ret);
 			i = pp_used;
 			goto err_clock_off;
