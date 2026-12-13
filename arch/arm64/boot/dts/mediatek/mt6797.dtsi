@@ -2004,6 +2004,20 @@
 		status = "disabled";
 	};
 
+	dip: dip@15022000 {
+		compatible = "mediatek,mt6797-dip";
+		reg = <0 0x15022000 0 0x4500>;
+		interrupts = <GIC_SPI 260 IRQ_TYPE_LEVEL_LOW>;
+		clocks = <&imgsys CLK_IMG_DIP>;
+		clock-names = "dip";
+		power-domains = <&spm MT6797_POWER_DOMAIN_ISP>;
+		iommus = <&m4u M4U_PORT_CAM_IMGI>, <&m4u M4U_PORT_CAM_IMG2O>,
+			 <&m4u M4U_PORT_CAM_IMG3O>, <&m4u M4U_PORT_CAM_VIPI>,
+			 <&m4u M4U_PORT_CAM_LCEI>, <&m4u M4U_PORT_CAM_RP>,
+			 <&m4u M4U_PORT_CAM_WR>, <&m4u M4U_PORT_CAM_RB>;
+		status = "disabled";
+	};
+
 	vdecsys: syscon@16000000 {
 		compatible = "mediatek,mt6797-vdecsys", "syscon";
 		reg = <0 0x16000000 0 0x10000>;
