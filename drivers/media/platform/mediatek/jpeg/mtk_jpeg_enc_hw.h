@@ -49,6 +49,13 @@
 #define JPEG_ENC_QUALITY_Q82		0xf
 #define JPEG_ENC_QUALITY_Q97		0x10
 
+/*
+ * MT6797 QUALITY = quantization table [4:2] | level [1:0], where level 0
+ * is only valid with the two finest tables: 0x8 and 0xc do not exist.
+ */
+#define JPEG_ENC_QUALITY_MT6797_Q48	0x9
+#define JPEG_ENC_QUALITY_MT6797_Q34	0xd
+
 #define JPEG_ENC_RSTB			0x100
 #define JPEG_ENC_CTRL			0x104
 #define JPEG_ENC_QUALITY		0x108
