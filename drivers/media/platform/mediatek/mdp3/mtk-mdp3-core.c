@@ -18,6 +18,9 @@
 #include "mtk-mdp3-m2m.h"
 
 static const struct of_device_id mdp_of_ids[] = {
+	{ .compatible = "mediatek,mt6797-mdp3-rdma",
+	  .data = &mt6797_mdp_driver_data,
+	},
 	{ .compatible = "mediatek,mt8183-mdp3-rdma",
 	  .data = &mt8183_mdp_driver_data,
 	},
