@@ -998,11 +998,23 @@
 	};
 };
 
+&jpeg_decoder {
+	status = "okay";
+};
+
+&jpeg_encoder {
+	status = "okay";
+};
+
 &larb1 {
 	status = "okay";
 };
 
 &larb2 {
+	status = "okay";
+};
+
+&larb3 {
 	status = "okay";
 };
 
