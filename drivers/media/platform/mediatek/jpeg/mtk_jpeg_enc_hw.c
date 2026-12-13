@@ -140,7 +140,12 @@ void mtk_jpeg_set_enc_dst(struct mtk_jpeg_ctx *ctx, void __iomem *base,
 	writel(dma_addr_offset & ~0xf, base + JPEG_ENC_OFFSET_ADDR);
 	writel(dma_addr_offsetmask & 0xf, base + JPEG_ENC_BYTE_OFFSET_MASK);
 	writel(dma_addr & ~0xf, base + JPEG_ENC_DST_ADDR0);
-	writel((dma_addr + size) & ~0xf, base + JPEG_ENC_STALL_ADDR0);
+	/*
+	 * The engine can complete one 128-byte burst beyond the stall
+	 * address: stall one burst before the end of the buffer.
+	 */
+	writel(((dma_addr + size) & ~0xf) - JPEG_ENC_STALL_MARGIN,
+	       base + JPEG_ENC_STALL_ADDR0);
 
 	if (support_34bit) {
 		addr_ext = FIELD_PREP(MTK_JPEG_ADDR_MASK, upper_32_bits(dma_addr));
