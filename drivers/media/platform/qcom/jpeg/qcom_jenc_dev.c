@@ -45,6 +45,12 @@ static const struct qcom_jpeg_data sc7280_data = {
 	.camnoc_axi_min_rate = 150000000,
 };
 
+/* SM7150: TITAN_TOP_GDSC and CX as on SC7280, camnoc_axi lowest level 150 MHz */
+static const struct qcom_jpeg_data sm7150_data = {
+	.opp_pd_data = &sc7280_opp_pd_data,
+	.camnoc_axi_min_rate = 150000000,
+};
+
 static const char * const sm8250_opp_pd_names[] = { "mx", "mmcx" };
 
 static const struct dev_pm_domain_attach_data sm8250_opp_pd_data = {
@@ -355,6 +361,10 @@ static const struct of_device_id qcom_jpeg_of_match[] = {
 	{
 		.compatible	= "qcom,sc7280-jpeg-enc",
 		.data		= &sc7280_data
+	},
+	{
+		.compatible	= "qcom,sm7150-jpeg-enc",
+		.data		= &sm7150_data
 	},
 	{
 		.compatible	= "qcom,sm8250-jpeg-enc",
