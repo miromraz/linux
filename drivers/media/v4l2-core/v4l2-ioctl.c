@@ -1477,6 +1477,7 @@ static void v4l_fill_fmtdesc(struct v4l2_fmtdesc *fmt)
 	case V4L2_META_FMT_RPPX1_STATS:	descr = "Dreamchip RPP-X1 ISP Statistics"; break;
 	case V4L2_META_FMT_MT6797_ISP_STATS:	descr = "MediaTek MT6797 3A Statistics"; break;
 	case V4L2_META_FMT_MT6797_ISP_PARAMS:	descr = "MediaTek MT6797 ISP Parameters"; break;
+	case V4L2_META_FMT_MT6797_DIP_PARAMS:	descr = "MediaTek MT6797 DIP Parameters"; break;
 	case V4L2_PIX_FMT_NV12_8L128:	descr = "NV12 (8x128 Linear)"; break;
 	case V4L2_PIX_FMT_NV12M_8L128:	descr = "NV12M (8x128 Linear)"; break;
 	case V4L2_PIX_FMT_NV12_10BE_8L128:	descr = "10-bit NV12 (8x128 Linear, BE)"; break;
