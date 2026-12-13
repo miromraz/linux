@@ -27,3 +27,15 @@ config VIDEO_MT6797_CAMSV
 
 	  To compile this driver as a module, choose M here: the module
 	  will be called mt6797-camsv.
+
+config VIDEO_MT6797_CAM_P1
+	tristate "MediaTek MT6797 ISP pass 1"
+	depends on VIDEO_MT6797_SENINF
+	select VIDEOBUF2_DMA_CONTIG
+	help
+	  Support for the pass 1 path of the MediaTek MT6797 camera ISP
+	  (CAM_A). It writes the raw frame, a resized raw frame and the
+	  AE/AWB and flicker statistics through the IOMMU.
+
+	  To compile this driver as a module, choose M here: the module
+	  will be called mt6797-cam-p1.
