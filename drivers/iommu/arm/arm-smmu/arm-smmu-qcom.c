@@ -527,6 +527,73 @@ static const struct kernel_param_ops qcom_camss_cb_regs_ops = {
 module_param_cb(qcom_camss_cb_regs, &qcom_camss_cb_regs_ops, NULL, 0444);
 MODULE_PARM_DESC(qcom_camss_cb_regs, "debug: camss context bank and SMR/S2CR registers (read-only)");
 
+/*
+ * a52q C1e: the stock kernel runs the camera context bank with a non-coherent
+ * table walk (TCR 0x80201c) and non-shareable transactions (S2CR SHCFG and
+ * SCTLR SHCFG = NSH, SCTLR HUPCF); mainline walks coherently (apps_smmu is
+ * dma-coherent) and keeps the incoming shareability.
+ */
+static bool qcom_camss_ncwalk = true;
+module_param(qcom_camss_ncwalk, bool, 0444);
+MODULE_PARM_DESC(qcom_camss_ncwalk, "debug: non-coherent table walk for the sc7180-camss domain (boot only)");
+
+#define QCOM_C1_S2CR_SHCFG	GENMASK(9, 8)
+#define QCOM_C1_SCTLR_SHCFG	GENMASK(23, 22)
+#define QCOM_C1_SHCFG_NSH	3
+
+static int qcom_camss_shcfg = -1;
+
+/* 1: S2CR.SHCFG = SCTLR.SHCFG = NSH and SCTLR.HUPCF as stock, 0: mainline (all clear) */
+static void qcom_smmu_camss_shcfg_apply(void)
+{
+	struct arm_smmu_domain *smmu_domain = READ_ONCE(qcom_camss_domain);
+	struct device *dev = READ_ONCE(qcom_camss_dev);
+	struct arm_smmu_master_cfg *cfg = dev ? dev_iommu_priv_get(dev) : NULL;
+	struct iommu_fwspec *fwspec = dev ? dev_iommu_fwspec_get(dev) : NULL;
+	struct arm_smmu_device *smmu;
+	u32 v, old;
+	int i, idx, cb;
+
+	if (!smmu_domain || !cfg || !fwspec || qcom_camss_shcfg < 0)
+		return;
+	smmu = smmu_domain->smmu;
+	cb = smmu_domain->cfg.cbndx;
+	old = arm_smmu_cb_read(smmu, cb, ARM_SMMU_CB_SCTLR);
+	v = old & ~(QCOM_C1_SCTLR_SHCFG | ARM_SMMU_SCTLR_HUPCF);
+	if (qcom_camss_shcfg)
+		v |= FIELD_PREP(QCOM_C1_SCTLR_SHCFG, QCOM_C1_SHCFG_NSH) | ARM_SMMU_SCTLR_HUPCF;
+	arm_smmu_cb_write(smmu, cb, ARM_SMMU_CB_SCTLR, v);
+	dev_info(smmu->dev, "camss cb%d SCTLR %#x -> %#x\n", cb, old,
+		 arm_smmu_cb_read(smmu, cb, ARM_SMMU_CB_SCTLR));
+	for_each_cfg_sme(cfg, fwspec, i, idx) {
+		if (idx < 0)
+			continue;
+		old = arm_smmu_gr0_read(smmu, ARM_SMMU_GR0_S2CR(idx));
+		v = old & ~QCOM_C1_S2CR_SHCFG;
+		if (qcom_camss_shcfg)
+			v |= FIELD_PREP(QCOM_C1_S2CR_SHCFG, QCOM_C1_SHCFG_NSH);
+		arm_smmu_gr0_write(smmu, ARM_SMMU_GR0_S2CR(idx), v);
+		dev_info(smmu->dev, "camss sme%d S2CR %#x -> %#x\n", idx, old,
+			 arm_smmu_gr0_read(smmu, ARM_SMMU_GR0_S2CR(idx)));
+	}
+}
+
+static int qcom_camss_shcfg_set(const char *val, const struct kernel_param *kp)
+{
+	int ret = param_set_int(val, kp);
+
+	if (!ret)
+		qcom_smmu_camss_shcfg_apply();
+	return ret;
+}
+
+static const struct kernel_param_ops qcom_camss_shcfg_ops = {
+	.set = qcom_camss_shcfg_set,
+	.get = param_get_int,
+};
+module_param_cb(qcom_camss_shcfg, &qcom_camss_shcfg_ops, &qcom_camss_shcfg, 0644);
+MODULE_PARM_DESC(qcom_camss_shcfg, "debug: 1 = stock NSH/HUPCF on the camss CB and SMEs, 0 = clear, -1 = leave");
+
 static int qcom_smmu_init_context(struct arm_smmu_domain *smmu_domain,
 		struct io_pgtable_cfg *pgtbl_cfg, struct device *dev)
 {
@@ -545,6 +612,16 @@ static int qcom_smmu_init_context(struct arm_smmu_domain *smmu_domain,
 	if (dev && of_device_is_compatible(dev->of_node, "qcom,sc7180-camss")) {
 		WRITE_ONCE(qcom_camss_dev, dev);
 		WRITE_ONCE(qcom_camss_domain, smmu_domain);
+		if (qcom_camss_ncwalk) {
+			pgtbl_cfg->coherent_walk = false;
+			/*
+			 * ponytail: io-pgtable cleans PTEs with dma_sync on smmu->dev,
+			 * a no-op while the SMMU is dma-coherent. Only domains with a
+			 * non-coherent walk (camss) use it, so drop the flag (test only).
+			 */
+			dev_clear_dma_coherent(smmu->dev);
+			dev_info(smmu->dev, "camss cb%d: non-coherent table walk\n", cbndx);
+		}
 		if (qcom_camss_actlr >= 0)
 			qcom_smmu_camss_actlr_apply(smmu_domain);
 	}
