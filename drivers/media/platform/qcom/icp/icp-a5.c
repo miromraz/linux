@@ -1708,6 +1708,12 @@ static int icp_probe(struct platform_device *pdev)
 		goto free;
 	pm_runtime_set_autosuspend_delay(icp->dev, 1000);
 	pm_runtime_use_autosuspend(icp->dev);
+	/*
+	 * The driver core resumes the device before remove(). During rmmod that
+	 * resume fails (the module is going), and its runtime_error outlives the
+	 * binding: without this reset the next probe's resume returns -EINVAL.
+	 */
+	pm_runtime_set_suspended(icp->dev);
 	pm_runtime_enable(icp->dev);
 	ret = pm_runtime_resume_and_get(icp->dev);
 	if (ret < 0) {
