@@ -3905,6 +3905,70 @@
 			};
 		};
 
+		face-detector@ac5a000 {
+			compatible = "qcom,sm7150-fd";
+			reg = <0x0 0x0ac5a000 0x0 0x1000>,
+			      <0x0 0x0ac5b000 0x0 0x400>;
+			reg-names = "core",
+				    "wrapper";
+
+			interrupts = <GIC_SPI 462 IRQ_TYPE_EDGE_RISING>;
+
+			clocks = <&gcc GCC_CAMERA_HF_AXI_CLK>,
+				 <&gcc GCC_CAMERA_SF_AXI_CLK>,
+				 <&camcc CAMCC_CPAS_AHB_CLK>,
+				 <&camcc CAMCC_CAMNOC_AXI_CLK>,
+				 <&camcc CAMCC_FD_CORE_CLK>,
+				 <&camcc CAMCC_FD_CORE_UAR_CLK>;
+			clock-names = "gcc_hf_axi",
+				      "gcc_sf_axi",
+				      "cpas_ahb",
+				      "camnoc_axi",
+				      "core",
+				      "core_uar";
+
+			power-domains = <&camcc TITAN_TOP_GDSC>,
+					<&rpmhpd RPMHPD_CX>;
+			power-domain-names = "top",
+					     "cx";
+
+			interconnects = <&gem_noc MASTER_AMPSS_M0 QCOM_ICC_TAG_ACTIVE_ONLY
+					 &config_noc SLAVE_CAMERA_CFG QCOM_ICC_TAG_ACTIVE_ONLY>,
+					<&mmss_noc MASTER_CAMNOC_SF QCOM_ICC_TAG_ALWAYS
+					 &mc_virt SLAVE_EBI_CH0 QCOM_ICC_TAG_ALWAYS>;
+			interconnect-names = "ahb",
+					     "memory";
+
+			iommus = <&apps_smmu 0x12c0 0x20>,
+				 <&apps_smmu 0x12e0 0x20>;
+
+			operating-points-v2 = <&fd_opp_table>;
+
+			fd_opp_table: opp-table {
+				compatible = "operating-points-v2";
+
+				opp-380000000 {
+					opp-hz = /bits/ 64 <380000000>;
+					required-opps = <&rpmhpd_opp_low_svs>;
+				};
+
+				opp-384000000 {
+					opp-hz = /bits/ 64 <384000000>;
+					required-opps = <&rpmhpd_opp_svs>;
+				};
+
+				opp-480000000 {
+					opp-hz = /bits/ 64 <480000000>;
+					required-opps = <&rpmhpd_opp_svs_l1>;
+				};
+
+				opp-600000000 {
+					opp-hz = /bits/ 64 <600000000>;
+					required-opps = <&rpmhpd_opp_nom>;
+				};
+			};
+		};
+
 		camss: camss@ace0000 {
 			compatible = "qcom,sm7150-camss";
 			reg = <0 0x0ace0000 0 0x2000>,
@@ -4123,9 +4187,7 @@
 				 <&apps_smmu 0xd40 0x460>,
 				 <&apps_smmu 0x1000 0x0>,
 				 <&apps_smmu 0x11c0 0x0>,
-				 <&apps_smmu 0x1240 0x0>,
-				 <&apps_smmu 0x12c0 0x20>,
-				 <&apps_smmu 0x12e0 0x20>;
+				 <&apps_smmu 0x1240 0x0>;
 
 			interconnects = <&gem_noc MASTER_AMPSS_M0 QCOM_ICC_TAG_ACTIVE_ONLY
 					 &config_noc SLAVE_CAMERA_CFG QCOM_ICC_TAG_ACTIVE_ONLY>,
