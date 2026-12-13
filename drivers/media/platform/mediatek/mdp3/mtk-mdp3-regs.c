@@ -128,7 +128,59 @@ int mdp_enum_fmt_mplane(struct mdp_dev *mdp, struct v4l2_fmtdesc *f)
 		return -EINVAL;
 
 	f->pixelformat = fmt->pixelformat;
+	if (V4L2_TYPE_IS_CAPTURE(f->type) && mdp->mdp_data->mdp_cfg->ycbcr_csc) {
+		f->flags |= V4L2_FMT_FLAG_CSC_QUANTIZATION;
+		if (!MDP_COLOR_IS_RGB(fmt->mdp_color))
+			f->flags |= V4L2_FMT_FLAG_CSC_YCBCR_ENC;
+	}
 	return 0;
+}
+
+/* The profiles that have conversion matrices */
+static bool mdp_ycbcr_prof_has_matrix(enum mdp_ycbcr_profile prof)
+{
+	return prof == MDP_YCBCR_PROFILE_BT601 ||
+	       prof == MDP_YCBCR_PROFILE_BT709 ||
+	       prof == MDP_YCBCR_PROFILE_JPEG;
+}
+
+/*
+ * Set the encoding and the range of CAPTURE as requested if the hardware can
+ * convert to them. On entry the format has the colorimetry of OUTPUT, which
+ * YCbCr data can always keep, but RGB data only if there is a matrix for it.
+ */
+static void mdp_try_csc(struct v4l2_format *f, u32 mdp_color,
+			const struct mdp_frame *output, u32 ycbcr_enc,
+			u32 quantization)
+{
+	struct v4l2_pix_format_mplane *pix_mp = &f->fmt.pix_mp;
+	bool rgb_output = MDP_COLOR_IS_RGB(output->mdp_fmt->mdp_color);
+	struct v4l2_format req = *f;
+	enum mdp_ycbcr_profile prof;
+
+	if (MDP_COLOR_IS_RGB(mdp_color)) {
+		/* RGB is always written in full range */
+		if (quantization == V4L2_QUANTIZATION_FULL_RANGE)
+			pix_mp->quantization = quantization;
+		return;
+	}
+
+	if (ycbcr_enc != V4L2_YCBCR_ENC_DEFAULT)
+		req.fmt.pix_mp.ycbcr_enc = ycbcr_enc;
+	if (quantization != V4L2_QUANTIZATION_DEFAULT)
+		req.fmt.pix_mp.quantization = quantization;
+
+	prof = mdp_map_ycbcr_prof_mplane(&req, mdp_color);
+	if ((!rgb_output && prof == output->ycbcr_prof) ||
+	    (mdp_ycbcr_prof_has_matrix(prof) &&
+	     (rgb_output || mdp_ycbcr_prof_has_matrix(output->ycbcr_prof)))) {
+		pix_mp->ycbcr_enc = req.fmt.pix_mp.ycbcr_enc;
+		pix_mp->quantization = req.fmt.pix_mp.quantization;
+	} else if (rgb_output &&
+		   !mdp_ycbcr_prof_has_matrix(mdp_map_ycbcr_prof_mplane(f, mdp_color))) {
+		pix_mp->ycbcr_enc = V4L2_YCBCR_ENC_709;
+		pix_mp->quantization = V4L2_QUANTIZATION_LIM_RANGE;
+	}
 }
 
 const struct mdp_format *mdp_try_fmt_mplane(struct mdp_dev *mdp,
@@ -158,14 +210,22 @@ const struct mdp_format *mdp_try_fmt_mplane(struct mdp_dev *mdp,
 	}
 
 	pix_mp->field = V4L2_FIELD_NONE;
-	pix_mp->flags = 0;
 	pix_mp->pixelformat = fmt->pixelformat;
 	if (V4L2_TYPE_IS_CAPTURE(f->type)) {
+		bool csc = pix_mp->flags & V4L2_PIX_FMT_FLAG_SET_CSC;
+		u32 enc = csc ? pix_mp->ycbcr_enc : V4L2_YCBCR_ENC_DEFAULT;
+		u32 quant = csc ? pix_mp->quantization :
+				  V4L2_QUANTIZATION_DEFAULT;
+
 		pix_mp->colorspace = param->colorspace;
 		pix_mp->xfer_func = param->xfer_func;
 		pix_mp->ycbcr_enc = param->ycbcr_enc;
 		pix_mp->quantization = param->quant;
+		if (mdp->mdp_data->mdp_cfg->ycbcr_csc)
+			mdp_try_csc(f, fmt->mdp_color, &param->output, enc,
+				    quant);
 	}
+	pix_mp->flags = 0;
 
 	pix_limit = V4L2_TYPE_IS_OUTPUT(f->type) ? &param->limit->out_limit :
 						&param->limit->cap_limit;

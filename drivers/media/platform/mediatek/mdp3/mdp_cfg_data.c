@@ -9,6 +9,7 @@
 #include "mtk-mdp3-core.h"
 #include "mtk-mdp3-comp.h"
 #include "mtk-mdp3-regs.h"
+#include "mtk-mdp3-tile.h"
 
 enum mt8183_mdp_comp_id {
 	/* ISP */
@@ -1325,6 +1326,202 @@ static const struct mdp_pipe_info mt8195_pipe_info[] = {
 static const struct v4l2_rect mt8195_mdp_pp_criteria = {
 	.width = 1920,
 	.height = 1080,
+};
+
+static const struct of_device_id mt6797_mdp_probe_infra[MDP_INFRA_MAX] = {
+	[MDP_INFRA_MMSYS] = { .compatible = "mediatek,mt6797-mmsys" },
+	[MDP_INFRA_MUTEX] = { .compatible = "mediatek,mt6797-disp-mutex" },
+};
+
+static const struct mdp_platform_config mt6797_plat_cfg = {
+	.rdma_event_num			= 2,
+	.rdma_mt6797_dmabuf		= true,
+	.rsz_disable_dcm_small_sample	= true,
+	.rsz_no_control2		= true,
+	.wrot_event_num			= 2,
+	.wrot_mt6797_preultra		= true,
+	.ycbcr_csc			= true,
+	.mutex_mod_clear		= true,
+	.job_timeout_ms			= 500,
+};
+
+static const u32 mt6797_mutex_idx[MDP_MAX_COMP_COUNT] = {
+	[MDP_COMP_RDMA0] = MUTEX_MOD_IDX_MDP_RDMA0,
+	[MDP_COMP_RSZ0] = MUTEX_MOD_IDX_MDP_RSZ0,
+	[MDP_COMP_RSZ1] = MUTEX_MOD_IDX_MDP_RSZ1,
+	[MDP_COMP_WROT0] = MUTEX_MOD_IDX_MDP_WROT0,
+	[MDP_COMP_WDMA] = MUTEX_MOD_IDX_MDP_WDMA,
+};
+
+/* inner ids only need to be unique and non-zero: reuse the MT8183 ones */
+static const struct mdp_comp_data mt6797_mdp_comp_data[MDP_MAX_COMP_COUNT] = {
+	[MDP_COMP_RDMA0] = {
+		{MDP_COMP_TYPE_RDMA, 0, MT8183_MDP_COMP_RDMA0, MDP_MM_SUBSYS_0},
+		{1, 0, 0}
+	},
+	[MDP_COMP_RSZ0] = {
+		{MDP_COMP_TYPE_RSZ, 0, MT8183_MDP_COMP_RSZ0, MDP_MM_SUBSYS_0},
+		{1, 0, 0}
+	},
+	[MDP_COMP_RSZ1] = {
+		{MDP_COMP_TYPE_RSZ, 1, MT8183_MDP_COMP_RSZ1, MDP_MM_SUBSYS_0},
+		{1, 0, 0}
+	},
+	[MDP_COMP_WROT0] = {
+		{MDP_COMP_TYPE_WROT, 0, MT8183_MDP_COMP_WROT0, MDP_MM_SUBSYS_0},
+		{1, 0, 0}
+	},
+	[MDP_COMP_WDMA] = {
+		{MDP_COMP_TYPE_WDMA, 0, MT8183_MDP_COMP_WDMA, MDP_MM_SUBSYS_0},
+		{1, 0, 0}
+	},
+};
+
+/* the formats mtk-mdp3-tile.c handles */
+static const struct mdp_format mt6797_formats[] = {
+	{
+		.pixelformat	= V4L2_PIX_FMT_RGB565,
+		.mdp_color	= MDP_COLOR_RGB565,
+		.depth		= { 16 },
+		.row_depth	= { 16 },
+		.num_planes	= 1,
+		.flags		= MDP_FMT_FLAG_OUTPUT | MDP_FMT_FLAG_CAPTURE,
+	}, {
+		.pixelformat	= V4L2_PIX_FMT_RGB24,
+		.mdp_color	= MDP_COLOR_RGB888,
+		.depth		= { 24 },
+		.row_depth	= { 24 },
+		.num_planes	= 1,
+		.flags		= MDP_FMT_FLAG_OUTPUT | MDP_FMT_FLAG_CAPTURE,
+	}, {
+		.pixelformat	= V4L2_PIX_FMT_BGR24,
+		.mdp_color	= MDP_COLOR_BGR888,
+		.depth		= { 24 },
+		.row_depth	= { 24 },
+		.num_planes	= 1,
+		.flags		= MDP_FMT_FLAG_OUTPUT | MDP_FMT_FLAG_CAPTURE,
+	}, {
+		.pixelformat	= V4L2_PIX_FMT_ABGR32,
+		.mdp_color	= MDP_COLOR_BGRA8888,
+		.depth		= { 32 },
+		.row_depth	= { 32 },
+		.num_planes	= 1,
+		.flags		= MDP_FMT_FLAG_OUTPUT | MDP_FMT_FLAG_CAPTURE,
+	}, {
+		.pixelformat	= V4L2_PIX_FMT_ARGB32,
+		.mdp_color	= MDP_COLOR_ARGB8888,
+		.depth		= { 32 },
+		.row_depth	= { 32 },
+		.num_planes	= 1,
+		.flags		= MDP_FMT_FLAG_OUTPUT | MDP_FMT_FLAG_CAPTURE,
+	}, {
+		.pixelformat	= V4L2_PIX_FMT_NV12,
+		.mdp_color	= MDP_COLOR_NV12,
+		.depth		= { 12 },
+		.row_depth	= { 8 },
+		.num_planes	= 1,
+		.walign		= 1,
+		.halign		= 1,
+		.flags		= MDP_FMT_FLAG_OUTPUT | MDP_FMT_FLAG_CAPTURE,
+	}, {
+		.pixelformat	= V4L2_PIX_FMT_NV21,
+		.mdp_color	= MDP_COLOR_NV21,
+		.depth		= { 12 },
+		.row_depth	= { 8 },
+		.num_planes	= 1,
+		.walign		= 1,
+		.halign		= 1,
+		.flags		= MDP_FMT_FLAG_OUTPUT | MDP_FMT_FLAG_CAPTURE,
+	}, {
+		.pixelformat	= V4L2_PIX_FMT_MM21,
+		.mdp_color	= MDP_COLOR_420_BLK,
+		.depth		= { 8, 4 },
+		.row_depth	= { 8, 8 },
+		.num_planes	= 2,
+		.walign		= 4,
+		.halign		= 5,
+		.flags		= MDP_FMT_FLAG_OUTPUT,
+	}, {
+		.pixelformat	= V4L2_PIX_FMT_NV12M,
+		.mdp_color	= MDP_COLOR_NV12,
+		.depth		= { 8, 4 },
+		.row_depth	= { 8, 8 },
+		.num_planes	= 2,
+		.walign		= 1,
+		.halign		= 1,
+		.flags		= MDP_FMT_FLAG_OUTPUT | MDP_FMT_FLAG_CAPTURE,
+	}, {
+		.pixelformat	= V4L2_PIX_FMT_NV21M,
+		.mdp_color	= MDP_COLOR_NV21,
+		.depth		= { 8, 4 },
+		.row_depth	= { 8, 8 },
+		.num_planes	= 2,
+		.walign		= 1,
+		.halign		= 1,
+		.flags		= MDP_FMT_FLAG_OUTPUT | MDP_FMT_FLAG_CAPTURE,
+	}
+};
+
+/*
+ * MT8183 limits, but at most 4096 px per side: the generator makes one
+ * row of tiles and img_config_8183 holds 14 of them (4096 / 512 = 8 when
+ * rotating, 4096 / 576 = 8 RDMA stripes at 1:1).
+ */
+static const struct mdp_limit mt6797_mdp_def_limit = {
+	.out_limit = {
+		.wmin	= 16,
+		.hmin	= 16,
+		.wmax	= 4096,
+		.hmax	= 4096,
+	},
+	.cap_limit = {
+		.wmin	= 2,
+		.hmin	= 2,
+		.wmax	= 4096,
+		.hmax	= 4096,
+	},
+	.h_scale_up_max = 32,
+	.v_scale_up_max = 32,
+	.h_scale_down_max = 20,
+	.v_scale_down_max = 128,
+};
+
+/* one mutex: every pipe id maps to mutex slot 0 */
+static const struct mdp_pipe_info mt6797_pipe_info[] = {
+	[MDP_PIPE_RDMA0] = {MDP_PIPE_RDMA0, MDP_MM_SUBSYS_0, 0},
+};
+
+static int mt6797_mdp_gen_config(struct mdp_dev *mdp,
+				 const struct img_ipi_frameparam *param,
+				 struct img_config *config)
+{
+	const struct mdp_tile_ids ids = {
+		.rdma = mdp_cfg_get_id_inner(mdp, MDP_COMP_RDMA0),
+		.rsz = mdp_cfg_get_id_inner(mdp, MDP_COMP_RSZ0),
+		.wrot = mdp_cfg_get_id_inner(mdp, MDP_COMP_WROT0),
+		/* MMSYS_CONFIG (0x14000000) shares the subsys of RDMA0 */
+		.mmsys_subsys = mdp->comp[MDP_COMP_RDMA0]->subsys_id,
+	};
+
+	return mdp_tile_gen_config(param, &ids, config);
+}
+
+const struct mtk_mdp_driver_data mt6797_mdp_driver_data = {
+	.mdp_plat_id = MT8183,
+	.mdp_con_res = 0x14001000,
+	.mdp_probe_infra = mt6797_mdp_probe_infra,
+	.mdp_cfg = &mt6797_plat_cfg,
+	.mdp_mutex_table_idx = mt6797_mutex_idx,
+	.comp_data = mt6797_mdp_comp_data,
+	.comp_data_len = ARRAY_SIZE(mt6797_mdp_comp_data),
+	.mdp_sub_comp_dt_ids = mt8195_sub_comp_dt_ids,
+	.format = mt6797_formats,
+	.format_len = ARRAY_SIZE(mt6797_formats),
+	.def_limit = &mt6797_mdp_def_limit,
+	.pipe_info = mt6797_pipe_info,
+	.pipe_info_len = ARRAY_SIZE(mt6797_pipe_info),
+	.pp_used = MDP_PP_USED_1,
+	.gen_config = mt6797_mdp_gen_config,
 };
 
 const struct mtk_mdp_driver_data mt8183_mdp_driver_data = {
