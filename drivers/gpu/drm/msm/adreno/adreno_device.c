@@ -362,6 +362,27 @@ static void resume_scheduler(struct msm_gpu *gpu)
 	}
 }
 
+static void adreno_wait_for_hw_idle(struct device *dev, struct msm_gpu *gpu)
+{
+	struct adreno_gpu *adreno_gpu = to_adreno_gpu(gpu);
+	int i;
+
+	if (!adreno_gpu->funcs->idle || pm_runtime_get_if_active(dev) <= 0)
+		return;
+
+	/*
+	 * A failure to idle is only reported (by ->idle()): the power
+	 * collapse that follows resets the GPU anyway.
+	 */
+	mutex_lock(&gpu->lock);
+	if (!gpu->needs_hw_init)
+		for (i = 0; i < gpu->nr_rings; i++)
+			adreno_gpu->funcs->idle(gpu, gpu->rb[i]);
+	mutex_unlock(&gpu->lock);
+
+	pm_runtime_put_noidle(dev);
+}
+
 static int adreno_system_suspend(struct device *dev)
 {
 	struct msm_gpu *gpu = dev_to_gpu(dev);
@@ -380,6 +401,15 @@ static int adreno_system_suspend(struct device *dev)
 		ret = -EBUSY;
 		goto out;
 	}
+
+	/*
+	 * A retired submit only means its fence was written, the GPU can
+	 * still be busy.  Runtime suspend only comes after the autosuspend
+	 * delay, but here the GMU would be shut down (and the bus halted)
+	 * right away, so wait for the hardware to go idle first, like the
+	 * downstream kgsl driver does before it suspends.
+	 */
+	adreno_wait_for_hw_idle(dev, gpu);
 
 	ret = pm_runtime_force_suspend(dev);
 out:
