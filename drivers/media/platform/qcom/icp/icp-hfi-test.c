@@ -863,6 +863,45 @@ static void icp_hfi_test_direct_result_payloads(struct kunit *test)
 	}
 }
 
+/* ACK of an idle-session IPE ABORT captured on a Pixel 4a, 2026-12-13. */
+static void icp_hfi_test_abort_aborted_status(struct kunit *test)
+{
+	static const u32 opcodes[] = { ICP_HFI_OP_IPE_ABORT, ICP_HFI_OP_IPE_DESTROY };
+	static const struct {
+		u32 error, status;
+	} cases[] = {
+		{ 10, 0xa0006 }, { 10, 0 }, { 0, 0xa0006 }, { 10, 0xa0005 }, { 9, 0xa0006 },
+	};
+	struct icp_hfi_session_result before, result;
+	u8 packet[48] = {};
+	unsigned int i, j;
+	int ret;
+
+	memset(&before, 0x5a, sizeof(before));
+	put_unaligned_le32(sizeof(packet), packet);
+	put_unaligned_le32(ICP_HFI_MSG_IPEBPS_ASYNC_DIRECT_ACK, packet + 4);
+	put_unaligned_le64(TEST_MAP_COOKIE1, packet + 12);
+	put_unaligned_le64(TEST_MAP_COOKIE2, packet + 20);
+	/* The firmware leaves its natural padding word uninitialised. */
+	put_unaligned_le32(8, packet + 36);
+	for (i = 0; i < ARRAY_SIZE(opcodes); i++) {
+		put_unaligned_le32(opcodes[i], packet + 8);
+		for (j = 0; j < ARRAY_SIZE(cases); j++) {
+			put_unaligned_le32(cases[j].error, packet + 28);
+			put_unaligned_le32(cases[j].status, packet + 32);
+			result = before;
+			ret = icp_hfi_test_direct(packet, sizeof(packet), opcodes[i], &result);
+			if (!i && !j) {
+				KUNIT_EXPECT_EQ(test, ret, 0);
+				continue;
+			}
+			KUNIT_EXPECT_EQ_MSG(test, ret, -EREMOTEIO, "opcode %u error %u status %#x",
+					    opcodes[i], cases[j].error, cases[j].status);
+			KUNIT_EXPECT_MEMEQ(test, &result, &before, sizeof(result));
+		}
+	}
+}
+
 #define TEST_FRAME_SESSION_COOKIE	0x123456789abcdef0ULL
 #define TEST_FRAME_REQUEST_COOKIE	0xfedcba9876543210ULL
 
@@ -1076,6 +1115,7 @@ static struct kunit_case icp_hfi_test_cases[] = {
 	KUNIT_CASE(icp_hfi_test_map_identity),
 	KUNIT_CASE(icp_hfi_test_map_lengths_and_errors),
 	KUNIT_CASE(icp_hfi_test_direct_result_payloads),
+	KUNIT_CASE(icp_hfi_test_abort_aborted_status),
 	KUNIT_CASE(icp_hfi_test_frame_result),
 	KUNIT_CASE(icp_hfi_test_frame_identity),
 	KUNIT_CASE(icp_hfi_test_frame_lengths),
