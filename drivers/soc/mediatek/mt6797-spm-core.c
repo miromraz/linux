@@ -18,6 +18,7 @@
 
 #include <linux/bitfield.h>
 #include <linux/bits.h>
+#include <linux/clk.h>
 #include <linux/cpu.h>
 #include <linux/cpu_pm.h>
 #include <linux/cpuidle.h>
@@ -259,6 +260,39 @@
 #define INFRA_SODI_CG0			0x03aff900
 #define INFRA_SODI_CG1			0x00440802
 #define INFRA_SODI_CG2			0x21fe36fd
+/*
+ * SYS_CIRQ records SPIs while the GIC is masked, wakes the program (wake
+ * source 22) and replays them into the GIC when flushed. Layout of the
+ * vendor drivers/misc/mediatek/cirq/mt_sys_cirq.h:27-38 and F:213-235; it
+ * covers 220 SPIs from SPI 72. Polarity comes from the MCUCFG sysirq
+ * inversion words (F:237-238).
+ */
+#define MT6797_CIRQ_BASE		0x10204000
+#define MT6797_CIRQ_SIZE		0x400
+#define CIRQ_SPI_FIRST			72
+#define CIRQ_LINES			220
+#define CIRQ_WORDS			DIV_ROUND_UP(CIRQ_LINES, 32)
+#define CIRQ_STA			0x000
+#define CIRQ_ACK			0x040
+#define CIRQ_MASK_SET			0x0c0
+#define CIRQ_MASK_CLR			0x100
+#define CIRQ_SENS_SET			0x180
+#define CIRQ_SENS_CLR			0x1c0
+#define CIRQ_POL_SET			0x240
+#define CIRQ_POL_CLR			0x280
+#define CIRQ_CON			0x300
+#define  CIRQ_EN			BIT(0)
+#define  CIRQ_EDGE			BIT(1)
+#define  CIRQ_FLUSH			BIT(2)
+/* SYS_CIRQ's own output, never recorded (F:233) */
+#define CIRQ_OWN_SPI			291
+/*
+ * In MCUCFG (MT6797_MCUCFG_BASE): GIC INTPOL0/1 0x10220620/0x10220690,
+ * vendor mt6797.dtsi:394-395, ixoo F:13 MCUCFG_PHYS.
+ */
+#define MCUCFG_SYSIRQ_POL0		0x620	/* SPI 0-255 */
+#define MCUCFG_SYSIRQ_POL1		0x690	/* SPI 256-383 */
+
 /* The PCM programs soft-reset I2C6 (F:1865-1877) */
 #define MT6797_I2C6_PATH		"/i2c@1100e000"
 
@@ -353,6 +387,8 @@ struct mt6797_spm_sodi_stats {
 	u64 refused_clk, refused_pcm, refused_modem, refused_i2c, refused_irq;
 	/* periods after which an infra gate the program flipped was put back */
 	u64 gates_restored;
+	/* periods in which SYS_CIRQ recorded an interrupt */
+	u64 cirq_flushed;
 	u64 ticks, backoff_end;
 	u32 last_wake_sta;
 	unsigned int short_run;
@@ -376,6 +412,8 @@ struct mt6797_spm {
 	struct mt6797_spm_prog sodi;
 	struct mt6797_spm_sodi_stats sodi_stats;
 	struct i2c_adapter *i2c6;
+	/* SYS_CIRQ, only mapped with its bus clock on */
+	void __iomem *cirq;
 	struct notifier_block pm_nb;
 	bool sodi_suspending, sodi_broken;
 	/* Serialises the PCM between the suspend entry and the SODI state */
@@ -1399,6 +1437,87 @@ static int mt6797_sodi_refuse_busy(struct mt6797_spm_sodi_stats *st, u64 *why)
 	return mt6797_sodi_refuse(&st->refused_busy);
 }
 
+/* Whether the GIC delivers @spi low or falling (sysirq inverts it), F:1141-1147 */
+static bool mt6797_sodi_spi_inverted(struct mt6797_spm *spm, unsigned int spi)
+{
+	u32 off = spi < 256 ? MCUCFG_SYSIRQ_POL0 + 4 * (spi / 32) :
+			      MCUCFG_SYSIRQ_POL1 + 4 * ((spi - 256) / 32);
+
+	return readl(spm->mcucfg + off) & BIT(spi % 32);
+}
+
+/*
+ * After the kick and before the GIC mask, record every enabled SPI in
+ * SYS_CIRQ with its sensitivity and polarity: spm_cirq_enable(), F:1157-1200
+ * (ixoo's default sodi_cirq_level=1: level SPIs too, not edge-only mode), the
+ * vendor mt_cirq_clone_gic() and mt_cirq_enable(), mt_sys_cirq.c:310-323 and
+ * 460-556. The SPM's own SPI and SYS_CIRQ's output are skipped.
+ */
+static void mt6797_sodi_cirq_enable(struct mt6797_spm *spm)
+{
+	unsigned int w, b, line, intid, spi;
+	u32 edge, lvl, rise;
+
+	for (w = 0; w < CIRQ_WORDS; w++) {
+		writel(~0U, spm->cirq + CIRQ_MASK_SET + 4 * w);
+		writel(~0U, spm->cirq + CIRQ_ACK + 4 * w);
+		edge = 0;
+		lvl = 0;
+		rise = 0;
+		for (b = 0; b < 32; b++) {
+			line = 32 * w + b;
+			if (line >= CIRQ_LINES)
+				break;
+			spi = CIRQ_SPI_FIRST + line;
+			intid = 32 + spi;
+			if (intid == spm->spm_intid || spi == CIRQ_OWN_SPI)
+				continue;
+			if (!(readl(spm->gicd + GICD_ISENABLER + 4 * (intid / 32)) &
+			      BIT(intid % 32)))
+				continue;
+			if (readl(spm->gicd + GICD_ICFGR + 4 * (intid / 16)) &
+			    BIT(2 * (intid % 16) + 1))
+				edge |= BIT(b);
+			else
+				lvl |= BIT(b);
+			if (!mt6797_sodi_spi_inverted(spm, spi))
+				rise |= BIT(b);
+		}
+		writel(edge, spm->cirq + CIRQ_SENS_CLR + 4 * w);
+		writel(lvl, spm->cirq + CIRQ_SENS_SET + 4 * w);
+		writel(rise, spm->cirq + CIRQ_POL_SET + 4 * w);
+		writel((edge | lvl) & ~rise, spm->cirq + CIRQ_POL_CLR + 4 * w);
+		writel(edge | lvl, spm->cirq + CIRQ_MASK_CLR + 4 * w);
+	}
+	writel((readl(spm->cirq + CIRQ_CON) & ~CIRQ_EDGE) | CIRQ_EN,
+	       spm->cirq + CIRQ_CON);
+}
+
+/*
+ * After the wake-up and before the GIC restore: replay the recorded SPIs,
+ * acknowledge, disable and mask (spm_cirq_disable(), F:1203-1221; vendor
+ * mt_cirq_flush() and mt_cirq_disable(), mt_sys_cirq.c:350-453). Without the
+ * acknowledgment a stale status ends the next period at once (ixoo D5r).
+ * Returns whether any line was recorded.
+ */
+static bool mt6797_sodi_cirq_flush(struct mt6797_spm *spm)
+{
+	unsigned int w;
+	u32 sta = 0;
+
+	for (w = 0; w < CIRQ_WORDS; w++)
+		sta |= readl(spm->cirq + CIRQ_STA + 4 * w);
+	writel(readl(spm->cirq + CIRQ_CON) | CIRQ_FLUSH, spm->cirq + CIRQ_CON);
+	for (w = 0; w < CIRQ_WORDS; w++)
+		writel(~0U, spm->cirq + CIRQ_ACK + 4 * w);
+	writel(readl(spm->cirq + CIRQ_CON) & ~(CIRQ_EN | CIRQ_EDGE),
+	       spm->cirq + CIRQ_CON);
+	for (w = 0; w < CIRQ_WORDS; w++)
+		writel(~0U, spm->cirq + CIRQ_MASK_SET + 4 * w);
+
+	return sta;
+}
+
 static int __cpuidle mt6797_sodi_wfi_enter(struct cpuidle_device *dev,
 					   struct cpuidle_driver *drv, int index)
 {
@@ -1409,8 +1528,8 @@ static int __cpuidle mt6797_sodi_wfi_enter(struct cpuidle_device *dev,
 
 /*
  * One SODI period: sodi_idle_enter() and spm_run(), F:2403-2475 and
- * F:1240-1560, without ixoo's test knobs, display/backlight/audio checks and
- * SYS_CIRQ clone. Interrupts are off. The PCM timer ends the period
+ * F:1240-1560, without ixoo's test knobs and display/backlight/audio checks;
+ * SYS_CIRQ only with its clock in DT. Interrupts are off. The PCM timer ends the period
  * SODI_EXIT_US before the next local timer event, at most SODI_MAX_US.
  */
 static int mt6797_sodi_enter(struct cpuidle_device *dev,
@@ -1470,10 +1589,16 @@ static int mt6797_sodi_enter(struct cpuidle_device *dev,
 	isb();
 
 	mt6797_sodi_gates_read(spm, cg);
-	mt6797_spm_gic_mask(spm);
 	ret = mt6797_spm_kick(spm, &spm->sodi, flags, ticks, &w);
 	if (ret)
-		goto out;
+		goto unlock;
+	/*
+	 * ixoo's order (F:1460-1473): SYS_CIRQ programmed after the kick (before
+	 * the PCM reset, periods stopped returning, D5a), then the GIC mask.
+	 */
+	if (spm->cirq)
+		mt6797_sodi_cirq_enable(spm);
+	mt6797_spm_gic_mask(spm);
 	st->entries++;
 	t0 = __arch_counter_get_cntvct();
 	/*
@@ -1495,6 +1620,9 @@ static int mt6797_sodi_enter(struct cpuidle_device *dev,
 	       __arch_counter_get_cntvct() < end)
 		cpu_relax();
 	w.ticks = __arch_counter_get_cntvct() - t0;
+	/* F:1593-1595: SYS_CIRQ flushed before the GIC restore */
+	if (spm->cirq && mt6797_sodi_cirq_flush(spm))
+		st->cirq_flushed++;
 	val = mt6797_spm_read(spm, SPM_IRQ_STA);
 	if (!ret && !(val & ISRS_PCM_RETURN))
 		ret = -ETIMEDOUT;
@@ -1504,8 +1632,8 @@ static int mt6797_sodi_enter(struct cpuidle_device *dev,
 	mt6797_sodi_gates_read(spm, cg_after);
 	if (mt6797_sodi_gates_restore(spm, cg, cg_after))
 		st->gates_restored++;
-out:
 	mt6797_spm_gic_restore(spm);
+unlock:
 	write_sysreg(cntv_cval, cntv_cval_el0);
 	write_sysreg(cntp_cval, cntp_cval_el0);
 	write_sysreg(cntv, cntv_ctl_el0);
@@ -1584,6 +1712,8 @@ static int mt6797_sodi_show(struct seq_file *m, void *data)
 	seq_printf(m, "last_wake_sta %#x\nlast_wake_reason %s\n", sta,
 		   sta ? mt6797_spm_wake_names[__ffs(sta)] : "none");
 	seq_printf(m, "gates_restored %llu\n", st->gates_restored);
+	seq_printf(m, "cirq %s\ncirq_flushed %llu\n",
+		   spm->cirq ? "on" : "off", st->cirq_flushed);
 	seq_printf(m, "pcm_time_us %llu\n",
 		   mul_u64_u64_div_u64(st->ticks, USEC_PER_SEC,
 				       arch_timer_get_cntfrq()));
@@ -1626,20 +1756,22 @@ static void mt6797_sodi_debugfs_remove(void *data)
 
 /*
  * Load pcm_sodi.bin into its own slot and register the CPU0 cpuidle driver
- * with the SODI state off. Every failure leaves the suspend entry working.
+ * with the SODI state off. Every failure but a deferred SYS_CIRQ clock leaves
+ * the suspend entry working.
  */
-static void mt6797_spm_sodi_init(struct mt6797_spm *spm)
+static int mt6797_spm_sodi_init(struct mt6797_spm *spm)
 {
 	struct device *dev = spm->dev;
 	struct mt6797_pcm_image img;
 	const struct firmware *fw;
 	struct device_node *np;
 	struct dentry *dir;
+	struct clk *clk;
 	int ret;
 
 	if (firmware_request_nowarn(&fw, MT6797_SPM_FW_SODI, dev)) {
 		dev_info(dev, "no %s, no SODI idle state\n", MT6797_SPM_FW_SODI);
-		return;
+		return 0;
 	}
 	ret = mt6797_pcm_parse(fw->data, fw->size, &img) ?:
 	      mt6797_spm_prog_load(spm, &img, &spm->sodi);
@@ -1650,24 +1782,35 @@ static void mt6797_spm_sodi_init(struct mt6797_spm *spm)
 			 img.version, img.code_words);
 	release_firmware(fw);
 	if (ret)
-		return;
+		return 0;
 	spm->sodi.sodi = true;
 	dev_set_drvdata(dev, spm);
+
+	/* Without its bus clock SYS_CIRQ stays untouched and off. */
+	clk = devm_clk_get_optional_enabled(dev, "cirq");
+	if (IS_ERR(clk)) {
+		if (PTR_ERR(clk) == -EPROBE_DEFER)
+			return dev_err_probe(dev, -EPROBE_DEFER, "SYS_CIRQ clock\n");
+		dev_warn(dev, "no SYS_CIRQ clock (%pe)\n", clk);
+	} else if (clk) {
+		spm->cirq = devm_ioremap(dev, MT6797_CIRQ_BASE, MT6797_CIRQ_SIZE);
+	}
+	dev_info(dev, "SODI SYS_CIRQ %s\n", str_on_off(spm->cirq));
 
 	np = of_find_node_by_path(MT6797_I2C6_PATH);
 	spm->i2c6 = of_find_i2c_adapter_by_node(np);
 	of_node_put(np);
 	if (!spm->i2c6) {
 		dev_info(dev, "no I2C6 adapter, no SODI idle state\n");
-		return;
+		return 0;
 	}
 	if (devm_add_action_or_reset(dev, mt6797_sodi_put_i2c, spm->i2c6))
-		return;
+		return 0;
 
 	spm->pm_nb.notifier_call = mt6797_sodi_pm_notifier;
 	ret = register_pm_notifier(&spm->pm_nb);
 	if (ret)
-		return;
+		return 0;
 	mt6797_spm_sodi = spm;
 	mt6797_sodi_driver.cpumask = (struct cpumask *)cpumask_of(0);
 	ret = cpuidle_register(&mt6797_sodi_driver, NULL);
@@ -1675,17 +1818,19 @@ static void mt6797_spm_sodi_init(struct mt6797_spm *spm)
 		dev_err(dev, "cannot register the SODI cpuidle driver (%d)\n", ret);
 		unregister_pm_notifier(&spm->pm_nb);
 		mt6797_spm_sodi = NULL;
-		return;
+		return 0;
 	}
 	if (devm_add_action_or_reset(dev, mt6797_sodi_unregister, spm))
-		return;
+		return 0;
 
 	dir = debugfs_create_dir("mt6797_spm", NULL);
 	debugfs_create_devm_seqfile(dev, "sodi", dir, mt6797_sodi_show);
 	if (devm_add_action_or_reset(dev, mt6797_sodi_debugfs_remove, dir))
-		return;
+		return 0;
 
 	dev_info(dev, "experimental SODI idle state registered for CPU0, disabled\n");
+
+	return 0;
 }
 
 static int mt6797_spm_probe(struct platform_device *pdev)
@@ -1736,7 +1881,7 @@ static int mt6797_spm_probe(struct platform_device *pdev)
 	if (!ret && suspend_mem && mt6797_spm_cpus_removable(dev)) {
 		ret = mt6797_spm_suspend_init(pdev, spm, &image);
 		if (!ret)
-			mt6797_spm_sodi_init(spm);
+			ret = mt6797_spm_sodi_init(spm);
 	}
 	if (!load_verify && !suspend_mem)
 		dev_info(dev, "hardware access disabled (load_verify=0, suspend_mem=0)\n");
