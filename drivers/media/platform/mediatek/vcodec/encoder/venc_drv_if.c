@@ -73,11 +73,11 @@ int venc_if_encode(struct mtk_vcodec_enc_ctx *ctx,
 	mtk_vcodec_enc_clock_off(&ctx->dev->pm);
 	mtk_vcodec_enc_pw_off(&ctx->dev->pm);
 
+venc_if_encode_pw_on_err:
 	spin_lock_irqsave(&ctx->dev->irqlock, flags);
 	ctx->dev->curr_ctx = NULL;
 	spin_unlock_irqrestore(&ctx->dev->irqlock, flags);
 
-venc_if_encode_pw_on_err:
 	mtk_venc_unlock(ctx);
 	return ret;
 }
