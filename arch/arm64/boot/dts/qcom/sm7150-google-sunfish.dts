@@ -1101,7 +1101,22 @@
 	};
 	*/
 
-	/* st,m24c08 e2prom@50 */
+	/* Battery pack ID and history EEPROM; Android writes it, so keep it read-only */
+	eeprom@50 {
+		compatible = "st,24c08", "atmel,24c08";
+		reg = <0x50>;
+		read-only;
+
+		nvmem-layout {
+			compatible = "fixed-layout";
+			#address-cells = <1>;
+			#size-cells = <1>;
+
+			part-number@3 {
+				reg = <0x3 0xa>;
+			};
+		};
+	};
 
 	haptic@5a {
 		compatible = "ti,drv2624";
