@@ -11,6 +11,7 @@
 #include <linux/interrupt.h>
 #include <linux/irq.h>
 #include <linux/io.h>
+#include <linux/iopoll.h>
 #include <linux/kernel.h>
 #include <linux/module.h>
 #include <linux/platform_device.h>
@@ -57,6 +58,20 @@ MODULE_DEVICE_TABLE(of, mtk_jpegenc_drv_ids);
 
 void mtk_jpeg_enc_reset(void __iomem *base)
 {
+	u32 val;
+
+	/*
+	 * Stop the engine and let its memory interface (GMC) go idle before
+	 * the soft reset, so that resetting after a stalled or timed-out
+	 * frame does not cut off an outstanding bus transaction.
+	 */
+	writel(readl(base + JPEG_ENC_CTRL) & ~JPEG_ENC_CTRL_ENABLE_BIT,
+	       base + JPEG_ENC_CTRL);
+	if (readl_poll_timeout_atomic(base + JPEG_ENC_DEBUG_INFO0, val,
+				      val & JPEG_ENC_DEBUG_INFO0_GMC_IDLE,
+				      1, JPEG_ENC_GMC_IDLE_TIMEOUT_US))
+		pr_warn_ratelimited("mtk-jpeg: encoder GMC not idle before reset\n");
+
 	writel(0, base + JPEG_ENC_RSTB);
 	writel(JPEG_ENC_RESET_BIT, base + JPEG_ENC_RSTB);
 	writel(0, base + JPEG_ENC_CODEC_SEL);
