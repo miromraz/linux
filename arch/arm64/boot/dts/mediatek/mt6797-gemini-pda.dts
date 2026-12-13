@@ -1426,6 +1426,10 @@
 	status = "okay";
 };
 
+&vcodec_enc {
+	status = "okay";
+};
+
 &jpeg_encoder {
 	status = "okay";
 };
