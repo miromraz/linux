@@ -22,6 +22,7 @@ properties:
   compatible:
     oneOf:
       - enum:
+          - mediatek,mt6797-mdp3-rdma
           - mediatek,mt8183-mdp3-rdma
           - mediatek,mt8188-mdp3-rdma
           - mediatek,mt8195-mdp3-rdma
@@ -97,6 +98,24 @@ required:
   - '#dma-cells'
 
 allOf:
+  - if:
+      properties:
+        compatible:
+          contains:
+            const: mediatek,mt6797-mdp3-rdma
+
+    then:
+      properties:
+        clocks:
+          maxItems: 1
+
+        mboxes:
+          maxItems: 1
+
+      required:
+        - mboxes
+        - mediatek,gce-events
+
   - if:
       properties:
         compatible:
