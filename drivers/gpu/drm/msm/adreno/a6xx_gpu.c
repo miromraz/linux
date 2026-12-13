@@ -2827,6 +2827,7 @@ const struct adreno_gpu_funcs a6xx_gpu_funcs = {
 	.bus_halt = a6xx_bus_clear_pending_transactions,
 	.mmu_fault_handler = a6xx_fault_handler,
 	.gx_is_on = a6xx_gmu_gx_is_on,
+	.idle = a6xx_idle,
 };
 
 const struct adreno_gpu_funcs a6xx_gmuwrapper_funcs = {
