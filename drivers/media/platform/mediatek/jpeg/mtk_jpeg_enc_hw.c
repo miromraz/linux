@@ -165,8 +165,10 @@ void mtk_jpeg_set_enc_params(struct mtk_jpeg_ctx *ctx,  void __iomem *base)
 	u32 blk_num;
 	u32 img_stride;
 	u32 mem_stride;
-	u32 i, enc_quality;
+	const struct mtk_jpeg_variant *variant = ctx->jpeg->variant;
+	const struct mtk_jpeg_enc_qlt *quality = mtk_jpeg_enc_quality;
 	u32 nr_enc_quality = ARRAY_SIZE(mtk_jpeg_enc_quality);
+	u32 i, enc_quality;
 
 	value = width << 16 | height;
 	writel(value, base + JPEG_ENC_IMG_SIZE);
@@ -197,10 +199,15 @@ void mtk_jpeg_set_enc_params(struct mtk_jpeg_ctx *ctx,  void __iomem *base)
 	writel(img_stride, base + JPEG_ENC_IMG_STRIDE);
 	writel(mem_stride, base + JPEG_ENC_STRIDE);
 
-	enc_quality = mtk_jpeg_enc_quality[nr_enc_quality - 1].hardware_value;
+	if (variant->enc_quality) {
+		quality = variant->enc_quality;
+		nr_enc_quality = variant->num_enc_quality;
+	}
+
+	enc_quality = quality[nr_enc_quality - 1].hardware_value;
 	for (i = 0; i < nr_enc_quality; i++) {
-		if (ctx->enc_quality <= mtk_jpeg_enc_quality[i].quality_param) {
-			enc_quality = mtk_jpeg_enc_quality[i].hardware_value;
+		if (ctx->enc_quality <= quality[i].quality_param) {
+			enc_quality = quality[i].hardware_value;
 			break;
 		}
 	}
