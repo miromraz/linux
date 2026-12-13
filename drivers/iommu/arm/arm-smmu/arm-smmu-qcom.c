@@ -441,6 +441,7 @@ static const struct of_device_id qcom_smmu_client_of_match[] __maybe_unused = {
 static int qcom_camss_actlr = -1;
 /* ponytail: the camss default domain lives as long as the DT device, i.e. forever */
 static struct arm_smmu_domain *qcom_camss_domain;
+static struct device *qcom_camss_dev;
 
 /* ponytail: no runtime PM on the sc7180 apps SMMU (no power-domains), so no rpm_get */
 static void qcom_smmu_camss_actlr_apply(struct arm_smmu_domain *smmu_domain)
@@ -483,6 +484,49 @@ static const struct kernel_param_ops qcom_camss_actlr_ops = {
 module_param_cb(qcom_camss_actlr, &qcom_camss_actlr_ops, &qcom_camss_actlr, 0644);
 MODULE_PARM_DESC(qcom_camss_actlr, "debug: ACTLR of the sc7180-camss context bank (-1 = leave)");
 
+/* Read-only: the camss context bank and its stream match entries, for a stock comparison */
+static int qcom_camss_cb_regs_get(char *buf, const struct kernel_param *kp)
+{
+	struct arm_smmu_domain *smmu_domain = READ_ONCE(qcom_camss_domain);
+	struct device *dev = READ_ONCE(qcom_camss_dev);
+	struct arm_smmu_master_cfg *cfg;
+	struct iommu_fwspec *fwspec;
+	struct arm_smmu_device *smmu;
+	int i, idx, cb, n;
+
+	if (!smmu_domain || !dev)
+		return scnprintf(buf, PAGE_SIZE, "camss not attached\n");
+	smmu = smmu_domain->smmu;
+	cb = smmu_domain->cfg.cbndx;
+	n = scnprintf(buf, PAGE_SIZE,
+		      "cb%d SCTLR %#x ACTLR %#x TCR %#x TCR2 %#x MAIR0 %#x MAIR1 %#x CBAR %#x CBA2R %#x sACR %#x\n",
+		      cb, arm_smmu_cb_read(smmu, cb, ARM_SMMU_CB_SCTLR),
+		      arm_smmu_cb_read(smmu, cb, ARM_SMMU_CB_ACTLR),
+		      arm_smmu_cb_read(smmu, cb, ARM_SMMU_CB_TCR),
+		      arm_smmu_cb_read(smmu, cb, ARM_SMMU_CB_TCR2),
+		      arm_smmu_cb_read(smmu, cb, ARM_SMMU_CB_S1_MAIR0),
+		      arm_smmu_cb_read(smmu, cb, ARM_SMMU_CB_S1_MAIR1),
+		      arm_smmu_gr1_read(smmu, ARM_SMMU_GR1_CBAR(cb)),
+		      arm_smmu_gr1_read(smmu, ARM_SMMU_GR1_CBA2R(cb)),
+		      arm_smmu_gr0_read(smmu, ARM_SMMU_GR0_sACR));
+	fwspec = dev_iommu_fwspec_get(dev);
+	cfg = dev_iommu_priv_get(dev);
+	if (!fwspec || !cfg)
+		return n;
+	for_each_cfg_sme(cfg, fwspec, i, idx)
+		n += scnprintf(buf + n, PAGE_SIZE - n, "id %#x sme %d SMR %#x S2CR %#x\n",
+			       fwspec->ids[i], idx,
+			       idx < 0 ? 0 : arm_smmu_gr0_read(smmu, ARM_SMMU_GR0_SMR(idx)),
+			       idx < 0 ? 0 : arm_smmu_gr0_read(smmu, ARM_SMMU_GR0_S2CR(idx)));
+	return n;
+}
+
+static const struct kernel_param_ops qcom_camss_cb_regs_ops = {
+	.get = qcom_camss_cb_regs_get,
+};
+module_param_cb(qcom_camss_cb_regs, &qcom_camss_cb_regs_ops, NULL, 0444);
+MODULE_PARM_DESC(qcom_camss_cb_regs, "debug: camss context bank and SMR/S2CR registers (read-only)");
+
 static int qcom_smmu_init_context(struct arm_smmu_domain *smmu_domain,
 		struct io_pgtable_cfg *pgtbl_cfg, struct device *dev)
 {
@@ -499,6 +543,7 @@ static int qcom_smmu_init_context(struct arm_smmu_domain *smmu_domain,
 		qcom_smmu_set_actlr_dev(dev, smmu, cbndx, client_match);
 
 	if (dev && of_device_is_compatible(dev->of_node, "qcom,sc7180-camss")) {
+		WRITE_ONCE(qcom_camss_dev, dev);
 		WRITE_ONCE(qcom_camss_domain, smmu_domain);
 		if (qcom_camss_actlr >= 0)
 			qcom_smmu_camss_actlr_apply(smmu_domain);
