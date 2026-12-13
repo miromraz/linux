@@ -1777,6 +1777,64 @@
 		mediatek,gce-client-reg = <&gce SUBSYS_1400XXXX 0 0x1000>;
 	};
 
+	mdp3_rdma0: dma-controller@14001000 {
+		compatible = "mediatek,mt6797-mdp3-rdma";
+		reg = <0 0x14001000 0 0x1000>;
+		mediatek,gce-client-reg = <&gce SUBSYS_1400XXXX 0x1000 0x1000>;
+		mediatek,gce-events = <CMDQ_EVENT_MDP_RDMA0_SOF>,
+				      <CMDQ_EVENT_MDP_RDMA0_EOF>;
+		power-domains = <&spm MT6797_POWER_DOMAIN_MM>;
+		clocks = <&mmsys CLK_MM_MDP_RDMA0>;
+		iommus = <&m4u M4U_PORT_MDP_RDMA0>;
+		mboxes = <&gce 8 CMDQ_THR_PRIO_LOWEST>;
+		#dma-cells = <1>;
+	};
+
+	mdp3_rsz0: resizer@14003000 {
+		compatible = "mediatek,mt6797-mdp3-rsz",
+			     "mediatek,mt8183-mdp3-rsz";
+		reg = <0 0x14003000 0 0x1000>;
+		mediatek,gce-client-reg = <&gce SUBSYS_1400XXXX 0x3000 0x1000>;
+		mediatek,gce-events = <CMDQ_EVENT_MDP_RSZ0_SOF>,
+				      <CMDQ_EVENT_MDP_RSZ0_EOF>;
+		clocks = <&mmsys CLK_MM_MDP_RSZ0>;
+	};
+
+	mdp3_rsz1: resizer@14004000 {
+		compatible = "mediatek,mt6797-mdp3-rsz",
+			     "mediatek,mt8183-mdp3-rsz";
+		reg = <0 0x14004000 0 0x1000>;
+		mediatek,gce-client-reg = <&gce SUBSYS_1400XXXX 0x4000 0x1000>;
+		mediatek,gce-events = <CMDQ_EVENT_MDP_RSZ1_SOF>,
+				      <CMDQ_EVENT_MDP_RSZ1_EOF>;
+		clocks = <&mmsys CLK_MM_MDP_RSZ1>;
+	};
+
+	mdp3_wdma: wdma@14006000 {
+		compatible = "mediatek,mt6797-mdp3-wdma",
+			     "mediatek,mt8183-mdp3-wdma";
+		reg = <0 0x14006000 0 0x1000>;
+		mediatek,gce-client-reg = <&gce SUBSYS_1400XXXX 0x6000 0x1000>;
+		mediatek,gce-events = <CMDQ_EVENT_MDP_WDMA_SOF>,
+				      <CMDQ_EVENT_MDP_WDMA_EOF>;
+		power-domains = <&spm MT6797_POWER_DOMAIN_MM>;
+		clocks = <&mmsys CLK_MM_MDP_WDMA>;
+		iommus = <&m4u M4U_PORT_MDP_WDMA0>;
+	};
+
+	mdp3_wrot0: dma-controller@14007000 {
+		compatible = "mediatek,mt6797-mdp3-wrot",
+			     "mediatek,mt8183-mdp3-wrot";
+		reg = <0 0x14007000 0 0x1000>;
+		mediatek,gce-client-reg = <&gce SUBSYS_1400XXXX 0x7000 0x1000>;
+		mediatek,gce-events = <CMDQ_EVENT_MDP_WROT0_SOF>,
+				      <CMDQ_EVENT_MDP_WROT0_WRITE_EOF>;
+		power-domains = <&spm MT6797_POWER_DOMAIN_MM>;
+		clocks = <&mmsys CLK_MM_MDP_WROT0>;
+		iommus = <&m4u M4U_PORT_MDP_WROT0>;
+		#dma-cells = <1>;
+	};
+
 	ovl0: ovl@1400b000 {
 		compatible = "mediatek,mt6797-disp-ovl",
 			     "mediatek,mt8167-disp-ovl";
