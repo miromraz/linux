@@ -1858,4 +1858,6 @@
 
 &icp {
 	firmware-name = "qcom/sm7150/google/sunfish/CAMERA_ICP.elf";
+
+	status = "okay";
 };
