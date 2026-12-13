@@ -46,11 +46,22 @@
 #define MDP_RDMA_UFO_DEC_LENGTH_BASE_Y  0xf20
 #define MDP_RDMA_UFO_DEC_LENGTH_BASE_C  0xf28
 
+/* MT6797 layout of 0x240-0x268 */
+#define MT6797_RDMA_DMABUF_CON_0        0x240
+#define MT6797_RDMA_DMAULTRA_CON_0      0x248
+#define MT6797_RDMA_DMABUF_CON_1        0x250
+#define MT6797_RDMA_DMAULTRA_CON_1      0x258
+#define MT6797_RDMA_DMABUF_CON_2        0x260
+#define MT6797_RDMA_DMAULTRA_CON_2      0x268
+
 /* MASK */
 #define MDP_RDMA_EN_MASK                    0x00000001
 #define MDP_RDMA_RESET_MASK                 0x00000001
 #define MDP_RDMA_CON_MASK                   0x00001110
 #define MDP_RDMA_GMCIF_CON_MASK             0xfffb3771
+#define MT6797_RDMA_DMABUF_CON_0_MASK       0xffffffff
+#define MT6797_RDMA_DMABUF_CON_1_MASK       0xffffffff
+#define MT6797_RDMA_DMABUF_CON_2_MASK       0xffffffff
 #define MDP_RDMA_SRC_CON_MASK               0xf3ffffff
 #define MDP_RDMA_MF_BKGD_SIZE_IN_BYTE_MASK  0x001fffff
 #define MDP_RDMA_MF_BKGD_SIZE_IN_PXL_MASK   0x001fffff
