@@ -2109,6 +2109,32 @@
 		status = "disabled";
 	};
 
+	cam: isp@1a004000 {
+		compatible = "mediatek,mt6797-cam";
+		reg = <0 0x1a004000 0 0x1000>, <0 0x1a003000 0 0x1000>;
+		reg-names = "cam", "uni";
+		interrupts = <GIC_SPI 248 IRQ_TYPE_LEVEL_LOW>,
+			     <GIC_SPI 247 IRQ_TYPE_LEVEL_LOW>;
+		interrupt-names = "cam", "uni";
+		clocks = <&camsys CLK_CAM_CAMSYS>;
+		clock-names = "camsys";
+		power-domains = <&spm MT6797_POWER_DOMAIN_ISP>;
+		iommus = <&m4u M4U_PORT_CAM_IMGO>, <&m4u M4U_PORT_CAM_RRZO>,
+			 <&m4u M4U_PORT_CAM_AAO>, <&m4u M4U_PORT_CAM_AFO>,
+			 <&m4u M4U_PORT_CAM_LSCI_0>, <&m4u M4U_PORT_CAM_LSCI_1>,
+			 <&m4u M4U_PORT_CAM_SV1>, <&m4u M4U_PORT_CAM_SV2>,
+			 <&m4u M4U_PORT_CAM_LCSO>, <&m4u M4U_PORT_CAM_UFEO>,
+			 <&m4u M4U_PORT_CAM_BPCI>, <&m4u M4U_PORT_CAM_PDO>,
+			 <&m4u M4U_PORT_CAM_RAWI>;
+		status = "disabled";
+
+		port {
+			cam_in: endpoint {
+				remote-endpoint = <&seninf_isp_out>;
+			};
+		};
+	};
+
 	seninf: seninf@1a040000 {
 		compatible = "mediatek,mt6797-seninf";
 		reg = <0 0x1a040000 0 0x4000>, <0 0x10217000 0 0x2000>;
@@ -2139,6 +2165,11 @@
 				seninf_out: endpoint@0 {
 					reg = <0>;
 					remote-endpoint = <&camsv0_in>;
+				};
+
+				seninf_isp_out: endpoint@1 {
+					reg = <1>;
+					remote-endpoint = <&cam_in>;
 				};
 			};
 		};
