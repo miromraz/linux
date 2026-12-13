@@ -21,6 +21,8 @@ int qcom_jenc_v420_acquire(struct jenc_context *ectx);
 
 int qcom_jenc_v420_release(struct jenc_context *ectx);
 
+bool qcom_jenc_v420_abort(struct jenc_context *ectx);
+
 int qcom_jenc_v420_resume(struct qcom_jenc_dev *jenc);
 
 void qcom_jenc_v420_prepare(struct qcom_jenc_dev *jenc);
