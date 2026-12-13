@@ -20,6 +20,8 @@
 #include "mtk_vcodec_enc_pm.h"
 #include "../common/mtk_vcodec_intr.h"
 
+#define MTK_VENC_AUTOSUSPEND_MS	100
+
 static const struct mtk_video_fmt mtk_video_formats_output[] = {
 	{
 		.fourcc = V4L2_PIX_FMT_NV12M,
@@ -288,6 +290,12 @@ static int mtk_vcodec_probe(struct platform_device *pdev)
 	}
 
 	pm_runtime_enable(&pdev->dev);
+	/*
+	 * Keep the encoder powered between the frames of a stream instead of
+	 * cycling its power domain after every frame.
+	 */
+	pm_runtime_set_autosuspend_delay(&pdev->dev, MTK_VENC_AUTOSUSPEND_MS);
+	pm_runtime_use_autosuspend(&pdev->dev);
 
 	dev->reg_base[dev->venc_pdata->core_id] =
 		devm_platform_ioremap_resource(pdev, 0);
@@ -387,6 +395,7 @@ err_enc_mem_init:
 err_enc_alloc:
 	v4l2_device_unregister(&dev->v4l2_dev);
 err_res:
+	pm_runtime_dont_use_autosuspend(dev->pm.dev);
 	pm_runtime_disable(dev->pm.dev);
 err_enc_pm:
 	mtk_vcodec_fw_release(dev->fw_handler);
@@ -484,6 +493,7 @@ static void mtk_vcodec_enc_remove(struct platform_device *pdev)
 
 	mtk_vcodec_dbgfs_deinit(&dev->dbgfs);
 	v4l2_device_unregister(&dev->v4l2_dev);
+	pm_runtime_dont_use_autosuspend(dev->pm.dev);
 	pm_runtime_disable(dev->pm.dev);
 	mtk_vcodec_fw_release(dev->fw_handler);
 }
