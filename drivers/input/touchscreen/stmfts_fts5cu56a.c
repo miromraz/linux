@@ -20,6 +20,7 @@
 #define FTS_READ_DEVICE_ID		0x22
 #define FTS_READ_FW_VERSION		0x24
 #define FTS_CMD_FORCE_CALIBRATION	0x13
+#define FTS_CMD_SET_EAR_DETECT		0x41
 
 #define FTS_READ_ONE_EVENT		0x60
 #define FTS_READ_ALL_EVENT		0x61
@@ -30,6 +31,9 @@
 
 /* event id (bits 1:0 of the first event byte) */
 #define FTS_COORDINATE_EVENT		0
+#define FTS_STATUS_EVENT		1
+#define FTS_EVENT_STATUSTYPE_VENDORINFO	7
+#define FTS_STATUS_EAR_DETECT		0x6a
 
 /* coordinate event touch action (bits 7:6 of the first event byte) */
 #define FTS_COORDINATE_ACTION_NONE	0
@@ -63,7 +67,52 @@ struct stmfts_data {
 
 	u8 prev_action[STMFTS_MAX_FINGERS];
 	int touch_count;
+
+	struct input_dev *prox;	/* firmware ear detection, SW_FRONT_PROXIMITY */
+	bool prox_open;
 };
+
+/*
+ * Ear-detect mode written with FTS_CMD_SET_EAR_DETECT while the proximity
+ * device is open. The vendor driver accepts 0-3 and LineageOS forces 3 in
+ * active mode; the meaning of 1 and 2 is undocumented.
+ */
+static unsigned int ear_detect_mode = 3;
+module_param(ear_detect_mode, uint, 0644);
+MODULE_PARM_DESC(ear_detect_mode, "FTS_CMD_SET_EAR_DETECT value while proximity is in use (1-3)");
+
+static int stmfts_set_ear_detect(struct stmfts_data *sdata, bool on)
+{
+	u8 cmd[2] = { FTS_CMD_SET_EAR_DETECT, on ? ear_detect_mode : 0 };
+	int err;
+
+	err = i2c_master_send(sdata->client, cmd, sizeof(cmd));
+	return err < 0 ? err : 0;
+}
+
+static void stmfts_report_status(struct stmfts_data *sdata, const u8 *event)
+{
+	u8 stype = (event[0] >> 2) & 0x0f;
+
+	if (stype != FTS_EVENT_STATUSTYPE_VENDORINFO ||
+	    event[1] != FTS_STATUS_EAR_DETECT || !sdata->prox_open)
+		return;
+
+	dev_dbg(&sdata->client->dev, "ear detect %u, touches %d\n",
+		event[2], sdata->touch_count);
+
+	/*
+	 * Like the vendor driver, trust the value only while nothing touches
+	 * the screen: a finger near the sensor area also reads as "near".
+	 * 0 and 5 mean far (LineageOS 56114f2a08be maps exactly these two).
+	 */
+	if (sdata->touch_count)
+		return;
+
+	input_report_switch(sdata->prox, SW_FRONT_PROXIMITY,
+			    event[2] != 0 && event[2] != 5);
+	input_sync(sdata->prox);
+}
 
 static void stmfts_report_events(struct stmfts_data *sdata)
 {
@@ -87,6 +136,11 @@ static void stmfts_report_events(struct stmfts_data *sdata)
 		u8 *event = &data[event_num * FTS_EVENT_SIZE];
 		u8 touch_id, action, prev_action, ttype;
 		u16 x, y;
+
+		if ((event[0] & 0x3) == FTS_STATUS_EVENT) {
+			stmfts_report_status(sdata, event);
+			goto next;
+		}
 
 		if ((event[0] & 0x3) != FTS_COORDINATE_EVENT)
 			goto next;
@@ -309,7 +363,62 @@ static int stmfts_power_on(struct stmfts_data *sdata)
 	if (err < 0)
 		return err;
 
+	/* the controller forgets ear detection across a power cycle */
+	if (sdata->prox_open)
+		return stmfts_set_ear_detect(sdata, true);
+
 	return 0;
+}
+
+static int stmfts_prox_open(struct input_dev *dev)
+{
+	struct stmfts_data *sdata = input_get_drvdata(dev);
+	int err;
+
+	guard(mutex)(&sdata->mutex);
+
+	err = stmfts_set_ear_detect(sdata, true);
+	if (err)
+		return err;
+
+	sdata->prox_open = true;
+	input_report_switch(dev, SW_FRONT_PROXIMITY, 0);
+	input_sync(dev);
+
+	return 0;
+}
+
+static void stmfts_prox_close(struct input_dev *dev)
+{
+	struct stmfts_data *sdata = input_get_drvdata(dev);
+	int err;
+
+	guard(mutex)(&sdata->mutex);
+
+	sdata->prox_open = false;
+	err = stmfts_set_ear_detect(sdata, false);
+	if (err)
+		dev_warn(&sdata->client->dev,
+			 "failed to disable ear detection: %d\n", err);
+}
+
+static int stmfts_register_prox(struct stmfts_data *sdata)
+{
+	struct input_dev *prox;
+
+	prox = devm_input_allocate_device(&sdata->client->dev);
+	if (!prox)
+		return -ENOMEM;
+
+	prox->name = STMFTS_DEV_NAME " proximity";
+	prox->id.bustype = BUS_I2C;
+	prox->open = stmfts_prox_open;
+	prox->close = stmfts_prox_close;
+	input_set_capability(prox, EV_SW, SW_FRONT_PROXIMITY);
+	input_set_drvdata(prox, sdata);
+	sdata->prox = prox;
+
+	return input_register_device(prox);
 }
 
 static void stmfts_power_off(void *data)
@@ -402,6 +511,10 @@ static int stmfts_probe(struct i2c_client *client)
 		return err;
 
 	err = input_register_device(sdata->input);
+	if (err)
+		return err;
+
+	err = stmfts_register_prox(sdata);
 	if (err)
 		return err;
 
