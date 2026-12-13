@@ -16,9 +16,12 @@ description: |
 
 properties:
   compatible:
-    items:
+    oneOf:
       - enum:
           - mediatek,mt8183-mdp3-wdma
+      - items:
+          - const: mediatek,mt6797-mdp3-wdma
+          - const: mediatek,mt8183-mdp3-wdma
 
   reg:
     maxItems: 1
