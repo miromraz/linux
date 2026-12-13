@@ -484,6 +484,7 @@ static int vidioc_venc_s_fmt_out(struct file *file, void *priv,
 	const struct mtk_vcodec_enc_pdata *pdata = ctx->dev->venc_pdata;
 	struct vb2_queue *vq;
 	struct mtk_q_data *q_data = mtk_venc_get_q_data(ctx, f->type);
+	u32 width = f->fmt.pix_mp.width, height = f->fmt.pix_mp.height;
 	int ret, i;
 	const struct mtk_video_fmt *fmt;
 
@@ -505,10 +506,15 @@ static int vidioc_venc_s_fmt_out(struct file *file, void *priv,
 		return ret;
 
 	q_data->fmt = fmt;
-	q_data->visible_width = f->fmt.pix_mp.width;
-	q_data->visible_height = f->fmt.pix_mp.height;
 	q_data->coded_width = f->fmt.pix_mp.width;
 	q_data->coded_height = f->fmt.pix_mp.height;
+	/*
+	 * try_fmt pads the frame to the hardware alignment (1080 -> 1088);
+	 * the size the client asked for is the visible picture, so that a
+	 * client that never sets the crop selection still gets it encoded.
+	 */
+	q_data->visible_width = clamp(width, MTK_VENC_MIN_W, q_data->coded_width);
+	q_data->visible_height = clamp(height, MTK_VENC_MIN_H, q_data->coded_height);
 
 	q_data->field = f->fmt.pix_mp.field;
 	ctx->colorspace = f->fmt.pix_mp.colorspace;
