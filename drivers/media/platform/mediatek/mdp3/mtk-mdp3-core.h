@@ -105,6 +105,13 @@ struct mtk_mdp_driver_data {
 	unsigned int pipe_info_len;
 	const struct v4l2_rect *pp_criteria;
 	const u8 pp_used;
+	/*
+	 * Fills img_config in the kernel, for platforms without an SCP
+	 * running the MDP firmware.
+	 */
+	int (*gen_config)(struct mdp_dev *mdp,
+			  const struct img_ipi_frameparam *param,
+			  struct img_config *config);
 };
 
 struct mdp_mm_subsys {
