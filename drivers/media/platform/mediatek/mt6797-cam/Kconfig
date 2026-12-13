@@ -1,0 +1,17 @@
+# SPDX-License-Identifier: GPL-2.0-only
+config VIDEO_MT6797_SENINF
+	tristate "MediaTek MT6797 SENINF camera receiver"
+	depends on V4L_PLATFORM_DRIVERS
+	depends on ARCH_MEDIATEK || COMPILE_TEST
+	depends on COMMON_CLK && OF && PM
+	depends on VIDEO_DEV
+	select MEDIA_CONTROLLER
+	select VIDEO_V4L2_SUBDEV_API
+	select V4L2_FWNODE
+	help
+	  Support for the SENINF block and MIPI CSI-2 receivers of the
+	  MediaTek MT6797 (Helio X20/X25). The driver also provides the
+	  sensor master clocks and registers the camera media device.
+
+	  To compile this driver as a module, choose M here: the module
+	  will be called mt6797-seninf.
