@@ -90,7 +90,11 @@ static void mdp_m2m_device_run(void *priv)
 	if (mdp_check_pp_enable(ctx->mdp_dev, frame))
 		param.type = MDP_STREAM_TYPE_DUAL_BITBLT;
 
-	ret = mdp_vpu_process(&ctx->mdp_dev->vpu, &param);
+	if (ctx->mdp_dev->mdp_data->gen_config)
+		ret = ctx->mdp_dev->mdp_data->gen_config(ctx->mdp_dev, &param,
+							 ctx->mdp_dev->vpu.config);
+	else
+		ret = mdp_vpu_process(&ctx->mdp_dev->vpu, &param);
 	if (ret) {
 		dev_err(&ctx->mdp_dev->pdev->dev,
 			"VPU MDP process failed: %d\n", ret);
@@ -163,7 +167,8 @@ static int mdp_m2m_start_streaming(struct vb2_queue *q, unsigned int count)
 		}
 	}
 
-	if (!mdp_m2m_ctx_is_state_set(ctx, MDP_VPU_INIT)) {
+	if (!ctx->mdp_dev->mdp_data->gen_config &&
+	    !mdp_m2m_ctx_is_state_set(ctx, MDP_VPU_INIT)) {
 		ret = mdp_vpu_get_locked(ctx->mdp_dev);
 		if (ret) {
 			dev_err(&ctx->mdp_dev->pdev->dev,
