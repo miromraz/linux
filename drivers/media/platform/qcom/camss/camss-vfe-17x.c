@@ -487,10 +487,22 @@ error:
  *
  * Return 0 on success or a negative error code otherwise
  */
+/* a52q C1e test: invalidate the camss IOTLB (TLBIASID) right before each stream start */
+static bool c1_tlbi_at_start;
+module_param(c1_tlbi_at_start, bool, 0644);
+MODULE_PARM_DESC(c1_tlbi_at_start, "debug: flush the camss IOTLB before each VFE stream start");
+
 static int vfe_enable(struct vfe_line *line)
 {
 	struct vfe_device *vfe = to_vfe(line);
 	int ret;
+
+	if (c1_tlbi_at_start) {
+		struct iommu_domain *domain = iommu_get_domain_for_dev(vfe->camss->dev);
+
+		if (domain)
+			iommu_flush_iotlb_all(domain);
+	}
 
 	mutex_lock(&vfe->stream_lock);
 
