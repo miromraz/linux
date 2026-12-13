@@ -7,6 +7,7 @@
 #ifndef __MTK_MDP3_CORE_H__
 #define __MTK_MDP3_CORE_H__
 
+#include <linux/debugfs.h>
 #include <media/v4l2-device.h>
 #include <media/v4l2-mem2mem.h>
 #include <linux/soc/mediatek/mtk-mmsys.h>
@@ -59,6 +60,10 @@ struct mdp_platform_config {
 	u32	tdshp_hist_num;
 	bool	tdshp_constrain;
 	bool	tdshp_contour;
+	/* clear the mutex MOD bits of a job when it ends */
+	bool	mutex_mod_clear;
+	/* abort a GCE job that has not finished after this time, 0: never */
+	u32	job_timeout_ms;
 };
 
 /* indicate which mutex is used by each pipepline */
@@ -136,6 +141,9 @@ struct mdp_dev {
 	struct mutex				m2m_lock;
 	atomic_t				suspended;
 	refcount_t				job_count;
+	/* GCE packet of the last job, for debugging */
+	struct dentry				*debugfs;
+	struct debugfs_blob_wrapper		last_pkt;
 };
 
 struct mdp_pipe_info {
