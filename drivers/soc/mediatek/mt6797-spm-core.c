@@ -261,6 +261,13 @@ struct mt6797_spm_wake {
 	u64 ticks;
 };
 
+/* A PCM program as loaded into its slot of the PCM program memory */
+struct mt6797_spm_prog {
+	u32 im_addr, vectors[MT6797_PCM_VECTOR_COUNT];
+	u16 code_words;
+	u8 replace;
+};
+
 struct mt6797_spm {
 	struct device *dev;
 	struct regmap *regmap;
@@ -274,9 +281,7 @@ struct mt6797_spm {
 	u32 wdt_mode, wdt_length;
 	u32 pwrap_saved[PWRAP_DVFS_CMDS][2];
 	u32 pmic_strup4, pmic_strup6, pmic_vgpu7;
-	u32 im_addr, vectors[MT6797_PCM_VECTOR_COUNT];
-	u16 code_words;
-	u8 replace;
+	struct mt6797_spm_prog suspend;
 	u32 base_flags, suspend_flags;
 	bool prepared;
 	bool pmic_saved;
@@ -736,16 +741,14 @@ static const char * const mt6797_spm_wake_names[32] = {
  *   sleep from here, without the CPU hotplug and noirq device phases a
  *   .suspend_again round trip would add (up to suspend_cycles sleeps).
  */
-static int mt6797_spm_sleep_once(struct mt6797_spm *spm, u32 flags, u32 timer,
-				 struct mt6797_spm_wake *w)
+static int mt6797_spm_kick(struct mt6797_spm *spm,
+			   const struct mt6797_spm_prog *prog, u32 flags,
+			   u32 timer, struct mt6797_spm_wake *w)
 {
 	struct regmap *map = spm->regmap;
 	unsigned int i;
-	u64 t0;
 	u32 val;
 	int ret;
-
-	mt6797_spm_guard_kick(spm);
 
 	regmap_read(map, SPM_POWERON_CONFIG_EN, &val);
 	if (!(val & SPM_BCLK_CG_EN))
@@ -763,7 +766,8 @@ static int mt6797_spm_sleep_once(struct mt6797_spm *spm, u32 flags, u32 timer,
 	regmap_read(map, SPM_CLK_SETTLE, &w->md_settle);
 	regmap_write(map, SPM_CLK_SETTLE, SPM_SYSCLK_SETTLE - w->md_settle);
 
-	ret = mt6797_spm_load_im(spm, spm->im_addr, spm->code_words, spm->replace);
+	ret = mt6797_spm_load_im(spm, prog->im_addr, prog->code_words,
+				 prog->replace);
 	if (ret)
 		return ret;
 	regmap_write(map, SPM_SW_INT_CLEAR, PCM_SW_INT0);
@@ -780,13 +784,7 @@ static int mt6797_spm_sleep_once(struct mt6797_spm *spm, u32 flags, u32 timer,
 
 	/* __spm_init_event_vector(), mt_spm_internal.c:474-497 */
 	for (i = 0; i < MT6797_PCM_VECTOR_COUNT; i++)
-		regmap_write(map, SPM_PCM_EVENT_VECTOR(i), spm->vectors[i]);
-
-	/* __spm_check_md_pdn_power_control(), mt_spm_internal.c:1044-1050 */
-	if (mt6797_spm_md_conn_off(map))
-		flags |= SPM_FLAG_DIS_MD_INFRA_PDN;
-	else
-		flags &= ~SPM_FLAG_DIS_MD_INFRA_PDN;
+		regmap_write(map, SPM_PCM_EVENT_VECTOR(i), prog->vectors[i]);
 
 	/* __spm_set_power_control(), mt_spm_internal.c:623-777 */
 	regmap_update_bits(map, SPM_AP_STANDBY_CON, (u32)~SRCCLKENI_MASK_B,
@@ -829,19 +827,18 @@ static int mt6797_spm_sleep_once(struct mt6797_spm *spm, u32 flags, u32 timer,
 		     SPM_REGWR_CFG_KEY | val | PCM_CK_EN | PCM_KICK_L);
 	regmap_write(map, SPM_PCM_CON0, SPM_REGWR_CFG_KEY | val | PCM_CK_EN);
 
-	/* spm_trigger_wfi_for_sleep() without CPU power-down, mt_spm_sleep.c:655-664 */
-	t0 = __arch_counter_get_cntvct();
-	writel(readl(spm->mcucfg + MP0_AXI_CONFIG) | ACINACTM, spm->mcucfg + MP0_AXI_CONFIG);
-	writel(readl(spm->mcucfg + MP1_AXI_CONFIG) | ACINACTM, spm->mcucfg + MP1_AXI_CONFIG);
-	writel(readl(spm->mcucfg + MP2_AXI_CONFIG) | ACINACTM | BIT(0),
-	       spm->mcucfg + MP2_AXI_CONFIG);
-	dsb(sy);
-	wfi();
-	writel(readl(spm->mcucfg + MP0_AXI_CONFIG) & ~ACINACTM, spm->mcucfg + MP0_AXI_CONFIG);
-	writel(readl(spm->mcucfg + MP1_AXI_CONFIG) & ~ACINACTM, spm->mcucfg + MP1_AXI_CONFIG);
-	writel(readl(spm->mcucfg + MP2_AXI_CONFIG) & ~(ACINACTM | BIT(0)),
-	       spm->mcucfg + MP2_AXI_CONFIG);
-	w->ticks = __arch_counter_get_cntvct() - t0;
+	return 0;
+}
+
+/*
+ * Read the wake-up status after a kicked program has ended or been given up
+ * on, and leave the SPM as at boot. Returns @ret unless the PCM reset fails.
+ */
+static int mt6797_spm_collect(struct mt6797_spm *spm,
+			      struct mt6797_spm_wake *w, int ret)
+{
+	struct regmap *map = spm->regmap;
+	u32 val;
 
 	/* __spm_get_wakeup_status(), mt_spm_internal.c:864-891 */
 	regmap_read(map, SPM_PCM_REG_DATA_INI, &w->assert_pc);
@@ -880,7 +877,42 @@ static int mt6797_spm_sleep_once(struct mt6797_spm *spm, u32 flags, u32 timer,
 		regmap_write(map, SPM_POWER_ON_VAL0, w->r0);
 	regmap_write(map, SPM_PCM_PWR_IO_EN, 0);
 
-	return mt6797_spm_reset_pcm(spm);
+	return mt6797_spm_reset_pcm(spm) ?: ret;
+}
+
+static int mt6797_spm_sleep_once(struct mt6797_spm *spm, u32 flags, u32 timer,
+				 struct mt6797_spm_wake *w)
+{
+	u64 t0;
+	int ret;
+
+	mt6797_spm_guard_kick(spm);
+
+	/* __spm_check_md_pdn_power_control(), mt_spm_internal.c:1044-1050 */
+	if (mt6797_spm_md_conn_off(spm->regmap))
+		flags |= SPM_FLAG_DIS_MD_INFRA_PDN;
+	else
+		flags &= ~SPM_FLAG_DIS_MD_INFRA_PDN;
+
+	ret = mt6797_spm_kick(spm, &spm->suspend, flags, timer, w);
+	if (ret)
+		return ret;
+
+	/* spm_trigger_wfi_for_sleep() without CPU power-down, mt_spm_sleep.c:655-664 */
+	t0 = __arch_counter_get_cntvct();
+	writel(readl(spm->mcucfg + MP0_AXI_CONFIG) | ACINACTM, spm->mcucfg + MP0_AXI_CONFIG);
+	writel(readl(spm->mcucfg + MP1_AXI_CONFIG) | ACINACTM, spm->mcucfg + MP1_AXI_CONFIG);
+	writel(readl(spm->mcucfg + MP2_AXI_CONFIG) | ACINACTM | BIT(0),
+	       spm->mcucfg + MP2_AXI_CONFIG);
+	dsb(sy);
+	wfi();
+	writel(readl(spm->mcucfg + MP0_AXI_CONFIG) & ~ACINACTM, spm->mcucfg + MP0_AXI_CONFIG);
+	writel(readl(spm->mcucfg + MP1_AXI_CONFIG) & ~ACINACTM, spm->mcucfg + MP1_AXI_CONFIG);
+	writel(readl(spm->mcucfg + MP2_AXI_CONFIG) & ~(ACINACTM | BIT(0)),
+	       spm->mcucfg + MP2_AXI_CONFIG);
+	w->ticks = __arch_counter_get_cntvct() - t0;
+
+	return mt6797_spm_collect(spm, w, 0);
 }
 
 static int mt6797_spm_suspend_enter(suspend_state_t state)
@@ -1023,14 +1055,14 @@ static int mt6797_spm_suspend_init(struct platform_device *pdev,
 	buf = dmam_alloc_coherent(dev, len, &dma, GFP_KERNEL);
 	if (!buf)
 		return -ENOMEM;
-	ret = mt6797_spm_im_addr(spm, dma, len, &spm->im_addr);
+	ret = mt6797_spm_im_addr(spm, dma, len, &spm->suspend.im_addr);
 	if (ret)
 		return dev_err_probe(dev, ret, "PCM program at %pad is out of SPM reach\n",
 				     &dma);
 	memcpy(buf, img->code, len);
-	spm->code_words = img->code_words;
-	spm->replace = img->replace;
-	memcpy(spm->vectors, img->vectors, sizeof(spm->vectors));
+	spm->suspend.code_words = img->code_words;
+	spm->suspend.replace = img->replace;
+	memcpy(spm->suspend.vectors, img->vectors, sizeof(spm->suspend.vectors));
 
 	irq = platform_get_irq(pdev, 0);
 	if (irq < 0)
