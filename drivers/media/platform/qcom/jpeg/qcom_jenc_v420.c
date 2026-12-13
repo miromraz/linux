@@ -838,8 +838,11 @@ static int jpeg_apply_we_addr(struct jenc_context *ectx, struct qcom_jenc_queue 
 	mutex_unlock(&ectx->quality_mutex);
 
 	header_size = ectx->hdr_cache.layout.size;
-	if (vb->planes[0].length < header_size)
+	if (q->vf.plane_fmt[0].sizeimage <= header_size)
 		return -EINVAL;
+
+	/* The write engine starts after the header: leave it only the rest */
+	jpeg_io_write(jenc, JPEG_V420_REG_WE_BSIZE_0, q->vf.plane_fmt[0].sizeimage - header_size);
 
 	memcpy(mptr, ectx->hdr_cache.data, header_size);
 	v4l2_jpeg_hdr_set_size(mptr, &ectx->hdr_cache.layout, q->vf.width, q->vf.height);
