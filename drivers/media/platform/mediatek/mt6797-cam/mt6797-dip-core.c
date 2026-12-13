@@ -1,0 +1,1555 @@
+// SPDX-License-Identifier: GPL-2.0-only
+/*
+ * MediaTek MT6797 DIP (ISP pass 2): raw Bayer to YUV, memory to memory.
+ *
+ * The DIP reads a raw frame through its IMGI DMA, runs it through the raw
+ * (DBS2, OBC2, RMG2, BNR2, RMM2), white balance (PGN), lens shading (SL2),
+ * demosaic (UDM), colour (G2G, GGM, G2C), noise reduction (NBC, NBC2),
+ * hue/saturation (PCA) and edge (SEEE) blocks, and writes YUV through
+ * IMG3O at the input size, or through the CRZ resizer and IMG2O.
+ *
+ * Its line buffers are 768 pixels wide, so a frame runs in vertical tiles.
+ * The tile table (TDR) in memory holds, per tile, the DMA windows and the
+ * per-block crops; the driver builds it with the tile generator in
+ * mt6797-dip-tile.c, which matches the stock camera library's tile
+ * calculator word for word.
+ *
+ * The stock library runs a frame by loading the DIP registers through the
+ * DIP command queue (CQ): a list of (register range, memory address)
+ * descriptors pointing into a shadow register image. Per tile it sets the
+ * tile table address (TDRI) and the START bit of its CQ thread, and waits
+ * for the thread to finish. The driver writes the registers itself first,
+ * then hands the CQ thread a descriptor list made the same way, over the
+ * same values, so START finds what the stock library would give it. The
+ * START bit of a CQ thread reads 1 until the thread is done.
+ *
+ * Register names follow the vendor kernel's camera_isp.c; the values and
+ * the order they are written in follow the vendor camera library.
+ *
+ * Copyright (c) 2026 Gemini PDA Mainline Project
+ */
+
+#include <linux/bitfield.h>
+#include <linux/bits.h>
+#include <linux/clk.h>
+#include <linux/dma-mapping.h>
+#include <linux/interrupt.h>
+#include <linux/io.h>
+#include <linux/iommu.h>
+#include <linux/jiffies.h>
+#include <linux/math64.h>
+#include <linux/media/mediatek/mt6797-dip-config.h>
+#include <linux/mod_devicetable.h>
+#include <linux/module.h>
+#include <linux/mutex.h>
+#include <linux/platform_device.h>
+#include <linux/pm_runtime.h>
+#include <linux/sizes.h>
+#include <linux/slab.h>
+#include <linux/spinlock.h>
+#include <linux/wait.h>
+#include <linux/workqueue.h>
+
+#include <media/media-device.h>
+#include <media/media-entity.h>
+#include <media/v4l2-device.h>
+#include <media/v4l2-ioctl.h>
+#include <media/v4l2-isp.h>
+#include <media/v4l2-subdev.h>
+#include <media/videobuf2-dma-contig.h>
+
+#include "mt6797-dip-tile.h"
+
+/* CTL registers */
+#define DIP_START			0x000
+#define DIP_START_CQ_THR0		BIT(0)
+#define DIP_YUV_EN			0x004
+#define DIP_YUV_G2C			BIT(3)
+#define DIP_YUV_C42			BIT(4)
+#define DIP_YUV_NBC			BIT(5)
+#define DIP_YUV_NBC2			BIT(6)
+#define DIP_YUV_PCA			BIT(7)
+#define DIP_YUV_SEEE			BIT(8)
+#define DIP_YUV_CRZ			BIT(17)
+#define DIP_YUV2_EN			0x008
+#define DIP_RGB_EN			0x00c
+#define DIP_RGB_UNP			BIT(0)
+#define DIP_RGB_PGN			BIT(2)
+#define DIP_RGB_SL2			BIT(3)
+#define DIP_RGB_UDM			BIT(4)
+#define DIP_RGB_G2G			BIT(6)
+#define DIP_RGB_GGM			BIT(7)
+#define DIP_RGB_DBS2			BIT(10)
+#define DIP_RGB_OBC2			BIT(11)
+#define DIP_RGB_RMG2			BIT(12)
+#define DIP_RGB_BNR2			BIT(13)
+#define DIP_RGB_RMM2			BIT(14)
+#define DIP_DMA_EN			0x010
+#define DIP_DMA_IMGI			BIT(0)
+#define DIP_DMA_IMG2O			BIT(11)
+#define DIP_DMA_IMG3O			BIT(13)
+#define DIP_FMT_SEL			0x014
+#define DIP_FMT_CAM_IN			GENMASK(4, 0)
+#define DIP_FMT_IMG3O			GENMASK(22, 20)
+#define DIP_FMT_IMG2O			BIT(24)
+#define DIP_FMT_PIX_ID			GENMASK(29, 28)
+#define DIP_PATH_SEL			0x018
+#define DIP_PATH_CRZ_SEL		GENMASK(13, 12)
+#define DIP_MISC_SEL			0x01c
+#define DIP_INT_EN			0x020
+#define DIP_CTL_024			0x024
+#define DIP_CQ_INT_EN			0x028
+#define DIP_CQ_INT2_EN			0x02c
+#define DIP_INT_STATUS			0x030
+#define DIP_CQ_INT_STATUS		0x034
+#define DIP_CQ_INT2_STATUS		0x038
+#define DIP_CQ_THR0_CTL			0x104
+#define DIP_CQ_THR0_BASEADDR		0x108
+#define DIP_CQ_THR0_DESC_SIZE		0x110
+#define DIP_TDRI_BASE_ADDR		0x204
+#define DIP_REG_SIZE			0x5000
+
+/* The CAM_IN_FMT of 10-bit Bayer */
+#define DIP_CAM_IN_BAYER10		9
+/* IMG3O_FMT */
+#define DIP_IMG3O_YUYV			0
+
+/* DMA port registers, from the port's base */
+#define DIP_DMA_BASE_ADDR		0x00
+#define DIP_DMA_OFST_ADDR		0x08
+#define DIP_DMA_XSIZE			0x10
+#define DIP_DMA_YSIZE			0x14
+#define DIP_DMA_STRIDE			0x18
+#define DIP_DMA_CROP			0x28
+#define DIP_STRIDE_BUS_SIZE		GENMASK(17, 16)
+#define DIP_STRIDE_FORMAT		GENMASK(21, 20)
+#define DIP_STRIDE_FORMAT_EN		BIT(23)
+#define DIP_STRIDE_BUS_SIZE_EN		BIT(24)
+#define DIP_IMG2O			0x230
+#define DIP_IMG3O			0x290
+#define DIP_IMGI			0x400
+
+/* The CRZ resizer */
+#define DIP_CRZ				0xc10
+#define DIP_CRZ_CONTROL			0xc10
+#define DIP_CRZ_CTL_EN			(BIT(0) | BIT(1))
+#define DIP_CRZ_CTL_HORI_ALGO		GENMASK(6, 5)
+#define DIP_CRZ_CTL_VERT_ALGO		GENMASK(8, 7)
+#define DIP_CRZ_CTL_HORI_TBL		GENMASK(20, 16)
+#define DIP_CRZ_CTL_VERT_TBL		GENMASK(25, 21)
+#define DIP_CRZ_IN_IMG			0xc14
+#define DIP_CRZ_OUT_IMG			0xc18
+#define DIP_CRZ_HORI_STEP		0xc1c
+#define DIP_CRZ_VERT_STEP		0xc20
+#define DIP_CRZ_WORDS			14
+
+/*
+ * CQ descriptors: word 0 is the register offset from 0x15020000, the count
+ * less one and the command, word 1 the address of the values. The stock
+ * library keeps one slot per block, in a fixed table of 196 slots ended
+ * by an end token, and fills the slots it does not use with a dummy write.
+ */
+#define DIP_CQ_CMD_WRITE		0x40000000
+#define DIP_CQ_COUNT			GENMASK(25, 16)
+#define DIP_CQ_OFFSET(off)		(0x2000 + (off))
+#define DIP_CQ_DUMMY			0x04004184
+#define DIP_CQ_END			0x1c000000
+#define DIP_CQ_SLOTS			196
+#define DIP_CQ_DESC_SIZE		((DIP_CQ_SLOTS + 1) * 8)
+#define DIP_CQ_SLOT_TOP			1
+#define DIP_CQ_SLOT_TDR			4
+#define DIP_CQ_SLOT_TDRI		8
+#define DIP_CQ_SLOT_IMG2O		13
+#define DIP_CQ_SLOT_IMG3O		21
+#define DIP_CQ_SLOT_IMGI		40
+#define DIP_CQ_SLOT_CRZ			116
+
+/* Shared memory: shadow registers, CQ descriptors and the tile table. */
+#define DIP_SHM_SIZE			SZ_64K
+#define DIP_SHM_CQ			DIP_REG_SIZE
+#define DIP_SHM_TDR			(DIP_SHM_CQ + SZ_4K)
+#define DIP_TDR_MAX_WORDS		((DIP_SHM_SIZE - DIP_SHM_TDR) / 4)
+#define DIP_MAX_TILES			24
+
+#define DIP_MIN_WIDTH			64
+#define DIP_MAX_WIDTH			4224
+#define DIP_MIN_HEIGHT			80
+#define DIP_MAX_HEIGHT			3168
+
+#define DIP_TILE_TIMEOUT_MS		500
+
+enum {
+	DIP_NODE_IMGI,
+	DIP_NODE_PARAMS,
+	DIP_NODE_IMG3O,
+	DIP_NODE_IMG2O,
+	DIP_NUM_NODES,
+};
+
+struct dip_block {
+	u16 offset;
+	u16 words;
+	u8 slot;		/* stock CQ slot */
+	u8 yuv;			/* enable bit in YUV_EN, else in RGB_EN */
+	u32 en;
+};
+
+#define DIP_BLOCK(t, o, w, s, y, e) \
+	[MT6797_DIP_BLK_ ## t] = { .offset = o, .words = w, .slot = s, \
+				   .yuv = y, .en = e }
+
+/* ANR2, CCR and BOK share the NBC2 enable. */
+static const struct dip_block dip_blocks[MT6797_DIP_BLK_NUM] = {
+	DIP_BLOCK(OBC2, 0x1e40, 8, 176, 0, DIP_RGB_OBC2),
+	DIP_BLOCK(DBS2, 0x1e20, 7, 173, 0, DIP_RGB_DBS2),
+	DIP_BLOCK(BNR2, 0x1e70, 32, 179, 0, DIP_RGB_BNR2),
+	DIP_BLOCK(RMG2, 0x1ef0, 2, 182, 0, DIP_RGB_RMG2),
+	DIP_BLOCK(RMM2, 0x1f10, 9, 185, 0, DIP_RGB_RMM2),
+	DIP_BLOCK(PGN, 0x720, 6, 73, 0, DIP_RGB_PGN),
+	DIP_BLOCK(SL2, 0x740, 10, 76, 0, DIP_RGB_SL2),
+	DIP_BLOCK(UDM, 0x780, 19, 79, 0, DIP_RGB_UDM),
+	DIP_BLOCK(G2G, 0x7f0, 8, 82, 0, DIP_RGB_G2G),
+	DIP_BLOCK(GGM, 0x1000, 289, 167, 0, DIP_RGB_GGM),
+	DIP_BLOCK(G2C, 0x840, 13, 88, 1, DIP_YUV_G2C),
+	DIP_BLOCK(NBC, 0x4000, 292, 194, 1, DIP_YUV_NBC),
+	DIP_BLOCK(ANR2, 0xd30, 30, 137, 1, DIP_YUV_NBC2),
+	DIP_BLOCK(CCR, 0xdb0, 9, 140, 1, DIP_YUV_NBC2),
+	DIP_BLOCK(BOK, 0xde0, 3, 143, 1, DIP_YUV_NBC2),
+	DIP_BLOCK(PCA, 0x1800, 391, 170, 1, DIP_YUV_PCA),
+	DIP_BLOCK(SEEE, 0x990, 27, 98, 1, DIP_YUV_SEEE),
+};
+
+/* The block sizes, from dip_blocks[], for the parameters validation. */
+static struct v4l2_isp_params_block_type_info dip_block_info[MT6797_DIP_BLK_NUM];
+
+/*
+ * Registers the stock library sets once when it opens the DIP: CQ thread
+ * 0, which the driver uses, and the DMA FIFO thresholds (CON, CON2, CON3)
+ * of every port.
+ */
+static const struct {
+	u16 reg;
+	u32 val;
+} dip_init_regs[] = {
+	{ DIP_CTL_024, 0xffffffff },
+	{ DIP_CQ_THR0_CTL, 0x11 },
+	{ DIP_CQ_THR0_DESC_SIZE, DIP_CQ_DESC_SIZE },
+	{ 0x41c, 0x80000080 }, { 0x420, 0x00800080 }, { 0x424, 0x00800080 },
+	{ 0x44c, 0x80000040 }, { 0x450, 0x00400040 }, { 0x454, 0x00400040 },
+	{ 0x47c, 0x80000040 }, { 0x480, 0x00400040 }, { 0x484, 0x00400040 },
+	{ 0x5cc, 0x80000020 }, { 0x5d0, 0x00200020 }, { 0x5d4, 0x00200020 },
+	{ 0x59c, 0x80000020 }, { 0x5a0, 0x00200020 }, { 0x5a4, 0x00200020 },
+	{ 0x4ac, 0x80000080 }, { 0x4b0, 0x00800080 }, { 0x4b4, 0x00800080 },
+	{ 0x4dc, 0x80000040 }, { 0x4e0, 0x00400040 }, { 0x4e4, 0x00400040 },
+	{ 0x50c, 0x80000040 }, { 0x510, 0x00400040 }, { 0x514, 0x00400040 },
+	{ 0x53c, 0x80000020 }, { 0x540, 0x00200020 }, { 0x544, 0x00200020 },
+	{ 0x56c, 0x80000020 }, { 0x570, 0x00200020 }, { 0x574, 0x00200020 },
+	{ 0x36c, 0x80000040 }, { 0x370, 0x00400040 }, { 0x374, 0x00400040 },
+	{ 0x2ac, 0x80000040 }, { 0x2b0, 0x00400040 }, { 0x2b4, 0x00400040 },
+	{ 0x2dc, 0x80000020 }, { 0x2e0, 0x00400040 }, { 0x2e4, 0x00400040 },
+	{ 0x30c, 0x80000020 }, { 0x310, 0x00400040 }, { 0x314, 0x00400040 },
+	{ 0x33c, 0x80000040 }, { 0x340, 0x00400040 }, { 0x344, 0x00400040 },
+	{ 0x24c, 0x80000040 }, { 0x250, 0x00400040 }, { 0x254, 0x00400040 },
+	{ 0x27c, 0x80000040 }, { 0x280, 0x00400040 }, { 0x284, 0x00400040 },
+};
+
+struct dip_format {
+	u32 fourcc;
+	u32 hw;			/* PIX_ID for IMGI, IMG3O_FMT for IMG3O */
+};
+
+static const struct dip_format dip_imgi_formats[] = {
+	{ V4L2_PIX_FMT_MTISP_SGRBG10, 2 },
+	{ V4L2_PIX_FMT_MTISP_SRGGB10, 3 },
+};
+
+/* ponytail: YUYV only; NV12 needs IMG3BO and PLNW1 in the tile generator. */
+static const struct dip_format dip_img3o_formats[] = {
+	{ V4L2_PIX_FMT_YUYV, DIP_IMG3O_YUYV },
+};
+
+static const struct dip_format dip_img2o_formats[] = {
+	{ V4L2_PIX_FMT_YUYV, 0 },
+};
+
+struct dip_buffer {
+	struct vb2_v4l2_buffer vb;
+	struct list_head list;
+	/* params only: the validated copy of the buffer */
+	struct v4l2_isp_params_buffer *params;
+};
+
+struct mt6797_dip;
+
+struct dip_node {
+	struct mt6797_dip *dip;
+	unsigned int id;
+	struct video_device vdev;
+	struct media_pad pad;
+	struct vb2_queue queue;
+	struct mutex lock;	/* the video node and its queue */
+	struct v4l2_pix_format pix;
+	const struct dip_format *fmt;
+	struct list_head pending;	/* protected by dip->lock */
+	bool streaming;			/* protected by dip->lock */
+};
+
+struct mt6797_dip {
+	struct device *dev;
+	void __iomem *base;
+	struct clk *clk;
+	int irq;
+
+	struct media_device mdev;
+	struct v4l2_device v4l2_dev;
+	struct v4l2_subdev sd;
+	struct media_pad pads[DIP_NUM_NODES];
+	struct dip_node nodes[DIP_NUM_NODES];
+
+	spinlock_t lock;		/* the pending lists and streaming */
+	struct work_struct work;
+	wait_queue_head_t wq;
+	u32 irq_status[3];		/* protected by lock */
+	u32 sequence;
+
+	/* Shared memory, see DIP_SHM_*. */
+	u32 *shm;
+	dma_addr_t shm_dma;
+
+	/* Used by the work function only. */
+	unsigned long blk_en;		/* the enabled parameter blocks */
+	struct mt6797_dip_tile_cfg tile_cfg;
+	struct mt6797_dip_tile_info tiles[DIP_MAX_TILES];
+};
+
+static u32 dip_imgi_bpl(u32 width)
+{
+	return ALIGN(DIV_ROUND_UP(width * 10, 8), 8);
+}
+
+static u32 *dip_shadow(struct mt6797_dip *dip, u32 reg)
+{
+	return &dip->shm[reg / 4];
+}
+
+static void dip_set(struct mt6797_dip *dip, u32 reg, u32 val)
+{
+	*dip_shadow(dip, reg) = val;
+}
+
+/* Fill CQ slot @slot with a write of @words registers from @reg. */
+static void dip_cq_set(u32 *cq, unsigned int slot, u32 reg, u32 words,
+		       dma_addr_t vals)
+{
+	cq[slot * 2] = DIP_CQ_CMD_WRITE |
+		       FIELD_PREP(DIP_CQ_COUNT, words - 1) | DIP_CQ_OFFSET(reg);
+	cq[slot * 2 + 1] = vals;
+}
+
+/*
+ * Write a block's registers from the shadow image, and add the block to
+ * the CQ list the way the stock library does: the block in its slot, and
+ * its first and last register again on their own in the slots around it.
+ */
+static void dip_load_block(struct mt6797_dip *dip, unsigned int slot,
+			   u32 reg, u32 words)
+{
+	u32 *cq = &dip->shm[DIP_SHM_CQ / 4];
+	dma_addr_t vals = dip->shm_dma + reg;
+	unsigned int i;
+
+	for (i = 0; i < words; i++)
+		writel(dip->shm[reg / 4 + i], dip->base + reg + i * 4);
+
+	dip_cq_set(cq, slot, reg, words, vals);
+	if (words > 1) {
+		dip_cq_set(cq, slot - 1, reg, 1, vals);
+		dip_cq_set(cq, slot + 1, reg + (words - 1) * 4, 1,
+			   vals + (words - 1) * 4);
+	}
+}
+
+static void dip_cq_reset(struct mt6797_dip *dip)
+{
+	u32 *cq = &dip->shm[DIP_SHM_CQ / 4];
+	unsigned int i;
+
+	for (i = 0; i < DIP_CQ_SLOTS; i++) {
+		cq[i * 2] = DIP_CQ_DUMMY;
+		cq[i * 2 + 1] = 0;
+	}
+	cq[DIP_CQ_SLOTS * 2] = DIP_CQ_END;
+	cq[DIP_CQ_SLOTS * 2 + 1] = 0;
+}
+
+static void dip_hw_init(struct mt6797_dip *dip)
+{
+	unsigned int i;
+
+	for (i = 0; i < ARRAY_SIZE(dip_init_regs); i++)
+		writel(dip_init_regs[i].val, dip->base + dip_init_regs[i].reg);
+	/* The stock library enables every interrupt. */
+	writel(0x7fffffff, dip->base + DIP_INT_EN);
+	writel(0x7fffffff, dip->base + DIP_CQ_INT_EN);
+	writel(0x7fffffff, dip->base + DIP_CQ_INT2_EN);
+}
+
+static void dip_hw_stop(struct mt6797_dip *dip)
+{
+	writel(0, dip->base + DIP_DMA_EN);
+	writel(0, dip->base + DIP_YUV_EN);
+	writel(0, dip->base + DIP_YUV2_EN);
+	writel(0, dip->base + DIP_RGB_EN);
+}
+
+/* -----------------------------------------------------------------------------
+ * Jobs
+ */
+
+struct dip_job {
+	struct dip_buffer *imgi;
+	struct dip_buffer *params;
+	struct dip_buffer *out;
+	struct dip_node *out_node;
+};
+
+struct dip_crz_axis {
+	u32 algo;
+	u32 step;
+	u32 table;
+};
+
+/*
+ * The stock library's resizer algorithm, coefficient step and filter table
+ * for one axis, scaling @in down to @out.
+ */
+static void dip_crz_axis(u32 in, u32 out, struct dip_crz_axis *a)
+{
+	static const u32 thresholds[] = {
+		0x8000, 0x8e39, 0xa001, 0xb6dc, 0xd556, 0xe8bb, 0x10001,
+	};
+	unsigned int i;
+
+	if (in < 2 * out) {
+		a->algo = 0;
+		a->step = div_u64((u64)(in - 1) * 0x8000 + (out - 1) / 2,
+				  out - 1);
+		a->table = 0x1b;
+		for (i = 0; i < ARRAY_SIZE(thresholds); i++)
+			if (a->step > thresholds[i])
+				a->table = 0x14 + i;
+		return;
+	}
+
+	a->algo = in <= 64 * out ? 2 : 1;
+	a->step = div_u64(((u64)(out - 1) << 20) + in - 2, in - 1);
+	a->table = a->algo == 2 ? 0xf : 0;
+}
+
+static void dip_crz_get(const struct v4l2_pix_format *in,
+			const struct v4l2_pix_format *out,
+			struct dip_crz_axis *h, struct dip_crz_axis *v)
+{
+	dip_crz_axis(in->width, out->width, h);
+	dip_crz_axis(in->height, out->height, v);
+}
+
+static dma_addr_t dip_buf_addr(struct dip_buffer *buf)
+{
+	return vb2_dma_contig_plane_dma_addr(&buf->vb.vb2_buf, 0);
+}
+
+static void dip_apply_params(struct mt6797_dip *dip,
+			     const struct v4l2_isp_params_buffer *params)
+{
+	size_t offset = 0;
+
+	while (offset < params->data_size) {
+		const struct mt6797_dip_params_block *blk =
+			(const void *)&params->data[offset];
+		unsigned int type = blk->header.type;
+		const struct dip_block *b = &dip_blocks[type];
+
+		offset += blk->header.size;
+		if (blk->header.flags & V4L2_ISP_PARAMS_FL_BLOCK_DISABLE) {
+			__clear_bit(type, &dip->blk_en);
+			continue;
+		}
+		memcpy(dip_shadow(dip, b->offset), blk->regs, b->words * 4);
+		__set_bit(type, &dip->blk_en);
+	}
+}
+
+/*
+ * Fill the tile calculator configuration from the register image, the way
+ * the stock library's configTpipeData() does.
+ */
+static void dip_fill_tile_cfg(struct mt6797_dip *dip, const struct dip_job *job)
+{
+	struct mt6797_dip_tile_cfg *c = &dip->tile_cfg;
+	const struct v4l2_pix_format *in = &dip->nodes[DIP_NODE_IMGI].pix;
+	const struct v4l2_pix_format *out = &job->out_node->pix;
+	u32 yuv = *dip_shadow(dip, DIP_YUV_EN);
+	u32 rgb = *dip_shadow(dip, DIP_RGB_EN);
+	u32 dma = *dip_shadow(dip, DIP_DMA_EN);
+	u32 fmt = *dip_shadow(dip, DIP_FMT_SEL);
+	u32 path = *dip_shadow(dip, DIP_PATH_SEL);
+	u32 r;
+
+	memset(c, 0, sizeof(*c));
+
+	c->top_pixel_id = FIELD_GET(DIP_FMT_PIX_ID, fmt);
+	c->top_cam_in_fmt = FIELD_GET(DIP_FMT_CAM_IN, fmt);
+	c->top_img3o_fmt = FIELD_GET(DIP_FMT_IMG3O, fmt);
+	c->top_img2o_fmt = FIELD_GET(DIP_FMT_IMG2O, fmt);
+	c->top_imgi_en = !!(dma & DIP_DMA_IMGI);
+	c->top_unp_en = !!(rgb & DIP_RGB_UNP);
+	c->top_sl2_en = !!(rgb & DIP_RGB_SL2);
+	c->top_udm_en = !!(rgb & DIP_RGB_UDM);
+	c->top_g2c_en = !!(yuv & DIP_YUV_G2C);
+	c->top_c42_en = !!(yuv & DIP_YUV_C42);
+	c->top_nbc_en = !!(yuv & DIP_YUV_NBC);
+	c->top_nbc2_en = !!(yuv & DIP_YUV_NBC2);
+	c->top_seee_en = !!(yuv & DIP_YUV_SEEE);
+	c->top_crz_en = !!(yuv & DIP_YUV_CRZ);
+	c->top_img2o_en = !!(dma & DIP_DMA_IMG2O);
+	c->top_img3o_en = !!(dma & DIP_DMA_IMG3O);
+	c->top_dbs2_en = !!(rgb & DIP_RGB_DBS2);
+	c->top_obc2_en = !!(rgb & DIP_RGB_OBC2);
+	c->top_rmm2_en = !!(rgb & DIP_RGB_RMM2);
+	c->top_rmg2_en = !!(rgb & DIP_RGB_RMG2);
+	c->top_bnr2_en = !!(rgb & DIP_RGB_BNR2);
+	c->top_crz_sel = FIELD_GET(DIP_PATH_CRZ_SEL, path);
+	c->top_pca_en = !!(yuv & DIP_YUV_PCA);
+	c->top_pgn_en = !!(rgb & DIP_RGB_PGN);
+	c->top_g2g_en = !!(rgb & DIP_RGB_G2G);
+	c->top_ggm_en = !!(rgb & DIP_RGB_GGM);
+
+	c->sw_log_en = 1;
+	c->sw_src_width = in->width;
+	c->sw_src_height = in->height;
+	c->sw_tpipe_irq_mode = 2;
+	c->sw_tpipe_width = MT6797_DIP_TILE_MAX_WIDTH;
+	c->sw_tpipe_height = MT6797_DIP_TILE_MAX_HEIGHT;
+	c->sw_tpipe_sel_mode = 1;
+	c->imgi_imgi_stride = in->bytesperline;
+
+	if (c->top_bnr2_en) {
+		r = *dip_shadow(dip, 0x1e70);
+		c->bnr_bpc_en = r & 1;
+		c->bnr_bpc_tbl_en = (r >> 4) & 1;
+	}
+	if (c->top_rmg2_en) {
+		r = *dip_shadow(dip, 0x1ef0);
+		c->rmg_rmg_ihdr_en = r & 1;
+		c->rmg_rmg_zhdr_en = (r >> 4) & 1;
+	}
+	r = *dip_shadow(dip, 0x750);
+	c->sl2_sl2_hrz_comp = r & 0x3fff;
+	c->sl2_sl2_vrz_comp = (r >> 16) & 0x3fff;
+	c->udm_bayer_bypass = (*dip_shadow(dip, 0x780) >> 30) & 1;
+	r = *dip_shadow(dip, 0x858);
+	c->g2c_g2c_shade_en = (r >> 29) & 1;
+	c->g2c_g2c_shade_var = r & 0x3ffff;
+	r = *dip_shadow(dip, 0x864);
+	c->g2c_g2c_shade_xmid = r & 0x3fff;
+	c->g2c_g2c_shade_ymid = (r >> 16) & 0x3fff;
+	r = *dip_shadow(dip, 0x4400);
+	c->nbc_anr_eny = (r >> 1) & 1;
+	c->nbc_anr_enc = r & 1;
+	c->nbc_anr_scale_mode = (r >> 4) & 3;
+	r = *dip_shadow(dip, 0xd30);
+	c->nbc2_anr2_eny = (r >> 1) & 1;
+	c->nbc2_anr2_enc = r & 1;
+	c->nbc2_anr2_scale_mode = (r >> 4) & 3;
+	c->nbc2_anr2_mode = (r >> 12) & 1;
+	c->nbc2_anr2_bok_mode = *dip_shadow(dip, 0xde0) & 1;
+	c->seee_itune_see_method = 2;
+	c->seee_se_edge = *dip_shadow(dip, 0x9dc) & 3;
+	r = *dip_shadow(dip, 0x1e00);
+	c->pca_pca_cfc_en = (r >> 6) & 1;
+	c->pca_pca_cnv_en = (r >> 7) & 1;
+
+	if (c->top_crz_en) {
+		struct dip_crz_axis h, v;
+
+		dip_crz_get(in, out, &h, &v);
+		c->cdrz_cdrz_horizontal_luma_algorithm = h.algo;
+		c->cdrz_cdrz_vertical_luma_algorithm = v.algo;
+		c->cdrz_cdrz_horizontal_coeff_step = h.step;
+		c->cdrz_cdrz_vertical_coeff_step = v.step;
+		c->cdrz_cdrz_input_crop_width = in->width;
+		c->cdrz_cdrz_input_crop_height = in->height;
+		c->cdrz_cdrz_output_width = out->width;
+		c->cdrz_cdrz_output_height = out->height;
+		c->img2o_img2o_stride = out->bytesperline;
+		c->img2o_img2o_xsize = out->width * 2 - 1;
+		c->img2o_img2o_ysize = out->height - 1;
+	} else {
+		c->img3o_img3o_stride = out->bytesperline;
+		c->img3o_img3o_xsize = out->width * 2 - 1;
+		c->img3o_img3o_ysize = out->height - 1;
+	}
+}
+
+static void dip_dma_set(struct mt6797_dip *dip, u32 port, dma_addr_t addr,
+			u32 xsize, u32 ysize, u32 stride)
+{
+	dip_set(dip, port + DIP_DMA_BASE_ADDR, addr);
+	dip_set(dip, port + DIP_DMA_OFST_ADDR, 0);
+	dip_set(dip, port + DIP_DMA_XSIZE, xsize - 1);
+	dip_set(dip, port + DIP_DMA_YSIZE, ysize - 1);
+	dip_set(dip, port + DIP_DMA_STRIDE, stride);
+}
+
+/* YUYV: the stock library's format and bus size for its YUY2 format. */
+static u32 dip_stride_yuyv(u32 bpl)
+{
+	return bpl | FIELD_PREP(DIP_STRIDE_BUS_SIZE, 1) |
+	       FIELD_PREP(DIP_STRIDE_FORMAT, 1) | DIP_STRIDE_FORMAT_EN |
+	       DIP_STRIDE_BUS_SIZE_EN;
+}
+
+/* Build the register image of a job in the shadow; returns the DMA_EN. */
+static int dip_setup(struct mt6797_dip *dip, const struct dip_job *job)
+{
+	const struct dip_node *imgi = &dip->nodes[DIP_NODE_IMGI];
+	const struct v4l2_pix_format *in = &imgi->pix;
+	const struct v4l2_pix_format *out = &job->out_node->pix;
+	dma_addr_t out_addr = dip_buf_addr(job->out);
+	u32 yuv = DIP_YUV_C42, rgb = DIP_RGB_UNP;
+	u32 dma = DIP_DMA_IMGI;
+	unsigned int n;
+	u32 fmt;
+
+	for_each_set_bit(n, &dip->blk_en, MT6797_DIP_BLK_NUM) {
+		if (dip_blocks[n].yuv)
+			yuv |= dip_blocks[n].en;
+		else
+			rgb |= dip_blocks[n].en;
+	}
+
+	fmt = FIELD_PREP(DIP_FMT_CAM_IN, DIP_CAM_IN_BAYER10) |
+	      FIELD_PREP(DIP_FMT_PIX_ID, imgi->fmt->hw);
+
+	/* IMGI: 10-bit Bayer is bus size 1 in the stock library. */
+	dip_dma_set(dip, DIP_IMGI, dip_buf_addr(job->imgi),
+		    DIV_ROUND_UP(in->width * 10, 8), in->height,
+		    in->bytesperline | FIELD_PREP(DIP_STRIDE_BUS_SIZE, 1));
+
+	if (job->out_node->id == DIP_NODE_IMG2O) {
+		struct dip_crz_axis h, v;
+
+		/* The resizer scales down by up to 256 times here. */
+		if (out->width > in->width || out->height > in->height ||
+		    in->width > 256 * out->width ||
+		    in->height > 256 * out->height)
+			return -EINVAL;
+		dip_crz_get(in, out, &h, &v);
+		dip_set(dip, DIP_CRZ_CONTROL, DIP_CRZ_CTL_EN |
+			FIELD_PREP(DIP_CRZ_CTL_HORI_ALGO, h.algo) |
+			FIELD_PREP(DIP_CRZ_CTL_VERT_ALGO, v.algo) |
+			FIELD_PREP(DIP_CRZ_CTL_HORI_TBL, h.table) |
+			FIELD_PREP(DIP_CRZ_CTL_VERT_TBL, v.table));
+		dip_set(dip, DIP_CRZ_IN_IMG, in->width | in->height << 16);
+		dip_set(dip, DIP_CRZ_OUT_IMG, out->width | out->height << 16);
+		dip_set(dip, DIP_CRZ_HORI_STEP, h.step);
+		dip_set(dip, DIP_CRZ_VERT_STEP, v.step);
+		/* Full frame: the luma and chroma offsets stay zero. */
+		yuv |= DIP_YUV_CRZ;
+		dma |= DIP_DMA_IMG2O;
+		dip_dma_set(dip, DIP_IMG2O, out_addr, out->width * 2,
+			    out->height, dip_stride_yuyv(out->bytesperline));
+		dip_set(dip, DIP_IMG2O + DIP_DMA_CROP, 0);
+	} else {
+		if (out->width != in->width || out->height != in->height)
+			return -EINVAL;
+		dma |= DIP_DMA_IMG3O;
+		fmt |= FIELD_PREP(DIP_FMT_IMG3O, job->out_node->fmt->hw);
+		dip_dma_set(dip, DIP_IMG3O, out_addr, out->width * 2,
+			    out->height, dip_stride_yuyv(out->bytesperline));
+		dip_set(dip, DIP_IMG3O + DIP_DMA_CROP, 0);
+	}
+
+	dip_set(dip, DIP_YUV_EN, yuv);
+	dip_set(dip, DIP_YUV2_EN, 0);
+	dip_set(dip, DIP_RGB_EN, rgb);
+	dip_set(dip, DIP_DMA_EN, dma);
+	dip_set(dip, DIP_FMT_SEL, fmt);
+	dip_set(dip, DIP_PATH_SEL, 0);
+	dip_set(dip, DIP_MISC_SEL, 0);
+
+	return 0;
+}
+
+/* Write the register image and the CQ list for the frame. */
+static void dip_load(struct mt6797_dip *dip)
+{
+	u32 yuv = *dip_shadow(dip, DIP_YUV_EN);
+	u32 dma = *dip_shadow(dip, DIP_DMA_EN);
+	unsigned int i;
+
+	dip_cq_reset(dip);
+
+	for_each_set_bit(i, &dip->blk_en, MT6797_DIP_BLK_NUM) {
+		const struct dip_block *b = &dip_blocks[i];
+
+		dip_load_block(dip, b->slot, b->offset, b->words);
+	}
+	if (yuv & DIP_YUV_CRZ)
+		dip_load_block(dip, DIP_CQ_SLOT_CRZ, DIP_CRZ, DIP_CRZ_WORDS);
+
+	dip_load_block(dip, DIP_CQ_SLOT_IMGI, DIP_IMGI, 7);
+	if (dma & DIP_DMA_IMG2O) {
+		dip_load_block(dip, DIP_CQ_SLOT_IMG2O, DIP_IMG2O, 7);
+		writel(0, dip->base + DIP_IMG2O + DIP_DMA_CROP);
+	}
+	if (dma & DIP_DMA_IMG3O) {
+		dip_load_block(dip, DIP_CQ_SLOT_IMG3O, DIP_IMG3O, 7);
+		writel(0, dip->base + DIP_IMG3O + DIP_DMA_CROP);
+	}
+
+	/*
+	 * The tile table loads the tile registers (0x50 to 0x5c); the stock
+	 * library leaves them at zero in the image the CQ loads.
+	 */
+	dip_set(dip, 0x50, 0);
+	dip_set(dip, 0x54, 0);
+	dip_set(dip, 0x58, 0);
+	dip_set(dip, 0x5c, 0);
+	dip_load_block(dip, DIP_CQ_SLOT_TDR, 0x50, 4);
+	dip_load_block(dip, DIP_CQ_SLOT_TOP, DIP_YUV_EN, 7);
+
+	writel(dip->shm_dma + DIP_SHM_CQ, dip->base + DIP_CQ_THR0_BASEADDR);
+}
+
+static bool dip_tile_done(struct mt6797_dip *dip)
+{
+	return !(readl(dip->base + DIP_START) & DIP_START_CQ_THR0);
+}
+
+/*
+ * Run one tile. The interrupt wakes the wait; without one, the START bit
+ * is polled every few milliseconds.
+ */
+static int dip_run_tile(struct mt6797_dip *dip, unsigned int t)
+{
+	unsigned long timeout = jiffies + msecs_to_jiffies(DIP_TILE_TIMEOUT_MS);
+	dma_addr_t tdr = dip->shm_dma + DIP_SHM_TDR + dip->tiles[t].word * 4;
+
+	dip_set(dip, DIP_TDRI_BASE_ADDR, tdr);
+	dip_set(dip, DIP_TDRI_BASE_ADDR + 4, 0);
+	dip_set(dip, DIP_TDRI_BASE_ADDR + 8, 0);
+	dip_load_block(dip, DIP_CQ_SLOT_TDRI, DIP_TDRI_BASE_ADDR, 3);
+
+	writel(DIP_START_CQ_THR0, dip->base + DIP_START);
+
+	while (!dip_tile_done(dip)) {
+		if (time_after(jiffies, timeout))
+			return dip_tile_done(dip) ? 0 : -ETIMEDOUT;
+		wait_event_timeout(dip->wq, dip_tile_done(dip), 2);
+	}
+	return 0;
+}
+
+static void dip_reset(struct mt6797_dip *dip)
+{
+	u32 st[3];
+
+	spin_lock_irq(&dip->lock);
+	memcpy(st, dip->irq_status, sizeof(st));
+	spin_unlock_irq(&dip->lock);
+	dev_err(dip->dev,
+		"tile timed out: START %#x INT %#x CQ %#x %#x\n",
+		readl(dip->base + DIP_START), st[0], st[1], st[2]);
+
+	/*
+	 * No DIP reset is known: the stock library only dumps the registers
+	 * when a frame hangs. Stop every block and DMA, and power the DIP
+	 * down; the next job powers it up and loads it again.
+	 */
+	dip_hw_stop(dip);
+	pm_runtime_put_sync_suspend(dip->dev);
+	pm_runtime_get_noresume(dip->dev);
+}
+
+static int dip_run_job(struct mt6797_dip *dip, const struct dip_job *job)
+{
+	unsigned int nwords, ntiles, t;
+	int ret;
+
+	if (job->params)
+		dip_apply_params(dip, job->params->params);
+
+	ret = dip_setup(dip, job);
+	if (ret)
+		return ret;
+
+	dip_fill_tile_cfg(dip, job);
+	ret = mt6797_dip_tile_build(&dip->tile_cfg, &dip->shm[DIP_SHM_TDR / 4],
+				    DIP_TDR_MAX_WORDS, dip->tiles,
+				    ARRAY_SIZE(dip->tiles), &nwords, &ntiles);
+	if (ret) {
+		dev_dbg(dip->dev, "no tile table for the job: %d\n", ret);
+		return ret;
+	}
+
+	ret = pm_runtime_resume_and_get(dip->dev);
+	if (ret)
+		return ret;
+
+	spin_lock_irq(&dip->lock);
+	memset(dip->irq_status, 0, sizeof(dip->irq_status));
+	spin_unlock_irq(&dip->lock);
+
+	dip_load(dip);
+	for (t = 0; t < ntiles; t++) {
+		ret = dip_run_tile(dip, t);
+		if (ret) {
+			dip_reset(dip);
+			break;
+		}
+	}
+
+	dev_dbg(dip->dev, "frame %u: %u tiles, %u words, INT %#x CQ %#x %#x\n",
+		dip->sequence, ntiles, nwords, dip->irq_status[0],
+		dip->irq_status[1], dip->irq_status[2]);
+
+	pm_runtime_mark_last_busy(dip->dev);
+	pm_runtime_put_autosuspend(dip->dev);
+	return ret;
+}
+
+static struct dip_buffer *dip_first(struct dip_node *node)
+{
+	return list_first_entry_or_null(&node->pending, struct dip_buffer,
+					list);
+}
+
+/* Take the next job's buffers, if there is a job to run. */
+static bool dip_get_job(struct mt6797_dip *dip, struct dip_job *job)
+{
+	struct dip_node *imgi = &dip->nodes[DIP_NODE_IMGI];
+	struct dip_node *params = &dip->nodes[DIP_NODE_PARAMS];
+	struct dip_node *out = NULL;
+	unsigned int n;
+
+	guard(spinlock_irq)(&dip->lock);
+
+	for (n = DIP_NODE_IMG3O; n < DIP_NUM_NODES; n++)
+		if (dip->nodes[n].streaming)
+			out = &dip->nodes[n];
+	if (!imgi->streaming || !out || !dip_first(imgi) || !dip_first(out))
+		return false;
+
+	job->out_node = out;
+	job->imgi = dip_first(imgi);
+	job->out = dip_first(out);
+	list_del(&job->imgi->list);
+	list_del(&job->out->list);
+	/* A parameters buffer applies to the next frame; none is needed. */
+	job->params = params->streaming ? dip_first(params) : NULL;
+	if (job->params)
+		list_del(&job->params->list);
+	return true;
+}
+
+static void dip_work(struct work_struct *work)
+{
+	struct mt6797_dip *dip = container_of(work, struct mt6797_dip, work);
+	enum vb2_buffer_state state;
+	struct dip_job job;
+
+	while (dip_get_job(dip, &job)) {
+		state = dip_run_job(dip, &job) ? VB2_BUF_STATE_ERROR :
+						 VB2_BUF_STATE_DONE;
+
+		job.out->vb.vb2_buf.timestamp = job.imgi->vb.vb2_buf.timestamp;
+		job.out->vb.sequence = dip->sequence;
+		job.imgi->vb.sequence = dip->sequence;
+		dip->sequence++;
+		if (job.params) {
+			job.params->vb.sequence = job.imgi->vb.sequence;
+			vb2_buffer_done(&job.params->vb.vb2_buf, state);
+		}
+		vb2_buffer_done(&job.imgi->vb.vb2_buf, state);
+		vb2_buffer_done(&job.out->vb.vb2_buf, state);
+	}
+}
+
+static irqreturn_t dip_irq(int irq, void *data)
+{
+	struct mt6797_dip *dip = data;
+	u32 st, cq, cq2;
+
+	/* Read to clear. */
+	st = readl(dip->base + DIP_INT_STATUS);
+	cq = readl(dip->base + DIP_CQ_INT_STATUS);
+	cq2 = readl(dip->base + DIP_CQ_INT2_STATUS);
+	if (!(st | cq | cq2))
+		return IRQ_NONE;
+
+	spin_lock(&dip->lock);
+	dip->irq_status[0] |= st;
+	dip->irq_status[1] |= cq;
+	dip->irq_status[2] |= cq2;
+	spin_unlock(&dip->lock);
+
+	wake_up(&dip->wq);
+	return IRQ_HANDLED;
+}
+
+/* -----------------------------------------------------------------------------
+ * Video nodes
+ */
+
+static bool dip_is_meta(const struct dip_node *node)
+{
+	return node->id == DIP_NODE_PARAMS;
+}
+
+static void dip_formats(const struct dip_node *node,
+			const struct dip_format **fmts, unsigned int *num)
+{
+	switch (node->id) {
+	case DIP_NODE_IMGI:
+		*fmts = dip_imgi_formats;
+		*num = ARRAY_SIZE(dip_imgi_formats);
+		break;
+	case DIP_NODE_IMG3O:
+		*fmts = dip_img3o_formats;
+		*num = ARRAY_SIZE(dip_img3o_formats);
+		break;
+	default:
+		*fmts = dip_img2o_formats;
+		*num = ARRAY_SIZE(dip_img2o_formats);
+		break;
+	}
+}
+
+static const struct dip_format *dip_find_format(const struct dip_node *node,
+						u32 fourcc)
+{
+	const struct dip_format *fmts;
+	unsigned int n, i;
+
+	dip_formats(node, &fmts, &n);
+	for (i = 0; i < n; i++)
+		if (fmts[i].fourcc == fourcc)
+			return &fmts[i];
+	return &fmts[0];
+}
+
+static void dip_fill_fmt(const struct dip_node *node,
+			 struct v4l2_pix_format *pix)
+{
+	const struct dip_format *fmt = dip_find_format(node, pix->pixelformat);
+
+	pix->pixelformat = fmt->fourcc;
+	pix->field = V4L2_FIELD_NONE;
+	pix->height = clamp_t(u32, ALIGN_DOWN(pix->height, 2), DIP_MIN_HEIGHT,
+			      DIP_MAX_HEIGHT);
+	if (node->id == DIP_NODE_IMGI) {
+		pix->width = clamp_t(u32, ALIGN_DOWN(pix->width, 4),
+				     DIP_MIN_WIDTH, DIP_MAX_WIDTH);
+		pix->bytesperline = dip_imgi_bpl(pix->width);
+		pix->sizeimage = pix->bytesperline * pix->height;
+		pix->colorspace = V4L2_COLORSPACE_RAW;
+		return;
+	}
+
+	pix->width = clamp_t(u32, ALIGN_DOWN(pix->width, 2), DIP_MIN_WIDTH,
+			     DIP_MAX_WIDTH);
+	pix->bytesperline = ALIGN(pix->width * 2, 16);
+	pix->sizeimage = pix->bytesperline * pix->height;
+	pix->colorspace = V4L2_COLORSPACE_SRGB;
+	pix->ycbcr_enc = V4L2_YCBCR_ENC_601;
+	pix->quantization = V4L2_QUANTIZATION_FULL_RANGE;
+	pix->xfer_func = V4L2_XFER_FUNC_SRGB;
+}
+
+static u32 dip_size(const struct dip_node *node)
+{
+	return dip_is_meta(node) ?
+	       v4l2_isp_params_buffer_size(MT6797_DIP_PARAMS_MAX_SIZE) :
+	       node->pix.sizeimage;
+}
+
+static int dip_queue_setup(struct vb2_queue *q, unsigned int *num_buffers,
+			   unsigned int *num_planes, unsigned int sizes[],
+			   struct device *alloc_devs[])
+{
+	struct dip_node *node = vb2_get_drv_priv(q);
+	u32 size = dip_size(node);
+
+	if (*num_planes)
+		return sizes[0] < size ? -EINVAL : 0;
+
+	*num_planes = 1;
+	sizes[0] = size;
+	return 0;
+}
+
+static int dip_buf_init(struct vb2_buffer *vb)
+{
+	struct dip_node *node = vb2_get_drv_priv(vb->vb2_queue);
+	struct dip_buffer *buf = container_of(to_vb2_v4l2_buffer(vb),
+					      struct dip_buffer, vb);
+
+	if (!dip_is_meta(node))
+		return 0;
+
+	buf->params = kvmalloc(dip_size(node), GFP_KERNEL);
+	return buf->params ? 0 : -ENOMEM;
+}
+
+static void dip_buf_cleanup(struct vb2_buffer *vb)
+{
+	struct dip_buffer *buf = container_of(to_vb2_v4l2_buffer(vb),
+					      struct dip_buffer, vb);
+
+	kvfree(buf->params);
+	buf->params = NULL;
+}
+
+static int dip_buf_prepare(struct vb2_buffer *vb)
+{
+	struct dip_node *node = vb2_get_drv_priv(vb->vb2_queue);
+	struct mt6797_dip *dip = node->dip;
+	struct dip_buffer *buf = container_of(to_vb2_v4l2_buffer(vb),
+					      struct dip_buffer, vb);
+	u32 size = dip_size(node);
+	int ret;
+
+	if (dip_is_meta(node)) {
+		ret = v4l2_isp_params_validate_buffer_size(dip->dev, vb, size);
+		if (ret)
+			return ret;
+		memcpy(buf->params, vb2_plane_vaddr(vb, 0),
+		       vb2_get_plane_payload(vb, 0));
+		return v4l2_isp_params_validate_buffer(dip->dev, vb,
+						       buf->params,
+						       dip_block_info,
+						       ARRAY_SIZE(dip_block_info));
+	}
+
+	if (vb2_plane_size(vb, 0) < size)
+		return -EINVAL;
+	/* The DMA address registers are 32 bits wide. */
+	if (upper_32_bits(vb2_dma_contig_plane_dma_addr(vb, 0) + size))
+		return -EINVAL;
+	if (node->id == DIP_NODE_IMGI)
+		return vb2_get_plane_payload(vb, 0) < size ? -EINVAL : 0;
+	vb2_set_plane_payload(vb, 0, size);
+	return 0;
+}
+
+static void dip_buf_queue(struct vb2_buffer *vb)
+{
+	struct dip_node *node = vb2_get_drv_priv(vb->vb2_queue);
+	struct mt6797_dip *dip = node->dip;
+	struct dip_buffer *buf = container_of(to_vb2_v4l2_buffer(vb),
+					      struct dip_buffer, vb);
+
+	spin_lock_irq(&dip->lock);
+	list_add_tail(&buf->list, &node->pending);
+	spin_unlock_irq(&dip->lock);
+
+	queue_work(system_unbound_wq, &dip->work);
+}
+
+static void dip_return_buffers(struct dip_node *node,
+			       enum vb2_buffer_state state)
+{
+	struct mt6797_dip *dip = node->dip;
+	struct dip_buffer *buf, *tmp;
+	LIST_HEAD(buffers);
+
+	spin_lock_irq(&dip->lock);
+	list_splice_tail_init(&node->pending, &buffers);
+	spin_unlock_irq(&dip->lock);
+
+	list_for_each_entry_safe(buf, tmp, &buffers, list) {
+		list_del(&buf->list);
+		vb2_buffer_done(&buf->vb.vb2_buf, state);
+	}
+}
+
+static int dip_start_streaming(struct vb2_queue *q, unsigned int count)
+{
+	struct dip_node *node = vb2_get_drv_priv(q);
+	struct mt6797_dip *dip = node->dip;
+	struct dip_node *other = NULL;
+
+	if (node->id == DIP_NODE_IMG3O)
+		other = &dip->nodes[DIP_NODE_IMG2O];
+	else if (node->id == DIP_NODE_IMG2O)
+		other = &dip->nodes[DIP_NODE_IMG3O];
+
+	spin_lock_irq(&dip->lock);
+	/*
+	 * ponytail: one output at a time. The stock tile calculator refuses
+	 * IMG3O and IMG2O together at different sizes.
+	 */
+	if (other && other->streaming) {
+		spin_unlock_irq(&dip->lock);
+		dip_return_buffers(node, VB2_BUF_STATE_QUEUED);
+		return -EBUSY;
+	}
+	node->streaming = true;
+	spin_unlock_irq(&dip->lock);
+
+	queue_work(system_unbound_wq, &dip->work);
+	return 0;
+}
+
+static void dip_stop_streaming(struct vb2_queue *q)
+{
+	struct dip_node *node = vb2_get_drv_priv(q);
+	struct mt6797_dip *dip = node->dip;
+
+	spin_lock_irq(&dip->lock);
+	node->streaming = false;
+	spin_unlock_irq(&dip->lock);
+
+	/* A job holding this node's buffers runs to its end or timeout. */
+	flush_work(&dip->work);
+	dip_return_buffers(node, VB2_BUF_STATE_ERROR);
+}
+
+static const struct vb2_ops dip_vb2_ops = {
+	.queue_setup = dip_queue_setup,
+	.buf_init = dip_buf_init,
+	.buf_cleanup = dip_buf_cleanup,
+	.buf_prepare = dip_buf_prepare,
+	.buf_queue = dip_buf_queue,
+	.start_streaming = dip_start_streaming,
+	.stop_streaming = dip_stop_streaming,
+};
+
+static int dip_querycap(struct file *file, void *fh,
+			struct v4l2_capability *cap)
+{
+	strscpy(cap->driver, "mt6797-dip", sizeof(cap->driver));
+	strscpy(cap->card, "MediaTek MT6797 ISP pass 2", sizeof(cap->card));
+	return 0;
+}
+
+static int dip_enum_fmt(struct file *file, void *fh, struct v4l2_fmtdesc *f)
+{
+	struct dip_node *node = video_drvdata(file);
+	const struct dip_format *fmts;
+	unsigned int n;
+
+	dip_formats(node, &fmts, &n);
+	if (f->index >= n)
+		return -EINVAL;
+	f->pixelformat = fmts[f->index].fourcc;
+	return 0;
+}
+
+static int dip_g_fmt(struct file *file, void *fh, struct v4l2_format *f)
+{
+	struct dip_node *node = video_drvdata(file);
+
+	f->fmt.pix = node->pix;
+	return 0;
+}
+
+static int dip_try_fmt(struct file *file, void *fh, struct v4l2_format *f)
+{
+	dip_fill_fmt(video_drvdata(file), &f->fmt.pix);
+	return 0;
+}
+
+static int dip_s_fmt(struct file *file, void *fh, struct v4l2_format *f)
+{
+	struct dip_node *node = video_drvdata(file);
+
+	if (vb2_is_busy(&node->queue))
+		return -EBUSY;
+
+	dip_fill_fmt(node, &f->fmt.pix);
+	node->pix = f->fmt.pix;
+	node->fmt = dip_find_format(node, node->pix.pixelformat);
+	return 0;
+}
+
+static int dip_enum_framesizes(struct file *file, void *fh,
+			       struct v4l2_frmsizeenum *fs)
+{
+	struct dip_node *node = video_drvdata(file);
+
+	if (fs->index ||
+	    dip_find_format(node, fs->pixel_format)->fourcc != fs->pixel_format)
+		return -EINVAL;
+
+	fs->type = V4L2_FRMSIZE_TYPE_STEPWISE;
+	fs->stepwise.min_width = DIP_MIN_WIDTH;
+	fs->stepwise.max_width = DIP_MAX_WIDTH;
+	fs->stepwise.step_width = node->id == DIP_NODE_IMGI ? 4 : 2;
+	fs->stepwise.min_height = DIP_MIN_HEIGHT;
+	fs->stepwise.max_height = DIP_MAX_HEIGHT;
+	fs->stepwise.step_height = 2;
+	return 0;
+}
+
+static int dip_enum_fmt_meta(struct file *file, void *fh,
+			     struct v4l2_fmtdesc *f)
+{
+	if (f->index)
+		return -EINVAL;
+	f->pixelformat = V4L2_META_FMT_MT6797_DIP_PARAMS;
+	return 0;
+}
+
+static int dip_g_fmt_meta(struct file *file, void *fh, struct v4l2_format *f)
+{
+	struct dip_node *node = video_drvdata(file);
+
+	f->fmt.meta.dataformat = V4L2_META_FMT_MT6797_DIP_PARAMS;
+	f->fmt.meta.buffersize = dip_size(node);
+	return 0;
+}
+
+#define DIP_VB2_IOCTLS \
+	.vidioc_reqbufs = vb2_ioctl_reqbufs, \
+	.vidioc_create_bufs = vb2_ioctl_create_bufs, \
+	.vidioc_prepare_buf = vb2_ioctl_prepare_buf, \
+	.vidioc_querybuf = vb2_ioctl_querybuf, \
+	.vidioc_qbuf = vb2_ioctl_qbuf, \
+	.vidioc_expbuf = vb2_ioctl_expbuf, \
+	.vidioc_dqbuf = vb2_ioctl_dqbuf, \
+	.vidioc_streamon = vb2_ioctl_streamon, \
+	.vidioc_streamoff = vb2_ioctl_streamoff
+
+static const struct v4l2_ioctl_ops dip_out_ioctl_ops = {
+	.vidioc_querycap = dip_querycap,
+	.vidioc_enum_fmt_vid_out = dip_enum_fmt,
+	.vidioc_g_fmt_vid_out = dip_g_fmt,
+	.vidioc_try_fmt_vid_out = dip_try_fmt,
+	.vidioc_s_fmt_vid_out = dip_s_fmt,
+	.vidioc_enum_framesizes = dip_enum_framesizes,
+	DIP_VB2_IOCTLS,
+};
+
+static const struct v4l2_ioctl_ops dip_cap_ioctl_ops = {
+	.vidioc_querycap = dip_querycap,
+	.vidioc_enum_fmt_vid_cap = dip_enum_fmt,
+	.vidioc_g_fmt_vid_cap = dip_g_fmt,
+	.vidioc_try_fmt_vid_cap = dip_try_fmt,
+	.vidioc_s_fmt_vid_cap = dip_s_fmt,
+	.vidioc_enum_framesizes = dip_enum_framesizes,
+	DIP_VB2_IOCTLS,
+};
+
+static const struct v4l2_ioctl_ops dip_meta_ioctl_ops = {
+	.vidioc_querycap = dip_querycap,
+	.vidioc_enum_fmt_meta_out = dip_enum_fmt_meta,
+	.vidioc_g_fmt_meta_out = dip_g_fmt_meta,
+	.vidioc_try_fmt_meta_out = dip_g_fmt_meta,
+	.vidioc_s_fmt_meta_out = dip_g_fmt_meta,
+	DIP_VB2_IOCTLS,
+};
+
+static const struct v4l2_file_operations dip_fops = {
+	.owner = THIS_MODULE,
+	.open = v4l2_fh_open,
+	.release = vb2_fop_release,
+	.unlocked_ioctl = video_ioctl2,
+	.mmap = vb2_fop_mmap,
+	.poll = vb2_fop_poll,
+};
+
+static const char * const dip_node_names[DIP_NUM_NODES] = {
+	"imgi", "params", "img3o", "img2o",
+};
+
+static int dip_register_node(struct mt6797_dip *dip, unsigned int id)
+{
+	struct dip_node *node = &dip->nodes[id];
+	struct video_device *vdev = &node->vdev;
+	struct vb2_queue *q = &node->queue;
+	bool output = id <= DIP_NODE_PARAMS;
+	int ret;
+
+	node->dip = dip;
+	node->id = id;
+	INIT_LIST_HEAD(&node->pending);
+	ret = devm_mutex_init(dip->dev, &node->lock);
+	if (ret)
+		return ret;
+
+	if (!dip_is_meta(node)) {
+		node->pix.width = 2592;
+		node->pix.height = 1944;
+		dip_fill_fmt(node, &node->pix);
+		node->fmt = dip_find_format(node, node->pix.pixelformat);
+	}
+
+	if (dip_is_meta(node))
+		q->type = V4L2_BUF_TYPE_META_OUTPUT;
+	else
+		q->type = output ? V4L2_BUF_TYPE_VIDEO_OUTPUT :
+				   V4L2_BUF_TYPE_VIDEO_CAPTURE;
+	/* Parameters are read by the CPU: no DMABUF there. */
+	q->io_modes = dip_is_meta(node) ? VB2_MMAP : VB2_MMAP | VB2_DMABUF;
+	q->drv_priv = node;
+	q->buf_struct_size = sizeof(struct dip_buffer);
+	q->ops = &dip_vb2_ops;
+	q->mem_ops = &vb2_dma_contig_memops;
+	q->timestamp_flags = V4L2_BUF_FLAG_TIMESTAMP_COPY;
+	q->lock = &node->lock;
+	q->dev = dip->dev;
+	ret = vb2_queue_init(q);
+	if (ret)
+		return ret;
+
+	node->pad.flags = output ? MEDIA_PAD_FL_SOURCE : MEDIA_PAD_FL_SINK;
+	ret = media_entity_pads_init(&vdev->entity, 1, &node->pad);
+	if (ret)
+		goto err_queue;
+
+	snprintf(vdev->name, sizeof(vdev->name), "mt6797-dip %s",
+		 dip_node_names[id]);
+	vdev->fops = &dip_fops;
+	if (dip_is_meta(node))
+		vdev->ioctl_ops = &dip_meta_ioctl_ops;
+	else
+		vdev->ioctl_ops = output ? &dip_out_ioctl_ops :
+					   &dip_cap_ioctl_ops;
+	vdev->v4l2_dev = &dip->v4l2_dev;
+	vdev->queue = q;
+	vdev->lock = &node->lock;
+	vdev->release = video_device_release_empty;
+	vdev->vfl_dir = output ? VFL_DIR_TX : VFL_DIR_RX;
+	if (dip_is_meta(node))
+		vdev->device_caps = V4L2_CAP_META_OUTPUT;
+	else
+		vdev->device_caps = output ? V4L2_CAP_VIDEO_OUTPUT :
+					     V4L2_CAP_VIDEO_CAPTURE;
+	vdev->device_caps |= V4L2_CAP_STREAMING | V4L2_CAP_IO_MC;
+	video_set_drvdata(vdev, node);
+
+	ret = video_register_device(vdev, VFL_TYPE_VIDEO, -1);
+	if (ret)
+		goto err_entity;
+
+	if (output)
+		ret = media_create_pad_link(&vdev->entity, 0, &dip->sd.entity,
+					    id, MEDIA_LNK_FL_ENABLED |
+					    MEDIA_LNK_FL_IMMUTABLE);
+	else
+		ret = media_create_pad_link(&dip->sd.entity, id, &vdev->entity,
+					    0, MEDIA_LNK_FL_ENABLED |
+					    MEDIA_LNK_FL_IMMUTABLE);
+	if (ret)
+		goto err_unregister;
+	return 0;
+
+err_unregister:
+	vb2_video_unregister_device(vdev);
+	return ret;
+err_entity:
+	media_entity_cleanup(&vdev->entity);
+err_queue:
+	vb2_queue_release(q);
+	return ret;
+}
+
+static void dip_unregister_nodes(struct mt6797_dip *dip)
+{
+	unsigned int n;
+
+	for (n = 0; n < DIP_NUM_NODES; n++) {
+		struct video_device *vdev = &dip->nodes[n].vdev;
+
+		if (video_is_registered(vdev)) {
+			vb2_video_unregister_device(vdev);
+			media_entity_cleanup(&vdev->entity);
+		}
+	}
+}
+
+/* -----------------------------------------------------------------------------
+ * Driver
+ */
+
+static const struct v4l2_subdev_ops dip_subdev_ops = {};
+
+static int dip_runtime_suspend(struct device *dev)
+{
+	struct mt6797_dip *dip = dev_get_drvdata(dev);
+
+	disable_irq(dip->irq);
+	clk_disable_unprepare(dip->clk);
+	return 0;
+}
+
+static int dip_runtime_resume(struct device *dev)
+{
+	struct mt6797_dip *dip = dev_get_drvdata(dev);
+	int ret;
+
+	ret = clk_prepare_enable(dip->clk);
+	if (ret)
+		return ret;
+	dip_hw_init(dip);
+	enable_irq(dip->irq);
+	return 0;
+}
+
+/* Nothing holds a job across a system sleep: refuse one while streaming. */
+static int dip_prepare(struct device *dev)
+{
+	struct mt6797_dip *dip = dev_get_drvdata(dev);
+	unsigned int n;
+
+	for (n = 0; n < DIP_NUM_NODES; n++)
+		if (dip->nodes[n].streaming)
+			return -EBUSY;
+	return 0;
+}
+
+static const struct dev_pm_ops dip_pm_ops = {
+	RUNTIME_PM_OPS(dip_runtime_suspend, dip_runtime_resume, NULL)
+	.prepare = pm_sleep_ptr(dip_prepare),
+};
+
+static int dip_probe(struct platform_device *pdev)
+{
+	struct device *dev = &pdev->dev;
+	struct mt6797_dip *dip;
+	unsigned int n;
+	int ret;
+
+	/* Without the M4U, the DMA would use IOVAs as physical addresses. */
+	if (!device_iommu_mapped(dev))
+		return dev_err_probe(dev, -EPROBE_DEFER,
+				     "waiting for the IOMMU\n");
+
+	dip = devm_kzalloc(dev, sizeof(*dip), GFP_KERNEL);
+	if (!dip)
+		return -ENOMEM;
+
+	dip->dev = dev;
+	spin_lock_init(&dip->lock);
+	init_waitqueue_head(&dip->wq);
+	INIT_WORK(&dip->work, dip_work);
+	platform_set_drvdata(pdev, dip);
+
+	for (n = 0; n < MT6797_DIP_BLK_NUM; n++)
+		dip_block_info[n].size = MT6797_DIP_BLK_SIZE(dip_blocks[n].words);
+
+	dip->base = devm_platform_ioremap_resource(pdev, 0);
+	if (IS_ERR(dip->base))
+		return PTR_ERR(dip->base);
+
+	dip->clk = devm_clk_get(dev, "dip");
+	if (IS_ERR(dip->clk))
+		return dev_err_probe(dev, PTR_ERR(dip->clk),
+				     "failed to get the clock\n");
+
+	ret = dma_set_mask_and_coherent(dev, DMA_BIT_MASK(32));
+	if (ret)
+		return ret;
+
+	dip->shm = dmam_alloc_coherent(dev, DIP_SHM_SIZE, &dip->shm_dma,
+				       GFP_KERNEL);
+	if (!dip->shm)
+		return -ENOMEM;
+
+	dip->irq = platform_get_irq(pdev, 0);
+	if (dip->irq < 0)
+		return dip->irq;
+	/* Only read the status registers while the DIP is powered. */
+	ret = devm_request_irq(dev, dip->irq, dip_irq, IRQF_NO_AUTOEN,
+			       dev_name(dev), dip);
+	if (ret)
+		return ret;
+
+	pm_runtime_set_autosuspend_delay(dev, 1000);
+	pm_runtime_use_autosuspend(dev);
+	ret = devm_pm_runtime_enable(dev);
+	if (ret)
+		return ret;
+
+	dip->mdev.dev = dev;
+	strscpy(dip->mdev.model, "mt6797-dip", sizeof(dip->mdev.model));
+	media_device_init(&dip->mdev);
+	dip->v4l2_dev.mdev = &dip->mdev;
+	ret = v4l2_device_register(dev, &dip->v4l2_dev);
+	if (ret)
+		goto err_media;
+
+	v4l2_subdev_init(&dip->sd, &dip_subdev_ops);
+	dip->sd.dev = dev;
+	dip->sd.owner = THIS_MODULE;
+	dip->sd.entity.function = MEDIA_ENT_F_PROC_VIDEO_ISP;
+	strscpy(dip->sd.name, "mt6797-dip", sizeof(dip->sd.name));
+	dip->pads[DIP_NODE_IMGI].flags = MEDIA_PAD_FL_SINK;
+	dip->pads[DIP_NODE_PARAMS].flags = MEDIA_PAD_FL_SINK;
+	dip->pads[DIP_NODE_IMG3O].flags = MEDIA_PAD_FL_SOURCE;
+	dip->pads[DIP_NODE_IMG2O].flags = MEDIA_PAD_FL_SOURCE;
+	ret = media_entity_pads_init(&dip->sd.entity, DIP_NUM_NODES, dip->pads);
+	if (ret)
+		goto err_v4l2;
+	ret = v4l2_device_register_subdev(&dip->v4l2_dev, &dip->sd);
+	if (ret)
+		goto err_entity;
+
+	for (n = 0; n < DIP_NUM_NODES; n++) {
+		ret = dip_register_node(dip, n);
+		if (ret)
+			goto err_nodes;
+	}
+
+	ret = media_device_register(&dip->mdev);
+	if (ret)
+		goto err_nodes;
+	return 0;
+
+err_nodes:
+	dip_unregister_nodes(dip);
+	v4l2_device_unregister_subdev(&dip->sd);
+err_entity:
+	media_entity_cleanup(&dip->sd.entity);
+err_v4l2:
+	v4l2_device_unregister(&dip->v4l2_dev);
+err_media:
+	media_device_cleanup(&dip->mdev);
+	return ret;
+}
+
+static void dip_remove(struct platform_device *pdev)
+{
+	struct mt6797_dip *dip = platform_get_drvdata(pdev);
+
+	media_device_unregister(&dip->mdev);
+	dip_unregister_nodes(dip);
+	v4l2_device_unregister_subdev(&dip->sd);
+	media_entity_cleanup(&dip->sd.entity);
+	v4l2_device_unregister(&dip->v4l2_dev);
+	media_device_cleanup(&dip->mdev);
+	cancel_work_sync(&dip->work);
+}
+
+static const struct of_device_id dip_of_match[] = {
+	{ .compatible = "mediatek,mt6797-dip" },
+	{ /* sentinel */ }
+};
+MODULE_DEVICE_TABLE(of, dip_of_match);
+
+static struct platform_driver dip_driver = {
+	.probe = dip_probe,
+	.remove = dip_remove,
+	.driver = {
+		.name = "mt6797-dip",
+		.of_match_table = dip_of_match,
+		.pm = pm_ptr(&dip_pm_ops),
+	},
+};
+module_platform_driver(dip_driver);
+
+MODULE_DESCRIPTION("MediaTek MT6797 ISP pass 2 (DIP)");
+MODULE_LICENSE("GPL");
