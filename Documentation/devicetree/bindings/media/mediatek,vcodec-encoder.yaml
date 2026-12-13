@@ -18,6 +18,7 @@ properties:
     oneOf:
       - items:
           - enum:
+              - mediatek,mt6797-vcodec-enc
               - mediatek,mt8173-vcodec-enc-vp8
               - mediatek,mt8173-vcodec-enc
               - mediatek,mt8183-vcodec-enc
@@ -101,6 +102,17 @@ allOf:
     then:
       required:
         - mediatek,vpu
+
+  - if:
+      properties:
+        compatible:
+          contains:
+            const: mediatek,mt6797-vcodec-enc
+
+    then:
+      properties:
+        mediatek,vpu: false
+        mediatek,scp: false
 
   - if:
       properties:
