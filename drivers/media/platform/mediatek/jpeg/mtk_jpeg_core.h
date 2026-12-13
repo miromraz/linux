@@ -18,6 +18,8 @@
 
 #include "mtk_jpeg_dec_hw.h"
 
+struct mtk_jpeg_enc_qlt;
+
 #define MTK_JPEG_NAME		"mtk-jpeg"
 
 #define MTK_JPEG_FMT_FLAG_OUTPUT	BIT(0)
@@ -65,6 +67,9 @@ enum mtk_jpeg_ctx_state {
  * @multi_core:		mark jpeg hw is multi_core or not
  * @jpeg_worker:		jpeg dec or enc worker
  * @support_34bit:	flag to check support for 34-bit DMA address
+ * @enc_quality:	encoder quality table sorted by quality, NULL for the
+ *			default table
+ * @num_enc_quality:	number of entries in @enc_quality
  */
 struct mtk_jpeg_variant {
 	struct clk_bulk_data *clks;
@@ -82,6 +87,8 @@ struct mtk_jpeg_variant {
 	bool multi_core;
 	void (*jpeg_worker)(struct work_struct *work);
 	bool support_34bit;
+	const struct mtk_jpeg_enc_qlt *enc_quality;
+	unsigned int num_enc_quality;
 };
 
 struct mtk_jpeg_src_buf {
