@@ -3840,6 +3840,71 @@
 			};
 		};
 
+		jpeg_enc: jpeg-encoder@ac4e000 {
+			compatible = "qcom,sm7150-jpeg-enc";
+			reg = <0x0 0x0ac4e000 0x0 0x4000>;
+
+			interrupts = <GIC_SPI 474 IRQ_TYPE_EDGE_RISING>;
+
+			power-domains = <&camcc TITAN_TOP_GDSC>,
+					<&rpmhpd RPMHPD_CX>;
+			power-domain-names = "titan_top", "cx";
+
+			clocks = <&camcc CAMCC_JPEG_CLK>,
+				 <&gcc GCC_CAMERA_SF_AXI_CLK>,
+				 <&camcc CAMCC_CORE_AHB_CLK>,
+				 <&camcc CAMCC_CPAS_AHB_CLK>,
+				 <&camcc CAMCC_CAMNOC_AXI_CLK>;
+			clock-names = "core",
+				      "bus",
+				      "config",
+				      "cpas",
+				      "camnoc_axi";
+
+			interconnects = <&mmss_noc MASTER_CAMNOC_SF QCOM_ICC_TAG_ALWAYS
+					 &mc_virt SLAVE_EBI_CH0 QCOM_ICC_TAG_ALWAYS>;
+			interconnect-names = "camnoc";
+
+			/* the mask also matches the second JPEG stream, 0x12a0 */
+			iommus = <&apps_smmu 0x1280 0x20>;
+
+			operating-points-v2 = <&jpeg_opp_table>;
+
+			jpeg_opp_table: opp-table {
+				compatible = "operating-points-v2";
+
+				opp-100000000 {
+					opp-hz = /bits/ 64 <100000000>;
+					opp-peak-kBps = <262560>;
+					required-opps = <&rpmhpd_opp_low_svs>;
+				};
+
+				opp-200000000 {
+					opp-hz = /bits/ 64 <200000000>;
+					opp-peak-kBps = <524760>;
+					required-opps = <&rpmhpd_opp_low_svs>;
+				};
+
+				opp-400000000 {
+					opp-hz = /bits/ 64 <400000000>;
+					opp-peak-kBps = <978600>;
+					required-opps = <&rpmhpd_opp_svs>;
+				};
+
+				opp-480000000 {
+					opp-hz = /bits/ 64 <480000000>;
+					opp-peak-kBps = <1095600>;
+					required-opps = <&rpmhpd_opp_svs_l1>;
+				};
+
+				opp-600000000 {
+					opp-hz = /bits/ 64 <600000000>;
+					opp-peak-kBps = <1095600>;
+					required-opps = <&rpmhpd_opp_nom>;
+				};
+			};
+		};
+
 		camss: camss@ace0000 {
 			compatible = "qcom,sm7150-camss";
 			reg = <0 0x0ace0000 0 0x2000>,
@@ -4059,8 +4124,6 @@
 				 <&apps_smmu 0x1000 0x0>,
 				 <&apps_smmu 0x11c0 0x0>,
 				 <&apps_smmu 0x1240 0x0>,
-				 <&apps_smmu 0x1280 0x20>,
-				 <&apps_smmu 0x12a0 0x20>,
 				 <&apps_smmu 0x12c0 0x20>,
 				 <&apps_smmu 0x12e0 0x20>;
 
