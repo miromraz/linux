@@ -32,6 +32,11 @@ properties:
     description:
       CX power domain.
 
+  required-opps:
+    maxItems: 1
+    description:
+      OPP node describing required CX performance point.
+
 required:
   - compatible
   - clocks
