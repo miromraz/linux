@@ -520,9 +520,10 @@ static int icp_hw_test_thread(void *data)
 /*
  * Private bring-up job node, debugfs qcom-icp/ipe-job, created with hw_test=1.
  * Each ioctl runs one IPE frame in its own session on caller-supplied linear
- * NV12 DMA-BUFs (stride ALIGN(width, 64), CbCr plane right after Y), with the
- * optional IQ stages of struct icp_ipe_iq in its field order. This is not a
- * uAPI; the layout is mirrored only by the evidence tools. A failed frame
+ * NV12 DMA-BUFs (32-byte aligned stride from the width up to ALIGN(width, 64),
+ * CbCr plane right after Y), with the optional IQ stages of struct icp_ipe_iq
+ * in its field order. This is not a uAPI; the layout is mirrored only by the
+ * evidence tools. A failed frame
  * with uncertain DMA keeps its own buffer references, as for the smoke client.
  */
 struct icp_hw_job {
