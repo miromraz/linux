@@ -1818,7 +1818,6 @@ module_init(icp_init);
 
 static void __exit icp_exit(void)
 {
-	icp_hw_test_exit();
 	platform_driver_unregister(&icp_driver);
 	platform_driver_unregister(&icp_context_driver);
 }
