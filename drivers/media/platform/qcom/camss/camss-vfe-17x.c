@@ -1153,9 +1153,13 @@ static bool vfe_bg_mode_verified(enum vfe_bg_source source, u32 code,
 		return code == MEDIA_BUS_FMT_SGRBG10_1X10 &&
 		       width == 2000 && height == 1128;
 	case VFE_BG_SOURCE_SM7150:
-		/* Pixel 4a IMX363 4032x3024 and IMX355 3280x2464 full modes. */
+		/*
+		 * Pixel 4a IMX363 4032x3024 and its 2x2 binned 2016x1512, and
+		 * IMX355 3280x2464.
+		 */
 		return code == MEDIA_BUS_FMT_SRGGB10_1X10 &&
 		       ((width == 4032 && height == 3024) ||
+			(width == 2016 && height == 1512) ||
 			(width == 3280 && height == 2464));
 	default:
 		return false;
