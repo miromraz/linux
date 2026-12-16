@@ -27,7 +27,7 @@ static struct ipe_test_frame *ipe_test_alloc(struct kunit *test, u32 width, u32 
 		return NULL;
 	frame->config = (struct icp_ipe_config) { width, height, ALIGN(width, 64) };
 	frame->requirements = (struct icp_ipe_requirements) { 192, 64 };
-	if (icp_ipe_stripe_generate(NULL, 0, width, height, &info) != -ENOSPC)
+	if (icp_ipe_stripe_generate(NULL, 0, width, height, 0, &info) != -ENOSPC)
 		return NULL;
 	b = &frame->buffers;
 	b->package = (struct icp_ipe_buffer) {
