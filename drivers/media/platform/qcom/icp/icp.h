@@ -6,6 +6,7 @@
 
 struct device;
 struct dma_buf;
+struct icp_ipe_ccm;
 struct icp_ipe_config;
 struct icp_ipe_requirements;
 struct icp_ipe_session;
@@ -38,6 +39,10 @@ int icp_ipe_session_configure(struct icp_ipe_session *session,
 int icp_ipe_session_process(struct icp_ipe_session *session, struct dma_buf *input,
 			    struct dma_buf *output, u32 request_id,
 			    struct icp_ipe_process_status *status);
+/* As above, with an optional post-LTM colour correction (NULL: bypass). */
+int icp_ipe_session_process_ccm(struct icp_ipe_session *session, struct dma_buf *input,
+				struct dma_buf *output, const struct icp_ipe_ccm *ccm,
+				u32 request_id, struct icp_ipe_process_status *status);
 /*
  * Consumes session even on error. Return the first cleanup error, otherwise a
  * negative runtime-suspend result; nonnegative PM results count as success.
