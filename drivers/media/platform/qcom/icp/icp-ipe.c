@@ -265,7 +265,8 @@ static int icp_ipe_config_validate(const struct icp_ipe_config *config)
 	if (!config || config->width < 2 || config->width > 4096 ||
 	    config->height < 2 || config->height > 4096 ||
 	    (config->width | config->height) & 1 ||
-	    config->stride != ALIGN(config->width, 64))
+	    config->stride < config->width || config->stride > ALIGN(config->width, 64) ||
+	    !IS_ALIGNED(config->stride, 32))
 		return -EINVAL;
 
 	return 0;

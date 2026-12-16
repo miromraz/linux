@@ -91,8 +91,10 @@ static void ipe_config_layout(struct kunit *test)
 
 static void ipe_config_reject(struct kunit *test)
 {
+	static const u32 bad_stride[] = { 2000, 2024, 2080 };
 	struct icp_ipe_config config = { 2015, 1512, 2048 };
 	struct icp_ipe_config_io *wire = kunit_kmalloc(test, 1216, GFP_KERNEL);
+	unsigned int i;
 
 	KUNIT_ASSERT_NOT_NULL(test, wire);
 	memset(wire, 0xa5, 1216);
@@ -101,8 +103,15 @@ static void ipe_config_reject(struct kunit *test)
 	config.width = 4098;
 	KUNIT_EXPECT_EQ(test, icp_ipe_config_build(wire, &config, 0), -EINVAL);
 	config.width = 2016;
+	/* The stride is 32-byte aligned, from the width up to ALIGN(width, 64). */
+	for (i = 0; i < ARRAY_SIZE(bad_stride); i++) {
+		config.stride = bad_stride[i];
+		KUNIT_EXPECT_EQ(test, icp_ipe_config_build(wire, &config, 0), -EINVAL);
+	}
+	KUNIT_EXPECT_PTR_EQ(test, memchr_inv(wire, 0xa5, 1216), NULL);
 	config.stride = 2016;
-	KUNIT_EXPECT_EQ(test, icp_ipe_config_build(wire, &config, 0), -EINVAL);
+	KUNIT_EXPECT_EQ(test, icp_ipe_config_build(wire, &config, 0), 0);
+	KUNIT_EXPECT_EQ(test, get_unaligned_le32((u8 *)wire + 52), 2016);
 	KUNIT_EXPECT_EQ(test, icp_ipe_config_build(NULL, &config, 0), -EINVAL);
 }
 
