@@ -172,7 +172,8 @@ static void icp_ipe_job_test_layout(struct kunit *test)
 		KUNIT_ASSERT_EQ(test, ret, 0);
 		KUNIT_EXPECT_EQ(test, sizes.image,
 			(size_t)configs[i].stride * configs[i].height * 3 / 2);
-		KUNIT_EXPECT_EQ(test, sizes.work[ICP_IPE_JOB_PACKAGE], PAGE_ALIGN(4488));
+		KUNIT_EXPECT_EQ(test, sizes.work[ICP_IPE_JOB_PACKAGE],
+				PAGE_ALIGN(sizeof(struct icp_ipe_frame_package)));
 		KUNIT_EXPECT_EQ(test, sizes.work[ICP_IPE_JOB_IQ], PAGE_ALIGN(2584));
 		KUNIT_EXPECT_EQ(test, sizes.work[ICP_IPE_JOB_SCRATCH], 0);
 		KUNIT_EXPECT_GT(test, sizes.work[ICP_IPE_JOB_CDM], 0);
@@ -438,7 +439,8 @@ static void icp_ipe_job_ccm_ownership(struct kunit *test)
 						  input->caller, output->caller, 2, 0, &job), 0);
 	KUNIT_ASSERT_EQ(test, kunit_add_action_or_reset(test, icp_ipe_job_test_put_job, job), 0);
 	KUNIT_EXPECT_EQ(test, job->num_regions, 8);
-	KUNIT_EXPECT_EQ(test, job->buffers.iq_program.size, PAGE_SIZE);
+	KUNIT_EXPECT_EQ(test, job->buffers.iq_program.size,
+			PAGE_ALIGN(sizeof(struct icp_ipe_iq_program)));
 	KUNIT_EXPECT_NE(test, job->buffers.iq_program.iova, job->buffers.cdm.iova);
 	ccm.ccm.coefficient[0][0] = 0;
 	KUNIT_EXPECT_EQ(test, job->iq.ccm.coefficient[0][0], 128);

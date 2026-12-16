@@ -13,8 +13,9 @@
 #define ICP_IPE_OUTPUT_DISPLAY		8
 #define ICP_IPE_FORMAT_LINEAR_NV12	20
 #define ICP_IPE_NUM_PROGRAM_ARRAYS	12
-#define ICP_IPE_MAX_PROGRAMS		2
+#define ICP_IPE_MAX_PROGRAMS		3
 #define ICP_IPE_PROGRAM_GLUT_LUT	12
+#define ICP_IPE_PROGRAM_ASF_LUT		14
 #define ICP_IPE_PROGRAM_GENERIC		20
 #define ICP_IPE_PROGRAM_SKIP		255
 #define ICP_IPE_IMAGE_IOVA		0x10c00000U
@@ -175,16 +176,21 @@ struct icp_ipe_iq {
 
 /*
  * Host CDM programs for the enabled stages, separate from firmware CDM
- * workspace: the pre-LTM colour transform, the post-LTM colour correction
- * and chroma enhancement registers, and the gamma LUT DMI commands with
- * their data.
+ * workspace: the pre-LTM colour transform, the post-LTM colour correction,
+ * chroma enhancement and ASF registers, and the DMI commands of the gamma
+ * and ASF LUTs with their data. The LUT data is 64-byte aligned. The ASF
+ * LUT holds eight 256-word tables and the 17-word skin table.
  */
+#define ICP_IPE_ASF_DMI_TABLES		9
+#define ICP_IPE_ASF_LUT_WORDS		(8 * 256 + ICP_IPE_ASF_SKIN_ENTRIES)
 struct icp_ipe_iq_program {
 	__le32 pre[14];
-	__le32 post[22];
+	__le32 post[96];
 	__le32 glut_dmi[9];
-	__le32 padding[3];
+	__le32 asf_dmi[3 * ICP_IPE_ASF_DMI_TABLES];
+	__le32 padding[14];
 	__le32 glut_lut[3][256];
+	__le32 asf_lut[ICP_IPE_ASF_LUT_WORDS];
 };
 
 struct icp_ipe_image_info {
@@ -405,16 +411,19 @@ static_assert(offsetof(struct icp_ipe_iq_settings, color_transform_enable) == 20
 static_assert(offsetof(struct icp_ipe_iq_settings, gamma_enable) == 2192);
 static_assert(offsetof(struct icp_ipe_iq_settings, chroma_enhancement_enable) == 2200);
 static_assert(offsetof(struct icp_ipe_iq_settings, asf) == 2212);
-static_assert(offsetof(struct icp_ipe_iq_program, glut_lut) == 192);
-static_assert(sizeof(struct icp_ipe_iq_program) == 3264);
+static_assert(offsetof(struct icp_ipe_iq_program, glut_dmi) == 440);
+static_assert(offsetof(struct icp_ipe_iq_program, asf_dmi) == 476);
+static_assert(offsetof(struct icp_ipe_iq_program, glut_lut) == 640);
+static_assert(offsetof(struct icp_ipe_iq_program, asf_lut) == 3712);
+static_assert(sizeof(struct icp_ipe_iq_program) == 11972);
 static_assert(offsetof(struct icp_ipe_iq_settings, disabled_anr) == 384);
 static_assert(offsetof(struct icp_ipe_iq_settings, disabled_tf) == 608);
 static_assert(offsetof(struct icp_ipe_iq_settings, video_clamp) == 2440);
 static_assert(offsetof(struct icp_ipe_iq_settings, display_clamp) == 2456);
 static_assert(sizeof(struct icp_ipe_program) == 24);
-static_assert(sizeof(struct icp_ipe_program_array) == 56);
+static_assert(sizeof(struct icp_ipe_program_array) == 80);
 static_assert(offsetof(struct icp_ipe_program_array, program) == 8);
-static_assert(sizeof(struct icp_ipe_frame_package) == 4488);
+static_assert(sizeof(struct icp_ipe_frame_package) == 4776);
 static_assert(offsetof(struct icp_ipe_frame_package, array) == 3816);
 
 int icp_ipe_config_build(struct icp_ipe_config_io *dst,

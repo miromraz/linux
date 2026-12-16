@@ -282,6 +282,68 @@ static void icp_ipe_glut_build(struct icp_ipe_iq_program *program, u64 iova,
 	}
 }
 
+/*
+ * ASF registers: 65 words from 0x6a68 without the gaps at 0x6ad4, 0x6ae8 and
+ * 0x6b4c, written as four continuous runs.
+ */
+static __le32 *icp_ipe_asf_build(__le32 *p, const struct icp_ipe_asf *asf)
+{
+	static const struct {
+		u16 offset;
+		u8 first;
+		u8 count;
+	} runs[] = {
+		{ 0x6a68, 0, 27 }, { 0x6ad8, 27, 4 }, { 0x6aec, 31, 24 }, { 0x6b50, 55, 10 },
+	};
+	unsigned int i, j;
+
+	for (i = 0; i < ARRAY_SIZE(runs); i++) {
+		p = icp_ipe_reg_cont(p, runs[i].offset, runs[i].count);
+		for (j = 0; j < runs[i].count; j++)
+			*p++ = cpu_to_le32(asf->reg[runs[i].first + j]);
+	}
+	return p;
+}
+
+/*
+ * ASF LUT: nine DMI uploads (DMI_CFG 0x6a08, RAM select 1..9). Each table
+ * word packs up to four table rows, lowest byte first: layer 1 and layer 2
+ * rows 0..3 and 6..9 share a word (tables 1 and 4), the other layer rows get
+ * a word each (tables 2, 3, 5, 6), chroma gradient and contrast take two rows
+ * each (tables 7, 8) and the skin table pairs its two rows (table 9).
+ */
+static void icp_ipe_asf_lut_build(struct icp_ipe_iq_program *program, u64 iova,
+				  const struct icp_ipe_asf *asf)
+{
+	static const struct {
+		u8 row[4];
+		u8 rows;
+	} tables[ICP_IPE_ASF_DMI_TABLES] = {
+		{ { 0, 1, 2, 3 }, 4 }, { { 4 }, 1 }, { { 5 }, 1 }, { { 6, 7, 8, 9 }, 4 },
+		{ { 10 }, 1 }, { { 11 }, 1 }, { { 12, 13 }, 2 }, { { 14, 15 }, 2 },
+		{ { 16, 17 }, 2 },
+	};
+	unsigned int t, i, r, words, offset = 0;
+
+	for (t = 0; t < ICP_IPE_ASF_DMI_TABLES; t++) {
+		words = t == ICP_IPE_ASF_DMI_TABLES - 1 ? ICP_IPE_ASF_SKIN_ENTRIES :
+							  ICP_IPE_ASF_LUT_SIZE;
+		for (i = 0; i < words; i++) {
+			u32 value = 0;
+
+			for (r = 0; r < tables[t].rows; r++)
+				value |= (u32)asf->lut[tables[t].row[r]][i] << (8 * r);
+			program->asf_lut[offset + i] = cpu_to_le32(value);
+		}
+		program->asf_dmi[t * 3] = cpu_to_le32(0x01000000 | (4 * words - 1));
+		program->asf_dmi[t * 3 + 1] =
+			cpu_to_le32((u32)iova + offsetof(struct icp_ipe_iq_program, asf_lut) +
+				    4 * offset);
+		program->asf_dmi[t * 3 + 2] = cpu_to_le32(0x6a08 | ((t + 1) << 24));
+		offset += words;
+	}
+}
+
 /* Byte lengths of the pre-LTM and post-LTM register streams. */
 static void icp_ipe_iq_program_build(struct icp_ipe_iq_program *program, u64 iova,
 				     const struct icp_ipe_iq *iq,
@@ -301,9 +363,13 @@ static void icp_ipe_iq_program_build(struct icp_ipe_iq_program *program, u64 iov
 	}
 	if (iq->cv_enable)
 		p = icp_ipe_cv_build(p, &iq->cv);
+	if (iq->asf_enable)
+		p = icp_ipe_asf_build(p, &iq->asf);
 	*post_bytes = (p - program->post) * sizeof(*p);
 	if (iq->glut_enable)
 		icp_ipe_glut_build(program, iova, &iq->glut);
+	if (iq->asf_enable)
+		icp_ipe_asf_lut_build(program, iova, &iq->asf);
 }
 
 static u64 icp_ipe_base_length(u64 iova, size_t bytes)
@@ -540,7 +606,8 @@ static __le32 icp_ipe_array_offset(unsigned int index)
 
 /*
  * Every array holds one SKIP program unless an enabled stage owns it. The
- * post-LTM GENERIC program precedes the gamma LUT program, as in stock.
+ * post-LTM GENERIC program precedes the gamma LUT and ASF LUT programs, as in
+ * stock.
  * LUT programs keep uID 0: the firmware skips a repeated nonzero uID.
  */
 static void icp_ipe_arrays_fill(struct icp_ipe_program_array *arrays,
@@ -553,8 +620,11 @@ static void icp_ipe_arrays_fill(struct icp_ipe_program_array *arrays,
 	const size_t post = offsetof(struct icp_ipe_iq_program, post);
 	const size_t dmi = offsetof(struct icp_ipe_iq_program, glut_dmi);
 	const size_t dmi_bytes = sizeof_field(struct icp_ipe_iq_program, glut_dmi);
+	const size_t asf_dmi = offsetof(struct icp_ipe_iq_program, asf_dmi);
+	const size_t asf_dmi_bytes = sizeof_field(struct icp_ipe_iq_program, asf_dmi);
 	u64 iova = buffers->iq_program.iova;
 	bool glut = icp_ipe_iq_active(iq) && iq->glut_enable;
+	bool asf = icp_ipe_iq_active(iq) && iq->asf_enable;
 	unsigned int i;
 
 	memset(arrays, 0, ICP_IPE_NUM_PROGRAM_ARRAYS * sizeof(*arrays));
@@ -567,13 +637,16 @@ static void icp_ipe_arrays_fill(struct icp_ipe_program_array *arrays,
 			icp_ipe_program_set(array, ICP_IPE_PROGRAM_GENERIC, iova + pre, pre_bytes);
 			continue;
 		}
-		if (i == ICP_IPE_ARRAY_POST_LTM && (post_bytes || glut)) {
+		if (i == ICP_IPE_ARRAY_POST_LTM && (post_bytes || glut || asf)) {
 			if (post_bytes)
 				icp_ipe_program_set(array, ICP_IPE_PROGRAM_GENERIC, iova + post,
 						    post_bytes);
 			if (glut)
 				icp_ipe_program_set(array, ICP_IPE_PROGRAM_GLUT_LUT, iova + dmi,
 						    dmi_bytes);
+			if (asf)
+				icp_ipe_program_set(array, ICP_IPE_PROGRAM_ASF_LUT,
+						    iova + asf_dmi, asf_dmi_bytes);
 			continue;
 		}
 		array->count = cpu_to_le32(1);
