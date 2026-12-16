@@ -3,11 +3,14 @@
 
 #include <linux/atomic.h>
 #include <linux/crc32.h>
+#include <linux/debugfs.h>
 #include <linux/device.h>
 #include <linux/dma-buf.h>
 #include <linux/dma-mapping.h>
 #include <linux/err.h>
+#include <linux/fs.h>
 #include <linux/highmem.h>
+#include <linux/ktime.h>
 #include <linux/kthread.h>
 #include <linux/list.h>
 #include <linux/limits.h>
@@ -18,6 +21,7 @@
 #include <linux/mutex.h>
 #include <linux/scatterlist.h>
 #include <linux/slab.h>
+#include <linux/uaccess.h>
 #include <linux/vmalloc.h>
 
 #include "icp.h"
@@ -31,7 +35,7 @@
 
 static bool hw_test;
 module_param(hw_test, bool, 0444);
-MODULE_PARM_DESC(hw_test, "Run one private synthetic 128x96 IPE transaction after probe");
+MODULE_PARM_DESC(hw_test, "Run one private synthetic 128x96 IPE transaction after probe and create the debugfs IPE job node");
 
 struct icp_hw_plane_evidence {
 	u32 crc, changed, unwritten_rows;
@@ -513,6 +517,142 @@ static int icp_hw_test_thread(void *data)
 	module_put_and_kthread_exit(0);
 }
 
+/*
+ * Private bring-up job node, debugfs qcom-icp/ipe-job, created with hw_test=1.
+ * Each ioctl runs one IPE frame in its own session on caller-supplied linear
+ * NV12 DMA-BUFs (stride ALIGN(width, 64), CbCr plane right after Y). This is
+ * not a uAPI; the layout is mirrored only by the evidence tools. A failed frame
+ * with uncertain DMA keeps its own buffer references, as for the smoke client.
+ */
+struct icp_hw_job {
+	__s32 input_fd;
+	__s32 output_fd;
+	__u32 width;
+	__u32 height;
+	__u32 stride;
+	__u32 flags;
+	__u32 status;
+	__u32 reserved;
+	__u64 duration_ns;
+	/* icp_ipe_ccm: coefficient[3][3] row-major, then offset[3]; q_factor 0 */
+	__s16 ccm[12];
+};
+
+#define ICP_HW_JOB_CCM		BIT(0)
+#define ICP_HW_JOB_COMPLETED	BIT(0)
+#define ICP_HW_JOB_RETAINED	BIT(1)
+#define ICP_HW_JOB_UNCERTAIN	BIT(2)
+#define ICP_HW_JOB_RUN		_IOWR('I', 0x40, struct icp_hw_job)
+
+static_assert(sizeof(struct icp_hw_job) == 64);
+
+static DEFINE_MUTEX(icp_hw_job_lock);
+static struct device *icp_hw_job_provider;
+static struct dentry *icp_hw_job_dir;
+
+static int icp_hw_job_run(struct device *provider, struct icp_hw_job *job,
+			  struct dma_buf *input, struct dma_buf *output)
+{
+	const struct icp_ipe_config config = {
+		.width = job->width, .height = job->height, .stride = job->stride,
+	};
+	struct icp_ipe_process_status status = {};
+	struct icp_ipe_requirements requirements;
+	struct icp_ipe_ccm ccm = {}, *ccm_used = NULL;
+	struct icp_ipe_session *session;
+	unsigned int i;
+	ktime_t start;
+	int ret, destroy_ret;
+
+	if (job->flags & ICP_HW_JOB_CCM) {
+		for (i = 0; i < 9; i++)
+			ccm.coefficient[i / 3][i % 3] = job->ccm[i];
+		for (i = 0; i < 3; i++)
+			ccm.offset[i] = job->ccm[9 + i];
+		ccm_used = &ccm;
+	}
+	ret = icp_hw_test_session_create(provider, NULL, &session);
+	if (ret)
+		return ret;
+	ret = icp_ipe_session_configure(session, &config, &requirements);
+	if (!ret) {
+		start = ktime_get();
+		ret = icp_ipe_session_process_ccm(session, input, output, ccm_used, 1, &status);
+		job->duration_ns = ktime_to_ns(ktime_sub(ktime_get(), start));
+	}
+	destroy_ret = icp_ipe_session_destroy(session);
+	job->status = (status.frame_completed ? ICP_HW_JOB_COMPLETED : 0) |
+		      (status.dma_retained ? ICP_HW_JOB_RETAINED : 0) |
+		      (status.dma_uncertain ? ICP_HW_JOB_UNCERTAIN : 0);
+	return ret ?: destroy_ret;
+}
+
+static long icp_hw_job_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
+{
+	struct dma_buf *input, *output;
+	struct device *provider;
+	struct icp_hw_job job;
+	int ret;
+
+	if (cmd != ICP_HW_JOB_RUN)
+		return -ENOTTY;
+	if (copy_from_user(&job, (void __user *)arg, sizeof(job)))
+		return -EFAULT;
+	if (job.flags & ~ICP_HW_JOB_CCM || job.reserved)
+		return -EINVAL;
+	job.status = 0;
+	job.duration_ns = 0;
+	/* Never hold the job lock across session calls: remove holds the device lock. */
+	mutex_lock(&icp_hw_job_lock);
+	provider = get_device(icp_hw_job_provider);
+	mutex_unlock(&icp_hw_job_lock);
+	if (!provider)
+		return -ENODEV;
+	input = dma_buf_get(job.input_fd);
+	if (IS_ERR(input)) {
+		ret = PTR_ERR(input);
+		goto put_provider;
+	}
+	output = dma_buf_get(job.output_fd);
+	if (IS_ERR(output)) {
+		ret = PTR_ERR(output);
+		goto put_input;
+	}
+	ret = icp_hw_job_run(provider, &job, input, output);
+	if (copy_to_user((void __user *)arg, &job, sizeof(job)))
+		ret = ret ?: -EFAULT;
+	dma_buf_put(output);
+put_input:
+	dma_buf_put(input);
+put_provider:
+	put_device(provider);
+	return ret;
+}
+
+static const struct file_operations icp_hw_job_fops = {
+	.owner = THIS_MODULE,
+	.open = nonseekable_open,
+	.unlocked_ioctl = icp_hw_job_ioctl,
+};
+
+static void icp_hw_job_publish(struct device *provider)
+{
+	mutex_lock(&icp_hw_job_lock);
+	put_device(icp_hw_job_provider);
+	icp_hw_job_provider = get_device(provider);
+	if (!icp_hw_job_dir) {
+		icp_hw_job_dir = debugfs_create_dir("qcom-icp", NULL);
+		debugfs_create_file("ipe-job", 0600, icp_hw_job_dir, NULL, &icp_hw_job_fops);
+	}
+	mutex_unlock(&icp_hw_job_lock);
+}
+
+void icp_hw_test_exit(void)
+{
+	debugfs_remove_recursive(icp_hw_job_dir);
+	put_device(icp_hw_job_provider);
+}
+
 void icp_hw_test_start(struct device *provider)
 {
 	struct icp_hw_test *test;
@@ -520,6 +660,7 @@ void icp_hw_test_start(struct device *provider)
 
 	if (!hw_test)
 		return;
+	icp_hw_job_publish(provider);
 	test = kzalloc(sizeof(*test), GFP_KERNEL);
 	if (!test) {
 		dev_err(provider, "could not allocate private IPE smoke owner\n");
@@ -553,6 +694,12 @@ free:
 
 void icp_hw_test_cancel(struct device *provider)
 {
+	mutex_lock(&icp_hw_job_lock);
+	if (icp_hw_job_provider == provider) {
+		put_device(icp_hw_job_provider);
+		icp_hw_job_provider = NULL;
+	}
+	mutex_unlock(&icp_hw_job_lock);
 	mutex_lock(&icp_hw_test_lock);
 	if (icp_hw_test_owner && icp_hw_test_owner->provider == provider)
 		atomic_set(&icp_hw_test_owner->cancelled, 1);
