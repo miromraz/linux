@@ -1176,28 +1176,48 @@ err_unlock:
 	return ret;
 }
 
+#define IMX363_ID_ATTEMPTS	3
+#define IMX363_ID_RETRY_MS	50
+
 /* Verify chip ID */
 static int imx363_identify_module(struct imx363 *imx363)
 {
 	struct i2c_client *client = v4l2_get_subdevdata(&imx363->sd);
+	unsigned int attempt;
 	int ret;
 	u64 val;
 
-	ret = cci_read(imx363->regmap, IMX363_REG_CHIP_ID,
-		       &val, NULL);
+	/*
+	 * The rear module shares its CCI bus with the focus coil and the OIS
+	 * controller, which are powered up by their own probes at the same
+	 * time. An access in the first tens of milliseconds after their rail
+	 * comes up can hang the bus (the CCI times out and resets itself) or
+	 * read a corrupted ID, so a failed probe-time read is retried.
+	 */
+	for (attempt = 0; attempt < IMX363_ID_ATTEMPTS; attempt++) {
+		if (attempt)
+			msleep(IMX363_ID_RETRY_MS);
+
+		ret = cci_read(imx363->regmap, IMX363_REG_CHIP_ID,
+			       &val, NULL);
+		if (!ret && val == IMX363_CHIP_ID)
+			return 0;
+
+		if (attempt < IMX363_ID_ATTEMPTS - 1)
+			dev_warn(&client->dev,
+				 "chip id read failed (%d, id %llx), retrying\n",
+				 ret, ret ? 0 : val);
+	}
+
 	if (ret) {
 		dev_err(&client->dev, "failed to read chip id %x\n",
 			IMX363_CHIP_ID);
 		return ret;
 	}
 
-	if (val != IMX363_CHIP_ID) {
-		dev_err(&client->dev, "chip id mismatch: %x!=%llx\n",
-			IMX363_CHIP_ID, val);
-		return -EIO;
-	}
-
-	return 0;
+	dev_err(&client->dev, "chip id mismatch: %x!=%llx\n",
+		IMX363_CHIP_ID, val);
+	return -EIO;
 }
 
 static const struct v4l2_subdev_video_ops imx363_video_ops = {
