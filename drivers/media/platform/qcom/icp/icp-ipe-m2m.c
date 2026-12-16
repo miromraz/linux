@@ -2,8 +2,8 @@
 /*
  * IPE memory-to-memory video device: linear NV12 in, linear NV12 out, one
  * IPE frame per job in a session owned by the streaming context. The colour
- * stages (CST, CC, gamma LUT, CV) are set through private array controls in
- * the integer layouts of struct icp_ipe_iq.
+ * stages (CST, CC, gamma LUT, CV, ASF) are set through private array
+ * controls in the integer layouts of struct icp_ipe_iq.
  */
 
 #include <linux/dma-buf.h>
@@ -32,12 +32,16 @@
 #define ICP_M2M_CID_CST		(ICP_M2M_CID_BASE + 2)
 #define ICP_M2M_CID_CV		(ICP_M2M_CID_BASE + 3)
 #define ICP_M2M_CID_GAMMA	(ICP_M2M_CID_BASE + 4)
+#define ICP_M2M_CID_ASF_PARAMS	(ICP_M2M_CID_BASE + 5)
+#define ICP_M2M_CID_ASF_REGS	(ICP_M2M_CID_BASE + 6)
+#define ICP_M2M_CID_ASF_LUT	(ICP_M2M_CID_BASE + 7)
 
 /* Stage bits of the STAGES control. */
 #define ICP_M2M_STAGE_CCM	BIT(0)
 #define ICP_M2M_STAGE_CST	BIT(1)
 #define ICP_M2M_STAGE_CV	BIT(2)
 #define ICP_M2M_STAGE_GAMMA	BIT(3)
+#define ICP_M2M_STAGE_ASF	BIT(4)
 
 /* The stripe generator has profiles for these geometries only. */
 static const struct v4l2_frmsize_discrete icp_m2m_sizes[] = {
@@ -401,6 +405,7 @@ static void icp_m2m_ctrl_to_iq(struct icp_ipe_iq *iq, const struct v4l2_ctrl *ct
 		iq->cst_enable = *v & ICP_M2M_STAGE_CST;
 		iq->cv_enable = *v & ICP_M2M_STAGE_CV;
 		iq->glut_enable = *v & ICP_M2M_STAGE_GAMMA;
+		iq->asf_enable = *v & ICP_M2M_STAGE_ASF;
 		break;
 	case ICP_M2M_CID_CCM:
 		for (i = 0; i < 9; i++)
@@ -434,6 +439,16 @@ static void icp_m2m_ctrl_to_iq(struct icp_ipe_iq *iq, const struct v4l2_ctrl *ct
 	case ICP_M2M_CID_GAMMA:
 		memcpy(iq->glut.knot, p.p_u16, sizeof(iq->glut.knot));
 		break;
+	case ICP_M2M_CID_ASF_PARAMS:
+		for (i = 0; i < ICP_IPE_ASF_PARAMS; i++)
+			iq->asf.params[i] = v[i];
+		break;
+	case ICP_M2M_CID_ASF_REGS:
+		memcpy(iq->asf.reg, p.p_u32, sizeof(iq->asf.reg));
+		break;
+	case ICP_M2M_CID_ASF_LUT:
+		memcpy(iq->asf.lut, p.p_u8, sizeof(iq->asf.lut));
+		break;
 	}
 }
 
@@ -453,6 +468,10 @@ static int icp_m2m_try_ctrl(struct v4l2_ctrl *ctrl)
 	iq->cst_enable = ctrl->id == ICP_M2M_CID_CST;
 	iq->cv_enable = ctrl->id == ICP_M2M_CID_CV;
 	iq->glut_enable = ctrl->id == ICP_M2M_CID_GAMMA;
+	iq->asf_enable = ctrl->id >= ICP_M2M_CID_ASF_PARAMS && ctrl->id <= ICP_M2M_CID_ASF_LUT;
+	/* Registers and tables are checked with the stage enabled, as they will be used. */
+	if (ctrl->id != ICP_M2M_CID_ASF_PARAMS)
+		iq->asf.params[ICP_IPE_ASF_EN] = 1;
 	ret = icp_ipe_iq_validate(iq);
 	kfree(iq);
 	return ret;
@@ -476,14 +495,18 @@ static const struct v4l2_ctrl_ops icp_m2m_ctrl_ops = {
  * then offset[3] (struct icp_ipe_ccm, q_factor 0); CST coefficient[3][3],
  * input_offset[3], output_offset[3], clamp_min[3], clamp_max[3]; CV luma[3],
  * luma_offset, a[2], b[2], c[2], d[2], kcb, kcr; gamma knot[3][257] for
- * G, B, R. 8-bit NV12 enters the 10-bit pipeline unshifted (struct
- * icp_ipe_ccm), so the default is the CC stage alone at unity 512.
+ * G, B, R. The ASF controls are the arrays of struct icp_ipe_asf: params[13]
+ * (S32), reg[65] (U32) and lut[18][256] (U8, row-major). 8-bit NV12 enters
+ * the 10-bit pipeline
+ * unshifted (struct icp_ipe_ccm), so the default is the CC stage alone at
+ * unity 512; the ASF stage is off, with EN set and registers and tables zero,
+ * and has to be loaded before bit 4 of the stages is set.
  */
 static const struct v4l2_ctrl_config icp_m2m_ctrls[] = {
 	{
 		.ops = &icp_m2m_ctrl_ops, .id = ICP_M2M_CID_STAGES,
 		.name = "IPE Colour Stages", .type = V4L2_CTRL_TYPE_BITMASK,
-		.max = 0xf, .def = ICP_M2M_STAGE_CCM,
+		.max = 0x1f, .def = ICP_M2M_STAGE_CCM,
 	}, {
 		.ops = &icp_m2m_ctrl_ops, .id = ICP_M2M_CID_CCM,
 		.name = "IPE Colour Correction", .type = V4L2_CTRL_TYPE_INTEGER,
@@ -500,6 +523,18 @@ static const struct v4l2_ctrl_config icp_m2m_ctrls[] = {
 		.ops = &icp_m2m_ctrl_ops, .id = ICP_M2M_CID_GAMMA,
 		.name = "IPE Gamma LUT", .type = V4L2_CTRL_TYPE_U16,
 		.max = 1024, .step = 1, .dims = { 3, ICP_IPE_GLUT_KNOTS },
+	}, {
+		.ops = &icp_m2m_ctrl_ops, .id = ICP_M2M_CID_ASF_PARAMS,
+		.name = "IPE Sharpening Parameters", .type = V4L2_CTRL_TYPE_INTEGER,
+		.max = 255, .step = 1, .dims = { ICP_IPE_ASF_PARAMS },
+	}, {
+		.ops = &icp_m2m_ctrl_ops, .id = ICP_M2M_CID_ASF_REGS,
+		.name = "IPE Sharpening Registers", .type = V4L2_CTRL_TYPE_U32,
+		.max = U32_MAX, .step = 1, .dims = { ICP_IPE_ASF_REGS },
+	}, {
+		.ops = &icp_m2m_ctrl_ops, .id = ICP_M2M_CID_ASF_LUT,
+		.name = "IPE Sharpening Tables", .type = V4L2_CTRL_TYPE_U8,
+		.max = 255, .step = 1, .dims = { ICP_IPE_ASF_LUT_ROWS, ICP_IPE_ASF_LUT_SIZE },
 	},
 };
 
@@ -507,7 +542,8 @@ static int icp_m2m_setup_ctrls(struct icp_m2m_ctx *ctx)
 {
 	static const s32 unity[12] = { 512, 0, 0, 0, 512, 0, 0, 0, 512 };
 	struct v4l2_ctrl_handler *hdl = &ctx->ctrls;
-	struct v4l2_ctrl *ccm = NULL;
+	static const s32 asf_params[ICP_IPE_ASF_PARAMS] = { 1 };
+	struct v4l2_ctrl *ccm = NULL, *asf = NULL;
 	unsigned int i;
 	int ret;
 
@@ -517,12 +553,19 @@ static int icp_m2m_setup_ctrls(struct icp_m2m_ctx *ctx)
 
 		if (icp_m2m_ctrls[i].id == ICP_M2M_CID_CCM)
 			ccm = ctrl;
+		else if (icp_m2m_ctrls[i].id == ICP_M2M_CID_ASF_PARAMS)
+			asf = ctrl;
 	}
 	ret = hdl->error;
 	if (!ret) {
 		v4l2_ctrl_lock(ccm);
 		ret = __v4l2_ctrl_s_ctrl_compound(ccm, V4L2_CTRL_TYPE_INTEGER, unity);
 		v4l2_ctrl_unlock(ccm);
+	}
+	if (!ret) {
+		v4l2_ctrl_lock(asf);
+		ret = __v4l2_ctrl_s_ctrl_compound(asf, V4L2_CTRL_TYPE_INTEGER, asf_params);
+		v4l2_ctrl_unlock(asf);
 	}
 	if (!ret)
 		ret = v4l2_ctrl_handler_setup(hdl);
@@ -658,3 +701,7 @@ void icp_ipe_m2m_unregister(struct icp_ipe_m2m *m2m)
 	if (!IS_ERR_OR_NULL(m2m))
 		video_unregister_device(&m2m->vfd);
 }
+
+#if IS_ENABLED(CONFIG_VIDEO_QCOM_ICP_KUNIT_TEST)
+#include "icp-ipe-m2m-test.c"
+#endif
