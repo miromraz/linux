@@ -396,7 +396,7 @@ static void icp_ipe_job_ccm_ownership(struct kunit *test)
 {
 	const struct icp_ipe_config config = { 128, 96, 128 };
 	const struct icp_ipe_requirements requirements = { PAGE_SIZE, PAGE_SIZE };
-	struct icp_ipe_iq ccm = {
+	static struct icp_ipe_iq ccm = {
 		.ccm_enable = true,
 		.ccm.coefficient = { { 128 }, { 0, 128 }, { 0, 0, 128 } },
 	};
