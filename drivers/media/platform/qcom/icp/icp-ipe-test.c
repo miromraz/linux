@@ -144,7 +144,9 @@ static void ipe_frame_layout(struct kunit *test)
 
 static void ipe_main_sizes(struct kunit *test)
 {
-	const u32 dimensions[][2] = { { 2016, 1512 }, { 4032, 3024 } };
+	const u32 dimensions[][2] = {
+		{ 1920, 1080 }, { 2016, 1512 }, { 3264, 2448 }, { 4032, 3024 },
+	};
 	unsigned int i;
 
 	for (i = 0; i < ARRAY_SIZE(dimensions); i++) {
@@ -359,7 +361,7 @@ static void ipe_ccm_original_words(struct kunit *test)
 static void ipe_ccm_striping_unchanged(struct kunit *test)
 {
 	static const u32 dimensions[][2] = {
-		{ 128, 96 }, { 2016, 1512 }, { 4032, 3024 },
+		{ 128, 96 }, { 1920, 1080 }, { 2016, 1512 }, { 3264, 2448 }, { 4032, 3024 },
 	};
 	struct ipe_test_frame *frame;
 	void *baseline;
