@@ -1,0 +1,115 @@
+// SPDX-License-Identifier: GPL-2.0-only
+/* The private IPE controls on a bare handler, without a video device. */
+#include <kunit/test.h>
+
+static struct v4l2_ctrl *ipe_m2m_find(struct icp_m2m_ctx *ctx, u32 id)
+{
+	return v4l2_ctrl_find(&ctx->ctrls, id);
+}
+
+static int ipe_m2m_set(struct icp_m2m_ctx *ctx, u32 id, u32 type, const void *p)
+{
+	return v4l2_ctrl_s_ctrl_compound(ipe_m2m_find(ctx, id), type, p);
+}
+
+static struct icp_m2m_ctx *ipe_m2m_ctx(struct kunit *test)
+{
+	struct icp_m2m_ctx *ctx = kunit_kzalloc(test, sizeof(*ctx), GFP_KERNEL);
+
+	KUNIT_ASSERT_NOT_NULL(test, ctx);
+	KUNIT_ASSERT_EQ(test, icp_m2m_setup_ctrls(ctx), 0);
+	return ctx;
+}
+
+static void ipe_m2m_asf_defaults(struct kunit *test)
+{
+	struct icp_m2m_ctx *ctx = ipe_m2m_ctx(test);
+	struct v4l2_ctrl *stages = ipe_m2m_find(ctx, ICP_M2M_CID_STAGES);
+
+	KUNIT_EXPECT_EQ(test, ICP_M2M_CID_ASF_PARAMS, V4L2_CID_USER_BASE + 0x1305);
+	KUNIT_EXPECT_EQ(test, ICP_M2M_CID_ASF_REGS, V4L2_CID_USER_BASE + 0x1306);
+	KUNIT_EXPECT_EQ(test, ICP_M2M_CID_ASF_LUT, V4L2_CID_USER_BASE + 0x1307);
+	KUNIT_EXPECT_EQ(test, stages->maximum, 0x1f);
+	KUNIT_EXPECT_TRUE(test, ctx->iq.ccm_enable);
+	KUNIT_EXPECT_FALSE(test, ctx->iq.asf_enable);
+	KUNIT_EXPECT_EQ(test, ctx->iq.asf.params[ICP_IPE_ASF_EN], 1);
+	KUNIT_EXPECT_EQ(test, icp_ipe_iq_validate(&ctx->iq), 0);
+	KUNIT_EXPECT_EQ(test, ipe_m2m_find(ctx, ICP_M2M_CID_ASF_LUT)->elems,
+			ICP_IPE_ASF_LUT_ROWS * ICP_IPE_ASF_LUT_SIZE);
+	/* Bit 4 turns the stage on; bit 5 is not a stage and is masked off. */
+	KUNIT_EXPECT_EQ(test, v4l2_ctrl_s_ctrl(stages, ICP_M2M_STAGE_ASF), 0);
+	KUNIT_EXPECT_TRUE(test, ctx->iq.asf_enable);
+	KUNIT_EXPECT_FALSE(test, ctx->iq.ccm_enable);
+	KUNIT_EXPECT_EQ(test, v4l2_ctrl_s_ctrl(stages, BIT(5)), 0);
+	KUNIT_EXPECT_EQ(test, v4l2_ctrl_g_ctrl(stages), 0);
+	KUNIT_EXPECT_FALSE(test, ctx->iq.asf_enable);
+	v4l2_ctrl_handler_free(&ctx->ctrls);
+}
+
+static void ipe_m2m_asf_payloads(struct kunit *test)
+{
+	struct icp_m2m_ctx *ctx = ipe_m2m_ctx(test);
+	s32 *params = kunit_kzalloc(test, sizeof(ctx->iq.asf.params), GFP_KERNEL);
+	u32 *regs = kunit_kzalloc(test, sizeof(ctx->iq.asf.reg), GFP_KERNEL);
+	u8 *lut = kunit_kzalloc(test, sizeof(ctx->iq.asf.lut), GFP_KERNEL);
+	unsigned int i;
+
+	KUNIT_ASSERT_NOT_NULL(test, params);
+	KUNIT_ASSERT_NOT_NULL(test, regs);
+	KUNIT_ASSERT_NOT_NULL(test, lut);
+	params[ICP_IPE_ASF_EN] = 1;
+	params[ICP_IPE_ASF_LAYER_1_EN] = 1;
+	params[ICP_IPE_ASF_SP] = 16;
+	KUNIT_EXPECT_EQ(test, ipe_m2m_set(ctx, ICP_M2M_CID_ASF_PARAMS,
+					  V4L2_CTRL_TYPE_INTEGER, params), 0);
+	KUNIT_EXPECT_EQ(test, ctx->iq.asf.params[ICP_IPE_ASF_SP], 16);
+	KUNIT_EXPECT_EQ(test, ctx->iq.asf.params[ICP_IPE_ASF_LAYER_1_EN], 1);
+	/* Bits inside the fields of the first words; bit 9 of word 0 is reserved. */
+	regs[0] = 0x1ff;
+	regs[2] = 0x1;
+	regs[3] = 0xff;
+	regs[4] = 0xffff;
+	KUNIT_EXPECT_EQ(test, ipe_m2m_set(ctx, ICP_M2M_CID_ASF_REGS, V4L2_CTRL_TYPE_U32, regs), 0);
+	KUNIT_EXPECT_EQ(test, memcmp(ctx->iq.asf.reg, regs, sizeof(ctx->iq.asf.reg)), 0);
+	for (i = 0; i < sizeof(ctx->iq.asf.lut); i++)
+		lut[i] = i * 5;
+	memset(&lut[16 * ICP_IPE_ASF_LUT_SIZE + ICP_IPE_ASF_SKIN_ENTRIES], 0,
+	       2 * ICP_IPE_ASF_LUT_SIZE - ICP_IPE_ASF_SKIN_ENTRIES);
+	KUNIT_EXPECT_EQ(test, ipe_m2m_set(ctx, ICP_M2M_CID_ASF_LUT, V4L2_CTRL_TYPE_U8, lut), 0);
+	KUNIT_EXPECT_EQ(test, memcmp(ctx->iq.asf.lut, lut, sizeof(ctx->iq.asf.lut)), 0);
+	KUNIT_EXPECT_EQ(test, v4l2_ctrl_s_ctrl(ipe_m2m_find(ctx, ICP_M2M_CID_STAGES),
+					       ICP_M2M_STAGE_ASF), 0);
+	KUNIT_EXPECT_EQ(test, icp_ipe_iq_validate(&ctx->iq), 0);
+
+	/* A rejected payload leaves the state alone. */
+	params[ICP_IPE_ASF_SP] = 17;
+	KUNIT_EXPECT_EQ(test, ipe_m2m_set(ctx, ICP_M2M_CID_ASF_PARAMS,
+					  V4L2_CTRL_TYPE_INTEGER, params), -ERANGE);
+	KUNIT_EXPECT_EQ(test, ctx->iq.asf.params[ICP_IPE_ASF_SP], 16);
+	params[ICP_IPE_ASF_SP] = 16;
+	params[ICP_IPE_ASF_EN] = 0;
+	KUNIT_EXPECT_EQ(test, ipe_m2m_set(ctx, ICP_M2M_CID_ASF_PARAMS,
+					  V4L2_CTRL_TYPE_INTEGER, params), -ERANGE);
+	regs[0] |= BIT(9);
+	KUNIT_EXPECT_EQ(test, ipe_m2m_set(ctx, ICP_M2M_CID_ASF_REGS, V4L2_CTRL_TYPE_U32, regs),
+			-ERANGE);
+	KUNIT_EXPECT_NE(test, ctx->iq.asf.reg[0], regs[0]);
+	lut[17 * ICP_IPE_ASF_LUT_SIZE + 200] = 1;
+	KUNIT_EXPECT_EQ(test, ipe_m2m_set(ctx, ICP_M2M_CID_ASF_LUT, V4L2_CTRL_TYPE_U8, lut),
+			-ERANGE);
+	KUNIT_EXPECT_EQ(test, ctx->iq.asf.lut[17][200], 0);
+	v4l2_ctrl_handler_free(&ctx->ctrls);
+}
+
+static struct kunit_case ipe_m2m_test_cases[] = {
+	KUNIT_CASE(ipe_m2m_asf_defaults),
+	KUNIT_CASE(ipe_m2m_asf_payloads),
+	{}
+};
+
+static struct kunit_suite ipe_m2m_test_suite = {
+	.name = "qcom-icp-ipe-m2m",
+	.test_cases = ipe_m2m_test_cases,
+};
+
+kunit_test_suite(ipe_m2m_test_suite);
