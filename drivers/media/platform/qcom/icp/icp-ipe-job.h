@@ -8,7 +8,7 @@ struct device;
 struct dma_buf;
 struct icp_hfi_frame_result;
 struct icp_ipe_config;
-struct icp_ipe_ccm;
+struct icp_ipe_iq;
 struct icp_ipe_requirements;
 struct icp_ipe_job;
 
@@ -37,14 +37,13 @@ struct icp_ipe_job_region {
  * prevent userspace reusing them elsewhere. Independent job references prevent
  * page reuse by the allocator, but cannot prevent writes to a reused image.
  * Preparation submits no frame and does not consume the caller's references.
- * Optional CCM is copied before any import or wait; NULL preserves bypass.
- * Only the private hardware test clients pass a CCM.
+ * Optional IQ is copied before any import or wait; NULL preserves bypass.
  * Failure leaves *out unchanged.
  */
 int icp_ipe_job_prepare(struct device *dma_dev,
 			const struct icp_ipe_config *config,
 			const struct icp_ipe_requirements *requirements,
-			const struct icp_ipe_ccm *ccm,
+			const struct icp_ipe_iq *iq,
 			struct dma_buf *input, struct dma_buf *output,
 			u32 request_id, u64 user_arg, struct icp_ipe_job **out);
 u32 icp_ipe_job_frame_iova(const struct icp_ipe_job *job);

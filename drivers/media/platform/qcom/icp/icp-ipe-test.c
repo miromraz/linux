@@ -31,7 +31,7 @@ static struct ipe_test_frame *ipe_test_alloc(struct kunit *test, u32 width, u32 
 		return NULL;
 	b = &frame->buffers;
 	b->package = (struct icp_ipe_buffer) {
-		kunit_kzalloc(test, 4200, GFP_KERNEL), 0x10000000, 4200,
+		kunit_kzalloc(test, 4488, GFP_KERNEL), 0x10000000, 4488,
 	};
 	b->iq = (struct icp_ipe_buffer) {
 		kunit_kzalloc(test, 2584, GFP_KERNEL), 0x11000000, 2584,
@@ -112,9 +112,9 @@ static void ipe_frame_layout(struct kunit *test)
 	const u32 expected[][2] = {
 		{ 0, 0x12000000 }, { 4, 0x11000000 }, { 8, 0x14000000 }, { 12, 192 },
 		{ 24, 0x15000000 }, { 32, 1 }, { 36, 0 }, { 40, 0x10000ee8 },
-		{ 44, 256 }, { 48, 288 }, { 52, 0 }, { 68, 128 }, { 84, 0x12345678 },
+		{ 44, 448 }, { 48, 504 }, { 52, 0 }, { 68, 224 }, { 84, 0x12345678 },
 		{ 88, 1 }, { 92, 0x20000000 }, { 96, 0x24000000 }, { 220, 0x28000000 },
-		{ 224, 0x2c000000 }, { 316, 320 }, { 320, 352 },
+		{ 224, 0x2c000000 }, { 316, 560 }, { 320, 616 },
 	};
 	const u8 *bytes;
 	unsigned int i;
@@ -128,8 +128,8 @@ static void ipe_frame_layout(struct kunit *test)
 	KUNIT_EXPECT_PTR_EQ(test, memchr_inv(bytes + 324, 0, 3480), NULL);
 	KUNIT_EXPECT_EQ(test, get_unaligned_le64(bytes + 3808), 0x1122334455667788ULL);
 	for (i = 0; i < 12; i++) {
-		KUNIT_EXPECT_EQ(test, get_unaligned_le32(bytes + 3820 + 32 * i), 1U);
-		KUNIT_EXPECT_EQ(test, get_unaligned_le32(bytes + 3832 + 32 * i), 255U);
+		KUNIT_EXPECT_EQ(test, get_unaligned_le32(bytes + 3820 + 56 * i), 1U);
+		KUNIT_EXPECT_EQ(test, get_unaligned_le32(bytes + 3832 + 56 * i), 255U);
 	}
 }
 
@@ -185,10 +185,10 @@ static void ipe_alias_and_preflight(struct kunit *test)
 	void *iq;
 
 	KUNIT_ASSERT_NOT_NULL(test, frame);
-	memset(frame->buffers.package.vaddr, 0xa5, 4200);
+	memset(frame->buffers.package.vaddr, 0xa5, 4488);
 	frame->buffers.input[0].iova = frame->buffers.cdm.iova;
 	KUNIT_EXPECT_EQ(test, ipe_test_build(frame), -EINVAL);
-	KUNIT_EXPECT_PTR_EQ(test, memchr_inv(frame->buffers.package.vaddr, 0xa5, 4200), NULL);
+	KUNIT_EXPECT_PTR_EQ(test, memchr_inv(frame->buffers.package.vaddr, 0xa5, 4488), NULL);
 	frame->buffers.input[0].iova = 0x20000000;
 	iq = frame->buffers.iq.vaddr;
 	frame->buffers.iq.vaddr = frame->buffers.package.vaddr;
@@ -196,7 +196,7 @@ static void ipe_alias_and_preflight(struct kunit *test)
 	frame->buffers.iq.vaddr = iq;
 	frame->buffers.iq.size = 2583;
 	KUNIT_EXPECT_EQ(test, ipe_test_build(frame), -ENOSPC);
-	KUNIT_EXPECT_PTR_EQ(test, memchr_inv(frame->buffers.package.vaddr, 0xa5, 4200), NULL);
+	KUNIT_EXPECT_PTR_EQ(test, memchr_inv(frame->buffers.package.vaddr, 0xa5, 4488), NULL);
 }
 
 static void ipe_relative_arrays(struct kunit *test)
@@ -223,15 +223,21 @@ static void ipe_empty_and_skip(struct kunit *test)
 	KUNIT_ASSERT_NOT_NULL(test, frame);
 	KUNIT_ASSERT_EQ(test, ipe_test_build(frame), 0);
 	package = frame->buffers.package.vaddr;
-	memset(&package->array[0], 0, 32);
-	KUNIT_EXPECT_EQ(test, ipe_test_validate(frame), 0);
+	KUNIT_EXPECT_EQ(test, le32_to_cpu(package->array[0].count), 1);
+	KUNIT_EXPECT_EQ(test, le32_to_cpu(package->array[0].program[0].type), 255);
+	memset(&package->array[0], 0, sizeof(package->array[0]));
+	KUNIT_EXPECT_EQ(test, ipe_test_validate(frame), -EINVAL);
+	KUNIT_ASSERT_EQ(test, ipe_test_build(frame), 0);
 	package->array[1].count = cpu_to_le32(2);
 	KUNIT_EXPECT_EQ(test, ipe_test_validate(frame), -EINVAL);
 	package->array[1].count = cpu_to_le32(1);
-	package->array[1].program.type = cpu_to_le32(20);
+	package->array[1].program[0].type = cpu_to_le32(20);
 	KUNIT_EXPECT_EQ(test, ipe_test_validate(frame), -EINVAL);
-	package->array[1].program.type = cpu_to_le32(255);
-	package->array[1].program.allocated_internally = cpu_to_le32(1);
+	package->array[1].program[0].type = cpu_to_le32(255);
+	package->array[1].program[0].allocated_internally = cpu_to_le32(1);
+	KUNIT_EXPECT_EQ(test, ipe_test_validate(frame), -EINVAL);
+	package->array[1].program[0].allocated_internally = 0;
+	package->array[1].program[1].type = cpu_to_le32(255);
 	KUNIT_EXPECT_EQ(test, ipe_test_validate(frame), -EINVAL);
 }
 
@@ -271,10 +277,17 @@ static void ipe_stripe_relocation(struct kunit *test)
 }
 
 /* Independent synthetic words from the original Pixel CC13/CDM encoders. */
-static const struct icp_ipe_ccm ipe_test_ccm = {
-	.coefficient = { { 128, 32, -64 }, { 16, 192, -32 }, { 64, 96, 128 } },
-	.offset = { -1, 2, -3 },
+static const struct icp_ipe_iq ipe_test_ccm = {
+	.ccm_enable = true,
+	.ccm = {
+		.coefficient = { { 128, 32, -64 }, { 16, 192, -32 }, { 64, 96, 128 } },
+		.offset = { -1, 2, -3 },
+	},
 };
+
+/* The post-LTM register stream follows the 56-byte pre-LTM stream. */
+#define IPE_TEST_POST		56
+#define IPE_TEST_PROGRAM	3264
 
 static struct ipe_test_frame *ipe_test_ccm_alloc(struct kunit *test)
 {
@@ -282,22 +295,22 @@ static struct ipe_test_frame *ipe_test_ccm_alloc(struct kunit *test)
 
 	if (!frame)
 		return NULL;
-	frame->buffers.ccm_program = (struct icp_ipe_buffer) {
-		kunit_kmalloc(test, 44 + 8, GFP_KERNEL), 0x16000000, 44,
+	frame->buffers.iq_program = (struct icp_ipe_buffer) {
+		kunit_kmalloc(test, IPE_TEST_PROGRAM + 8, GFP_KERNEL), 0x16000000, IPE_TEST_PROGRAM,
 	};
-	if (!frame->buffers.ccm_program.vaddr)
+	if (!frame->buffers.iq_program.vaddr)
 		return NULL;
-	memset(frame->buffers.ccm_program.vaddr, 0xa5, 44 + 8);
+	memset(frame->buffers.iq_program.vaddr, 0xa5, IPE_TEST_PROGRAM + 8);
 	return frame;
 }
 
-static int ipe_test_ccm_build(struct ipe_test_frame *frame, const struct icp_ipe_ccm *ccm)
+static int ipe_test_ccm_build(struct ipe_test_frame *frame, const struct icp_ipe_iq *ccm)
 {
 	return icp_ipe_frame_build(&frame->config, &frame->requirements,
 				 &frame->buffers, ccm, 7, 9);
 }
 
-static int ipe_test_ccm_validate(struct ipe_test_frame *frame, const struct icp_ipe_ccm *ccm)
+static int ipe_test_ccm_validate(struct ipe_test_frame *frame, const struct icp_ipe_iq *ccm)
 {
 	return icp_ipe_frame_validate(&frame->config, &frame->requirements,
 				    &frame->buffers, ccm);
@@ -317,16 +330,20 @@ static void ipe_ccm_original_words(struct kunit *test)
 	KUNIT_ASSERT_NOT_NULL(test, frame);
 	KUNIT_ASSERT_EQ(test, ipe_test_ccm_build(frame, &ipe_test_ccm), 0);
 	KUNIT_EXPECT_EQ(test, ipe_test_ccm_validate(frame, &ipe_test_ccm), 0);
-	bytes = frame->buffers.ccm_program.vaddr;
+	bytes = frame->buffers.iq_program.vaddr;
 	for (i = 0; i < ARRAY_SIZE(expected); i++)
-		KUNIT_EXPECT_EQ(test, get_unaligned_le32(bytes + 4 * i), expected[i]);
-	KUNIT_EXPECT_PTR_EQ(test, memchr_inv(bytes + 44, 0xa5, 8), NULL);
+		KUNIT_EXPECT_EQ(test, get_unaligned_le32(bytes + IPE_TEST_POST + 4 * i),
+				expected[i]);
+	KUNIT_EXPECT_PTR_EQ(test, memchr_inv(bytes + IPE_TEST_PROGRAM, 0xa5, 8), NULL);
 	bytes = frame->buffers.iq.vaddr;
 	KUNIT_EXPECT_EQ(test, get_unaligned_le32(bytes + 2188), 1);
+	KUNIT_EXPECT_EQ(test, get_unaligned_le32(bytes + 2092), 0);
 	package = frame->buffers.package.vaddr;
-	KUNIT_EXPECT_EQ(test, le64_to_cpu(package->array[9].program.base_length),
-			0x0002b00016000000ULL);
-	KUNIT_EXPECT_EQ(test, le32_to_cpu(package->array[9].program.type), 20);
+	KUNIT_EXPECT_EQ(test, le32_to_cpu(package->array[9].count), 1);
+	KUNIT_EXPECT_EQ(test, le64_to_cpu(package->array[9].program[0].base_length),
+			0x0002b00016000038ULL);
+	KUNIT_EXPECT_EQ(test, le32_to_cpu(package->array[9].program[0].type), 20);
+	KUNIT_EXPECT_EQ(test, le32_to_cpu(package->array[8].program[0].type), 255);
 	KUNIT_EXPECT_EQ(test, le32_to_cpu(package->frame.data.cdm), 0x15000000);
 }
 
@@ -346,10 +363,11 @@ static void ipe_ccm_striping_unchanged(struct kunit *test)
 		baseline = kunit_kmalloc(test, frame->buffers.stripes.size, GFP_KERNEL);
 		KUNIT_ASSERT_NOT_NULL(test, baseline);
 		memcpy(baseline, frame->buffers.stripes.vaddr, frame->buffers.stripes.size);
-		frame->buffers.ccm_program = (struct icp_ipe_buffer) {
-			kunit_kzalloc(test, 44, GFP_KERNEL), 0x16000000, 44,
+		frame->buffers.iq_program = (struct icp_ipe_buffer) {
+			kunit_kzalloc(test, IPE_TEST_PROGRAM, GFP_KERNEL), 0x16000000,
+			IPE_TEST_PROGRAM,
 		};
-		KUNIT_ASSERT_NOT_NULL(test, frame->buffers.ccm_program.vaddr);
+		KUNIT_ASSERT_NOT_NULL(test, frame->buffers.iq_program.vaddr);
 		KUNIT_ASSERT_EQ(test, ipe_test_ccm_build(frame, &ipe_test_ccm), 0);
 		KUNIT_EXPECT_EQ(test, ipe_test_ccm_validate(frame, &ipe_test_ccm), 0);
 		KUNIT_EXPECT_MEMEQ(test, frame->buffers.stripes.vaddr, baseline,
@@ -360,9 +378,12 @@ static void ipe_ccm_striping_unchanged(struct kunit *test)
 static void ipe_ccm_signed_boundaries(struct kunit *test)
 {
 	static const u32 expected[] = { 128, 2047, 8388608, 0, 0, 2048, 1023, 1024, 0 };
-	const struct icp_ipe_ccm ccm = {
-		.coefficient = { { -2048, 2047, 0 }, { 0, 128, 0 }, { 0, 0, 128 } },
-		.offset = { -1024, 1023, 0 },
+	const struct icp_ipe_iq ccm = {
+		.ccm_enable = true,
+		.ccm = {
+			.coefficient = { { -2048, 2047, 0 }, { 0, 128, 0 }, { 0, 0, 128 } },
+			.offset = { -1024, 1023, 0 },
+		},
 	};
 	struct ipe_test_frame *frame = ipe_test_ccm_alloc(test);
 	const struct icp_ipe_ccm_program *program;
@@ -371,7 +392,7 @@ static void ipe_ccm_signed_boundaries(struct kunit *test)
 	KUNIT_ASSERT_NOT_NULL(test, frame);
 	KUNIT_ASSERT_EQ(test, ipe_test_ccm_build(frame, &ccm), 0);
 	KUNIT_EXPECT_EQ(test, ipe_test_ccm_validate(frame, &ccm), 0);
-	program = frame->buffers.ccm_program.vaddr;
+	program = frame->buffers.iq_program.vaddr + IPE_TEST_POST;
 	for (i = 0; i < ARRAY_SIZE(expected); i++)
 		KUNIT_EXPECT_EQ(test, le32_to_cpu(program->value[i]), expected[i]);
 }
@@ -379,25 +400,25 @@ static void ipe_ccm_signed_boundaries(struct kunit *test)
 static void ipe_ccm_reject_unrepresentable(struct kunit *test)
 {
 	struct ipe_test_frame *frame = ipe_test_ccm_alloc(test);
-	struct icp_ipe_ccm ccm;
+	struct icp_ipe_iq ccm;
 	unsigned int i;
 
 	KUNIT_ASSERT_NOT_NULL(test, frame);
-	memset(frame->buffers.package.vaddr, 0xa5, 4200);
+	memset(frame->buffers.package.vaddr, 0xa5, 4488);
 	for (i = 0; i < 5; i++) {
 		ccm = ipe_test_ccm;
 		if (i < 2)
-			ccm.coefficient[0][0] = i ? 2048 : -2049;
+			ccm.ccm.coefficient[0][0] = i ? 2048 : -2049;
 		else if (i < 4)
-			ccm.offset[0] = i == 2 ? -1025 : 1024;
+			ccm.ccm.offset[0] = i == 2 ? -1025 : 1024;
 		else
-			ccm.q_factor = 1;
+			ccm.ccm.q_factor = 1;
 		KUNIT_EXPECT_EQ(test, ipe_test_ccm_build(frame, &ccm),
 				i == 4 ? -EINVAL : -ERANGE);
-		KUNIT_EXPECT_PTR_EQ(test, memchr_inv(frame->buffers.package.vaddr, 0xa5, 4200),
+		KUNIT_EXPECT_PTR_EQ(test, memchr_inv(frame->buffers.package.vaddr, 0xa5, 4488),
 				    NULL);
-		KUNIT_EXPECT_PTR_EQ(test, memchr_inv(frame->buffers.ccm_program.vaddr, 0xa5, 52),
-				    NULL);
+		KUNIT_EXPECT_PTR_EQ(test, memchr_inv(frame->buffers.iq_program.vaddr, 0xa5,
+						     IPE_TEST_PROGRAM + 8), NULL);
 	}
 }
 
@@ -412,7 +433,7 @@ static void ipe_ccm_reject_inconsistent_program(struct kunit *test)
 	KUNIT_ASSERT_NOT_NULL(test, frame);
 	package = frame->buffers.package.vaddr;
 	iq = frame->buffers.iq.vaddr;
-	program = frame->buffers.ccm_program.vaddr;
+	program = frame->buffers.iq_program.vaddr + IPE_TEST_POST;
 	for (i = 0; i < 8; i++) {
 		KUNIT_ASSERT_EQ(test, ipe_test_ccm_build(frame, &ipe_test_ccm), 0);
 		switch (i) {
@@ -423,16 +444,16 @@ static void ipe_ccm_reject_inconsistent_program(struct kunit *test)
 			package->array[9].count = 0;
 			break;
 		case 2:
-			package->array[9].program.base_length = 0;
+			package->array[9].program[0].base_length = 0;
 			break;
 		case 3:
-			package->array[9].program.type = cpu_to_le32(ICP_IPE_PROGRAM_SKIP);
+			package->array[9].program[0].type = cpu_to_le32(ICP_IPE_PROGRAM_SKIP);
 			break;
 		case 4:
-			package->array[9].program.base_length ^= cpu_to_le64(1ULL << 44);
+			package->array[9].program[0].base_length ^= cpu_to_le64(1ULL << 44);
 			break;
 		case 5:
-			package->array[9].program.allocated_internally = cpu_to_le32(1);
+			package->array[9].program[0].allocated_internally = cpu_to_le32(1);
 			break;
 		case 6:
 			program->header = cpu_to_le32(0x03000008);
@@ -451,24 +472,174 @@ static void ipe_ccm_owned_extent(struct kunit *test)
 	struct icp_ipe_buffer original;
 
 	KUNIT_ASSERT_NOT_NULL(test, frame);
-	original = frame->buffers.ccm_program;
-	frame->buffers.ccm_program.size = 43;
+	original = frame->buffers.iq_program;
+	frame->buffers.iq_program.size = IPE_TEST_PROGRAM - 1;
 	KUNIT_EXPECT_EQ(test, ipe_test_ccm_build(frame, &ipe_test_ccm), -ENOSPC);
-	frame->buffers.ccm_program = original;
-	frame->buffers.ccm_program.iova = frame->buffers.cdm.iova;
+	frame->buffers.iq_program = original;
+	frame->buffers.iq_program.iova = frame->buffers.cdm.iova;
 	KUNIT_EXPECT_EQ(test, ipe_test_ccm_build(frame, &ipe_test_ccm), -EINVAL);
-	frame->buffers.ccm_program = original;
-	frame->buffers.ccm_program.vaddr = frame->buffers.iq.vaddr;
+	frame->buffers.iq_program = original;
+	frame->buffers.iq_program.vaddr = frame->buffers.iq.vaddr;
 	KUNIT_EXPECT_EQ(test, ipe_test_ccm_build(frame, &ipe_test_ccm), -EINVAL);
-	frame->buffers.ccm_program = original;
+	frame->buffers.iq_program = original;
 	KUNIT_EXPECT_EQ(test, ipe_test_build(frame), -EINVAL);
-	memset(&frame->buffers.ccm_program, 0, sizeof(frame->buffers.ccm_program));
+	memset(&frame->buffers.iq_program, 0, sizeof(frame->buffers.iq_program));
 	KUNIT_EXPECT_EQ(test, ipe_test_ccm_build(frame, &ipe_test_ccm), -ENOSPC);
 	KUNIT_ASSERT_EQ(test, ipe_test_build(frame), 0);
 	KUNIT_EXPECT_EQ(test, ipe_test_validate(frame), 0);
 }
 
+/* BT.601-like colour path: CST before LTM, CC and CV after it, then the gamma LUT. */
+static struct icp_ipe_iq *ipe_test_stages(struct kunit *test)
+{
+	static const struct icp_ipe_cv cv = {
+		.luma = { 77, 150, 29 }, .luma_offset = -12, .a = { 145, 130 },
+		.b = { -80, -70 }, .c = { 183, 170 }, .d = { -30, -20 },
+		.kcb = 512, .kcr = 512,
+	};
+	static const struct icp_ipe_cst cst = {
+		.coefficient = { { 1024, -352, -731 }, { 1024, 1815, 0 }, { 1024, 0, 1436 } },
+		.input_offset = { 0, 128, 128 },
+		.clamp_max = { 255, 255, 255 },
+	};
+	struct icp_ipe_iq *iq = kunit_kzalloc(test, sizeof(*iq), GFP_KERNEL);
+	unsigned int i;
+
+	if (!iq)
+		return NULL;
+	*iq = ipe_test_ccm;
+	iq->cst_enable = true;
+	iq->cv_enable = true;
+	iq->glut_enable = true;
+	iq->cst = cst;
+	iq->cv = cv;
+	for (i = 0; i < 256; i++) {
+		iq->glut.knot[0][i] = 4 * i;
+		iq->glut.knot[1][i] = 4 * i;
+		iq->glut.knot[2][i] = 1023 - 4 * i;
+	}
+	iq->glut.knot[0][256] = 1023;
+	iq->glut.knot[1][256] = 1024;
+	iq->glut.knot[2][256] = 0;
+	return iq;
+}
+
+static void ipe_iq_stage_words(struct kunit *test)
+{
+	static const u32 pre[] = {
+		0x0300000c, 0x5a68,
+		0x1ea00400, 0x1d25, 0, 0x00ff0000,
+		0x07170400, 0, 0x80, 0x00ff0000,
+		0x400, 0x59c, 0x80, 0x00ff0000,
+	};
+	static const u32 cv[] = {
+		0x03000008, 0x6468, 0x0096004d, 0x07f4001d, 0x00820091, 0x0fba0fb0,
+		0x00aa00b7, 0x0fec0fe2, 0x200, 0x200,
+	};
+	static const u32 dmi[] = {
+		0x010003ff, 0x160000c0, 0x01006008,
+		0x010003ff, 0x160004c0, 0x02006008,
+		0x010003ff, 0x160008c0, 0x03006008,
+	};
+	/* CST, CC, gamma and CV enables in IpeIQSettings. */
+	static const u32 enables[] = { 2092, 2188, 2192, 2200 };
+	struct ipe_test_frame *frame = ipe_test_ccm_alloc(test);
+	struct icp_ipe_iq *iq = ipe_test_stages(test);
+	const struct icp_ipe_program_array *array;
+	struct icp_ipe_frame_package *package;
+	const u8 *bytes;
+	unsigned int i;
+
+	KUNIT_ASSERT_NOT_NULL(test, frame);
+	KUNIT_ASSERT_NOT_NULL(test, iq);
+	KUNIT_ASSERT_EQ(test, ipe_test_ccm_build(frame, iq), 0);
+	KUNIT_EXPECT_EQ(test, ipe_test_ccm_validate(frame, iq), 0);
+	bytes = frame->buffers.iq_program.vaddr;
+	for (i = 0; i < ARRAY_SIZE(pre); i++)
+		KUNIT_EXPECT_EQ(test, get_unaligned_le32(bytes + 4 * i), pre[i]);
+	KUNIT_EXPECT_EQ(test, get_unaligned_le32(bytes + IPE_TEST_POST), 0x03000009);
+	for (i = 0; i < ARRAY_SIZE(cv); i++)
+		KUNIT_EXPECT_EQ(test, get_unaligned_le32(bytes + IPE_TEST_POST + 44 + 4 * i),
+				cv[i]);
+	for (i = 0; i < ARRAY_SIZE(dmi); i++)
+		KUNIT_EXPECT_EQ(test, get_unaligned_le32(bytes + 144 + 4 * i), dmi[i]);
+	/* LUT entry: knot | (next knot - knot) << 10, the delta 10-bit signed. */
+	KUNIT_EXPECT_EQ(test, get_unaligned_le32(bytes + 192), 0x1000);
+	KUNIT_EXPECT_EQ(test, get_unaligned_le32(bytes + 192 + 4 * 255), 0xffc);
+	KUNIT_EXPECT_EQ(test, get_unaligned_le32(bytes + 192 + 1024 + 4 * 255), 0x13fc);
+	KUNIT_EXPECT_EQ(test, get_unaligned_le32(bytes + 192 + 2048), 0xff3ff);
+	KUNIT_EXPECT_EQ(test, get_unaligned_le32(bytes + 192 + 2048 + 4 * 255), 0xff403);
+	KUNIT_EXPECT_PTR_EQ(test, memchr_inv(bytes + IPE_TEST_PROGRAM, 0xa5, 8), NULL);
+
+	bytes = frame->buffers.iq.vaddr;
+	for (i = 0; i < ARRAY_SIZE(enables); i++)
+		KUNIT_EXPECT_EQ(test, get_unaligned_le32(bytes + enables[i]), 1);
+	package = frame->buffers.package.vaddr;
+	array = &package->array[8];
+	KUNIT_EXPECT_EQ(test, le32_to_cpu(array->count), 1);
+	KUNIT_EXPECT_EQ(test, le64_to_cpu(array->program[0].base_length), 0x0003700016000000ULL);
+	KUNIT_EXPECT_EQ(test, le32_to_cpu(array->program[0].type), 20);
+	array = &package->array[9];
+	KUNIT_EXPECT_EQ(test, le32_to_cpu(array->count), 2);
+	KUNIT_EXPECT_EQ(test, le64_to_cpu(array->program[0].base_length), 0x0005300016000038ULL);
+	KUNIT_EXPECT_EQ(test, le32_to_cpu(array->program[0].type), 20);
+	KUNIT_EXPECT_EQ(test, le64_to_cpu(array->program[1].base_length), 0x0002300016000090ULL);
+	KUNIT_EXPECT_EQ(test, le32_to_cpu(array->program[1].type), 12);
+	KUNIT_EXPECT_EQ(test, array->program[1].uid, 0);
+
+	/* A changed LUT entry or a dropped stage no longer matches. */
+	put_unaligned_le32(0x1001, frame->buffers.iq_program.vaddr + 192);
+	KUNIT_EXPECT_EQ(test, ipe_test_ccm_validate(frame, iq), -EINVAL);
+	KUNIT_ASSERT_EQ(test, ipe_test_ccm_build(frame, iq), 0);
+	iq->glut_enable = false;
+	KUNIT_EXPECT_EQ(test, ipe_test_ccm_validate(frame, iq), -EINVAL);
+}
+
+static void ipe_iq_stage_ranges(struct kunit *test)
+{
+	struct ipe_test_frame *frame = ipe_test_ccm_alloc(test);
+	struct icp_ipe_iq *iq = ipe_test_stages(test);
+	unsigned int i;
+
+	KUNIT_ASSERT_NOT_NULL(test, frame);
+	KUNIT_ASSERT_NOT_NULL(test, iq);
+	for (i = 0; i < 7; i++) {
+		struct icp_ipe_iq *bad = kunit_kmalloc(test, sizeof(*bad), GFP_KERNEL);
+
+		KUNIT_ASSERT_NOT_NULL(test, bad);
+		*bad = *iq;
+		switch (i) {
+		case 0:
+			bad->cst.coefficient[1][1] = 4096;
+			break;
+		case 1:
+			bad->cst.clamp_min[0] = 256;
+			break;
+		case 2:
+			bad->cst.input_offset[2] = -1025;
+			break;
+		case 3:
+			bad->cv.kcb = 4096;
+			break;
+		case 4:
+			bad->cv.d[1] = -2049;
+			break;
+		case 5:
+			bad->glut.knot[0][255] = 1024;
+			break;
+		case 6:
+			bad->glut.knot[2][1] = 1023 - 513;
+			break;
+		}
+		KUNIT_EXPECT_EQ(test, ipe_test_ccm_build(frame, bad), -ERANGE);
+		KUNIT_EXPECT_PTR_EQ(test, memchr_inv(frame->buffers.iq_program.vaddr, 0xa5,
+						     IPE_TEST_PROGRAM + 8), NULL);
+	}
+}
+
 static struct kunit_case icp_ipe_cases[] = {
+	KUNIT_CASE(ipe_iq_stage_words),
+	KUNIT_CASE(ipe_iq_stage_ranges),
 	KUNIT_CASE(ipe_ccm_original_words),
 	KUNIT_CASE(ipe_ccm_striping_unchanged),
 	KUNIT_CASE(ipe_ccm_signed_boundaries),
