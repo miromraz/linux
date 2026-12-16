@@ -106,7 +106,8 @@ static int icp_ipe_job_layout(const struct icp_ipe_config *config,
 	ret = icp_ipe_config_build(&checked, config, 0);
 	if (ret)
 		return ret;
-	ret = icp_ipe_stripe_generate(NULL, 0, config->width, config->height, 0, &info);
+	ret = icp_ipe_stripe_generate(NULL, 0, config->width, config->height,
+				      icp_ipe_iq_stripe_asf(iq), &info);
 	if (ret != -ENOSPC)
 		return ret ?: -EINVAL;
 

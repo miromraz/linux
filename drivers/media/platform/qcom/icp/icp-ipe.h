@@ -108,16 +108,69 @@ struct icp_ipe_glut {
 	u16 knot[3][ICP_IPE_GLUT_KNOTS];
 };
 
+/*
+ * Adaptive sharpening filter (stock asf30). The values are the integer
+ * results of the stock calculation, not tuning data; the driver only checks
+ * that they fit the hardware fields.
+ *
+ * params is the module configuration of the firmware (IpeIQSettings
+ * AsfParameters), in this order: EN, SP_EFF_EN, SP_EFF_ABS_EN, LAYER_1_EN,
+ * LAYER_2_EN, CONTRAST_EN, CHROMA_GRAD_EN, EDGE_ALIGN_EN, SKIN_EN,
+ * RNR_ENABLE, NEG_ABS_Y1, SP (smooth percentage, 0..16), FACE_EN. All but SP
+ * are 0 or 1 and EN must be 1 for an enabled stage. Layers 1 and 2, contrast
+ * and edge alignment also widen the stripe overlap.
+ *
+ * reg are the 65 ASF registers from 0x6a68 in register order, without the
+ * gaps at 0x6ad4, 0x6ae8 and 0x6b4c that the stock code does not write. Bits
+ * outside the hardware fields must be zero; signed fields are two's
+ * complement.
+ *
+ * lut are the nine DMI tables as 18 rows of 256 bytes that the driver packs
+ * into the table words of the hardware: layer 1 then layer 2 (rows 0..5 and
+ * 6..11) soft threshold, negative gain, positive gain, activity
+ * normalization, gain weight and soft threshold weight; then chroma gradient
+ * negative and positive (12, 13), contrast negative and positive (14, 15)
+ * and the skin gain and activity tables (16, 17: 17 entries, the rest zero).
+ */
+#define ICP_IPE_ASF_PARAMS		13
+#define ICP_IPE_ASF_REGS		65
+#define ICP_IPE_ASF_LUT_ROWS		18
+#define ICP_IPE_ASF_LUT_SIZE		256
+#define ICP_IPE_ASF_SKIN_ENTRIES	17
+struct icp_ipe_asf {
+	u32 params[ICP_IPE_ASF_PARAMS];
+	u32 reg[ICP_IPE_ASF_REGS];
+	u8 lut[ICP_IPE_ASF_LUT_ROWS][ICP_IPE_ASF_LUT_SIZE];
+};
+
+enum icp_ipe_asf_param {
+	ICP_IPE_ASF_EN,
+	ICP_IPE_ASF_SP_EFF_EN,
+	ICP_IPE_ASF_SP_EFF_ABS_EN,
+	ICP_IPE_ASF_LAYER_1_EN,
+	ICP_IPE_ASF_LAYER_2_EN,
+	ICP_IPE_ASF_CONTRAST_EN,
+	ICP_IPE_ASF_CHROMA_GRAD_EN,
+	ICP_IPE_ASF_EDGE_ALIGN_EN,
+	ICP_IPE_ASF_SKIN_EN,
+	ICP_IPE_ASF_RNR_EN,
+	ICP_IPE_ASF_NEG_ABS_Y1,
+	ICP_IPE_ASF_SP,
+	ICP_IPE_ASF_FACE_EN,
+};
+
 /* Optional per-frame IQ stages. A NULL icp_ipe_iq, or all disabled, is bypass. */
 struct icp_ipe_iq {
 	bool ccm_enable;
 	bool cst_enable;
 	bool glut_enable;
 	bool cv_enable;
+	bool asf_enable;
 	struct icp_ipe_ccm ccm;
 	struct icp_ipe_cst cst;
 	struct icp_ipe_cv cv;
 	struct icp_ipe_glut glut;
+	struct icp_ipe_asf asf;
 };
 
 /*
@@ -250,8 +303,8 @@ struct icp_ipe_clamp_settings {
 };
 
 /*
- * Exact IpeIQSettings layout. Optional CCM has its own typed host program.
- * Other disabled module payloads are zero, never imported tuning or register
+ * Exact IpeIQSettings layout. The optional colour stages and ASF have typed
+ * host programs. Other disabled module payloads are zero, never imported tuning or register
  * streams; enabling those modules needs their own typed settings.
  */
 struct icp_ipe_iq_settings {
@@ -270,7 +323,7 @@ struct icp_ipe_iq_settings {
 	__le32 chroma_enhancement_enable;
 	__le32 disabled_chroma_suppression;
 	__le32 disabled_skin_enhancement;
-	__le32 disabled_asf[13];
+	__le32 asf[ICP_IPE_ASF_PARAMS];
 	__le32 disabled_upscaler[24];
 	__le32 disabled_upscaler_lite[5];
 	__le32 disabled_grain[7];
@@ -351,6 +404,7 @@ static_assert(sizeof(struct icp_ipe_ccm_program) == 44);
 static_assert(offsetof(struct icp_ipe_iq_settings, color_transform_enable) == 2092);
 static_assert(offsetof(struct icp_ipe_iq_settings, gamma_enable) == 2192);
 static_assert(offsetof(struct icp_ipe_iq_settings, chroma_enhancement_enable) == 2200);
+static_assert(offsetof(struct icp_ipe_iq_settings, asf) == 2212);
 static_assert(offsetof(struct icp_ipe_iq_program, glut_lut) == 192);
 static_assert(sizeof(struct icp_ipe_iq_program) == 3264);
 static_assert(offsetof(struct icp_ipe_iq_settings, disabled_anr) == 384);
@@ -367,6 +421,7 @@ int icp_ipe_config_build(struct icp_ipe_config_io *dst,
 			 const struct icp_ipe_config *config, u64 user_arg);
 int icp_ipe_iq_validate(const struct icp_ipe_iq *iq);
 bool icp_ipe_iq_active(const struct icp_ipe_iq *iq);
+u32 icp_ipe_iq_stripe_asf(const struct icp_ipe_iq *iq);
 int icp_ipe_frame_build(const struct icp_ipe_config *config,
 			const struct icp_ipe_requirements *requirements,
 			const struct icp_ipe_frame_buffers *buffers,
