@@ -4239,6 +4239,7 @@
 				 <&sleep_clk>;
 
 			power-domains = <&rpmhpd RPMHPD_CX>;
+			required-opps = <&rpmhpd_opp_turbo>;
 
 			#clock-cells = <1>;
 			#reset-cells = <1>;
