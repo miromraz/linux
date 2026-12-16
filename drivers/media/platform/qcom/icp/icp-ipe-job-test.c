@@ -171,7 +171,7 @@ static void icp_ipe_job_test_layout(struct kunit *test)
 		KUNIT_ASSERT_EQ(test, ret, 0);
 		KUNIT_EXPECT_EQ(test, sizes.image,
 			(size_t)configs[i].stride * configs[i].height * 3 / 2);
-		KUNIT_EXPECT_EQ(test, sizes.work[ICP_IPE_JOB_PACKAGE], PAGE_ALIGN(4200));
+		KUNIT_EXPECT_EQ(test, sizes.work[ICP_IPE_JOB_PACKAGE], PAGE_ALIGN(4488));
 		KUNIT_EXPECT_EQ(test, sizes.work[ICP_IPE_JOB_IQ], PAGE_ALIGN(2584));
 		KUNIT_EXPECT_EQ(test, sizes.work[ICP_IPE_JOB_SCRATCH], 0);
 		KUNIT_EXPECT_GT(test, sizes.work[ICP_IPE_JOB_CDM], 0);
@@ -186,56 +186,58 @@ static void icp_ipe_job_test_layout(struct kunit *test)
 
 static void icp_ipe_job_test_regions(struct kunit *test)
 {
-	struct icp_ipe_job job = {};
+	struct icp_ipe_job *job = kunit_kzalloc(test, sizeof(*job), GFP_KERNEL);
 	u64 end = (u64)ICP_IPE_IMAGE_IOVA + ICP_IPE_IMAGE_SIZE;
 
+	KUNIT_ASSERT_NOT_NULL(test, job);
 	KUNIT_EXPECT_EQ(test, icp_ipe_job_range(ICP_IPE_IMAGE_IOVA - PAGE_SIZE, PAGE_SIZE), -ERANGE);
 	KUNIT_EXPECT_EQ(test, icp_ipe_job_range(end - PAGE_SIZE, PAGE_SIZE), 0);
 	KUNIT_EXPECT_EQ(test, icp_ipe_job_range(end - PAGE_SIZE, 2 * PAGE_SIZE), -ERANGE);
 	KUNIT_EXPECT_EQ(test, icp_ipe_job_range(ICP_IPE_IMAGE_IOVA + 1, PAGE_SIZE), -ERANGE);
 	KUNIT_EXPECT_EQ(test, icp_ipe_job_range(ICP_IPE_IMAGE_IOVA, PAGE_SIZE - 1), -ERANGE);
 	KUNIT_EXPECT_EQ(test, icp_ipe_job_range(U64_MAX - PAGE_SIZE + 1, PAGE_SIZE), -ERANGE);
-	KUNIT_ASSERT_EQ(test, icp_ipe_job_add_region(&job, ICP_IPE_IMAGE_IOVA, 2 * PAGE_SIZE), 0);
-	KUNIT_EXPECT_EQ(test, icp_ipe_job_add_region(&job, ICP_IPE_IMAGE_IOVA + PAGE_SIZE,
-		PAGE_SIZE), -EINVAL);
-	KUNIT_EXPECT_EQ(test, job.num_regions, 1);
-	KUNIT_EXPECT_EQ(test, icp_ipe_job_add_region(&job, ICP_IPE_IMAGE_IOVA + 2 * PAGE_SIZE,
-		PAGE_SIZE), 0);
+	KUNIT_ASSERT_EQ(test, icp_ipe_job_add_region(job, ICP_IPE_IMAGE_IOVA, 2 * PAGE_SIZE), 0);
+	KUNIT_EXPECT_EQ(test, icp_ipe_job_add_region(job, ICP_IPE_IMAGE_IOVA + PAGE_SIZE,
+						     PAGE_SIZE), -EINVAL);
+	KUNIT_EXPECT_EQ(test, job->num_regions, 1);
+	KUNIT_EXPECT_EQ(test, icp_ipe_job_add_region(job, ICP_IPE_IMAGE_IOVA + 2 * PAGE_SIZE,
+						     PAGE_SIZE), 0);
 }
 
 static void icp_ipe_job_test_result_ranges(struct kunit *test)
 {
-	struct icp_ipe_job job = {};
+	struct icp_ipe_job *job = kunit_kzalloc(test, sizeof(*job), GFP_KERNEL);
 	struct icp_hfi_frame_result result = {};
 	u32 start = ICP_IPE_IMAGE_IOVA;
 
-	job.buffers.scratch.iova = start;
-	job.buffers.scratch.size = PAGE_SIZE;
-	job.buffers.cdm.iova = start + 2 * PAGE_SIZE;
-	job.buffers.cdm.size = PAGE_SIZE;
-	job.buffers.output[0].iova = start + 4 * PAGE_SIZE;
-	job.buffers.output[0].size = PAGE_SIZE;
-	KUNIT_EXPECT_EQ(test, icp_ipe_job_result_validate(&job, &result), 0);
+	KUNIT_ASSERT_NOT_NULL(test, job);
+	job->buffers.scratch.iova = start;
+	job->buffers.scratch.size = PAGE_SIZE;
+	job->buffers.cdm.iova = start + 2 * PAGE_SIZE;
+	job->buffers.cdm.size = PAGE_SIZE;
+	job->buffers.output[0].iova = start + 4 * PAGE_SIZE;
+	job->buffers.output[0].size = PAGE_SIZE;
+	KUNIT_EXPECT_EQ(test, icp_ipe_job_result_validate(job, &result), 0);
 	result.pdi_offset = 1;
-	KUNIT_EXPECT_EQ(test, icp_ipe_job_result_validate(&job, &result), -ERANGE);
+	KUNIT_EXPECT_EQ(test, icp_ipe_job_result_validate(job, &result), -ERANGE);
 	result.scratch_address = start;
 	result.tfi_offset = PAGE_SIZE - 1;
-	KUNIT_EXPECT_EQ(test, icp_ipe_job_result_validate(&job, &result), 0);
+	KUNIT_EXPECT_EQ(test, icp_ipe_job_result_validate(job, &result), 0);
 	result.tfi_offset = PAGE_SIZE;
-	KUNIT_EXPECT_EQ(test, icp_ipe_job_result_validate(&job, &result), -ERANGE);
+	KUNIT_EXPECT_EQ(test, icp_ipe_job_result_validate(job, &result), -ERANGE);
 	result.tfi_offset = U32_MAX;
-	KUNIT_EXPECT_EQ(test, icp_ipe_job_result_validate(&job, &result), -ERANGE);
+	KUNIT_EXPECT_EQ(test, icp_ipe_job_result_validate(job, &result), -ERANGE);
 	result.tfi_offset = 0;
-	result.hang_dump_address = job.buffers.cdm.iova;
+	result.hang_dump_address = job->buffers.cdm.iova;
 	result.hang_dump_size = PAGE_SIZE;
-	KUNIT_EXPECT_EQ(test, icp_ipe_job_result_validate(&job, &result), 0);
+	KUNIT_EXPECT_EQ(test, icp_ipe_job_result_validate(job, &result), 0);
 	result.hang_dump_size++;
-	KUNIT_EXPECT_EQ(test, icp_ipe_job_result_validate(&job, &result), -ERANGE);
+	KUNIT_EXPECT_EQ(test, icp_ipe_job_result_validate(job, &result), -ERANGE);
 	result.hang_dump_size = PAGE_SIZE;
-	result.hang_dump_address = job.buffers.output[0].iova;
-	KUNIT_EXPECT_EQ(test, icp_ipe_job_result_validate(&job, &result), -ERANGE);
+	result.hang_dump_address = job->buffers.output[0].iova;
+	KUNIT_EXPECT_EQ(test, icp_ipe_job_result_validate(job, &result), -ERANGE);
 	result.hang_dump_size = 0;
-	KUNIT_EXPECT_EQ(test, icp_ipe_job_result_validate(&job, &result), -ERANGE);
+	KUNIT_EXPECT_EQ(test, icp_ipe_job_result_validate(job, &result), -ERANGE);
 }
 
 static void icp_ipe_job_test_import_lifetime(struct kunit *test)
@@ -393,7 +395,10 @@ static void icp_ipe_job_ccm_ownership(struct kunit *test)
 {
 	const struct icp_ipe_config config = { 128, 96, 128 };
 	const struct icp_ipe_requirements requirements = { PAGE_SIZE, PAGE_SIZE };
-	struct icp_ipe_ccm ccm = { .coefficient = { { 128 }, { 0, 128 }, { 0, 0, 128 } } };
+	struct icp_ipe_iq ccm = {
+		.ccm_enable = true,
+		.ccm.coefficient = { { 128 }, { 0, 128 }, { 0, 0, 128 } },
+	};
 	struct icp_ipe_ccm_dma_test state = { .next = ICP_IPE_IMAGE_IOVA + SZ_16M };
 	struct icp_ipe_job_test_export *input = icp_ipe_job_test_export_size(test, 8 * PAGE_SIZE);
 	struct icp_ipe_job_test_export *output = icp_ipe_job_test_export_size(test, 8 * PAGE_SIZE);
@@ -432,18 +437,18 @@ static void icp_ipe_job_ccm_ownership(struct kunit *test)
 						  input->caller, output->caller, 2, 0, &job), 0);
 	KUNIT_ASSERT_EQ(test, kunit_add_action_or_reset(test, icp_ipe_job_test_put_job, job), 0);
 	KUNIT_EXPECT_EQ(test, job->num_regions, 8);
-	KUNIT_EXPECT_EQ(test, job->buffers.ccm_program.size, PAGE_SIZE);
-	KUNIT_EXPECT_NE(test, job->buffers.ccm_program.iova, job->buffers.cdm.iova);
-	ccm.coefficient[0][0] = 0;
-	KUNIT_EXPECT_EQ(test, job->ccm.coefficient[0][0], 128);
+	KUNIT_EXPECT_EQ(test, job->buffers.iq_program.size, PAGE_SIZE);
+	KUNIT_EXPECT_NE(test, job->buffers.iq_program.iova, job->buffers.cdm.iova);
+	ccm.ccm.coefficient[0][0] = 0;
+	KUNIT_EXPECT_EQ(test, job->iq.ccm.coefficient[0][0], 128);
 	KUNIT_EXPECT_EQ(test, icp_ipe_frame_validate(&config, &requirements,
-						     &job->buffers, &job->ccm), 0);
+						     &job->buffers, &job->iq), 0);
 	for (i = 0; i < job->num_regions; i++)
-		if (job->regions[i].iova == job->buffers.ccm_program.iova)
+		if (job->regions[i].iova == job->buffers.iq_program.iova)
 			break;
 	KUNIT_EXPECT_LT(test, i, job->num_regions);
 	/* Command storage must never qualify as writable firmware dump memory. */
-	result.hang_dump_address = job->buffers.ccm_program.iova;
+	result.hang_dump_address = job->buffers.iq_program.iova;
 	result.hang_dump_size = 44;
 	KUNIT_EXPECT_EQ(test, icp_ipe_job_result_validate(job, &result), -ERANGE);
 	icp_ipe_job_test_drop_caller(input);
