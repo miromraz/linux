@@ -109,9 +109,68 @@ static int icp_ipe_glut_validate(const struct icp_ipe_glut *glut)
 	return 0;
 }
 
+/* Bits the hardware fields of each ASF register word occupy (stock packing). */
+static const u32 icp_ipe_asf_reg_mask[ICP_IPE_ASF_REGS] = {
+	0x7f9ff1ff, 0x7f9ff1ff, 0x03fd03fd, 0x3cf3fcff,
+	0x0000ffff, 0x03ff03ff, 0x03ff03ff, 0x03ff03ff,
+	0x03ff03ff, 0x0fff07ff, 0x03ff03ff, 0x03ff03ff,
+	0x03ff03ff, 0x03ff03ff, 0x0fff07ff, 0x00ff00ff,
+	0x00ff00ff, 0x03ff01ff, 0x00ff00ff, 0x00ff00ff,
+	0x03ff01ff, 0x00ff00ff, 0x00ff00ff, 0x03ff01ff,
+	0x00ff00ff, 0x00ff00ff, 0x03ff01ff, 0x00000fff,
+	0x00000fff, 0x00000fff, 0x00007f1f, 0x000007ff,
+	0x000007ff, 0x000007ff, 0x00000fff, 0x00000fff,
+	0x00000fff, 0x0000001f, 0x0000001f, 0x0000001f,
+	0x000007ff, 0x000007ff, 0x000007ff, 0x00000fff,
+	0x00000fff, 0x00000fff, 0x0000001f, 0x0000001f,
+	0x0000001f, 0x00ff1fff, 0x0ffcffff, 0x0ff7feff,
+	0x7bfdfeff, 0xffffffff, 0x00000071, 0xffffffff,
+	0x3fc73fcf, 0xffffffff, 0x3fc73fcf, 0xffffffff,
+	0x3fc73fcf, 0xffffffff, 0x3fc73fcf, 0xffffffff,
+	0x3fc73fcf,
+};
+
+static int icp_ipe_asf_validate(const struct icp_ipe_asf *asf)
+{
+	unsigned int i, row;
+
+	if (asf->params[ICP_IPE_ASF_EN] != 1 || asf->params[ICP_IPE_ASF_SP] > 16)
+		return -ERANGE;
+	for (i = 0; i < ICP_IPE_ASF_PARAMS; i++)
+		if (i != ICP_IPE_ASF_SP && asf->params[i] > 1)
+			return -ERANGE;
+	for (i = 0; i < ICP_IPE_ASF_REGS; i++)
+		if (asf->reg[i] & ~icp_ipe_asf_reg_mask[i])
+			return -ERANGE;
+	for (row = ICP_IPE_ASF_LUT_ROWS - 2; row < ICP_IPE_ASF_LUT_ROWS; row++)
+		if (memchr_inv(&asf->lut[row][ICP_IPE_ASF_SKIN_ENTRIES], 0,
+			       ICP_IPE_ASF_LUT_SIZE - ICP_IPE_ASF_SKIN_ENTRIES))
+			return -ERANGE;
+	return 0;
+}
+
 bool icp_ipe_iq_active(const struct icp_ipe_iq *iq)
 {
-	return iq && (iq->ccm_enable || iq->cst_enable || iq->glut_enable || iq->cv_enable);
+	return iq && (iq->ccm_enable || iq->cst_enable || iq->glut_enable || iq->cv_enable ||
+		      iq->asf_enable);
+}
+
+/* The ASF modules that change the stripes, for icp_ipe_stripe_generate(). */
+u32 icp_ipe_iq_stripe_asf(const struct icp_ipe_iq *iq)
+{
+	u32 flags = 0;
+
+	if (!iq || !iq->asf_enable)
+		return 0;
+	if (iq->asf.params[ICP_IPE_ASF_LAYER_1_EN])
+		flags |= ICP_IPE_STRIPE_ASF_LAYER1;
+	if (iq->asf.params[ICP_IPE_ASF_LAYER_2_EN])
+		flags |= ICP_IPE_STRIPE_ASF_LAYER2;
+	if (iq->asf.params[ICP_IPE_ASF_CONTRAST_EN])
+		flags |= ICP_IPE_STRIPE_ASF_CONTRAST;
+	if (iq->asf.params[ICP_IPE_ASF_EDGE_ALIGN_EN])
+		flags |= ICP_IPE_STRIPE_ASF_EDGE_ALIGN;
+	return flags;
 }
 
 int icp_ipe_iq_validate(const struct icp_ipe_iq *iq)
@@ -128,6 +187,8 @@ int icp_ipe_iq_validate(const struct icp_ipe_iq *iq)
 		ret = icp_ipe_cv_validate(&iq->cv);
 	if (!ret && iq->glut_enable)
 		ret = icp_ipe_glut_validate(&iq->glut);
+	if (!ret && iq->asf_enable)
+		ret = icp_ipe_asf_validate(&iq->asf);
 	return ret;
 }
 
@@ -364,7 +425,8 @@ static int icp_ipe_frame_preflight(const struct icp_ipe_config *config,
 		return ret;
 
 	/* A size query runs no vendor code and never writes a stripe buffer. */
-	ret = icp_ipe_stripe_generate(NULL, 0, config->width, config->height, 0, info);
+	ret = icp_ipe_stripe_generate(NULL, 0, config->width, config->height,
+				      icp_ipe_iq_stripe_asf(iq), info);
 	if (ret != -ENOSPC)
 		return ret ?: -EINVAL;
 	if (!info->bytes || info->bytes > U32_MAX ||
@@ -436,6 +498,7 @@ static void icp_ipe_iq_init(struct icp_ipe_iq_settings *iq,
 {
 	struct icp_ipe_zoom_window *zoom = &iq->ica[0].zoom;
 	bool active = icp_ipe_iq_active(stages);
+	unsigned int i;
 
 	memset(iq, 0, sizeof(*iq));
 	zoom->full_width = cpu_to_le32(config->width);
@@ -449,6 +512,9 @@ static void icp_ipe_iq_init(struct icp_ipe_iq_settings *iq,
 	iq->color_correct_enable = cpu_to_le32(active && stages->ccm_enable);
 	iq->gamma_enable = cpu_to_le32(active && stages->glut_enable);
 	iq->chroma_enhancement_enable = cpu_to_le32(active && stages->cv_enable);
+	if (active && stages->asf_enable)
+		for (i = 0; i < ICP_IPE_ASF_PARAMS; i++)
+			iq->asf[i] = cpu_to_le32(stages->asf.params[i]);
 }
 
 static bool icp_ipe_iq_valid(const struct icp_ipe_iq_settings *iq,
@@ -581,7 +647,8 @@ int icp_ipe_frame_build(const struct icp_ipe_config *config,
 		return ret;
 
 	ret = icp_ipe_stripe_generate(buffers->stripes.vaddr, buffers->stripes.size,
-				      config->width, config->height, 0, &info);
+				      config->width, config->height,
+				      icp_ipe_iq_stripe_asf(iq), &info);
 	if (ret)
 		return ret;
 
@@ -637,7 +704,8 @@ int icp_ipe_frame_validate(const struct icp_ipe_config *config,
 	if (ret)
 		return ret;
 	ret = icp_ipe_stripe_validate(buffers->stripes.vaddr, info.bytes,
-				      config->width, config->height, 0, &info);
+				      config->width, config->height,
+				      icp_ipe_iq_stripe_asf(iq), &info);
 	if (ret)
 		return ret;
 	if (!icp_ipe_iq_valid(buffers->iq.vaddr, config, iq))
