@@ -20,7 +20,11 @@
 #define ICP_IPE_IMAGE_IOVA		0x10c00000U
 #define ICP_IPE_IMAGE_SIZE		0xa9c00000U
 
-/* Host configuration. The initial subset is unscaled, linear NV12. */
+/*
+ * Host configuration. The initial subset is unscaled, linear NV12; input and
+ * output share a 32-byte aligned stride from the width up to ALIGN(width, 64),
+ * which covers camss frames at stride = width.
+ */
 struct icp_ipe_config {
 	u32 width;
 	u32 height;
