@@ -389,7 +389,7 @@ static void ipe_ccm_striping_unchanged(struct kunit *test)
 static void ipe_ccm_signed_boundaries(struct kunit *test)
 {
 	static const u32 expected[] = { 128, 2047, 8388608, 0, 0, 2048, 1023, 1024, 0 };
-	const struct icp_ipe_iq ccm = {
+	static const struct icp_ipe_iq ccm = {
 		.ccm_enable = true,
 		.ccm = {
 			.coefficient = { { -2048, 2047, 0 }, { 0, 128, 0 }, { 0, 0, 128 } },
@@ -411,20 +411,21 @@ static void ipe_ccm_signed_boundaries(struct kunit *test)
 static void ipe_ccm_reject_unrepresentable(struct kunit *test)
 {
 	struct ipe_test_frame *frame = ipe_test_ccm_alloc(test);
-	struct icp_ipe_iq ccm;
+	struct icp_ipe_iq *ccm = kunit_kmalloc(test, sizeof(*ccm), GFP_KERNEL);
 	unsigned int i;
 
 	KUNIT_ASSERT_NOT_NULL(test, frame);
+	KUNIT_ASSERT_NOT_NULL(test, ccm);
 	memset(frame->buffers.package.vaddr, 0xa5, 4488);
 	for (i = 0; i < 5; i++) {
-		ccm = ipe_test_ccm;
+		*ccm = ipe_test_ccm;
 		if (i < 2)
-			ccm.ccm.coefficient[0][0] = i ? 2048 : -2049;
+			ccm->ccm.coefficient[0][0] = i ? 2048 : -2049;
 		else if (i < 4)
-			ccm.ccm.offset[0] = i == 2 ? -1025 : 1024;
+			ccm->ccm.offset[0] = i == 2 ? -1025 : 1024;
 		else
-			ccm.ccm.q_factor = 1;
-		KUNIT_EXPECT_EQ(test, ipe_test_ccm_build(frame, &ccm),
+			ccm->ccm.q_factor = 1;
+		KUNIT_EXPECT_EQ(test, ipe_test_ccm_build(frame, ccm),
 				i == 4 ? -EINVAL : -ERANGE);
 		KUNIT_EXPECT_PTR_EQ(test, memchr_inv(frame->buffers.package.vaddr, 0xa5, 4488),
 				    NULL);
@@ -648,7 +649,133 @@ static void ipe_iq_stage_ranges(struct kunit *test)
 	}
 }
 
+/* Layer 2, edge alignment and RNR on; the registers hold only in-field bits. */
+static struct icp_ipe_iq *ipe_test_asf(struct kunit *test)
+{
+	struct icp_ipe_iq *iq = kunit_kzalloc(test, sizeof(*iq), GFP_KERNEL);
+	unsigned int i;
+
+	if (!iq)
+		return NULL;
+	iq->asf_enable = true;
+	iq->asf.params[ICP_IPE_ASF_EN] = 1;
+	iq->asf.params[ICP_IPE_ASF_LAYER_1_EN] = 1;
+	iq->asf.params[ICP_IPE_ASF_LAYER_2_EN] = 1;
+	iq->asf.params[ICP_IPE_ASF_EDGE_ALIGN_EN] = 1;
+	iq->asf.params[ICP_IPE_ASF_RNR_EN] = 1;
+	iq->asf.params[ICP_IPE_ASF_SP] = 8;
+	for (i = 0; i < ICP_IPE_ASF_REGS; i++)
+		iq->asf.reg[i] = icp_ipe_asf_reg_mask[i] & 0x55555555;
+	for (i = 0; i < ICP_IPE_ASF_LUT_ROWS * ICP_IPE_ASF_LUT_SIZE; i++)
+		((u8 *)iq->asf.lut)[i] = i * 7;
+	memset(&iq->asf.lut[16][ICP_IPE_ASF_SKIN_ENTRIES], 0,
+	       ICP_IPE_ASF_LUT_SIZE - ICP_IPE_ASF_SKIN_ENTRIES);
+	memset(&iq->asf.lut[17][ICP_IPE_ASF_SKIN_ENTRIES], 0,
+	       ICP_IPE_ASF_LUT_SIZE - ICP_IPE_ASF_SKIN_ENTRIES);
+	return iq;
+}
+
+static void ipe_asf_ranges(struct kunit *test)
+{
+	struct icp_ipe_iq *iq = ipe_test_asf(test);
+	unsigned int i;
+
+	KUNIT_ASSERT_NOT_NULL(test, iq);
+	KUNIT_EXPECT_EQ(test, icp_ipe_iq_validate(iq), 0);
+	/* Every register word rejects the first bit outside its fields. */
+	for (i = 0; i < ICP_IPE_ASF_REGS; i++) {
+		u32 saved = iq->asf.reg[i];
+		u32 outside = ~icp_ipe_asf_reg_mask[i];
+
+		if (outside) {
+			iq->asf.reg[i] |= outside & -outside;
+			KUNIT_EXPECT_EQ(test, icp_ipe_iq_validate(iq), -ERANGE);
+		}
+		iq->asf.reg[i] = icp_ipe_asf_reg_mask[i];
+		KUNIT_EXPECT_EQ(test, icp_ipe_iq_validate(iq), 0);
+		iq->asf.reg[i] = saved;
+	}
+	/* The stock packing leaves the bits between and above the fields reserved. */
+	iq->asf.reg[0] |= BIT(9);
+	KUNIT_EXPECT_EQ(test, icp_ipe_iq_validate(iq), -ERANGE);
+	iq->asf.reg[0] &= ~BIT(9);
+	iq->asf.reg[54] |= BIT(1);
+	KUNIT_EXPECT_EQ(test, icp_ipe_iq_validate(iq), -ERANGE);
+	iq->asf.reg[54] &= ~BIT(1);
+	iq->asf.params[ICP_IPE_ASF_SP] = 17;
+	KUNIT_EXPECT_EQ(test, icp_ipe_iq_validate(iq), -ERANGE);
+	iq->asf.params[ICP_IPE_ASF_SP] = 16;
+	KUNIT_EXPECT_EQ(test, icp_ipe_iq_validate(iq), 0);
+	iq->asf.params[ICP_IPE_ASF_CONTRAST_EN] = 2;
+	KUNIT_EXPECT_EQ(test, icp_ipe_iq_validate(iq), -ERANGE);
+	iq->asf.params[ICP_IPE_ASF_CONTRAST_EN] = 0;
+	iq->asf.params[ICP_IPE_ASF_EN] = 0;
+	KUNIT_EXPECT_EQ(test, icp_ipe_iq_validate(iq), -ERANGE);
+	iq->asf.params[ICP_IPE_ASF_EN] = 1;
+	iq->asf.lut[16][ICP_IPE_ASF_SKIN_ENTRIES] = 1;
+	KUNIT_EXPECT_EQ(test, icp_ipe_iq_validate(iq), -ERANGE);
+	iq->asf.lut[16][ICP_IPE_ASF_SKIN_ENTRIES] = 0;
+	iq->asf.lut[17][ICP_IPE_ASF_LUT_SIZE - 1] = 1;
+	KUNIT_EXPECT_EQ(test, icp_ipe_iq_validate(iq), -ERANGE);
+	iq->asf.lut[17][ICP_IPE_ASF_LUT_SIZE - 1] = 0;
+	/* The full range of every other table byte is valid. */
+	iq->asf.lut[15][ICP_IPE_ASF_LUT_SIZE - 1] = 255;
+	KUNIT_EXPECT_EQ(test, icp_ipe_iq_validate(iq), 0);
+	/* A disabled stage is not looked at. */
+	iq->asf_enable = false;
+	iq->asf.params[ICP_IPE_ASF_EN] = 7;
+	KUNIT_EXPECT_EQ(test, icp_ipe_iq_validate(iq), 0);
+	KUNIT_EXPECT_FALSE(test, icp_ipe_iq_active(iq));
+}
+
+static void ipe_asf_settings_and_stripes(struct kunit *test)
+{
+	struct icp_ipe_iq *iq = ipe_test_asf(test);
+	struct ipe_test_frame *frame = ipe_test_alloc(test, 4032, 3024);
+	const struct icp_ipe_iq_settings *settings;
+	const u8 *bytes;
+	unsigned int i;
+
+	KUNIT_ASSERT_NOT_NULL(test, iq);
+	KUNIT_ASSERT_NOT_NULL(test, frame);
+	frame->buffers.iq_program = (struct icp_ipe_buffer) {
+		kunit_kzalloc(test, sizeof(struct icp_ipe_iq_program), GFP_KERNEL), 0x16000000,
+		sizeof(struct icp_ipe_iq_program),
+	};
+	KUNIT_ASSERT_NOT_NULL(test, frame->buffers.iq_program.vaddr);
+	KUNIT_EXPECT_EQ(test, icp_ipe_iq_stripe_asf(iq),
+			ICP_IPE_STRIPE_ASF_LAYER1 | ICP_IPE_STRIPE_ASF_LAYER2 |
+			ICP_IPE_STRIPE_ASF_EDGE_ALIGN);
+	KUNIT_ASSERT_EQ(test, ipe_test_ccm_build(frame, iq), 0);
+	KUNIT_EXPECT_EQ(test, ipe_test_ccm_validate(frame, iq), 0);
+	/* Layer 2 and edge alignment (margin 14) take 14 stripes at 4032 wide. */
+	bytes = frame->buffers.stripes.vaddr;
+	KUNIT_EXPECT_EQ(test, get_unaligned_le16(bytes + 16), 14);
+	settings = frame->buffers.iq.vaddr;
+	bytes = frame->buffers.iq.vaddr;
+	for (i = 0; i < ICP_IPE_ASF_PARAMS; i++)
+		KUNIT_EXPECT_EQ(test, get_unaligned_le32(bytes + 2212 + 4 * i),
+				iq->asf.params[i]);
+	KUNIT_EXPECT_EQ(test, le32_to_cpu(settings->asf[ICP_IPE_ASF_SP]), 8);
+	KUNIT_EXPECT_EQ(test, le32_to_cpu(settings->color_correct_enable), 0);
+	/* The stripes and the settings are checked against the same stage. */
+	iq->asf.params[ICP_IPE_ASF_CONTRAST_EN] = 1;
+	KUNIT_EXPECT_NE(test, ipe_test_ccm_validate(frame, iq), 0);
+	iq->asf.params[ICP_IPE_ASF_CONTRAST_EN] = 0;
+	iq->asf.params[ICP_IPE_ASF_SP] = 9;
+	KUNIT_EXPECT_EQ(test, ipe_test_ccm_validate(frame, iq), -EINVAL);
+	iq->asf.params[ICP_IPE_ASF_SP] = 8;
+	KUNIT_EXPECT_EQ(test, ipe_test_ccm_validate(frame, iq), 0);
+	/* Without the stage the stripes are the base ones again. */
+	memset(&frame->buffers.iq_program, 0, sizeof(frame->buffers.iq_program));
+	KUNIT_ASSERT_EQ(test, ipe_test_build(frame), 0);
+	KUNIT_EXPECT_EQ(test, get_unaligned_le16((u8 *)frame->buffers.stripes.vaddr + 16), 13);
+	KUNIT_EXPECT_EQ(test, get_unaligned_le32((u8 *)frame->buffers.iq.vaddr + 2212), 0);
+}
+
 static struct kunit_case icp_ipe_cases[] = {
+	KUNIT_CASE(ipe_asf_ranges),
+	KUNIT_CASE(ipe_asf_settings_and_stripes),
 	KUNIT_CASE(ipe_iq_stage_words),
 	KUNIT_CASE(ipe_iq_stage_ranges),
 	KUNIT_CASE(ipe_ccm_original_words),
