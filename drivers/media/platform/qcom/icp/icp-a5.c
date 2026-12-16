@@ -981,9 +981,9 @@ static int icp_session_job_map(struct icp_ipe_session *session, bool map)
 	return 0;
 }
 
-int icp_ipe_session_process_ccm(struct icp_ipe_session *session, struct dma_buf *input,
-				struct dma_buf *output, const struct icp_ipe_ccm *ccm,
-				u32 request_id, struct icp_ipe_process_status *status)
+int icp_ipe_session_process_iq(struct icp_ipe_session *session, struct dma_buf *input,
+			       struct dma_buf *output, const struct icp_ipe_iq *iq,
+			       u32 request_id, struct icp_ipe_process_status *status)
 {
 	struct icp_hfi_frame_result result;
 	struct icp_a5 *icp;
@@ -1015,7 +1015,7 @@ int icp_ipe_session_process_ccm(struct icp_ipe_session *session, struct dma_buf 
 		goto unlock;
 	/* Active optional IQ still needs a qualified hardware client. */
 	ret = icp_ipe_job_prepare(&icp->context->dev, &session->format,
-				  &session->requirements, ccm, input, output,
+				  &session->requirements, iq, input, output,
 				  request_id, 0, &session->job);
 	if (ret)
 		goto unlock;
@@ -1073,7 +1073,7 @@ int icp_ipe_session_process(struct icp_ipe_session *session, struct dma_buf *inp
 			    struct dma_buf *output, u32 request_id,
 			    struct icp_ipe_process_status *status)
 {
-	return icp_ipe_session_process_ccm(session, input, output, NULL, request_id, status);
+	return icp_ipe_session_process_iq(session, input, output, NULL, request_id, status);
 }
 
 int icp_ipe_session_destroy(struct icp_ipe_session *session)

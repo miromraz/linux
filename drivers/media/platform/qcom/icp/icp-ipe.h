@@ -13,6 +13,8 @@
 #define ICP_IPE_OUTPUT_DISPLAY		8
 #define ICP_IPE_FORMAT_LINEAR_NV12	20
 #define ICP_IPE_NUM_PROGRAM_ARRAYS	12
+#define ICP_IPE_MAX_PROGRAMS		2
+#define ICP_IPE_PROGRAM_GLUT_LUT	12
 #define ICP_IPE_PROGRAM_GENERIC		20
 #define ICP_IPE_PROGRAM_SKIP		255
 #define ICP_IPE_IMAGE_IOVA		0x10c00000U
@@ -32,13 +34,16 @@ struct icp_ipe_requirements {
 };
 
 /*
- * Per-frame hardware coefficients in source matrix order. Coefficients are
- * signed 12-bit integers; offsets are signed 11-bit integers. The initial
- * supported subset requires q_factor = 0, where 512 is unity on 8-bit NV12.
- * With the colour transform modules disabled, the R, G and B channels are
- * Cr, Y and Cb (measured on the Pixel 4a, evidence/camera-ipe).
- * NULL selects bypass. No floating-point conversion or tuning
- * selection is performed by the driver.
+ * Colour correction, out[i] = clamp(sum_j coefficient[i][j] * in[j] / 128
+ * + offset[i], 0, 1023) in source matrix order R, G, B (Cr, Y, Cb when the
+ * colour transform is disabled). Coefficients are signed 12-bit integers;
+ * offsets are signed 11-bit integers. The supported subset requires
+ * q_factor = 0, where 128 is unity.
+ *
+ * 8-bit NV12 enters the 10-bit pipeline unshifted (0..255) and the output is
+ * rounded down by 2 bits, so stock 10-bit parameters need the input side
+ * scaled by 1/4 and the matrix by 4 (512 = unity) to return to 10 bits.
+ * No floating-point conversion or tuning selection is performed by the driver.
  */
 struct icp_ipe_ccm {
 	s16 coefficient[3][3];
@@ -51,6 +56,78 @@ struct icp_ipe_ccm_program {
 	__le32 header;
 	__le32 register_offset;
 	__le32 value[9];
+};
+
+/*
+ * Colour transform (YUV to RGB, before LTM), in hardware channel order:
+ * channel 0, 1, 2 is Y, Cb, Cr at the input and G, B, R at the output.
+ * out[i] = clamp(round(sum_j coefficient[i][j] * (in[j] - input_offset[j]) /
+ * 1024) + output_offset[i], clamp_min[i], clamp_max[i]); chroma is upsampled
+ * by repetition. Coefficients are signed 13-bit, input offsets signed 11-bit,
+ * the rest 10-bit.
+ */
+struct icp_ipe_cst {
+	s16 coefficient[3][3];
+	s16 input_offset[3];
+	u16 output_offset[3];
+	u16 clamp_min[3];
+	u16 clamp_max[3];
+};
+
+/*
+ * Chroma enhancement (RGB to YUV, after the gamma LUT). luma[] weights R, G
+ * and B (signed 12-bit, 256 = 1.0) plus a signed 11-bit luma offset. a, b,
+ * c and d are the {positive, negative} chroma coefficient pairs (signed
+ * 12-bit, 256 = 1.0), kcb and kcr signed 13-bit chroma offsets:
+ *   t = (B - G) + b[R - G < 0] * (R - G) / 256, Cb = a[t < 0] * t / 256 + kcb
+ *   t = (R - G) + d[B - G < 0] * (B - G) / 256, Cr = c[t < 0] * t / 256 + kcr
+ * Chroma is then downsampled by 2x2 averaging.
+ */
+struct icp_ipe_cv {
+	s16 luma[3];
+	s16 luma_offset;
+	s16 a[2];
+	s16 b[2];
+	s16 c[2];
+	s16 d[2];
+	s16 kcb;
+	s16 kcr;
+};
+
+/*
+ * Gamma LUT, 257 knots per channel in hardware order G, B, R on 10-bit
+ * samples. Knots 0..255 are at most 1023 and the end knot at most 1024;
+ * neighbouring knots differ by -512..511.
+ */
+#define ICP_IPE_GLUT_KNOTS		257
+struct icp_ipe_glut {
+	u16 knot[3][ICP_IPE_GLUT_KNOTS];
+};
+
+/* Optional per-frame IQ stages. A NULL icp_ipe_iq, or all disabled, is bypass. */
+struct icp_ipe_iq {
+	bool ccm_enable;
+	bool cst_enable;
+	bool glut_enable;
+	bool cv_enable;
+	struct icp_ipe_ccm ccm;
+	struct icp_ipe_cst cst;
+	struct icp_ipe_cv cv;
+	struct icp_ipe_glut glut;
+};
+
+/*
+ * Host CDM programs for the enabled stages, separate from firmware CDM
+ * workspace: the pre-LTM colour transform, the post-LTM colour correction
+ * and chroma enhancement registers, and the gamma LUT DMI commands with
+ * their data.
+ */
+struct icp_ipe_iq_program {
+	__le32 pre[14];
+	__le32 post[22];
+	__le32 glut_dmi[9];
+	__le32 padding[3];
+	__le32 glut_lut[3][256];
 };
 
 struct icp_ipe_image_info {
@@ -181,12 +258,12 @@ struct icp_ipe_iq_settings {
 	__le32 disabled_ds4[20];
 	__le32 disabled_cac[3];
 	__le32 chroma_upscaler[2];
-	__le32 disabled_color_transform;
+	__le32 color_transform_enable;
 	__le32 disabled_ltm[23];
 	__le32 color_correct_enable;
-	__le32 disabled_gamma;
+	__le32 gamma_enable;
 	__le32 disabled_lut2d;
-	__le32 disabled_chroma_enhancement;
+	__le32 chroma_enhancement_enable;
 	__le32 disabled_chroma_suppression;
 	__le32 disabled_skin_enhancement;
 	__le32 disabled_asf[13];
@@ -213,7 +290,7 @@ struct icp_ipe_program {
 struct icp_ipe_program_array {
 	__le32 allocator;
 	__le32 count;
-	struct icp_ipe_program program;
+	struct icp_ipe_program program[ICP_IPE_MAX_PROGRAMS];
 };
 
 /* Full descriptor extents; the stock overlapping block layout is not used. */
@@ -239,7 +316,7 @@ struct icp_ipe_frame_buffers {
 	struct icp_ipe_buffer stripes;
 	struct icp_ipe_buffer scratch;
 	struct icp_ipe_buffer cdm;
-	struct icp_ipe_buffer ccm_program;
+	struct icp_ipe_buffer iq_program;
 	struct icp_ipe_buffer input[ICP_IPE_NUM_PLANES];
 	struct icp_ipe_buffer output[ICP_IPE_NUM_PLANES];
 };
@@ -267,27 +344,33 @@ static_assert(offsetof(struct icp_ipe_ica_settings, grid_enable) == 176);
 static_assert(sizeof(struct icp_ipe_iq_settings) == 2584);
 static_assert(offsetof(struct icp_ipe_iq_settings, color_correct_enable) == 2188);
 static_assert(sizeof(struct icp_ipe_ccm_program) == 44);
+static_assert(offsetof(struct icp_ipe_iq_settings, color_transform_enable) == 2092);
+static_assert(offsetof(struct icp_ipe_iq_settings, gamma_enable) == 2192);
+static_assert(offsetof(struct icp_ipe_iq_settings, chroma_enhancement_enable) == 2200);
+static_assert(offsetof(struct icp_ipe_iq_program, glut_lut) == 192);
+static_assert(sizeof(struct icp_ipe_iq_program) == 3264);
 static_assert(offsetof(struct icp_ipe_iq_settings, disabled_anr) == 384);
 static_assert(offsetof(struct icp_ipe_iq_settings, disabled_tf) == 608);
 static_assert(offsetof(struct icp_ipe_iq_settings, video_clamp) == 2440);
 static_assert(offsetof(struct icp_ipe_iq_settings, display_clamp) == 2456);
 static_assert(sizeof(struct icp_ipe_program) == 24);
-static_assert(sizeof(struct icp_ipe_program_array) == 32);
+static_assert(sizeof(struct icp_ipe_program_array) == 56);
 static_assert(offsetof(struct icp_ipe_program_array, program) == 8);
-static_assert(sizeof(struct icp_ipe_frame_package) == 4200);
+static_assert(sizeof(struct icp_ipe_frame_package) == 4488);
 static_assert(offsetof(struct icp_ipe_frame_package, array) == 3816);
 
 int icp_ipe_config_build(struct icp_ipe_config_io *dst,
 			 const struct icp_ipe_config *config, u64 user_arg);
-int icp_ipe_ccm_validate(const struct icp_ipe_ccm *ccm);
+int icp_ipe_iq_validate(const struct icp_ipe_iq *iq);
+bool icp_ipe_iq_active(const struct icp_ipe_iq *iq);
 int icp_ipe_frame_build(const struct icp_ipe_config *config,
 			const struct icp_ipe_requirements *requirements,
 			const struct icp_ipe_frame_buffers *buffers,
-			const struct icp_ipe_ccm *ccm,
+			const struct icp_ipe_iq *iq,
 			u32 request_id, u64 user_arg);
 int icp_ipe_frame_validate(const struct icp_ipe_config *config,
 			   const struct icp_ipe_requirements *requirements,
 			   const struct icp_ipe_frame_buffers *buffers,
-			   const struct icp_ipe_ccm *ccm);
+			   const struct icp_ipe_iq *iq);
 
 #endif
