@@ -2209,7 +2209,8 @@ static void pix_test_bg_source_qualification(struct kunit *test)
 		for (i = 0; i < ARRAY_SIZE(codes); i++) {
 			/* Only the measured RGGB full modes of the two sensors. */
 			bool measured = codes[i] == MEDIA_BUS_FMT_SRGGB10_1X10 &&
-				(sizes[j][0] == 4032 || sizes[j][0] == 3280);
+				(sizes[j][0] == 4032 || sizes[j][0] == 2016 ||
+				 sizes[j][0] == 3280);
 
 			vfe_bg_capture_snapshot(stats, vfe_bg_source(&t->camss),
 						codes[i], sizes[j][0], sizes[j][1]);
