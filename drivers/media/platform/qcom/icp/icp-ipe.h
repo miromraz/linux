@@ -33,8 +33,10 @@ struct icp_ipe_requirements {
 
 /*
  * Per-frame hardware coefficients in source matrix order. Coefficients are
- * signed 12-bit integers with 7 + q_factor fractional bits; offsets are signed
- * 11-bit integers. The initial supported subset requires q_factor = 0.
+ * signed 12-bit integers; offsets are signed 11-bit integers. The initial
+ * supported subset requires q_factor = 0, where 512 is unity on 8-bit NV12.
+ * With the colour transform modules disabled, the R, G and B channels are
+ * Cr, Y and Cb (measured on the Pixel 4a, evidence/camera-ipe).
  * NULL selects bypass. No floating-point conversion or tuning
  * selection is performed by the driver.
  */
