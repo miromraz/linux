@@ -2,15 +2,19 @@
 config VIDEO_QCOM_ICP
 	tristate "Qualcomm SM7150 image control processor"
 	depends on (ARCH_QCOM && IOMMU_API) || COMPILE_TEST
-	depends on OF && PM
+	depends on OF && PM && VIDEO_DEV
 	select REGMAP_MMIO
 	select DMA_SHARED_BUFFER
+	select V4L2_MEM2MEM_DEV
+	select VIDEOBUF2_VMALLOC
 	help
 	  Firmware and Host Firmware Interface support for the SM7150 A5 image
 	  control processor. This initial provider initializes the processor,
 	  checks the supported protocol and PING, and supports runtime shutdown.
 	  Private typed IPE sessions can construct and submit bounded single-frame
-	  NV12 jobs. No media node or userspace command interface is provided.
+	  NV12 jobs. A V4L2 mem2mem video node runs NV12 frames through the
+	  IPE colour stages (colour transform, correction, gamma, chroma
+	  enhancement).
 	  The optional private hardware smoke client is separately configured
 	  and requires explicit opt-in.
 	  The provider binds idle and touches no hardware unless the qcom-icp
