@@ -12,13 +12,16 @@ struct ipe_native_geometry {
 	u32 pixels;
 	u16 stripes;
 	u16 radial_shift;
+	u16 radial_scale;
 };
 
 /* Measured original Pixel host outputs, not expectations computed by the DUT. */
 static const struct ipe_native_geometry ipe_native[] = {
-	{ 128, 96, 7984, 2924, 121184, 12288, 1, 0 },
-	{ 2016, 1512, 14304, 6692, 241824, 3120768, 7, 8 },
-	{ 4032, 3024, 20624, 10460, 362464, 12483072, 13, 10 },
+	{ 128, 96, 7984, 2924, 121184, 12288, 1, 0, 40 },
+	{ 1920, 1080, 13672, 6064, 229760, 2116800, 6, 8, 55 },
+	{ 2016, 1512, 14304, 6692, 241824, 3120768, 7, 8, 42 },
+	{ 3264, 2448, 18096, 8576, 314208, 8166528, 10, 9, 32 },
+	{ 4032, 3024, 20624, 10460, 362464, 12483072, 13, 10, 42 },
 };
 
 static void ipe_stripe_native_sizes(struct kunit *test)
@@ -69,6 +72,28 @@ static void ipe_stripe_native_fields(struct kunit *test)
 	}
 	KUNIT_EXPECT_EQ(test, le32_to_cpu(data->stripes[12].asf.radius_squared), 6350400);
 	KUNIT_EXPECT_EQ(test, le32_to_cpu(data->stripes[12].hnr.radial.radius_squared), 6336296);
+}
+
+static void ipe_stripe_radial_profiles(struct kunit *test)
+{
+	struct icp_ipe_stripe_info info;
+	unsigned int i;
+	int ret;
+
+	for (i = 0; i < ARRAY_SIZE(ipe_native); i++) {
+		const struct ipe_native_geometry *native = &ipe_native[i];
+		struct ipe_striping *data;
+
+		data = kunit_kzalloc(test, native->bytes, GFP_KERNEL);
+		KUNIT_ASSERT_NOT_NULL(test, data);
+		ret = icp_ipe_stripe_generate(data, native->bytes, native->width,
+					      native->height, &info);
+		KUNIT_ASSERT_EQ(test, ret, 0);
+		KUNIT_EXPECT_EQ(test, le16_to_cpu(data->stripes[0].asf.radial_shift),
+				native->radial_shift);
+		KUNIT_EXPECT_EQ(test, le16_to_cpu(data->stripes[0].asf.radial_scale),
+				native->radial_scale);
+	}
 }
 
 static void ipe_stripe_output_partition(struct kunit *test)
@@ -151,6 +176,7 @@ static void ipe_stripe_rejects_noncanonical(struct kunit *test)
 static struct kunit_case ipe_stripe_cases[] = {
 	KUNIT_CASE(ipe_stripe_native_sizes),
 	KUNIT_CASE(ipe_stripe_native_fields),
+	KUNIT_CASE(ipe_stripe_radial_profiles),
 	KUNIT_CASE(ipe_stripe_output_partition),
 	KUNIT_CASE(ipe_stripe_failure_preserves_output),
 	KUNIT_CASE(ipe_stripe_rejects_noncanonical),
