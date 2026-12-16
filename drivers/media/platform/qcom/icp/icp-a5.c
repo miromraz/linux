@@ -36,6 +36,7 @@
 #include "icp-ipe.h"
 #include "icp-ipe-hw.h"
 #include "icp-ipe-job.h"
+#include "icp-ipe-m2m.h"
 #include "icp.h"
 
 /* Stock SM7150 A5 address space, independent of the host DMA domain. */
@@ -181,6 +182,7 @@ struct icp_a5 {
 	int result;
 	atomic_t fault;
 	struct list_head quarantine;
+	struct icp_ipe_m2m *m2m;
 };
 
 /* Failed halt retains its complete non-devm resource owner, not just pages. */
@@ -1734,6 +1736,10 @@ static int icp_probe(struct platform_device *pdev)
 	pm_runtime_mark_last_busy(icp->dev);
 	pm_runtime_put_autosuspend(icp->dev);
 	icp_hw_test_start(icp->dev);
+	/* ponytail: the provider still works without its video node. */
+	icp->m2m = icp_ipe_m2m_register(icp->dev);
+	if (IS_ERR(icp->m2m))
+		dev_warn(icp->dev, "no IPE mem2mem device: %pe\n", icp->m2m);
 	return 0;
 free:
 	platform_set_drvdata(pdev, NULL);
@@ -1747,6 +1753,7 @@ static void icp_remove(struct platform_device *pdev)
 
 	if (!icp)
 		return;
+	icp_ipe_m2m_unregister(icp->m2m);
 	icp_hw_test_cancel(&pdev->dev);
 	mutex_lock(&icp->session_lock);
 	icp->removing = true;
