@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0
 /* CPU-only QCIP output. One immutable transaction at a time owns a gamma bank.
- * Live changes require the experimental Titan170 RUP association opt-in.
+ * Live changes use the Titan170 RUP association; titan170_params_live=0 limits
+ * the parameters to the one set taken at stream start.
  */
 #include <linux/module.h>
 #include <linux/unaligned.h>
@@ -11,9 +12,9 @@
 #include "camss-vfe.h"
 #include "camss-vfe-17x-trace.h"
 
-bool vfe170_params_live;
+bool vfe170_params_live = true;
 module_param_named(titan170_params_live, vfe170_params_live, bool, 0444);
-MODULE_PARM_DESC(titan170_params_live, "Enable experimental Titan170 live QCIP transactions");
+MODULE_PARM_DESC(titan170_params_live, "Apply Titan170 QCIP transactions while streaming (default: 1)");
 
 #define PARAMS_TIMEOUT msecs_to_jiffies(250)
 
