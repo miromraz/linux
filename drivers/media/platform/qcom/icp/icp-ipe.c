@@ -364,7 +364,7 @@ static int icp_ipe_frame_preflight(const struct icp_ipe_config *config,
 		return ret;
 
 	/* A size query runs no vendor code and never writes a stripe buffer. */
-	ret = icp_ipe_stripe_generate(NULL, 0, config->width, config->height, info);
+	ret = icp_ipe_stripe_generate(NULL, 0, config->width, config->height, 0, info);
 	if (ret != -ENOSPC)
 		return ret ?: -EINVAL;
 	if (!info->bytes || info->bytes > U32_MAX ||
@@ -581,7 +581,7 @@ int icp_ipe_frame_build(const struct icp_ipe_config *config,
 		return ret;
 
 	ret = icp_ipe_stripe_generate(buffers->stripes.vaddr, buffers->stripes.size,
-				      config->width, config->height, &info);
+				      config->width, config->height, 0, &info);
 	if (ret)
 		return ret;
 
@@ -637,7 +637,7 @@ int icp_ipe_frame_validate(const struct icp_ipe_config *config,
 	if (ret)
 		return ret;
 	ret = icp_ipe_stripe_validate(buffers->stripes.vaddr, info.bytes,
-				      config->width, config->height, &info);
+				      config->width, config->height, 0, &info);
 	if (ret)
 		return ret;
 	if (!icp_ipe_iq_valid(buffers->iq.vaddr, config, iq))
