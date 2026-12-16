@@ -159,7 +159,8 @@ static struct icp_ipe_job *icp_ipe_job_test_job(struct kunit *test, struct devic
 static void icp_ipe_job_test_layout(struct kunit *test)
 {
 	static const struct icp_ipe_config configs[] = {
-		{ 128, 96, 128 }, { 2016, 1512, 2048 }, { 4032, 3024, 4032 },
+		{ 128, 96, 128 }, { 1920, 1080, 1920 }, { 2016, 1512, 2048 },
+		{ 3264, 2448, 3264 }, { 4032, 3024, 4032 },
 	};
 	struct icp_ipe_requirements requirements = {};
 	struct icp_ipe_job_sizes sizes;
