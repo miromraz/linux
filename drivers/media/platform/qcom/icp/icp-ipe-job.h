@@ -38,7 +38,7 @@ struct icp_ipe_job_region {
  * page reuse by the allocator, but cannot prevent writes to a reused image.
  * Preparation submits no frame and does not consume the caller's references.
  * Optional CCM is copied before any import or wait; NULL preserves bypass.
- * The current runtime client always passes NULL until hardware qualification.
+ * Only the private hardware test clients pass a CCM.
  * Failure leaves *out unchanged.
  */
 int icp_ipe_job_prepare(struct device *dma_dev,
