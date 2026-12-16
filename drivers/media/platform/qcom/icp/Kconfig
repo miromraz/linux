@@ -35,10 +35,7 @@ config VIDEO_QCOM_ICP_HW_TEST
 	help
 	  Build a private, synthetic 128x96 NV12 IPE smoke client. It runs once
 	  only when the qcom-icp enable and hw_test module parameters are both set.
-	  The same opt-in creates the root-only debugfs node qcom-icp/ipe-job,
-	  which runs one IPE frame per ioctl on caller-supplied linear NV12
-	  DMA-BUFs, optionally with a colour correction matrix. It is a bring-up
-	  interface, not a uAPI. A failed transaction can retain its buffers and
-	  power until a cold reset; this is not an image-engine recovery mechanism.
+	  A failed transaction can retain its buffers and power until a cold
+	  reset; this is not an image-engine recovery mechanism.
 
 	  If unsure, say N.

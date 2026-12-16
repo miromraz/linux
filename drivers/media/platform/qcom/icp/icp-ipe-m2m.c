@@ -33,7 +33,7 @@
 #define ICP_M2M_CID_CV		(ICP_M2M_CID_BASE + 3)
 #define ICP_M2M_CID_GAMMA	(ICP_M2M_CID_BASE + 4)
 
-/* Stage bits, as in the debugfs job flags. */
+/* Stage bits of the STAGES control. */
 #define ICP_M2M_STAGE_CCM	BIT(0)
 #define ICP_M2M_STAGE_CST	BIT(1)
 #define ICP_M2M_STAGE_CV	BIT(2)
