@@ -55,11 +55,11 @@ enum AUD_PCM_WLEN {
 	AUD_PCM_WLEN_PCM_64_BCK_CYCLES = 1
 };
 
-enum AUD_PCM_MODE {
-	AUD_PCM_MODE_PCM_MODE_8K = 0,
-	AUD_PCM_MODE_PCM_MODE_16K = 1,
-	AUD_PCM_MODE_PCM_MODE_32K = 2,
-	AUD_PCM_MODE_PCM_MODE_48K = 3,
+enum {
+	MTK_AFE_PCM_RATE_8K = 0,
+	MTK_AFE_PCM_RATE_16K = 1,
+	MTK_AFE_PCM_RATE_32K = 2,
+	MTK_AFE_PCM_RATE_48K = 3,
 };
 
 enum AUD_PCM_FMT {
@@ -78,6 +78,24 @@ enum AUD_PCM_EN {
 	AUD_PCM_EN_DISABLE = 0,
 	AUD_PCM_EN_ENABLE = 1
 };
+
+static unsigned int pcm_rate_transform(struct device *dev, unsigned int rate)
+{
+	switch (rate) {
+	case 8000:
+		return MTK_AFE_PCM_RATE_8K;
+	case 16000:
+		return MTK_AFE_PCM_RATE_16K;
+	case 32000:
+		return MTK_AFE_PCM_RATE_32K;
+	case 48000:
+		return MTK_AFE_PCM_RATE_48K;
+	default:
+		dev_warn(dev, "%s(), rate %u invalid, use %d!!!\n",
+			 __func__, rate, MTK_AFE_PCM_RATE_48K);
+		return MTK_AFE_PCM_RATE_48K;
+	}
+}
 
 /* dai component */
 static const struct snd_kcontrol_new mtk_pcm_1_playback_ch1_mix[] = {
@@ -186,7 +204,7 @@ static int mtk_dai_pcm_hw_params(struct snd_pcm_substream *substream,
 	struct snd_soc_dapm_widget *p = snd_soc_dai_get_widget_playback(dai);
 	struct snd_soc_dapm_widget *c = snd_soc_dai_get_widget_capture(dai);
 	unsigned int rate = params_rate(params);
-	unsigned int rate_reg = mt6797_rate_transform(afe->dev, rate, dai->id);
+	unsigned int rate_reg = pcm_rate_transform(afe->dev, rate);
 	unsigned int pcm_con = 0;
 
 	dev_dbg(afe->dev, "%s(), id %d, stream %d, rate %d, rate_reg %d, widget active p %d, c %d\n",
