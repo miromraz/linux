@@ -11,6 +11,12 @@
 #define ICP_IPE_MAX_BATCH		16
 #define ICP_IPE_INPUT_FULL		0
 #define ICP_IPE_OUTPUT_DISPLAY		8
+/* TF reference ports: fwdefs.h IPE_IO_IMAGES FULL_REF in/out; absent from the config while TF is off. */
+#define ICP_IPE_INPUT_FULL_REF		4
+#define ICP_IPE_OUTPUT_FULL_REF		10
+/* TF register block: IPE_IPE_0_NPS_CLC_TF_TF_CONFIG_0, IPETFReg17xLength words (camxipetf10titan17x.cpp). */
+#define ICP_IPE_TF_REG_BASE		0x2e68
+#define ICP_IPE_TF_REGS			94
 #define ICP_IPE_FORMAT_LINEAR_NV12	20
 #define ICP_IPE_NUM_PROGRAM_ARRAYS	12
 #define ICP_IPE_MAX_PROGRAMS		3
@@ -18,6 +24,7 @@
 #define ICP_IPE_PROGRAM_GLUT_LUT	12
 #define ICP_IPE_PROGRAM_ASF_LUT		14
 #define ICP_IPE_PROGRAM_ANR		18
+#define ICP_IPE_PROGRAM_TF		19
 #define ICP_IPE_PROGRAM_GENERIC		20
 #define ICP_IPE_PROGRAM_SKIP		255
 #define ICP_IPE_IMAGE_IOVA		0x10c00000U

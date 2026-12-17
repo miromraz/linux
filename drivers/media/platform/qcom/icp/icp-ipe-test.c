@@ -256,6 +256,25 @@ static void ipe_empty_and_skip(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, ipe_test_validate(frame), -EINVAL);
 }
 
+/* TF names match the stock firmware definitions and a TF-off frame carries no TF state. */
+static void ipe_tf_names_and_off(struct kunit *test)
+{
+	struct ipe_test_frame *frame = ipe_test_alloc(test, 128, 96);
+	struct icp_ipe_frame_package *package;
+	unsigned int i;
+
+	KUNIT_EXPECT_EQ(test, ICP_IPE_INPUT_FULL_REF, ICP_IPE_INPUT_FULL + 4);
+	KUNIT_EXPECT_EQ(test, ICP_IPE_OUTPUT_FULL_REF, ICP_IPE_OUTPUT_DISPLAY + 2);
+	KUNIT_EXPECT_EQ(test, ICP_IPE_PROGRAM_TF, ICP_IPE_PROGRAM_ANR + 1);
+	KUNIT_ASSERT_NOT_NULL(test, frame);
+	KUNIT_ASSERT_EQ(test, ipe_test_build(frame), 0);
+	package = frame->buffers.package.vaddr;
+	for (i = 4; i < 8; i++) {
+		KUNIT_EXPECT_EQ(test, le32_to_cpu(package->array[i].count), 1);
+		KUNIT_EXPECT_EQ(test, le32_to_cpu(package->array[i].program[0].type), ICP_IPE_PROGRAM_SKIP);
+	}
+}
+
 static void ipe_unused_ports_and_iq(struct kunit *test)
 {
 	struct ipe_test_frame *frame = ipe_test_alloc(test, 128, 96);
@@ -1127,6 +1146,7 @@ static struct kunit_case icp_ipe_cases[] = {
 	KUNIT_CASE(ipe_alias_and_preflight),
 	KUNIT_CASE(ipe_relative_arrays),
 	KUNIT_CASE(ipe_empty_and_skip),
+	KUNIT_CASE(ipe_tf_names_and_off),
 	KUNIT_CASE(ipe_unused_ports_and_iq),
 	KUNIT_CASE(ipe_stripe_relocation),
 	{}
