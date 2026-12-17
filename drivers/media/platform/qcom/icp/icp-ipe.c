@@ -130,6 +130,104 @@ static const u32 icp_ipe_asf_reg_mask[ICP_IPE_ASF_REGS] = {
 	0x3fc73fcf,
 };
 
+/* Bits the hardware fields of each ANR register occupy (titan170_ipe.h field masks). */
+static const u32 icp_ipe_anr_reg_mask[ICP_IPE_ANR_REGS] = {
+	0x00000003, 0x00000003, 0x0000003f, 0x0000003f,
+	0x00007fff, 0x0003ffff, 0x0003ffff, 0x00003fff,
+	0x000003ff, 0x000003ff, 0x000000f8, 0x000000f8,
+	0x00ffffff, 0x03ffffff, 0x00ffffff, 0x03ffffff,
+	0x00ffffff, 0x00ffffff, 0x00003fff, 0x00003fff,
+	0x000000ff, 0x0000ffff, 0x0000003f, 0x0000001f,
+	0x01ffffff, 0x000effff, 0x7fffffff, 0x0003ffff,
+	0x7fffffff, 0x7fffffff, 0x0003ffff, 0x7fffffff,
+	0x0003ffff, 0x00000001, 0x00000001, 0x00000001,
+	0x0000001f, 0x00000007, 0x0000000f, 0x0000000f,
+	0x0000001f, 0x0000003f, 0x00000007, 0x000fffff,
+	0x003fffff, 0x003fffff, 0x00000001, 0x00000001,
+	0x00000001, 0x00000001, 0x0000007f, 0x00000fff,
+	0xffffffff, 0xffffffff, 0xffffffff, 0xffffffff,
+	0xffffffff, 0xffffffff, 0xffffffff, 0xffffffff,
+	0xffffffff, 0xffffffff, 0x0000ffff, 0x0000ffff,
+	0x0000ffff, 0x0000ffff, 0x0000ffff, 0x0000ffff,
+	0x00000001, 0x000ffffe, 0x00000003, 0x0000c007,
+	0x0000000f, 0x0000377f, 0x3fffffff, 0x3fffffff,
+	0x3fffffff, 0x3fffffff, 0x3fffffff, 0x3fffffff,
+	0x003ff3ff, 0x003ff3ff, 0x07ff07ff, 0x07ff07ff,
+	0x07ff07ff, 0x07ff07ff, 0x07ff07ff, 0x07ff07ff,
+	0x07ff07ff, 0x07ff07ff, 0x000007ff, 0x07ff07ff,
+	0x07ff07ff, 0x07ff07ff, 0x07ff07ff, 0x07ff07ff,
+	0x07ff07ff, 0x07ff07ff, 0x07ff07ff, 0x000007ff,
+	0x07ff07ff, 0x07ff07ff, 0x07ff07ff, 0x07ff07ff,
+	0x07ff07ff, 0x07ff07ff, 0x07ff07ff, 0x07ff07ff,
+	0x000007ff, 0x07ff07ff, 0x07ff07ff, 0x07ff07ff,
+	0x07ff07ff, 0x07ff07ff, 0x07ff07ff, 0x07ff07ff,
+	0x07ff07ff, 0x000007ff, 0xffffffff, 0xffffffff,
+	0xffffffff, 0xffffffff, 0xffffffff, 0xffffffff,
+	0xffffffff, 0xffffffff, 0x000000ff, 0x0000007f,
+	0x00000007, 0x00000007, 0x3fffffff, 0x3fffffff,
+	0x3fffffff, 0x3fffffff, 0x3fffffff, 0x000fffff,
+	0x07ff07ff, 0x07ff07ff, 0x07ff07ff, 0x07ff07ff,
+	0x003ff3ff, 0xffffffff, 0xffffffff, 0xffffffff,
+	0xffffffff, 0x000000ff, 0x1ff7fdff, 0x1ff7fdff,
+	0x0007fdff, 0x0000ffff, 0xffffffff, 0xffffffff,
+	0xffffffff, 0xffffffff, 0x000000ff, 0x1ff7fdff,
+	0x1ff7fdff, 0x0007fdff, 0x0000ffff, 0x0000007f,
+	0x00000007, 0x00000007, 0x3fffffff, 0x3fffffff,
+	0x3fffffff, 0x3fffffff, 0x3fffffff, 0x000fffff,
+	0x07ff07ff, 0x07ff07ff, 0x07ff07ff, 0x07ff07ff,
+	0x003ff3ff, 0xffffffff, 0xffffffff, 0xffffffff,
+	0xffffffff, 0x000000ff, 0x1ff7fdff, 0x1ff7fdff,
+	0x0007fdff, 0x0000ffff, 0xffffffff, 0xffffffff,
+	0xffffffff, 0xffffffff, 0x000000ff, 0x1ff7fdff,
+	0x1ff7fdff, 0x0007fdff, 0x0000ffff, 0x0001f0ff,
+	0x7ffffedb, 0x7ffffedb, 0x00ffffff, 0x00ffffff,
+	0x000000ff, 0xffffffff, 0x0000ffff, 0x0001ffff,
+	0x0001ffff, 0x0001ffff, 0x00007fff, 0x00007fff,
+	0x0001ffff, 0x0001ffff, 0x00007fff, 0x00007fff,
+	0x3fffffff, 0x3fffffff, 0x3fffffff, 0x3fffffff,
+	0x3fffffff, 0x3fffffff, 0x3fffffff, 0x3fffffff,
+	0x3fffffff, 0x001f87eb, 0x0000ffff, 0x00ffffff,
+	0x0fff0fff, 0x07ff1fff, 0x00003fff, 0x0000003f,
+	0x0000007f, 0x00ffffff, 0x000003ff, 0x0ffff3ff,
+	0x0ffff3ff, 0x0000ffff, 0x0000ffff, 0xffffffff,
+	0x0000ffff, 0x0001ffff, 0x00007fff, 0x00007fff,
+	0x00007fff, 0x00007fff, 0x0001ffff, 0x0001ffff,
+	0x00007fff, 0x00007fff, 0x00ffffff, 0x00ffffff,
+	0x00ffffff, 0x00ffffff, 0x00ffffff, 0x00ffffff,
+	0x00ffffff, 0x00ffffff, 0x00ffffff, 0x00ffffff,
+	0x00000001, 0x0000003f, 0x00000001, 0x0000000f,
+	0x3fffffff, 0x0000001f, 0x003fffff, 0x003fffff,
+	0x000007ff, 0x003fffff, 0x003fffff, 0x000007ff,
+	0x0000001f, 0x003fffff, 0x003fffff, 0x000007ff,
+	0x003fffff, 0x003fffff, 0x000007ff, 0x3fffffff,
+	0x000fffff, 0x3fffffff, 0x000fffff, 0x000fffff,
+	0xffffffff, 0x000000ff, 0x003fffff, 0x003fffff,
+	0x000007ff, 0x003fffff, 0x003fffff, 0x000007ff,
+	0x003fffff, 0x003fffff, 0x000007ff, 0x07ffffff,
+	0x0003ffff, 0x07ffffff, 0x0003ffff, 0x003fffff,
+	0x003fffff, 0x000007ff, 0x003fffff, 0x003fffff,
+	0x000007ff, 0x003fffff, 0x003fffff, 0x000007ff,
+	0x07ffffff, 0x0003ffff, 0x07ffffff, 0x0003ffff,
+	0xffffffff, 0x000000ff, 0xffffffff, 0x000000ff,
+	0xffffffff, 0x000000ff, 0xffffffff, 0xffffffff,
+	0xffffffff, 0x0000ffff, 0xffffffff, 0xffffffff,
+	0x0000ffff, 0x00ff00ff, 0x00ff00ff, 0x000000ff,
+	0x000fffff, 0x00ff00ff, 0x00ff00ff, 0x000000ff,
+	0x00077777, 0x0000001f, 0x0000000f,
+};
+
+static int icp_ipe_anr_validate(const struct icp_ipe_anr *anr)
+{
+	unsigned int i;
+
+	if (anr->params[0] != 1)
+		return -ERANGE;
+	for (i = 0; i < ICP_IPE_ANR_REGS; i++)
+		if (anr->reg[i] & ~icp_ipe_anr_reg_mask[i])
+			return -ERANGE;
+	return 0;
+}
+
 static int icp_ipe_asf_validate(const struct icp_ipe_asf *asf)
 {
 	unsigned int i, row;
@@ -152,16 +250,20 @@ static int icp_ipe_asf_validate(const struct icp_ipe_asf *asf)
 bool icp_ipe_iq_active(const struct icp_ipe_iq *iq)
 {
 	return iq && (iq->ccm_enable || iq->cst_enable || iq->glut_enable || iq->cv_enable ||
-		      iq->asf_enable);
+		      iq->asf_enable || iq->anr_enable);
 }
 
-/* The ASF modules that change the stripes, for icp_ipe_stripe_generate(). */
+/* The modules that change the stripes (ASF layers, ANR), for icp_ipe_stripe_generate(). */
 u32 icp_ipe_iq_stripe_asf(const struct icp_ipe_iq *iq)
 {
 	u32 flags = 0;
 
-	if (!iq || !iq->asf_enable)
+	if (!iq)
 		return 0;
+	if (iq->anr_enable)
+		flags |= ICP_IPE_STRIPE_ANR;
+	if (!iq->asf_enable)
+		return flags;
 	if (iq->asf.params[ICP_IPE_ASF_LAYER_1_EN])
 		flags |= ICP_IPE_STRIPE_ASF_LAYER1;
 	if (iq->asf.params[ICP_IPE_ASF_LAYER_2_EN])
@@ -189,6 +291,8 @@ int icp_ipe_iq_validate(const struct icp_ipe_iq *iq)
 		ret = icp_ipe_glut_validate(&iq->glut);
 	if (!ret && iq->asf_enable)
 		ret = icp_ipe_asf_validate(&iq->asf);
+	if (!ret && iq->anr_enable)
+		ret = icp_ipe_anr_validate(&iq->anr);
 	return ret;
 }
 
@@ -344,6 +448,27 @@ static void icp_ipe_asf_lut_build(struct icp_ipe_iq_program *program, u64 iova,
 	}
 }
 
+/* ANR registers: nine continuous runs (see struct icp_ipe_anr). */
+static void icp_ipe_anr_build(struct icp_ipe_iq_program *program, const struct icp_ipe_anr *anr)
+{
+	static const struct {
+		u16 offset;
+		u8 count;
+	} runs[ICP_IPE_ANR_RUNS] = {
+		{ 0x1c70, 1 }, { 0x1c80, 32 }, { 0x1d00, 1 }, { 0x1d40, 12 }, { 0x1d70, 22 },
+		{ 0x1dd0, 14 }, { 0x1e28, 45 }, { 0x1edc, 125 }, { 0x20f0, 75 },
+	};
+	__le32 *p = program->anr;
+	const u32 *reg = anr->reg;
+	unsigned int i, j;
+
+	for (i = 0; i < ARRAY_SIZE(runs); i++) {
+		p = icp_ipe_reg_cont(p, runs[i].offset, runs[i].count);
+		for (j = 0; j < runs[i].count; j++)
+			*p++ = cpu_to_le32(*reg++);
+	}
+}
+
 /* Byte lengths of the pre-LTM and post-LTM register streams. */
 static void icp_ipe_iq_program_build(struct icp_ipe_iq_program *program, u64 iova,
 				     const struct icp_ipe_iq *iq,
@@ -370,6 +495,8 @@ static void icp_ipe_iq_program_build(struct icp_ipe_iq_program *program, u64 iov
 		icp_ipe_glut_build(program, iova, &iq->glut);
 	if (iq->asf_enable)
 		icp_ipe_asf_lut_build(program, iova, &iq->asf);
+	if (iq->anr_enable)
+		icp_ipe_anr_build(program, &iq->anr);
 }
 
 static u64 icp_ipe_base_length(u64 iova, size_t bytes)
@@ -581,6 +708,9 @@ static void icp_ipe_iq_init(struct icp_ipe_iq_settings *iq,
 	if (active && stages->asf_enable)
 		for (i = 0; i < ICP_IPE_ASF_PARAMS; i++)
 			iq->asf[i] = cpu_to_le32(stages->asf.params[i]);
+	if (active && stages->anr_enable)
+		for (i = 0; i < ICP_IPE_ANR_PARAMS; i++)
+			iq->anr[i] = cpu_to_le32(stages->anr.params[i]);
 }
 
 static bool icp_ipe_iq_valid(const struct icp_ipe_iq_settings *iq,
@@ -625,6 +755,7 @@ static void icp_ipe_arrays_fill(struct icp_ipe_program_array *arrays,
 	u64 iova = buffers->iq_program.iova;
 	bool glut = icp_ipe_iq_active(iq) && iq->glut_enable;
 	bool asf = icp_ipe_iq_active(iq) && iq->asf_enable;
+	bool anr = icp_ipe_iq_active(iq) && iq->anr_enable;
 	unsigned int i;
 
 	memset(arrays, 0, ICP_IPE_NUM_PROGRAM_ARRAYS * sizeof(*arrays));
@@ -633,6 +764,13 @@ static void icp_ipe_arrays_fill(struct icp_ipe_program_array *arrays,
 					 &pre_bytes, &post_bytes);
 	for (i = 0; i < ICP_IPE_NUM_PROGRAM_ARRAYS; i++) {
 		array = &arrays[i];
+		if (i == ICP_IPE_ARRAY_ANR_FULL && anr) {
+			/* ANR full pass; the three lower passes stay SKIP. */
+			icp_ipe_program_set(array, ICP_IPE_PROGRAM_ANR,
+					    iova + offsetof(struct icp_ipe_iq_program, anr),
+					    sizeof_field(struct icp_ipe_iq_program, anr));
+			continue;
+		}
 		if (i == ICP_IPE_ARRAY_PRE_LTM && pre_bytes) {
 			icp_ipe_program_set(array, ICP_IPE_PROGRAM_GENERIC, iova + pre, pre_bytes);
 			continue;
