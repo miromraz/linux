@@ -38,7 +38,9 @@ extern bool vfe170_tlbg;
 #define VFE_TL_BG_COLS 32
 #define VFE_TL_BG_ROWS 24
 #define VFE_TL_BG_REGIONS (VFE_TL_BG_COLS * VFE_TL_BG_ROWS)
-#define VFE_TL_BG_OFFSET (VFE_HDR_BHIST_OFFSET + VFE_HDR_BHIST_DMA_SIZE)
+/* Stock emulation puts it after the HDR blocks, the awbbg modes right behind the BG. */
+#define VFE_TL_BG_OFFSET (vfe170_3a ? VFE_HDR_BHIST_OFFSET + VFE_HDR_BHIST_DMA_SIZE : \
+			  VFE_STATS_DMA_SIZE + VFE_BG_DMA_SIZE)
 #define VFE_TL_BG_DMA_SIZE (VFE_TL_BG_REGIONS * 24)
 #define VFE_TL_BG_BLOCK_SIZE (sizeof(struct camss_stats_awb_bg) + \
 	VFE_TL_BG_REGIONS * sizeof(struct camss_ife_bg_region_stats))
@@ -53,14 +55,14 @@ static inline size_t vfe_stats_payload_size(void)
 	return sizeof(struct vfe_bhist_buffer) +
 		(vfe_stats_has_bg() ? VFE_BG_BLOCK_SIZE : 0) +
 		(vfe170_3a ? VFE_BG_BLOCK_SIZE + sizeof(struct camss_stats_hdr_bhist) : 0) +
-		(vfe170_3a && vfe170_tlbg ? VFE_TL_BG_BLOCK_SIZE : 0);
+		(vfe170_tlbg ? VFE_TL_BG_BLOCK_SIZE : 0);
 }
 
 static inline size_t vfe_stats_dma_size(void)
 {
 	return VFE_STATS_DMA_SIZE + (vfe_stats_has_bg() ? VFE_BG_DMA_SIZE : 0) +
 		(vfe170_3a ? VFE_BG_DMA_SIZE + VFE_HDR_BHIST_DMA_SIZE : 0) +
-		(vfe170_3a && vfe170_tlbg ? VFE_TL_BG_DMA_SIZE : 0);
+		(vfe170_tlbg ? VFE_TL_BG_DMA_SIZE : 0);
 }
 
 struct vfe_bg_geometry {
@@ -84,6 +86,8 @@ struct vfe_stats {
 	u32 bg_mbus_code;
 	bool bg_scale_verified;
 	struct vfe_bg_geometry bg;
+	/* Tintless grid, only used outside the stock emulation. */
+	struct vfe_bg_geometry tl;
 };
 
 extern bool vfe170_bhist;
