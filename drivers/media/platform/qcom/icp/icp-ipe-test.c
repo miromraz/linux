@@ -979,7 +979,129 @@ static void ipe_anr_programs(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, ipe_test_ccm_validate(frame, iq), -EINVAL);
 }
 
+static const struct {
+	unsigned int words;
+	u32 mask;
+} ipe_ltm_tables[ICP_IPE_LTM_TABLES] = {
+	{ 12, 0xffff },
+	{ 64, 0xffffff }, { 64, 0xffffff }, { 64, 0xffffff }, { 64, 0xffffff },
+	{ 64, 0xffffff }, { 16, 0xffffff }, { 16, 0xffffff },
+	{ 64, 0xfffffff }, { 64, 0xfffffff }, { 64, 0xfffffff }, { 64, 0xfffffff },
+	{ 64, 0xfffffff },
+};
+
+static struct icp_ipe_iq *ipe_test_ltm(struct kunit *test)
+{
+	struct icp_ipe_iq *iq = kunit_kzalloc(test, sizeof(*iq), GFP_KERNEL);
+	unsigned int t, i, n = 0;
+
+	if (!iq)
+		return NULL;
+	iq->ltm_enable = true;
+	iq->ltm.params[0] = 1;
+	for (i = 1; i < ICP_IPE_LTM_PARAMS; i++)
+		iq->ltm.params[i] = 1;
+	for (t = 0; t < ICP_IPE_LTM_TABLES; t++)
+		for (i = 0; i < ipe_ltm_tables[t].words; i++, n++)
+			iq->ltm.lut[n] = (0x9e3779b9u * (n + 1)) & ipe_ltm_tables[t].mask;
+	return iq;
+}
+
+/* Every table word and parameter rejects the first bit outside its hardware field. */
+static void ipe_ltm_ranges(struct kunit *test)
+{
+	static const u32 param_max[ICP_IPE_LTM_PARAMS] = {
+		1, 1, 1, 1, 0xf, 0x3f, 0x3f, 0x3f, 0x7f, 0x3ff, 0x3ff,
+		7, 7, 7, 3, 3, 3, 0x1f, 0xfff, 1, 1, 1, 1,
+	};
+	struct icp_ipe_iq *iq = ipe_test_ltm(test);
+	unsigned int t, i, n = 0;
+
+	KUNIT_ASSERT_NOT_NULL(test, iq);
+	KUNIT_EXPECT_EQ(test, icp_ipe_iq_validate(iq), 0);
+	for (i = 0; i < ICP_IPE_LTM_PARAMS; i++) {
+		u32 saved = iq->ltm.params[i];
+
+		iq->ltm.params[i] = param_max[i];
+		KUNIT_EXPECT_EQ(test, icp_ipe_iq_validate(iq), 0);
+		iq->ltm.params[i] = param_max[i] + 1;
+		KUNIT_EXPECT_EQ(test, icp_ipe_iq_validate(iq), -ERANGE);
+		iq->ltm.params[i] = saved;
+	}
+	for (t = 0; t < ICP_IPE_LTM_TABLES; t++)
+		for (i = 0; i < ipe_ltm_tables[t].words; i++, n++) {
+			u32 saved = iq->ltm.lut[n];
+
+			iq->ltm.lut[n] = ipe_ltm_tables[t].mask;
+			KUNIT_EXPECT_EQ(test, icp_ipe_iq_validate(iq), 0);
+			iq->ltm.lut[n] = ipe_ltm_tables[t].mask + 1;
+			KUNIT_EXPECT_EQ(test, icp_ipe_iq_validate(iq), -ERANGE);
+			iq->ltm.lut[n] = saved;
+		}
+	KUNIT_EXPECT_EQ(test, n, ICP_IPE_LTM_LUT_WORDS);
+	/* Image processing stays an LTM stripe flag; the original always collects data. */
+	KUNIT_EXPECT_EQ(test, icp_ipe_iq_stripe_asf(iq), ICP_IPE_STRIPE_LTM);
+	iq->ltm.params[ICP_IPE_LTM_IP_EN] = 0;
+	KUNIT_EXPECT_EQ(test, icp_ipe_iq_stripe_asf(iq), 0);
+	iq->ltm.params[ICP_IPE_LTM_IP_EN] = 1;
+	iq->ltm.params[ICP_IPE_LTM_DC_EN] = 0;
+	KUNIT_EXPECT_EQ(test, icp_ipe_iq_validate(iq), -ERANGE);
+	iq->ltm.params[ICP_IPE_LTM_DC_EN] = 1;
+	iq->ltm.params[0] = 0;
+	KUNIT_EXPECT_EQ(test, icp_ipe_iq_validate(iq), -ERANGE);
+	iq->ltm_enable = false;
+	KUNIT_EXPECT_EQ(test, icp_ipe_iq_validate(iq), 0);
+	KUNIT_EXPECT_FALSE(test, icp_ipe_iq_active(iq));
+}
+
+/* The thirteen DMI uploads, the pre-LTM program array and the firmware words. */
+static void ipe_ltm_programs(struct kunit *test)
+{
+	struct ipe_test_frame *frame = ipe_test_ccm_alloc(test);
+	struct icp_ipe_iq *iq = ipe_test_ltm(test);
+	const struct icp_ipe_frame_package *package;
+	const struct icp_ipe_program_array *array;
+	const u8 *bytes;
+	unsigned int t, i, n = 0;
+
+	KUNIT_ASSERT_NOT_NULL(test, frame);
+	KUNIT_ASSERT_NOT_NULL(test, iq);
+	KUNIT_ASSERT_EQ(test, ipe_test_ccm_build(frame, iq), 0);
+	KUNIT_EXPECT_EQ(test, ipe_test_ccm_validate(frame, iq), 0);
+	bytes = frame->buffers.iq_program.vaddr;
+	for (t = 0; t < ICP_IPE_LTM_TABLES; t++) {
+		const u8 *dmi = bytes + offsetof(struct icp_ipe_iq_program, ltm_dmi) + 12 * t;
+
+		KUNIT_EXPECT_EQ(test, get_unaligned_le32(dmi), 0x01000000 | (4 * ipe_ltm_tables[t].words - 1));
+		KUNIT_EXPECT_EQ(test, get_unaligned_le32(dmi + 4),
+				0x16000000 + offsetof(struct icp_ipe_iq_program, ltm_lut) + 4 * n);
+		KUNIT_EXPECT_EQ(test, get_unaligned_le32(dmi + 8), 0x5c08 | ((t + 1) << 24));
+		for (i = 0; i < ipe_ltm_tables[t].words; i++, n++)
+			KUNIT_EXPECT_EQ(test, get_unaligned_le32(bytes +
+				offsetof(struct icp_ipe_iq_program, ltm_lut) + 4 * n), iq->ltm.lut[n]);
+	}
+	KUNIT_EXPECT_EQ(test, n, ICP_IPE_LTM_LUT_WORDS);
+
+	package = frame->buffers.package.vaddr;
+	array = &package->array[ICP_IPE_ARRAY_PRE_LTM];
+	KUNIT_EXPECT_EQ(test, le32_to_cpu(array->count), 1);
+	KUNIT_EXPECT_EQ(test, le32_to_cpu(array->program[0].type), 11);
+	KUNIT_EXPECT_EQ(test, le32_to_cpu(array->program[0].uid), 0);
+	KUNIT_EXPECT_EQ(test, le64_to_cpu(array->program[0].base_length),
+			(0x16000000ULL + offsetof(struct icp_ipe_iq_program, ltm_dmi)) |
+			((u64)(4 * 3 * ICP_IPE_LTM_TABLES - 1) << 44));
+	bytes = frame->buffers.iq.vaddr;
+	for (i = 0; i < ICP_IPE_LTM_PARAMS; i++)
+		KUNIT_EXPECT_EQ(test, get_unaligned_le32(bytes + 2096 + 4 * i), iq->ltm.params[i]);
+	/* A changed table word no longer matches. */
+	put_unaligned_le32(1, frame->buffers.iq_program.vaddr +
+			   offsetof(struct icp_ipe_iq_program, ltm_lut) + 4 * 100);
+	KUNIT_EXPECT_EQ(test, ipe_test_ccm_validate(frame, iq), -EINVAL);
+}
+
 static struct kunit_case icp_ipe_cases[] = {
+	KUNIT_CASE(ipe_ltm_ranges),
+	KUNIT_CASE(ipe_ltm_programs),
 	KUNIT_CASE(ipe_anr_ranges),
 	KUNIT_CASE(ipe_anr_programs),
 	KUNIT_CASE(ipe_asf_ranges),
