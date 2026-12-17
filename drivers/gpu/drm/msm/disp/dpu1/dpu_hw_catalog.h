@@ -163,6 +163,8 @@ enum {
 	u32 base; \
 	u32 len
 
+#define SSPP_SCALER_VER(maj, min) (((maj) << 16) | (min))
+
 /**
  * struct dpu_scaler_blk: Scaler information
  * @name: string name for debug purposes
