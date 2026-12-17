@@ -13,6 +13,7 @@
 #include <linux/phy/phy.h>
 #include <linux/platform_device.h>
 #include <linux/reset.h>
+#include <linux/unaligned.h>
 #include <linux/units.h>
 
 #include <video/mipi_display.h>
@@ -102,6 +103,7 @@
 #define DSI_RX_DATA1		0x78
 #define DSI_RX_DATA2		0x7c
 #define DSI_RX_DATA3		0x80
+#define DSI_RX_FIFO_SIZE	16
 
 #define DSI_RACK		0x84
 #define RACK				BIT(0)
@@ -1137,7 +1139,7 @@ static void mtk_dsi_wait_for_idle(struct mtk_dsi *dsi)
 	}
 }
 
-static u32 mtk_dsi_recv_cnt(u8 type, u8 *read_data)
+static u32 mtk_dsi_recv_cnt(u8 type, const u8 *read_data)
 {
 	switch (type) {
 	case MIPI_DSI_RX_GENERIC_SHORT_READ_RESPONSE_1BYTE:
@@ -1148,7 +1150,7 @@ static u32 mtk_dsi_recv_cnt(u8 type, u8 *read_data)
 		return 2;
 	case MIPI_DSI_RX_GENERIC_LONG_READ_RESPONSE:
 	case MIPI_DSI_RX_DCS_LONG_READ_RESPONSE:
-		return read_data[1] + read_data[2] * 16;
+		return get_unaligned_le16(&read_data[1]);
 	case MIPI_DSI_RX_ACKNOWLEDGE_AND_ERROR_REPORT:
 		DRM_INFO("type is 0x02, try again\n");
 		break;
@@ -1158,6 +1160,31 @@ static u32 mtk_dsi_recv_cnt(u8 type, u8 *read_data)
 	}
 
 	return 0;
+}
+
+static size_t mtk_dsi_recv_offset(u8 type)
+{
+	switch (type) {
+	case MIPI_DSI_RX_GENERIC_LONG_READ_RESPONSE:
+	case MIPI_DSI_RX_DCS_LONG_READ_RESPONSE:
+		return 4;
+	default:
+		return 1;
+	}
+}
+
+static size_t mtk_dsi_recv_copy(const u8 *read_data, void *rx_buf,
+				size_t rx_len)
+{
+	size_t offset = mtk_dsi_recv_offset(read_data[0]);
+	size_t recv_cnt;
+
+	recv_cnt = mtk_dsi_recv_cnt(read_data[0], read_data);
+	recv_cnt = min3(recv_cnt, DSI_RX_FIFO_SIZE - offset, rx_len);
+	if (recv_cnt)
+		memcpy(rx_buf, &read_data[offset], recv_cnt);
+
+	return recv_cnt;
 }
 
 static void mtk_dsi_cmdq(struct mtk_dsi *dsi, const struct mipi_dsi_msg *msg)
@@ -1220,8 +1247,7 @@ static ssize_t mtk_dsi_host_transfer(struct mipi_dsi_host *host,
 	struct mtk_dsi *dsi = host_to_dsi(host);
 	struct drm_device *drm = dsi->bridge.dev;
 	ssize_t recv_cnt;
-	u8 read_data[16];
-	void *src_addr;
+	u8 read_data[DSI_RX_FIFO_SIZE];
 	u8 irq_flag = CMD_DONE_INT_FLAG;
 	u32 dsi_mode;
 	int ret, i;
@@ -1254,24 +1280,10 @@ static ssize_t mtk_dsi_host_transfer(struct mipi_dsi_host *host,
 		goto restore_dsi_mode;
 	}
 
-	for (i = 0; i < 16; i++)
+	for (i = 0; i < DSI_RX_FIFO_SIZE; i++)
 		*(read_data + i) = readb(dsi->regs + DSI_RX_DATA0 + i);
 
-	recv_cnt = mtk_dsi_recv_cnt(read_data[0], read_data);
-
-	if (MTK_DSI_IS_LONG_RESP(read_data[0]))
-		src_addr = &read_data[4];
-	else
-		src_addr = &read_data[1];
-
-	if (recv_cnt > 10)
-		recv_cnt = 10;
-
-	if (recv_cnt > msg->rx_len)
-		recv_cnt = msg->rx_len;
-
-	if (recv_cnt)
-		memcpy(msg->rx_buf, src_addr, recv_cnt);
+	recv_cnt = mtk_dsi_recv_copy(read_data, msg->rx_buf, msg->rx_len);
 
 	drm_info(drm, "dsi get %zd byte data from the panel address(0x%x)\n",
 		 recv_cnt, *((u8 *)(msg->tx_buf)));
