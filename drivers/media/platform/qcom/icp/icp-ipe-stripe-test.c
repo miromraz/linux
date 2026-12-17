@@ -133,7 +133,7 @@ static void ipe_stripe_output_partition(struct kunit *test)
 	}
 }
 
-/* SHA-256 of the whole striping buffer, measured with the original routine, ASF on. */
+/* SHA-256 of the whole striping buffer, measured with the original routine, ASF and ANR on. */
 struct ipe_asf_geometry {
 	u32 asf;
 	u32 margin;
@@ -209,6 +209,30 @@ static const struct ipe_asf_geometry ipe_asf_native[] = {
 	  "501b45b014327488c0062c113a4d5a2b37cb67768229c6183733648ec58ca94f" },
 	{ 15, 16, 4032, 3024, 14, 13450752,
 	  "378988c50cf8ce7f29247d3320a4762c571f5483fa78542abe27ac18070d3e36" },
+	{ 16, 16, 1920, 1080, 7, 2280960,
+	  "4a6066121d166ab391641f81492ec5df4e702825d8bb661d5778f21b86ba70fb" },
+	{ 16, 16, 2016, 1512, 7, 3338496,
+	  "b45922dcd9a6710944a3d2c1b6a492475194209243305adaaf92a16829a236d2" },
+	{ 16, 16, 3264, 2448, 11, 8773632,
+	  "bd85260f42c806a0343301c746f101f39bf5482b339e5388c0f3b159af31ecd6" },
+	{ 16, 16, 4032, 3024, 14, 13450752,
+	  "ee279fdc6380cfc877e6c135302a41037714bc57e723c560610b9f6b4a303860" },
+	{ 17, 20, 2016, 1512, 7, 3411072,
+	  "53334d72cd762fdbda6ebf417f24b99d71c7a3783fd182fbe33fd0d111b23743" },
+	{ 17, 20, 4032, 3024, 14, 13765248,
+	  "1472921e2a32d698b9ee8b203d398e49dc1ea554a949835c1303ed5f8c62f703" },
+	{ 26, 26, 2016, 1512, 8, 3598560,
+	  "4022fb00f11d1f85ccd43639798678047e8025a7f6c6727b7d2ed805d82ae3e7" },
+	{ 26, 26, 4032, 3024, 15, 14394240,
+	  "9e165aecd56b5d5913ef9ba3c339bf4c6e98a7dd2973258595e5f48b3f86b5c2" },
+	{ 31, 28, 1920, 1080, 7, 2436480,
+	  "23ca4361584d5c401f6e6738ceb5fbb1e4923f6cffe5a9d39b1046ddfa6026a5" },
+	{ 31, 28, 2016, 1512, 8, 3640896,
+	  "191161c6f483f8dd6d8babd31772e2bb0c9ca3cea50d4cddefb5f60e3561b04e" },
+	{ 31, 28, 3264, 2448, 12, 9498240,
+	  "25ba8c76cf9e0108848cc76b866562519d64e7f61cbd06b286632730e07ab65e" },
+	{ 31, 28, 4032, 3024, 15, 14563584,
+	  "428da5e188279446211dcbd5f35e352c911951b801804f53fe4df938f5234fac" },
 };
 
 static void ipe_stripe_asf_native(struct kunit *test)
@@ -263,7 +287,7 @@ static void ipe_stripe_asf_flags(struct kunit *test)
 	struct icp_ipe_stripe_info info;
 	int ret;
 
-	ret = icp_ipe_stripe_generate(NULL, 0, 2016, 1512, BIT(4), &info);
+	ret = icp_ipe_stripe_generate(NULL, 0, 2016, 1512, BIT(5), &info);
 	KUNIT_EXPECT_EQ(test, ret, -EINVAL);
 	/* 128x96 is one stripe at any margin. */
 	ret = icp_ipe_stripe_generate(NULL, 0, 128, 96, ICP_IPE_STRIPE_ASF_MASK, &info);
