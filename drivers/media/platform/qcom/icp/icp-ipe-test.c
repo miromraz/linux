@@ -875,7 +875,113 @@ static void ipe_asf_programs(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, le64_to_cpu(array->program[0].base_length), 0x0017700016000038ULL);
 }
 
+
+/* Register values that use only the hardware fields of every ANR word. */
+static struct icp_ipe_iq *ipe_test_anr(struct kunit *test)
+{
+	struct icp_ipe_iq *iq = kunit_kzalloc(test, sizeof(*iq), GFP_KERNEL);
+	unsigned int i;
+
+	if (!iq)
+		return NULL;
+	iq->anr_enable = true;
+	iq->anr.params[0] = 1;
+	for (i = 1; i < ICP_IPE_ANR_PARAMS; i++)
+		iq->anr.params[i] = 0x11111111 * i;
+	for (i = 0; i < ICP_IPE_ANR_REGS; i++)
+		iq->anr.reg[i] = icp_ipe_anr_reg_mask[i] & 0x55555555;
+	return iq;
+}
+
+static void ipe_anr_ranges(struct kunit *test)
+{
+	struct icp_ipe_iq *iq = ipe_test_anr(test);
+	unsigned int i;
+
+	KUNIT_ASSERT_NOT_NULL(test, iq);
+	KUNIT_EXPECT_EQ(test, icp_ipe_iq_validate(iq), 0);
+	/* Every register word rejects the first bit outside its fields. */
+	for (i = 0; i < ICP_IPE_ANR_REGS; i++) {
+		u32 saved = iq->anr.reg[i];
+		u32 outside = ~icp_ipe_anr_reg_mask[i];
+
+		if (outside) {
+			iq->anr.reg[i] |= outside & -outside;
+			KUNIT_EXPECT_EQ(test, icp_ipe_iq_validate(iq), -ERANGE);
+		}
+		iq->anr.reg[i] = icp_ipe_anr_reg_mask[i];
+		KUNIT_EXPECT_EQ(test, icp_ipe_iq_validate(iq), 0);
+		iq->anr.reg[i] = saved;
+	}
+	iq->anr.params[0] = 0;
+	KUNIT_EXPECT_EQ(test, icp_ipe_iq_validate(iq), -ERANGE);
+	/* A disabled stage is not looked at. */
+	iq->anr_enable = false;
+	KUNIT_EXPECT_EQ(test, icp_ipe_iq_validate(iq), 0);
+	KUNIT_EXPECT_FALSE(test, icp_ipe_iq_active(iq));
+	KUNIT_EXPECT_EQ(test, icp_ipe_iq_stripe_asf(iq), 0);
+}
+
+/* The ANR registers, the full pass array and the firmware words as the hardware reads them. */
+static void ipe_anr_programs(struct kunit *test)
+{
+	struct ipe_test_frame *frame = ipe_test_ccm_alloc(test);
+	struct icp_ipe_iq *iq = ipe_test_anr(test);
+	const struct icp_ipe_frame_package *package;
+	const struct icp_ipe_program_array *array;
+	const struct {
+		u32 header, offset;
+		unsigned int count;
+	} runs[] = {
+		{ 0x03000001, 0x1c70, 1 }, { 0x03000020, 0x1c80, 32 }, { 0x03000001, 0x1d00, 1 },
+		{ 0x0300000c, 0x1d40, 12 }, { 0x03000016, 0x1d70, 22 }, { 0x0300000e, 0x1dd0, 14 },
+		{ 0x0300002d, 0x1e28, 45 }, { 0x0300007d, 0x1edc, 125 }, { 0x0300004b, 0x20f0, 75 },
+	};
+	const u8 *bytes, *words;
+	unsigned int i, j, n, r = 0;
+
+	KUNIT_ASSERT_NOT_NULL(test, frame);
+	KUNIT_ASSERT_NOT_NULL(test, iq);
+	KUNIT_ASSERT_EQ(test, ipe_test_ccm_build(frame, iq), 0);
+	KUNIT_EXPECT_EQ(test, ipe_test_ccm_validate(frame, iq), 0);
+	bytes = frame->buffers.iq_program.vaddr;
+	words = bytes + offsetof(struct icp_ipe_iq_program, anr);
+	for (n = 0, i = 0; i < ARRAY_SIZE(runs); i++) {
+		KUNIT_EXPECT_EQ(test, get_unaligned_le32(words + 4 * n++), runs[i].header);
+		KUNIT_EXPECT_EQ(test, get_unaligned_le32(words + 4 * n++), runs[i].offset);
+		for (j = 0; j < runs[i].count; j++)
+			KUNIT_EXPECT_EQ(test, get_unaligned_le32(words + 4 * n++), iq->anr.reg[r++]);
+	}
+	KUNIT_EXPECT_EQ(test, n, ICP_IPE_ANR_PROGRAM_WORDS);
+	KUNIT_EXPECT_EQ(test, r, ICP_IPE_ANR_REGS);
+
+	package = frame->buffers.package.vaddr;
+	array = &package->array[ICP_IPE_ARRAY_ANR_FULL];
+	KUNIT_EXPECT_EQ(test, le32_to_cpu(array->count), 1);
+	KUNIT_EXPECT_EQ(test, le32_to_cpu(array->program[0].type), 18);
+	KUNIT_EXPECT_EQ(test, le32_to_cpu(array->program[0].uid), 0);
+	KUNIT_EXPECT_EQ(test, le64_to_cpu(array->program[0].base_length),
+			(0x16000000ULL + offsetof(struct icp_ipe_iq_program, anr)) |
+			((u64)(4 * ICP_IPE_ANR_PROGRAM_WORDS - 1) << 44));
+	for (i = ICP_IPE_ARRAY_ANR_DC4; i < ICP_IPE_NUM_PROGRAM_ARRAYS; i++) {
+		array = &package->array[i];
+		KUNIT_EXPECT_EQ(test, le32_to_cpu(array->count), 1);
+		KUNIT_EXPECT_EQ(test, le32_to_cpu(array->program[0].type), 255);
+	}
+	/* The firmware module configuration of pass 0; the other three passes stay zero. */
+	bytes = frame->buffers.iq.vaddr;
+	for (i = 0; i < ICP_IPE_ANR_PARAMS; i++)
+		KUNIT_EXPECT_EQ(test, get_unaligned_le32(bytes + 384 + 4 * i), iq->anr.params[i]);
+	KUNIT_EXPECT_PTR_EQ(test, memchr_inv(bytes + 440, 0, 3 * 56), NULL);
+	/* A changed program word no longer matches. */
+	put_unaligned_le32(1, frame->buffers.iq_program.vaddr +
+			   offsetof(struct icp_ipe_iq_program, anr) + 4 * 40);
+	KUNIT_EXPECT_EQ(test, ipe_test_ccm_validate(frame, iq), -EINVAL);
+}
+
 static struct kunit_case icp_ipe_cases[] = {
+	KUNIT_CASE(ipe_anr_ranges),
+	KUNIT_CASE(ipe_anr_programs),
 	KUNIT_CASE(ipe_asf_ranges),
 	KUNIT_CASE(ipe_asf_settings_and_stripes),
 	KUNIT_CASE(ipe_asf_programs),
