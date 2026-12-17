@@ -118,8 +118,13 @@ static int mt6351_fg_car_to_uah(u16 car_34_19, u16 car_18_03, u32 shunt_uohm)
 
 static int mt6351_fg_cur_to_ua(u16 raw, u32 shunt_uohm)
 {
-	return div_s64((s64)sign_extend32(raw, 15) * MT6351_FG_CUR_NUM,
-		       shunt_uohm);
+	s32 signed_raw = raw;
+
+	/* FG_CURRENT_OUT is one's complement; 0xffff is negative zero. */
+	if (raw > 0x7fff)
+		signed_raw -= 0xffff;
+
+	return div_s64((s64)signed_raw * MT6351_FG_CUR_NUM, shunt_uohm);
 }
 
 /* Latch and read the instantaneous current and the coulomb counter. */
@@ -127,7 +132,7 @@ static int mt6351_fg_read_latched(struct mt6351_fg *fg, int *curr_ua,
 				  int *car_uah)
 {
 	unsigned int con0, cur, car_hi, car_lo;
-	int ret, clear_ret;
+	int ret, clear_ret, idle_ret;
 
 	lockdep_assert_held(&fg->lock);
 
@@ -152,16 +157,21 @@ static int mt6351_fg_read_latched(struct mt6351_fg *fg, int *curr_ua,
 	 * the read result. If the clear does not complete the next read would
 	 * return a stale value, so report that as an error too.
 	 */
-	regmap_update_bits(fg->regmap, MT6351_FGADC_CON0, FG_CON0_CTRL, FG_SW_CLEAR);
-	clear_ret = regmap_read_poll_timeout(fg->regmap, MT6351_FGADC_CON0, con0,
-					     !(con0 & FG_LATCHDATA_ST),
-					     FG_LATCH_POLL_US, FG_LATCH_TIMEOUT_US);
-	regmap_update_bits(fg->regmap, MT6351_FGADC_CON0, FG_CON0_CTRL, 0);
+	clear_ret = regmap_update_bits(fg->regmap, MT6351_FGADC_CON0,
+				       FG_CON0_CTRL, FG_SW_CLEAR);
+	if (!clear_ret)
+		clear_ret = regmap_read_poll_timeout(fg->regmap, MT6351_FGADC_CON0, con0,
+						     !(con0 & FG_LATCHDATA_ST),
+						     FG_LATCH_POLL_US, FG_LATCH_TIMEOUT_US);
+	idle_ret = regmap_update_bits(fg->regmap, MT6351_FGADC_CON0,
+				      FG_CON0_CTRL, 0);
 
 	if (ret)
 		return ret;
 	if (clear_ret)
 		return clear_ret;
+	if (idle_ret)
+		return idle_ret;
 
 	/* Positive is charging (battery_meter_hal.c:482). */
 	*curr_ua = mt6351_fg_cur_to_ua(cur, fg->shunt_uohm);
