@@ -1005,9 +1005,15 @@ static int mt6797_afe_suspend(struct device *dev)
 	int i, ret;
 
 	if (!pm_runtime_status_suspended(dev)) {
-		for (i = 0; i < afe->reg_back_up_list_num; i++)
-			regmap_read(afe->regmap, afe->reg_back_up_list[i],
-				    &afe->reg_back_up[i]);
+		for (i = 0; i < afe->reg_back_up_list_num; i++) {
+			ret = regmap_read(afe->regmap, afe->reg_back_up_list[i],
+					  &afe->reg_back_up[i]);
+			if (ret) {
+				dev_err(dev, "failed to read AFE register %#x: %d\n",
+					afe->reg_back_up_list[i], ret);
+				return ret;
+			}
+		}
 		afe->suspended = true;
 	}
 
@@ -1025,9 +1031,15 @@ static int mt6797_afe_resume(struct device *dev)
 
 	ret = pm_runtime_force_resume(dev);
 	if (!ret && afe->suspended && !pm_runtime_status_suspended(dev)) {
-		for (i = 0; i < afe->reg_back_up_list_num; i++)
-			regmap_write(afe->regmap, afe->reg_back_up_list[i],
-				     afe->reg_back_up[i]);
+		for (i = 0; i < afe->reg_back_up_list_num; i++) {
+			ret = regmap_write(afe->regmap, afe->reg_back_up_list[i],
+					   afe->reg_back_up[i]);
+			if (ret) {
+				dev_err(dev, "failed to restore AFE register %#x: %d\n",
+					afe->reg_back_up_list[i], ret);
+				break;
+			}
+		}
 	}
 	afe->suspended = false;
 
