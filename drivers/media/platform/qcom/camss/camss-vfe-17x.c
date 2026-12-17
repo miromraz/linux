@@ -1110,19 +1110,25 @@ static void vfe_bhist_stop(struct vfe_device *vfe, struct vfe_pix_ring *ring)
 }
 
 /* Keep both the ROI origin and cell dimensions on the Bayer period. */
-static int vfe_bg_geometry(struct vfe_bg_geometry *grid, u32 width, u32 height)
+static int vfe_grid_geometry(struct vfe_bg_geometry *grid, u32 width, u32 height,
+			     u32 cols, u32 rows)
 {
-	u32 cell_w = round_down(width / VFE_BG_COLS, 2);
-	u32 cell_h = round_down(height / VFE_BG_ROWS, 2);
+	u32 cell_w = round_down(width / cols, 2);
+	u32 cell_h = round_down(height / rows, 2);
 
 	if (cell_w < 2 || cell_h < 2)
 		return -EINVAL;
 
-	grid->left = round_down((width - cell_w * VFE_BG_COLS) / 2, 2);
-	grid->top = round_down((height - cell_h * VFE_BG_ROWS) / 2, 2);
+	grid->left = round_down((width - cell_w * cols) / 2, 2);
+	grid->top = round_down((height - cell_h * rows) / 2, 2);
 	grid->region_width = cell_w;
 	grid->region_height = cell_h;
 	return 0;
+}
+
+static int vfe_bg_geometry(struct vfe_bg_geometry *grid, u32 width, u32 height)
+{
+	return vfe_grid_geometry(grid, width, height, VFE_BG_COLS, VFE_BG_ROWS);
 }
 
 enum vfe_bg_source {
@@ -1180,6 +1186,7 @@ static void vfe_bg_serialize(struct camss_stats_awb_bg *dst, const u8 *src,
 {
 	bool tl = type == CAMSS_STATS_TL_BG_EXPERIMENTAL;
 	unsigned int i, n = tl ? VFE_TL_BG_REGIONS : VFE_BG_REGIONS;
+	const struct vfe_bg_geometry *grid;
 
 	/* The caller zeroes the entire container, including all saturated fields. */
 	dst->header.type = type;
@@ -1190,12 +1197,13 @@ static void vfe_bg_serialize(struct camss_stats_awb_bg *dst, const u8 *src,
 	else
 		dst->config_flags = CAMSS_AWB_BG_SCALE_UNVERIFIED;
 	dst->mbus_code = stats->bg_mbus_code;
-	dst->left = vfe170_3a ? 0 : stats->bg.left;
-	dst->top = vfe170_3a ? 0 : stats->bg.top;
+	grid = tl ? &stats->tl : &stats->bg;
+	dst->left = vfe170_3a ? 0 : grid->left;
+	dst->top = vfe170_3a ? 0 : grid->top;
 	dst->columns = tl ? VFE_TL_BG_COLS : VFE_BG_COLS;
 	dst->rows = tl ? VFE_TL_BG_ROWS : VFE_BG_ROWS;
-	dst->region_width = tl ? 144 : vfe170_3a ? 72 : stats->bg.region_width;
-	dst->region_height = tl ? 144 : vfe170_3a ? 72 : stats->bg.region_height;
+	dst->region_width = vfe170_3a ? (tl ? 144 : 72) : grid->region_width;
+	dst->region_height = vfe170_3a ? (tl ? 144 : 72) : grid->region_height;
 	for (i = 0; i < 4; i++)
 		dst->high[i] = (!vfe170_3a || tl) ? 0x3fff :
 			type == CAMSS_STATS_HDR_BE_EXPERIMENTAL ? 0x3f9d : 0x3c3f;
@@ -1258,6 +1266,10 @@ static int vfe_bhist_copy(struct vfe_device *vfe, struct vfe_pix_ring *ring,
 			vfe_bg_serialize((void *)(hist + 1), frame->cpu + VFE_TL_BG_OFFSET,
 					 &ring->line->stats,
 					 CAMSS_STATS_TL_BG_EXPERIMENTAL);
+	} else if (vfe170_tlbg) {
+		vfe_bg_serialize((void *)(dst + 1) + VFE_BG_BLOCK_SIZE,
+				 frame->cpu + VFE_TL_BG_OFFSET, &ring->line->stats,
+				 CAMSS_STATS_TL_BG_EXPERIMENTAL);
 	}
 	vb2_set_plane_payload(&buf->vb.vb2_buf, 0, size);
 	return 0;
@@ -1345,11 +1357,15 @@ static void vfe_bhist_config(struct vfe_device *vfe, u32 w, u32 h)
 			       vfe->base + VFE_BUS_WM_FRAME_INC(VFE_HDR_BHIST_WM));
 	}
 	if (vfe170_tlbg) {
+		const struct vfe_bg_geometry *tl = &vfe->line[VFE_LINE_PIX].stats.tl;
+
 		/* Stock splits 18/14 columns over two IFEs; one IFE takes all 32. */
-		writel_relaxed(0, vfe->base + 0xbac);
+		writel_relaxed(vfe170_3a ? 0 : tl->left | tl->top << 16, vfe->base + 0xbac);
 		writel_relaxed((VFE_TL_BG_COLS - 1) | (VFE_TL_BG_ROWS - 1) << 16,
 			       vfe->base + 0xbb0);
-		writel_relaxed(143 | 143 << 16, vfe->base + 0xbb4);
+		writel_relaxed(vfe170_3a ? 143 | 143 << 16 :
+			       (tl->region_width - 1) | (tl->region_height - 1) << 16,
+			       vfe->base + 0xbb4);
 		writel_relaxed(0x3fff3fff, vfe->base + 0xbb8);
 		writel_relaxed(0x3fff3fff, vfe->base + 0xbbc);
 		writel_relaxed(0, vfe->base + 0xbc0);
@@ -1783,7 +1799,10 @@ static int vfe_pix_enable(struct vfe_line *line)
 	size_t size;
 	int ret;
 
-	if (vfe170_tlbg && !vfe170_3a)
+	/* Outside the stock emulation the tintless grid rides on the awbbg path. */
+	if (vfe170_tlbg && !vfe170_3a &&
+	    (!vfe170_awbbg || vfe_grid_geometry(&line->stats.tl, w, h,
+						VFE_TL_BG_COLS, VFE_TL_BG_ROWS)))
 		return -EINVAL;
 	if (vfe170_3a && (!vfe170_bhist || vfe170_awbbg ||
 			 w != 4624 || h != 3468 || sink->code != MEDIA_BUS_FMT_SGRBG10_1X10))
