@@ -986,7 +986,7 @@ static int mtk_crtc_init_comp_planes(struct drm_device *drm_dev,
 				mtk_ddp_comp_get_blend_modes(comp),
 				mtk_ddp_comp_get_formats(comp),
 				mtk_ddp_comp_get_num_formats(comp),
-				mtk_ddp_comp_is_afbc_supported(comp), i);
+				mtk_ddp_comp_is_afbc_supported(comp), mtk_crtc->layer_nr);
 		if (ret)
 			return ret;
 
