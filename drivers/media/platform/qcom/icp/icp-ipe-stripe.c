@@ -21,6 +21,7 @@
 
 #define IPE_STRIPE_MAX_FETCH	336
 #define IPE_STRIPE_FETCH_MARGIN	4
+#define IPE_STRIPE_ANR_MARGIN	12
 #define IPE_STRIPE_ALLOC_UNIT	200
 #define IPE_STRIPE_ALLOC_EXTRA	8
 #define IPE_STRIPE_ALLOC_BYTES	632
@@ -385,7 +386,7 @@ static void ipe_axis_set(struct ipe_axis *axis, u32 length, u32 fetch_length,
 /*
  * The fetch margin grows with the filter reach of the enabled ASF layers
  * (measured with the original routine): layer 1 8, layer 2 10, contrast 12
- * pixels, plus 4 for edge alignment. The Chroma gradient, skin, radial and
+ * pixels, plus 4 for edge alignment and 12 for the ANR full pass. The Chroma gradient, skin, radial and
  * face stages do not change the stripes.
  */
 static u32 ipe_stripe_margin(u32 asf)
@@ -407,6 +408,10 @@ static void ipe_stripe_set(struct ipe_stripe *stripe,
 			   const struct ipe_stripe_profile *profile, u32 asf, u32 margin,
 			   u32 start, u32 end)
 {
+	/* The ANR full pass widens only the fetch and its own start; every other view keeps the ASF margin. */
+	u32 anr = asf & ICP_IPE_STRIPE_ANR ? IPE_STRIPE_ANR_MARGIN : 0;
+	u32 anr_start = start > margin + anr ? start - margin - anr : 0;
+	u32 anr_end = min(profile->width, end + margin + anr);
 	u32 width = profile->width;
 	u32 height = profile->height;
 	u32 fetch_start = start > margin ? start - margin : 0;
@@ -421,13 +426,17 @@ static void ipe_stripe_set(struct ipe_stripe *stripe,
 	s32 hnr_y = -(s32)(height / 2) + 2;
 	unsigned int i;
 
-	ipe_range_set(&stripe->pixels[0], fetch_start, fetch_end - 1);
+	ipe_range_set(&stripe->pixels[0], anr_start, anr_end - 1);
 	ipe_range_set(&stripe->pixels[4], start, end - 1);
 	stripe->edge[0][0] = !start;
 	stripe->edge[0][1] = end == width;
 	ipe_axis_set(&stripe->horizontal, end - start, fetch_length, start,
 		     fetch_start, ext_start, ext_end - ext_start, profile->cell_x, false,
 		     asf & ICP_IPE_STRIPE_ASF_CONTRAST, start, end < width);
+	if (anr) {
+		stripe->horizontal.anr.face_offset = cpu_to_le16(ext_start > anr ? ext_start - anr : 0);
+		stripe->horizontal.anr.lnr_start = cpu_to_le16(anr_start);
+	}
 	stripe->anr.x = stripe->horizontal.anr;
 	stripe->tf.refinement_start_x = cpu_to_le16(1);
 	stripe->tf.refinement_blocks_x = cpu_to_le16(1);
@@ -451,7 +460,7 @@ static void ipe_stripe_set(struct ipe_stripe *stripe,
 	stripe->hnr.radial.shift = cpu_to_le16(profile->radial_shift);
 	stripe->hnr.radial.scale = cpu_to_le16(profile->hnr_scale);
 	stripe->hnr.face_x = cpu_to_le16(fetch_start);
-	stripe->work_pixels = cpu_to_le32(fetch_length * height);
+	stripe->work_pixels = cpu_to_le32((anr_end - anr_start) * height);
 	stripe->tf_work_start = cpu_to_le16(fetch_start);
 	for (i = 6; i < 16; i++)
 		stripe->enable[i] = 1;
@@ -464,7 +473,7 @@ int icp_ipe_stripe_generate(void *data, size_t capacity, u32 width, u32 height,
 	const struct ipe_stripe_profile *profile;
 	struct ipe_striping_header *header;
 	struct ipe_pass *pass;
-	u32 count, maximum, margin;
+	u32 count, maximum, margin, fetch_margin;
 	unsigned int i, j;
 
 	if (!info)
@@ -473,16 +482,17 @@ int icp_ipe_stripe_generate(void *data, size_t capacity, u32 width, u32 height,
 	profile = ipe_profile_find(width, height);
 	if (!profile)
 		return -EOPNOTSUPP;
-	if (asf & ~ICP_IPE_STRIPE_ASF_MASK)
+	if (asf & ~ICP_IPE_STRIPE_MASK)
 		return -EINVAL;
 	margin = ipe_stripe_margin(asf);
-	count = DIV_ROUND_UP(width, IPE_STRIPE_MAX_FETCH - 2 * margin);
+	fetch_margin = margin + (asf & ICP_IPE_STRIPE_ANR ? IPE_STRIPE_ANR_MARGIN : 0);
+	count = DIV_ROUND_UP(width, IPE_STRIPE_MAX_FETCH - 2 * fetch_margin);
 	maximum = DIV_ROUND_UP(width, IPE_STRIPE_ALLOC_UNIT) + IPE_STRIPE_ALLOC_EXTRA;
 	info->stripes = count;
 	info->bytes = offsetof(struct ipe_striping, stripes) + maximum * IPE_STRIPE_ALLOC_BYTES;
 	info->used_bytes = offsetof(struct ipe_striping, stripes) + count * sizeof(struct ipe_stripe);
 	info->cdm_bytes = IPE_CDM_FIXED_BYTES + maximum * IPE_CDM_STRIPE_BYTES;
-	info->work_pixels = (width + 2 * margin * (count - 1)) * height;
+	info->work_pixels = (width + 2 * fetch_margin * (count - 1)) * height;
 	if (!data || capacity < info->bytes)
 		return -ENOSPC;
 	if (!IS_ALIGNED((unsigned long)data, __alignof__(*striping)))
