@@ -16,6 +16,7 @@
 #define ICP_IPE_MAX_PROGRAMS		3
 #define ICP_IPE_PROGRAM_GLUT_LUT	12
 #define ICP_IPE_PROGRAM_ASF_LUT		14
+#define ICP_IPE_PROGRAM_ANR		18
 #define ICP_IPE_PROGRAM_GENERIC		20
 #define ICP_IPE_PROGRAM_SKIP		255
 #define ICP_IPE_IMAGE_IOVA		0x10c00000U
@@ -160,6 +161,31 @@ enum icp_ipe_asf_param {
 	ICP_IPE_ASF_FACE_EN,
 };
 
+/*
+ * Advanced noise reduction, full pass only (stock anr10 with one pass). The
+ * values are the integer results of the stock calculation; the driver only
+ * checks that they fit the hardware fields.
+ *
+ * params is the pass 0 module configuration of the firmware (IpeIQSettings
+ * AnrParameters.parameters[0]): EN, the two RNF bypass words, the filter 2
+ * bypass, the CYLPF bypass and the lens noise reduction lnrXStart, lnrXRelInc,
+ * lnrYStart, lnrYExtStart, lnrYRelInc, lnrYExtRelInc, lnrRadiusRange,
+ * lnrRadialShape and ditheringSeedFrame. EN must be 1 for an enabled stage.
+ *
+ * reg are the 327 registers of IPEANRRegCmd (nine continuous runs from
+ * 0x1c70, 0x1c80, 0x1d00, 0x1d40, 0x1d70, 0x1dd0, 0x1e28, 0x1edc and 0x20f0
+ * of 1, 32, 1, 12, 22, 14, 45, 125 and 75 words), in register order. Bits
+ * outside the hardware fields must be zero. The stage widens the stripe
+ * overlap by 12 pixels.
+ */
+#define ICP_IPE_ANR_PARAMS		14
+#define ICP_IPE_ANR_REGS		327
+#define ICP_IPE_ANR_RUNS		9
+struct icp_ipe_anr {
+	u32 params[ICP_IPE_ANR_PARAMS];
+	u32 reg[ICP_IPE_ANR_REGS];
+};
+
 /* Optional per-frame IQ stages. A NULL icp_ipe_iq, or all disabled, is bypass. */
 struct icp_ipe_iq {
 	bool ccm_enable;
@@ -167,11 +193,13 @@ struct icp_ipe_iq {
 	bool glut_enable;
 	bool cv_enable;
 	bool asf_enable;
+	bool anr_enable;
 	struct icp_ipe_ccm ccm;
 	struct icp_ipe_cst cst;
 	struct icp_ipe_cv cv;
 	struct icp_ipe_glut glut;
 	struct icp_ipe_asf asf;
+	struct icp_ipe_anr anr;
 };
 
 /*
@@ -179,8 +207,10 @@ struct icp_ipe_iq {
  * workspace: the pre-LTM colour transform, the post-LTM colour correction,
  * chroma enhancement and ASF registers, and the DMI commands of the gamma
  * and ASF LUTs with their data. The LUT data is 64-byte aligned. The ASF
- * LUT holds eight 256-word tables and the 17-word skin table.
+ * LUT holds eight 256-word tables and the 17-word skin table. The ANR program
+ * is its nine register runs, each behind its continuous write header.
  */
+#define ICP_IPE_ANR_PROGRAM_WORDS	(2 * ICP_IPE_ANR_RUNS + ICP_IPE_ANR_REGS)
 #define ICP_IPE_ASF_DMI_TABLES		9
 #define ICP_IPE_ASF_LUT_WORDS		(8 * 256 + ICP_IPE_ASF_SKIN_ENTRIES)
 struct icp_ipe_iq_program {
@@ -191,6 +221,7 @@ struct icp_ipe_iq_program {
 	__le32 padding[14];
 	__le32 glut_lut[3][256];
 	__le32 asf_lut[ICP_IPE_ASF_LUT_WORDS];
+	__le32 anr[ICP_IPE_ANR_PROGRAM_WORDS];
 };
 
 struct icp_ipe_image_info {
@@ -315,7 +346,8 @@ struct icp_ipe_clamp_settings {
  */
 struct icp_ipe_iq_settings {
 	struct icp_ipe_ica_settings ica[2];
-	__le32 disabled_anr[4][14];
+	__le32 anr[ICP_IPE_ANR_PARAMS];
+	__le32 disabled_anr_passes[3][ICP_IPE_ANR_PARAMS];
 	__le32 disabled_tf[4][86];
 	__le32 tf_rounding[2];
 	__le32 disabled_ds4[20];
@@ -415,8 +447,10 @@ static_assert(offsetof(struct icp_ipe_iq_program, glut_dmi) == 440);
 static_assert(offsetof(struct icp_ipe_iq_program, asf_dmi) == 476);
 static_assert(offsetof(struct icp_ipe_iq_program, glut_lut) == 640);
 static_assert(offsetof(struct icp_ipe_iq_program, asf_lut) == 3712);
-static_assert(sizeof(struct icp_ipe_iq_program) == 11972);
-static_assert(offsetof(struct icp_ipe_iq_settings, disabled_anr) == 384);
+static_assert(offsetof(struct icp_ipe_iq_program, anr) == 11972);
+static_assert(sizeof(struct icp_ipe_iq_program) == 13352);
+static_assert(offsetof(struct icp_ipe_iq_settings, anr) == 384);
+static_assert(offsetof(struct icp_ipe_iq_settings, disabled_anr_passes) == 440);
 static_assert(offsetof(struct icp_ipe_iq_settings, disabled_tf) == 608);
 static_assert(offsetof(struct icp_ipe_iq_settings, video_clamp) == 2440);
 static_assert(offsetof(struct icp_ipe_iq_settings, display_clamp) == 2456);
