@@ -19,6 +19,10 @@
 #include <video/mipi_display.h>
 #include <video/videomode.h>
 
+#if IS_REACHABLE(CONFIG_KUNIT)
+#include <kunit/test.h>
+#endif
+
 #include <drm/drm_atomic_helper.h>
 #include <drm/drm_bridge.h>
 #include <drm/drm_bridge_connector.h>
@@ -1455,3 +1459,66 @@ struct platform_driver mtk_dsi_driver = {
 		.of_match_table = mtk_dsi_of_match,
 	},
 };
+
+#if IS_REACHABLE(CONFIG_KUNIT)
+static void mtk_dsi_test_short_read(struct kunit *test)
+{
+	u8 data[DSI_RX_FIFO_SIZE] = {
+		MIPI_DSI_RX_DCS_SHORT_READ_RESPONSE_2BYTE, 0x12, 0x34,
+	};
+	u8 output[DSI_RX_FIFO_SIZE] = {};
+
+	KUNIT_EXPECT_EQ(test, mtk_dsi_recv_copy(data, output, sizeof(output)), 2);
+	KUNIT_EXPECT_EQ(test, output[0], 0x12);
+	KUNIT_EXPECT_EQ(test, output[1], 0x34);
+}
+
+static void mtk_dsi_test_full_fifo_long_read(struct kunit *test)
+{
+	u8 data[DSI_RX_FIFO_SIZE] = {
+		MIPI_DSI_RX_DCS_LONG_READ_RESPONSE, DSI_RX_FIFO_SIZE - 4, 0,
+	};
+	u8 output[DSI_RX_FIFO_SIZE] = {};
+	unsigned int i;
+
+	for (i = 4; i < DSI_RX_FIFO_SIZE; i++)
+		data[i] = 0x40 + i;
+
+	KUNIT_EXPECT_EQ(test, mtk_dsi_recv_copy(data, output, sizeof(output)),
+			DSI_RX_FIFO_SIZE - 4);
+	for (i = 0; i < DSI_RX_FIFO_SIZE - 4; i++)
+		KUNIT_EXPECT_EQ(test, output[i], 0x40 + i + 4);
+}
+
+static void mtk_dsi_test_short_long_packet_and_le_count(struct kunit *test)
+{
+	u8 data[DSI_RX_FIFO_SIZE] = {
+		MIPI_DSI_RX_GENERIC_LONG_READ_RESPONSE, 2, 0,
+	};
+	u8 output[DSI_RX_FIFO_SIZE] = {};
+
+	data[1] = 2;
+	data[4] = 0x5a;
+	data[5] = 0xa5;
+	KUNIT_EXPECT_EQ(test, mtk_dsi_recv_copy(data, output, sizeof(output)), 2);
+	KUNIT_EXPECT_EQ(test, output[0], 0x5a);
+	KUNIT_EXPECT_EQ(test, output[1], 0xa5);
+
+	data[1] = 1;
+	data[2] = 1;
+	KUNIT_EXPECT_EQ(test, mtk_dsi_recv_copy(data, output, 7), 7);
+}
+
+static struct kunit_case mtk_dsi_test_cases[] = {
+	KUNIT_CASE(mtk_dsi_test_short_read),
+	KUNIT_CASE(mtk_dsi_test_full_fifo_long_read),
+	KUNIT_CASE(mtk_dsi_test_short_long_packet_and_le_count),
+	{}
+};
+
+static struct kunit_suite mtk_dsi_test_suite = {
+	.name = "mtk-dsi-rx",
+	.test_cases = mtk_dsi_test_cases,
+};
+kunit_test_suite(mtk_dsi_test_suite);
+#endif
