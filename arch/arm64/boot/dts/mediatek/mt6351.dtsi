@@ -19,6 +19,35 @@
 
 		mt6351regulator: regulators {
 			compatible = "mediatek,mt6351-regulator";
+
+			/*
+			 * Constraints and enable ramp from the vendor device
+			 * tree. Not always on, unlike there: without a modem
+			 * driver the rails stay off.
+			 */
+			mt6351_vmodem_reg: buck-vmodem {
+				regulator-name = "vmodem";
+				regulator-min-microvolt = <600000>;
+				regulator-max-microvolt = <1393750>;
+				regulator-ramp-delay = <6250>;
+				regulator-enable-ramp-delay = <180>;
+			};
+
+			mt6351_vmd1_reg: buck-vmd1 {
+				regulator-name = "vmd1";
+				regulator-min-microvolt = <600000>;
+				regulator-max-microvolt = <1393750>;
+				regulator-ramp-delay = <6250>;
+				regulator-enable-ramp-delay = <180>;
+			};
+
+			mt6351_vsram_md_reg: buck-vsram-md {
+				regulator-name = "vsram_md";
+				regulator-min-microvolt = <600000>;
+				regulator-max-microvolt = <1393750>;
+				regulator-ramp-delay = <6250>;
+				regulator-enable-ramp-delay = <180>;
+			};
 		};
 
 		pmic_efuse: efuse {

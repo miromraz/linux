@@ -357,6 +357,29 @@
 			alloc-ranges = <0 0x40000000 0 0x80000000>;
 			no-map;
 		};
+
+		/*
+		 * Static candidates from vendor mt6797.dtsi:288-302. They stay
+		 * disabled so no board allocates or enables a modem by default;
+		 * LK-provided mblock reservations take precedence at runtime.
+		 */
+		ccci_md1_memory: reserve-memory-ccci_md1 {
+			compatible = "shared-dma-pool";
+			size = <0 0xa100000>;
+			alignment = <0 0x2000000>;
+			alloc-ranges = <0 0x40000000 0 0x80000000>;
+			no-map;
+			status = "disabled";
+		};
+
+		ccci_shared_memory: reserve-memory-ccci_share {
+			compatible = "shared-dma-pool";
+			size = <0 0x600000>;
+			alignment = <0 0x4000000>;
+			alloc-ranges = <0 0x40000000 0 0x50000000>;
+			no-map;
+			status = "disabled";
+		};
 	};
 
 	clk26m: oscillator-26m {
@@ -1219,6 +1242,49 @@
 		clock-names = "spi", "wrap";
 		resets = <&infrasys MT6797_INFRA_PMIC_WRAP_RST>;
 		reset-names = "pwrap";
+		status = "disabled";
+	};
+
+	/*
+	 * Disabled MD1 foundation. Register windows, interrupts and ten infracfg
+	 * clocks follow vendor mt6797.dtsi:1782-1817. The eleventh vendor clock,
+	 * scp-sys-md1-main, is represented by the source-derived MTCMOS sequence
+	 * in the driver rather than by a nonexistent mainline clock provider.
+	 * No board DTS or GNSS/connectivity node is enabled here.
+	 */
+	md1: modem@10014000 {
+		compatible = "mediatek,mt6797-md1";
+		reg = <0 0x10014000 0 0x1e00>,
+		      <0 0x10015000 0 0x1e00>,
+		      <0 0x10219000 0 0x1e00>,
+		      <0 0x1021a000 0 0x1e00>,
+		      <0 0x10209000 0 0x1000>,
+		      <0 0x1020a000 0 0x1000>;
+		reg-names = "ap-cldma-ao", "md-cldma-ao",
+			    "ap-cldma-pdn", "md-cldma-pdn",
+			    "ap-ccif", "md-ccif";
+		interrupts = <GIC_SPI 265 IRQ_TYPE_LEVEL_HIGH>,
+			     <GIC_SPI 147 IRQ_TYPE_LEVEL_LOW>,
+			     <GIC_SPI 266 IRQ_TYPE_EDGE_FALLING>;
+		interrupt-names = "cldma", "ccif", "md-wdt";
+		clocks = <&infrasys CLK_INFRA_CCIF_AP>,
+			 <&infrasys CLK_INFRA_CCIF_MD>,
+			 <&infrasys CLK_INFRA_AP_C2K_CCIF_0>,
+			 <&infrasys CLK_INFRA_AP_C2K_CCIF_1>,
+			 <&infrasys CLK_INFRA_MD2MD_CCIF_0>,
+			 <&infrasys CLK_INFRA_MD2MD_CCIF_1>,
+			 <&infrasys CLK_INFRA_MD2MD_CCIF_2>,
+			 <&infrasys CLK_INFRA_MD2MD_CCIF_3>,
+			 <&infrasys CLK_INFRA_MD2MD_CCIF_4>,
+			 <&infrasys CLK_INFRA_MD2MD_CCIF_5>;
+		clock-names = "infra-ccif-ap", "infra-ccif-md",
+			      "infra-ap-c2k-ccif-0", "infra-ap-c2k-ccif-1",
+			      "infra-md2md-ccif-0", "infra-md2md-ccif-1",
+			      "infra-md2md-ccif-2", "infra-md2md-ccif-3",
+			      "infra-md2md-ccif-4", "infra-md2md-ccif-5";
+		mediatek,infracfg = <&infrasys>;
+		mediatek,spm = <&mt6797_spm_syscon>;
+		memory-region = <&ccci_md1_memory>, <&ccci_shared_memory>;
 		status = "disabled";
 	};
 

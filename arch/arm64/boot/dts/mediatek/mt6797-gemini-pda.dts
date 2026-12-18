@@ -1050,6 +1050,12 @@
 	status = "okay";
 };
 
+&md1 {
+	vsram-md-supply = <&mt6351_vsram_md_reg>;
+	vmd1-supply = <&mt6351_vmd1_reg>;
+	vmodem-supply = <&mt6351_vmodem_reg>;
+};
+
 &mfg_async {
 	/*
 	 * Keep the GPU (MFG) rail up while the MFG_ASYNC/MFG power domains
