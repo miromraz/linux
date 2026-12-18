@@ -267,4 +267,55 @@ struct camss_stats_hdr_bhist {
 	__u32 bins[256][3];
 } __attribute__((aligned(8)));
 
+/* Startup-only BF v2.4 experiment: single IFE, one primary ROI, two IIR
+ * sections per axis, no FIR and fixed LUT bank 0. Coefficients are signed
+ * two's-complement Q14. Coring gains are 10-bit; thresholds 17-bit.
+ */
+#define CAMSS_PARAMS_BAF_EXPERIMENTAL 0x800a
+#define CAMSS_BAF_GAMMA_ENTRIES 32
+struct camss_params_baf_filter {
+	__u16 coefficient[10]; /* b10,b11,b12,b22,a11,a12,b20,b21,a21,a22 */
+	__u8 shift;
+	__u8 _pad;
+} __attribute__((aligned(8)));
+
+struct camss_params_baf_coring {
+	__u32 threshold;
+	__u8 index[17];
+	__u8 _pad;
+	__u16 gain;
+	__u16 _pad2;
+} __attribute__((aligned(8)));
+
+struct camss_params_baf {
+	struct v4l2_isp_params_block_header header;
+	__u64 frame_tag; /* Opaque hardware frame tag, not an exposure timestamp. */
+	__u16 left, top, width, height; /* Hardware ROI; left/top even, sizes odd. */
+	__u8 g_sel, gamma_en, ch_y;
+	__u8 _pad[3];
+	__u16 y_q11[3];
+	__u16 _pad2;
+	struct camss_params_baf_filter horizontal, vertical;
+	struct camss_params_baf_coring h_coring, v_coring;
+	/* Low 12 bits are the current knot; signed 18-bit delta follows at bit 14. */
+	__u32 gamma[CAMSS_BAF_GAMMA_ENTRIES];
+} __attribute__((aligned(8)));
+
+/* BF v2.4 raw statistics. The record after the frame tag is 32 bytes:
+ * 37-bit H/V sums, 23-bit counts, 40-bit sharpness, 1-bit region and
+ * 8-bit region ID. Reserved bits must be zero. This is not BHIST/BG data.
+ */
+#define CAMSS_STATS_BAF_EXPERIMENTAL 0x8006
+struct camss_stats_baf {
+	struct v4l2_isp_params_block_header header;
+	__u32 mbus_code;
+	__u32 config_flags; /* zero: raw BF v2.4 semantics */
+	__u64 frame_tag;
+	__u16 left, top, width, height;
+	__u16 region, region_id;
+	__u16 _pad[2];
+	__u32 h_num, v_num;
+	__u64 h_sum, h_sharpness, v_sum, v_sharpness;
+} __attribute__((aligned(8)));
+
 #endif

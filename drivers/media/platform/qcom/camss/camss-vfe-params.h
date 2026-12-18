@@ -3,6 +3,7 @@
 #define CAMSS_VFE_PARAMS_H
 
 #include "camss-vfe-config.h"
+#include "camss-vfe-baf.h"
 #include <linux/wait.h>
 #include <linux/workqueue.h>
 #include "camss-video.h"
@@ -14,7 +15,8 @@
 	sizeof(struct camss_ife_params_gamma_64) + sizeof(struct camss_params_bls) + \
 	sizeof(struct camss_params_linearization) + sizeof(struct camss_params_lsc) + \
 	VFE_IQ_BLOCK_MAX + sizeof(struct camss_params_demux) + sizeof(struct camss_params_bpc) + \
-	sizeof(struct camss_params_abf) + sizeof(struct camss_params_gtm))
+	sizeof(struct camss_params_abf) + sizeof(struct camss_params_gtm) + \
+	sizeof(struct camss_params_baf))
 #define VFE_IQ_BLOCK_MAX (sizeof(struct camss_params_iq_replay) + \
 	CAMSS_IQ_REPLAY_MAX_REGS * sizeof(struct camss_iq_reg) + \
 	CAMSS_IQ_REPLAY_MAX_LUTS * sizeof(struct camss_iq_lut) + \
@@ -32,6 +34,7 @@
 #define VFE_PARAMS_BPC BIT(15)
 #define VFE_PARAMS_ABF BIT(16)
 #define VFE_PARAMS_GTM BIT(17)
+#define VFE_PARAMS_BAF BIT(18)
 #define VFE_PARAMS_DMI (VFE_PARAMS_GAMMA | VFE_PARAMS_LINEARIZATION | \
 	VFE_PARAMS_LSC | VFE_PARAMS_ABF | VFE_PARAMS_GTM)
 
@@ -88,6 +91,7 @@ struct vfe_pix_params {
 	u32 gtm[128]; /* alternating 18-bit base / 26-bit slope field */
 	bool gtm_enabled;
 	struct vfe_iq_replay iq;
+	struct vfe_baf_config baf;
 };
 
 struct vfe_params_buffer {

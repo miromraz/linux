@@ -264,6 +264,8 @@ static u32 params_block_mask(u16 type)
 		return VFE_PARAMS_ABF;
 	case CAMSS_PARAMS_GTM_EXPERIMENTAL:
 		return VFE_PARAMS_GTM;
+	case CAMSS_PARAMS_BAF_EXPERIMENTAL:
+		return VFE_PARAMS_BAF;
 	default:
 		return 0;
 	}
@@ -560,6 +562,17 @@ static int params_parse_into(struct vfe_pix_params *parsed, const void *data, si
 				return -EINVAL;
 			break;
 		}
+		case CAMSS_PARAMS_BAF_EXPERIMENTAL: {
+			const struct camss_params_baf *p = (const void *)h;
+			int ret;
+
+			if (!enable || h->size != sizeof(*p))
+				return -EINVAL;
+			ret = vfe_baf_parse(&parsed->baf, p);
+			if (ret)
+				return ret;
+			break;
+		}
 		default:
 			return -EINVAL;
 		}
@@ -593,6 +606,11 @@ static int params_check_size(const struct vfe_pix_params *config, u32 w, u32 h)
 	if (config->lsc_enabled && (!w || !h || w % 2 || h % 2 ||
 	    w > config->lsc_extent[0] || h > config->lsc_extent[1]))
 		return -ERANGE;
+	if (vfe170_baf) {
+		if (!(config->mask & VFE_PARAMS_BAF))
+			return -EINVAL;
+		return vfe_baf_check(&config->baf, w, h);
+	}
 	return 0;
 }
 
@@ -688,8 +706,9 @@ static void params_upload_work(struct work_struct *work)
 	buf = list_first_entry(&p->pending, struct vfe_params_buffer, list);
 	/* A replay names its banks: each must be the one hardware is not using. */
 	iq = &buf->config.iq;
-	if ((buf->config.mask & VFE_PARAMS_IQ) &&
-	    ((p->active_bank ^ iq->banks) & iq->classes) != iq->classes) {
+	if (((buf->config.mask & VFE_PARAMS_IQ) &&
+	     ((p->active_bank ^ iq->banks) & iq->classes) != iq->classes) ||
+	    (buf->config.mask & VFE_PARAMS_BAF)) {
 		list_del_init(&buf->list);
 		params_trace(line, 5, -EBUSY);
 		spin_unlock_irqrestore(&vfe->output_lock, flags);
