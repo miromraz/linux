@@ -589,7 +589,7 @@ static void params_test_bls_fields(struct kunit *test)
 	unsigned int i;
 
 	KUNIT_EXPECT_EQ(test, sizeof(input), (size_t)40);
-	KUNIT_EXPECT_EQ(test, VFE_PARAMS_SIZE, (size_t)9072);
+	KUNIT_EXPECT_EQ(test, VFE_PARAMS_SIZE, (size_t)9352);
 	KUNIT_ASSERT_EQ(test, vfe_params_parse(&t->result, &input, sizeof(input)), 0);
 	KUNIT_EXPECT_EQ(test, t->result.mask, VFE_PARAMS_BLS);
 	KUNIT_EXPECT_TRUE(test, t->result.bls_enabled);
@@ -712,7 +712,7 @@ static void params_test_abf_fields_and_merge(struct kunit *test)
 		p->noise_delta[i] = i;
 	}
 	KUNIT_EXPECT_EQ(test, sizeof(*p), (size_t)344);
-	KUNIT_EXPECT_EQ(test, VFE_PARAMS_SIZE, (size_t)9072);
+	KUNIT_EXPECT_EQ(test, VFE_PARAMS_SIZE, (size_t)9352);
 	KUNIT_ASSERT_EQ(test, vfe_params_parse(&t->result, &input, size), 0);
 	KUNIT_EXPECT_EQ(test, t->result.mask, (u32)VFE_PARAMS_ABF);
 	KUNIT_EXPECT_EQ(test, t->result.abf[0], 0x06363005u);
@@ -1011,7 +1011,7 @@ static void params_test_lsc_fields_and_coverage(struct kunit *test)
 
 	KUNIT_ASSERT_NOT_NULL(test, input);
 	KUNIT_EXPECT_EQ(test, sizeof(input->lsc), 1792u);
-	KUNIT_EXPECT_EQ(test, VFE_PARAMS_SIZE, 9072u);
+	KUNIT_EXPECT_EQ(test, VFE_PARAMS_SIZE, 9352u);
 	input->version = 1;
 	input->size = sizeof(input->lsc);
 	p = &input->lsc;

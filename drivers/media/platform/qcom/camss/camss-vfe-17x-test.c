@@ -401,6 +401,7 @@ static int pix_test_init(struct kunit *test)
 	vfe170_awbbg = false;
 	vfe170_3a = false;
 	vfe170_tlbg = false;
+	vfe170_baf = false;
 	vfe170_ds = false;
 	vfe170_cpu_latency_us = 30;
 	kunit_activate_static_stub(test, vfe_pix_frame_alloc, pix_test_frame_alloc);
@@ -463,6 +464,7 @@ static void pix_test_exit(struct kunit *test)
 	vfe170_awbbg = false;
 	vfe170_3a = false;
 	vfe170_tlbg = false;
+	vfe170_baf = false;
 }
 
 static struct vfe_line *pix_line(struct pix_test *t)
@@ -3339,7 +3341,249 @@ static void pix_test_dma_quarantine_owns_tables(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, t->dma_errors, 0);
 }
 
+static void pix_baf_fixture(struct camss_params_baf *p)
+{
+	static const u16 horizontal[] = {
+		1, 2, 3, 4, 5, 6, 7, 8, 9, 10,
+	};
+	static const u16 vertical[] = {
+		31, 32, 33, 34, 35, 36, 37, 38, 39, 40,
+	};
+	unsigned int i;
+
+	memset(p, 0, sizeof(*p));
+	p->header.type = CAMSS_PARAMS_BAF_EXPERIMENTAL;
+	p->header.size = sizeof(*p);
+	p->header.flags = V4L2_ISP_PARAMS_FL_BLOCK_ENABLE;
+	p->frame_tag = 0x1122334455667788ULL;
+	p->left = 1008;
+	p->top = 756;
+	p->width = 2015;
+	p->height = 751;
+	p->g_sel = 0;
+	p->gamma_en = 1;
+	p->ch_y = 1;
+	p->y_q11[0] = 435;
+	p->y_q11[1] = 1465;
+	p->y_q11[2] = 148;
+	for (i = 0; i < ARRAY_SIZE(horizontal); i++) {
+		p->horizontal.coefficient[i] = horizontal[i];
+		p->vertical.coefficient[i] = vertical[i];
+	}
+	p->horizontal.shift = 3;
+	p->vertical.shift = 5;
+	p->h_coring.threshold = 1182;
+	p->v_coring.threshold = 2000;
+	p->h_coring.gain = 16;
+	p->v_coring.gain = 17;
+	for (i = 0; i < ARRAY_SIZE(p->h_coring.index); i++) {
+		p->h_coring.index[i] = i;
+		p->v_coring.index[i] = i;
+	}
+	for (i = 0; i < CAMSS_BAF_GAMMA_ENTRIES; i++) {
+		u32 base = i * 512;
+		u32 next = i + 1 < CAMSS_BAF_GAMMA_ENTRIES ? base + 512 : 0x8000;
+
+		p->gamma[i] = base | (next - base) << 14;
+	}
+}
+
+static void pix_test_baf_parse_and_program(struct kunit *test)
+{
+	struct pix_test *t = test->priv;
+	struct camss_params_baf input;
+	struct vfe_baf_config config;
+	unsigned int i;
+
+	pix_baf_fixture(&input);
+	KUNIT_ASSERT_EQ(test, sizeof(struct camss_params_baf_filter), (size_t)24);
+	KUNIT_ASSERT_EQ(test, sizeof(struct camss_params_baf_coring), (size_t)32);
+	KUNIT_ASSERT_EQ(test, sizeof(input), (size_t)280);
+	KUNIT_ASSERT_EQ(test, sizeof(struct camss_stats_baf), (size_t)80);
+	KUNIT_ASSERT_EQ(test, vfe_baf_parse(&config, &input), 0);
+	KUNIT_EXPECT_EQ(test, vfe_baf_check(&config, 4032, 3024), 0);
+	KUNIT_EXPECT_EQ(test, config.reg[0], 0x221au);
+	KUNIT_EXPECT_EQ(test, config.reg[1], 1465u << 16 | 435);
+	KUNIT_EXPECT_EQ(test, config.reg[2], 148u);
+	KUNIT_EXPECT_EQ(test, config.reg[7], 0x00020001u);
+	KUNIT_EXPECT_EQ(test, config.reg[8], 0x00040003u);
+	KUNIT_EXPECT_EQ(test, config.reg[9], 0x00060005u);
+	KUNIT_EXPECT_EQ(test, config.reg[10], 0x00080007u);
+	KUNIT_EXPECT_EQ(test, config.reg[11], 0x000a0009u);
+	KUNIT_EXPECT_EQ(test, config.reg[23], 0x0020001fu);
+	KUNIT_EXPECT_EQ(test, config.reg[24], 0x00220021u);
+	KUNIT_EXPECT_EQ(test, config.reg[25], 0x00240023u);
+	KUNIT_EXPECT_EQ(test, config.reg[110], 0x00260025u);
+	KUNIT_EXPECT_EQ(test, config.reg[111], 0x00280027u);
+	KUNIT_EXPECT_EQ(test, config.reg[26], 3 | 5 << 16);
+	KUNIT_EXPECT_EQ(test, config.reg[27], 1182u);
+	KUNIT_EXPECT_EQ(test, config.reg[37], 2000u);
+	KUNIT_EXPECT_EQ(test, config.reg[42], 16u);
+	KUNIT_EXPECT_EQ(test, config.reg[43], 17u);
+
+	writel(0x10, t->vfe.base + VFE_MODULE_STATS_EN);
+	vfe_baf_program(&t->vfe, &config, 4032, 3024);
+	KUNIT_EXPECT_EQ(test, pix_reg(t, 0x0ae4), 0x221au);
+	KUNIT_EXPECT_EQ(test, pix_reg(t, 0x0ae8), 1465u << 16 | 435);
+	KUNIT_EXPECT_EQ(test, pix_reg(t, 0x0aec), 148u);
+	KUNIT_EXPECT_EQ(test, pix_reg(t, 0x0b00), 0x00020001u);
+	KUNIT_EXPECT_EQ(test, pix_reg(t, 0x0b04), 0x00040003u);
+	KUNIT_EXPECT_EQ(test, pix_reg(t, 0x0b08), 0x00060005u);
+	KUNIT_EXPECT_EQ(test, pix_reg(t, 0x0b0c), 0x00080007u);
+	KUNIT_EXPECT_EQ(test, pix_reg(t, 0x0b10), 0x000a0009u);
+	KUNIT_EXPECT_EQ(test, pix_reg(t, 0x0b40), 0x0020001fu);
+	KUNIT_EXPECT_EQ(test, pix_reg(t, 0x0b44), 0x00220021u);
+	KUNIT_EXPECT_EQ(test, pix_reg(t, 0x0b48), 0x00240023u);
+	KUNIT_EXPECT_EQ(test, pix_reg(t, 0x0c9c), 0x00260025u);
+	KUNIT_EXPECT_EQ(test, pix_reg(t, 0x0ca0), 0x00280027u);
+	KUNIT_EXPECT_EQ(test, pix_reg(t, 0x0ca4), 128 | 32 << 16);
+	KUNIT_EXPECT_EQ(test, pix_reg(t, 0x0ca8), 3904 | 2992 << 16);
+	KUNIT_EXPECT_EQ(test, pix_reg(t, 0x0b4c), 3 | 5 << 16);
+	KUNIT_EXPECT_EQ(test, pix_reg(t, 0x0b50), 1182u);
+	KUNIT_EXPECT_EQ(test, pix_reg(t, 0x0b78), 2000u);
+	KUNIT_EXPECT_EQ(test, pix_reg(t, 0x0b8c), 16u);
+	KUNIT_EXPECT_EQ(test, pix_reg(t, 0x0b90), 17u);
+	KUNIT_EXPECT_EQ(test, pix_reg(t, 0x0b94), 2015 | 2015 << 16);
+	KUNIT_EXPECT_EQ(test, pix_reg(t, 0x0b98), 0x30040000u);
+	KUNIT_EXPECT_EQ(test, pix_reg(t, 0x0ba4), 2015 | 2015 << 16);
+	KUNIT_EXPECT_EQ(test, pix_reg(t, 0x0ba8), 0u);
+	KUNIT_EXPECT_EQ(test, pix_reg(t, VFE_MODULE_STATS_EN), 0x14u);
+	KUNIT_EXPECT_EQ(test, pix_reg(t, VFE_DMI_CFG), 0u);
+	KUNIT_EXPECT_EQ(test, pix_reg(t, VFE_DMI_DATA_LO), input.gamma[31]);
+	KUNIT_EXPECT_EQ(test, pix_reg(t, VFE_DMI_DATA_HI), 0u);
+
+	for (i = 0; i < CAMSS_BAF_GAMMA_ENTRIES; i++)
+		KUNIT_EXPECT_EQ(test, config.gamma[i], input.gamma[i]);
+}
+
+static void pix_test_baf_invalid_inputs(struct kunit *test)
+{
+	struct camss_params_baf input;
+	struct vfe_baf_config config;
+
+	pix_baf_fixture(&input);
+	input.y_q11[1]++;
+	KUNIT_EXPECT_EQ(test, vfe_baf_parse(&config, &input), -ERANGE);
+	pix_baf_fixture(&input);
+	input.horizontal.shift = 16;
+	KUNIT_EXPECT_EQ(test, vfe_baf_parse(&config, &input), -ERANGE);
+	pix_baf_fixture(&input);
+	input.h_coring.threshold = 0x20000;
+	KUNIT_EXPECT_EQ(test, vfe_baf_parse(&config, &input), -ERANGE);
+	pix_baf_fixture(&input);
+	input.gamma[10] ^= BIT(0);
+	KUNIT_EXPECT_EQ(test, vfe_baf_parse(&config, &input), -EINVAL);
+	pix_baf_fixture(&input);
+	input._pad2 = 1;
+	KUNIT_EXPECT_EQ(test, vfe_baf_parse(&config, &input), -EINVAL);
+
+	pix_baf_fixture(&input);
+	KUNIT_ASSERT_EQ(test, vfe_baf_parse(&config, &input), 0);
+	config.left = 1007;
+	KUNIT_EXPECT_EQ(test, vfe_baf_check(&config, 4032, 3024), -ERANGE);
+	config.left = 1008;
+	config.width = 2016;
+	KUNIT_EXPECT_EQ(test, vfe_baf_check(&config, 4032, 3024), -ERANGE);
+	config.width = 2015;
+	config.left = 300;
+	KUNIT_EXPECT_EQ(test, vfe_baf_check(&config, 4032, 3024), -ERANGE);
+	config.left = 1008;
+	config.top = 3020;
+	KUNIT_EXPECT_EQ(test, vfe_baf_check(&config, 4032, 3024), -ERANGE);
+	config.left = 1008;
+	config.top = 756;
+	config.width = 2017;
+	KUNIT_EXPECT_EQ(test, vfe_baf_check(&config, 4032, 3024), -ERANGE);
+}
+
+static void pix_test_baf_missing_startup_config(struct kunit *test)
+{
+	struct pix_test *t = test->priv;
+
+	vfe170_baf = true;
+	KUNIT_EXPECT_EQ(test, pix_start(t, pix_line(t)), -EINVAL);
+	KUNIT_EXPECT_EQ(test, t->allocs, 0);
+	vfe170_bhist = true;
+	KUNIT_EXPECT_EQ(test, pix_start(t, pix_line(t)), -EINVAL);
+	KUNIT_EXPECT_EQ(test, t->allocs, 0);
+}
+
+static void pix_test_baf_serialization(struct kunit *test)
+{
+	static const struct vb2_mem_ops memops = { .vaddr = bhist_test_vaddr };
+	struct pix_test *t = test->priv;
+	static struct camss_params_baf input;
+	static struct vfe_baf_config config;
+	struct vb2_queue queue = { .mem_ops = &memops };
+	struct camss_buffer buf = {};
+	struct vfe_pix_frame frame = {};
+	struct vfe_pix_ring ring = { .line = pix_line(t) };
+	struct vfe_bhist_buffer *dst;
+	struct camss_stats_baf *baf;
+	u8 *raw, *baf_data;
+	u64 q0, q1, q2, q3;
+
+	vfe170_baf = true;
+	vfe170_bhist = true;
+	raw = kunit_kzalloc(test, vfe_stats_dma_size(), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, raw);
+	pix_baf_fixture(&input);
+	KUNIT_ASSERT_EQ(test, vfe_baf_parse(&config, &input), 0);
+	q0 = 0x12345 | 678ULL << 39 | 1ULL << 63;
+	q1 = 0xabcde | 7ULL << 54;
+	q2 = 0x23456 | 890ULL << 39;
+	q3 = 0xbcdef;
+	baf_data = raw + VFE_BAF_OFFSET;
+	put_unaligned_le64(0x1122334455667788ULL, baf_data);
+	put_unaligned_le64(q0, baf_data + 8);
+	put_unaligned_le64(q1, baf_data + 16);
+	put_unaligned_le64(q2, baf_data + 24);
+	put_unaligned_le64(q3, baf_data + 32);
+	frame.cpu = raw;
+	dst = kunit_kmalloc(test, vfe_stats_payload_size(), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, dst);
+	buf.vb.vb2_buf.vb2_queue = &queue;
+	buf.vb.vb2_buf.num_planes = 1;
+	buf.vb.vb2_buf.planes[0].mem_priv = dst;
+	buf.vb.vb2_buf.planes[0].length = vfe_stats_payload_size();
+	pix_line(t)->stats.baf = config;
+	pix_line(t)->stats.bg_mbus_code = MEDIA_BUS_FMT_SGRBG10_1X10;
+	KUNIT_EXPECT_TRUE(test, vfe170_baf);
+	KUNIT_EXPECT_EQ(test, vfe_stats_dma_size(), VFE_STATS_DMA_SIZE + VFE_BAF_DMA_SIZE);
+	KUNIT_EXPECT_EQ(test, get_unaligned_le64(frame.cpu + VFE_BAF_OFFSET),
+			0x1122334455667788ULL);
+	KUNIT_ASSERT_EQ(test, vfe_bhist_copy(NULL, &ring, &frame, &buf), 0);
+	KUNIT_EXPECT_EQ(test, sizeof(*baf), VFE_BAF_BLOCK_SIZE);
+	baf = (void *)dst + vfe_stats_payload_size() - VFE_BAF_BLOCK_SIZE;
+	KUNIT_EXPECT_EQ(test, baf->header.type, CAMSS_STATS_BAF_EXPERIMENTAL);
+	KUNIT_EXPECT_EQ(test, baf->header.size, VFE_BAF_BLOCK_SIZE);
+	KUNIT_EXPECT_EQ(test, baf->frame_tag, 0x1122334455667788ULL);
+	KUNIT_EXPECT_EQ(test, baf->left, config.left);
+	KUNIT_EXPECT_EQ(test, baf->top, config.top);
+	KUNIT_EXPECT_EQ(test, baf->width, config.width);
+	KUNIT_EXPECT_EQ(test, baf->height, config.height);
+	KUNIT_EXPECT_EQ(test, baf->region, 1u);
+	KUNIT_EXPECT_EQ(test, baf->region_id, 7u);
+	KUNIT_EXPECT_EQ(test, baf->h_num, 678u);
+	KUNIT_EXPECT_EQ(test, baf->v_num, 890u);
+	KUNIT_EXPECT_EQ(test, baf->h_sum, 0x12345u);
+	KUNIT_EXPECT_EQ(test, baf->h_sharpness, 0xabcdeu);
+	KUNIT_EXPECT_EQ(test, baf->v_sum, 0x23456u);
+	KUNIT_EXPECT_EQ(test, baf->v_sharpness, 0xbcdefu);
+	q1 |= BIT(53);
+	put_unaligned_le64(q1, baf_data + 16);
+	memset(baf, 0xa5, sizeof(*baf));
+	KUNIT_EXPECT_EQ(test, vfe_baf_serialize(baf, baf_data, &config,
+						MEDIA_BUS_FMT_SGRBG10_1X10), -EILSEQ);
+	buf.vb.vb2_buf.planes[0].length--;
+	KUNIT_EXPECT_EQ(test, vfe_bhist_copy(NULL, &ring, &frame, &buf), -EINVAL);
+}
+
 static struct kunit_case pix_test_cases[] = {
+	KUNIT_CASE(pix_test_baf_parse_and_program),
+	KUNIT_CASE(pix_test_baf_invalid_inputs),
+	KUNIT_CASE(pix_test_baf_missing_startup_config),
+	KUNIT_CASE(pix_test_baf_serialization),
 	KUNIT_CASE(pix_test_dma_frame_lifetime),
 	KUNIT_CASE(pix_test_dma_sync_original_segments),
 	KUNIT_CASE(pix_test_dma_alloc_failure),

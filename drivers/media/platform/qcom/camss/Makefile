@@ -25,6 +25,7 @@ qcom-camss-objs += \
 		camss-vfe.o \
 		camss-vfe-stats.o \
 		camss-vfe-params.o \
+		camss-vfe-baf.o \
 		camss-vfe-4-1.o \
 		camss-vfe-4-7.o \
 		camss-vfe-4-8.o \
