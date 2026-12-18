@@ -29,18 +29,18 @@ static void ipe_m2m_asf_defaults(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, ICP_M2M_CID_ASF_PARAMS, V4L2_CID_USER_BASE + 0x1305);
 	KUNIT_EXPECT_EQ(test, ICP_M2M_CID_ASF_REGS, V4L2_CID_USER_BASE + 0x1306);
 	KUNIT_EXPECT_EQ(test, ICP_M2M_CID_ASF_LUT, V4L2_CID_USER_BASE + 0x1307);
-	KUNIT_EXPECT_EQ(test, stages->maximum, 0x3f);
+	KUNIT_EXPECT_EQ(test, stages->maximum, 0x7f);
 	KUNIT_EXPECT_TRUE(test, ctx->iq.ccm_enable);
 	KUNIT_EXPECT_FALSE(test, ctx->iq.asf_enable);
 	KUNIT_EXPECT_EQ(test, ctx->iq.asf.params[ICP_IPE_ASF_EN], 1);
 	KUNIT_EXPECT_EQ(test, icp_ipe_iq_validate(&ctx->iq), 0);
 	KUNIT_EXPECT_EQ(test, ipe_m2m_find(ctx, ICP_M2M_CID_ASF_LUT)->elems,
 			ICP_IPE_ASF_LUT_ROWS * ICP_IPE_ASF_LUT_SIZE);
-	/* Bit 4 turns the stage on; bit 6 is not a stage and is masked off. */
+	/* Bit 4 turns the stage on; bit 7 is not a stage and is masked off. */
 	KUNIT_EXPECT_EQ(test, v4l2_ctrl_s_ctrl(stages, ICP_M2M_STAGE_ASF), 0);
 	KUNIT_EXPECT_TRUE(test, ctx->iq.asf_enable);
 	KUNIT_EXPECT_FALSE(test, ctx->iq.ccm_enable);
-	KUNIT_EXPECT_EQ(test, v4l2_ctrl_s_ctrl(stages, BIT(6)), 0);
+	KUNIT_EXPECT_EQ(test, v4l2_ctrl_s_ctrl(stages, BIT(7)), 0);
 	KUNIT_EXPECT_EQ(test, v4l2_ctrl_g_ctrl(stages), 0);
 	KUNIT_EXPECT_FALSE(test, ctx->iq.asf_enable);
 	v4l2_ctrl_handler_free(&ctx->ctrls);
