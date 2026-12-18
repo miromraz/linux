@@ -606,8 +606,9 @@ static int params_check_size(const struct vfe_pix_params *config, u32 w, u32 h)
 	if (config->lsc_enabled && (!w || !h || w % 2 || h % 2 ||
 	    w > config->lsc_extent[0] || h > config->lsc_extent[1]))
 		return -ERANGE;
-	if (vfe170_baf) {
-		if (!(config->mask & VFE_PARAMS_BAF))
+	/* BAF is optional per stream; a BAF block needs titan170_baf and bhist. */
+	if (config->mask & VFE_PARAMS_BAF) {
+		if (!vfe170_baf || !vfe170_bhist)
 			return -EINVAL;
 		return vfe_baf_check(&config->baf, w, h);
 	}

@@ -95,6 +95,8 @@ struct vfe_stats {
 	/* Tintless grid, only used outside the stock emulation. */
 	struct vfe_bg_geometry tl;
 	struct vfe_baf_config baf;
+	/* This stream configured BAF at startup (titan170_baf alone does not). */
+	bool baf_on;
 };
 
 extern bool vfe170_bhist;

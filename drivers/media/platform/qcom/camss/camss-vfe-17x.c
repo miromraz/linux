@@ -650,7 +650,7 @@ static void vfe_pix_rgb_lut(struct vfe_device *vfe, const u32 gamma[3][64], u8 b
  * advances: LO-then-HI stored entry k with entry k-1's HI (GTM readback,
  * 2026-10-28; linearization HI words were zero, so it never showed).
  */
-static void vfe_dmi64_write(struct vfe_device *vfe, u32 lo, u32 hi)
+void vfe_dmi64_write(struct vfe_device *vfe, u32 lo, u32 hi)
 {
 	writel(hi, vfe->base + VFE_DMI_DATA_HI);
 	writel(lo, vfe->base + VFE_DMI_DATA_LO);
@@ -1086,7 +1086,7 @@ static void vfe_bhist_queue_addr(struct vfe_device *vfe, struct vfe_pix_ring *ri
 		trace_camss_pix_addr(vfe->id, ring->line->output.pix.generation,
 			VFE_TL_BG_WM, idx, ring->frame[idx].dma + VFE_TL_BG_OFFSET);
 	}
-	if (vfe170_baf) {
+	if (ring->line->stats.baf_on) {
 		writel_relaxed(ring->frame[idx].dma + VFE_BAF_OFFSET,
 			       vfe->base + VFE_BUS_WM_IMAGE_ADDR(VFE_BAF_WM));
 		trace_camss_pix_addr(vfe->id, ring->line->output.pix.generation,
@@ -1106,7 +1106,7 @@ static void vfe_bhist_stop(struct vfe_device *vfe, struct vfe_pix_ring *ring)
 	}
 	if (vfe170_tlbg)
 		writel_relaxed(0, vfe->base + VFE_BUS_WM_CFG(VFE_TL_BG_WM));
-	if (vfe170_baf)
+	if (ring->line->stats.baf_on)
 		writel_relaxed(0, vfe->base + VFE_BUS_WM_CFG(VFE_BAF_WM));
 	writel_relaxed(0, vfe->base + VFE_BUS_COMP_MASK(VFE_STATS_COMP_GRP));
 	writel_relaxed(0, vfe->base + VFE_MODULE_STATS_EN);
@@ -1231,10 +1231,15 @@ static int vfe_bhist_copy(struct vfe_device *vfe, struct vfe_pix_ring *ring,
 	struct vfe_bhist_buffer *dst = vb2_plane_vaddr(&buf->vb.vb2_buf, 0);
 	const __le32 *src = frame->cpu;
 	size_t size = vfe_stats_payload_size();
+	bool baf = vfe170_baf && ring->line->stats.baf_on;
 	unsigned int i;
+	int ret;
 
 	if (!dst || vb2_plane_size(&buf->vb.vb2_buf, 0) < size)
 		return -EINVAL;
+	/* Buffers are sized for titan170_baf; only a BAF stream carries the block. */
+	if (vfe170_baf && !baf)
+		size -= VFE_BAF_BLOCK_SIZE;
 	memset(dst, 0, size);
 	dst->version = V4L2_ISP_PARAMS_VERSION_V1;
 	dst->data_size = size - 8;
@@ -1274,11 +1279,14 @@ static int vfe_bhist_copy(struct vfe_device *vfe, struct vfe_pix_ring *ring,
 				 frame->cpu + VFE_TL_BG_OFFSET, &ring->line->stats,
 				 CAMSS_STATS_TL_BG_EXPERIMENTAL);
 	}
-	if (vfe170_baf)
-		return vfe_baf_serialize((void *)dst + size - VFE_BAF_BLOCK_SIZE,
-					 frame->cpu + VFE_BAF_OFFSET,
-					 &ring->line->stats.baf,
-					 ring->line->stats.bg_mbus_code);
+	if (baf) {
+		ret = vfe_baf_serialize((void *)dst + size - VFE_BAF_BLOCK_SIZE,
+					frame->cpu + VFE_BAF_OFFSET,
+					&ring->line->stats.baf,
+					ring->line->stats.bg_mbus_code);
+		if (ret)
+			return ret;
+	}
 	vb2_set_plane_payload(&buf->vb.vb2_buf, 0, size);
 	return 0;
 }
@@ -1364,8 +1372,9 @@ static void vfe_bhist_config(struct vfe_device *vfe, u32 w, u32 h)
 		writel_relaxed(VFE_HDR_BHIST_DMA_SIZE,
 			       vfe->base + VFE_BUS_WM_FRAME_INC(VFE_HDR_BHIST_WM));
 	}
-	if (vfe170_baf) {
+	if (vfe->line[VFE_LINE_PIX].stats.baf_on) {
 		vfe_pix_wm_config(vfe, VFE_BAF_WM, 0, 0, VFE_BAF_DMA_SIZE);
+		/* STATS_BF: WM14, PACKER_FMT_PLAIN_64 = 0xA (cam_vfe_bus_ver2.c) */
 		writel_relaxed(0xa, vfe->base + VFE_BUS_WM_PACKER_CFG(VFE_BAF_WM));
 		writel_relaxed(VFE_BAF_DMA_SIZE,
 			       vfe->base + VFE_BUS_WM_FRAME_INC(VFE_BAF_WM));
@@ -1824,13 +1833,6 @@ static int vfe_pix_enable(struct vfe_line *line)
 	if (vfe170_awbbg && (!vfe170_bhist ||
 			     vfe_bg_geometry(&line->stats.bg, w, h)))
 		return -EINVAL;
-	if (vfe170_baf) {
-		if (!vfe170_bhist || !(params->mask & VFE_PARAMS_BAF))
-			return -EINVAL;
-		ret = vfe_baf_check(&params->baf, w, h);
-		if (ret)
-			return ret;
-	}
 	/* Downscale only, at most 16:1, as vfe_pix_try_format() allows. */
 	if (!bayer || ow > w || oh > h || ow * 16 < w || oh * 16 < h ||
 	    pix->pixelformat != V4L2_PIX_FMT_NV12 || pix->num_planes != 1 ||
@@ -1935,16 +1937,18 @@ static int vfe_pix_enable(struct vfe_line *line)
 	if (vfe170_bhist) {
 		vfe_bg_capture_snapshot(&line->stats, vfe_bg_source(vfe->camss),
 					sink->code, w, h);
-		vfe_bhist_config(vfe, w, h);
+		/* vfe_params_take() validated a BAF block (params_check_size). */
 		line->stats.baf = params->baf;
-		if (vfe170_baf)
+		line->stats.baf_on = params->mask & VFE_PARAMS_BAF;
+		vfe_bhist_config(vfe, w, h);
+		if (line->stats.baf_on)
 			vfe_baf_program(vfe, &line->stats.baf, w, h);
 		vfe_pix_ring_start(vfe, &st->ring[VFE_PIX_RING_STATS], &vfe_bhist_ops,
 				   &line->stats.pending, stats_frame, vfe_stats_dma_size());
 		writel_relaxed(BIT(VFE_STATS_WM) | (vfe_stats_has_bg() ? BIT(VFE_BG_WM) : 0) |
 			       (vfe170_3a ? BIT(VFE_HDR_BE_WM) | BIT(VFE_HDR_BHIST_WM) : 0) |
 			       (vfe170_tlbg ? BIT(VFE_TL_BG_WM) : 0) |
-			       (vfe170_baf ? BIT(VFE_BAF_WM) : 0),
+			       (line->stats.baf_on ? BIT(VFE_BAF_WM) : 0),
 			       vfe->base + VFE_BUS_COMP_MASK(VFE_STATS_COMP_GRP));
 		wmb();
 		writel_relaxed(3, vfe->base + VFE_BUS_WM_CFG(VFE_STATS_WM));
@@ -1956,12 +1960,12 @@ static int vfe_pix_enable(struct vfe_line *line)
 		}
 		if (vfe170_tlbg)
 			writel_relaxed(3, vfe->base + VFE_BUS_WM_CFG(VFE_TL_BG_WM));
-		if (vfe170_baf)
+		if (line->stats.baf_on)
 			writel_relaxed(3, vfe->base + VFE_BUS_WM_CFG(VFE_BAF_WM));
 		writel_relaxed(BIT(4) | (vfe_stats_has_bg() ? BIT(3) : 0) |
 			       (vfe170_3a ? BIT(0) | BIT(1) : 0) |
 			       (vfe170_tlbg ? BIT(8) : 0) |
-			       (vfe170_baf ? BIT(2) : 0),
+			       (line->stats.baf_on ? BIT(2) : 0),
 			       vfe->base + VFE_MODULE_STATS_EN);
 	}
 

@@ -187,6 +187,30 @@ static void params_test_reject_proposal_ids(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, params_test_parse(t), 0);
 }
 
+/* BAF is optional: only a startup BAF block needs titan170_baf and bhist. */
+static void params_test_baf_optional(struct kunit *test)
+{
+	struct params_test *t = test->priv;
+	struct vfe_baf_config *baf = &t->result.baf;
+
+	vfe170_baf = true;
+	vfe170_bhist = true;
+	KUNIT_EXPECT_EQ(test, params_check_size(&t->result, 2000, 1128), 0);
+	t->result.mask = VFE_PARAMS_BAF;
+	baf->left = 750;
+	baf->top = 422;
+	baf->width = 499;
+	baf->height = 281;
+	KUNIT_EXPECT_EQ(test, params_check_size(&t->result, 2000, 1128), 0);
+	KUNIT_EXPECT_EQ(test, params_check_size(&t->result, 1000, 564), -ERANGE);
+	vfe170_bhist = false;
+	KUNIT_EXPECT_EQ(test, params_check_size(&t->result, 2000, 1128), -EINVAL);
+	vfe170_baf = false;
+	vfe170_bhist = true;
+	KUNIT_EXPECT_EQ(test, params_check_size(&t->result, 2000, 1128), -EINVAL);
+	vfe170_bhist = false;
+}
+
 static void params_test_lengths(struct kunit *test)
 {
 	struct params_test *t = test->priv;
@@ -1481,6 +1505,7 @@ static struct kunit_case params_tests[] = {
 	KUNIT_CASE(params_test_bls_merge_and_duplicate),
 	KUNIT_CASE(params_test_layout_and_channels),
 	KUNIT_CASE(params_test_reject_proposal_ids),
+	KUNIT_CASE(params_test_baf_optional),
 	KUNIT_CASE(params_test_lengths),
 	KUNIT_CASE(params_test_headers),
 	KUNIT_CASE(params_test_wb_rejects_offsets_and_overflow),

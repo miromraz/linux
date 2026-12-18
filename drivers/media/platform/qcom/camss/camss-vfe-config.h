@@ -297,7 +297,7 @@ struct camss_params_baf {
 	__u16 _pad2;
 	struct camss_params_baf_filter horizontal, vertical;
 	struct camss_params_baf_coring h_coring, v_coring;
-	/* Low 12 bits are the current knot; signed 18-bit delta follows at bit 14. */
+	/* Used when gamma_en: 14-bit base [13:0], signed 14-bit delta [27:14]. */
 	__u32 gamma[CAMSS_BAF_GAMMA_ENTRIES];
 } __attribute__((aligned(8)));
 

@@ -26,6 +26,8 @@ int vfe_baf_parse(struct vfe_baf_config *config,
 int vfe_baf_check(const struct vfe_baf_config *config, u32 width, u32 height);
 void vfe_baf_program(struct vfe_device *vfe, const struct vfe_baf_config *config,
 		     u32 width, u32 height);
+/* Auto-incremented DMI64 entry, HI then LO (camss-vfe-17x.c). */
+void vfe_dmi64_write(struct vfe_device *vfe, u32 lo, u32 hi);
 int vfe_baf_serialize(struct camss_stats_baf *dst, const void *raw,
 		      const struct vfe_baf_config *config, u32 mbus_code);
 
