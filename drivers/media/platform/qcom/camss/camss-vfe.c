@@ -988,12 +988,23 @@ static int vfe_match_clock_names(struct vfe_device *vfe,
 				 struct camss_clock *clock)
 {
 	char vfe_name[7]; /* vfeXXX\0 */
+	char vfe_src_name[12]; /* vfeXXX_src\0 */
 	char vfe_lite_name[12]; /* vfe_liteXXX\0 */
 
 	snprintf(vfe_name, sizeof(vfe_name), "vfe%d", vfe->id);
+	snprintf(vfe_src_name, sizeof(vfe_src_name), "vfe%d_src", vfe->id);
 	snprintf(vfe_lite_name, sizeof(vfe_lite_name), "vfe_lite%d", vfe->id);
 
+	/*
+	 * PIX consumes pixels on the core clock and moves the processed image
+	 * on the source clock. Size both for this VFE. In particular VFE0_src
+	 * starts at 510 MHz on SM7150 and hid the missing VFE1_src selection,
+	 * whose 19.2 MHz default starved every PIX write master.
+	 * Keep the legacy RDI clock matching unchanged.
+	 */
 	return (!strcmp(clock->name, vfe_name) ||
+		(vfe_line_is_pix(&vfe->line[VFE_LINE_PIX]) &&
+		 !strcmp(clock->name, vfe_src_name)) ||
 		!strcmp(clock->name, vfe_lite_name) ||
 		!strcmp(clock->name, "vfe_lite") ||
 		!strcmp(clock->name, "camnoc_axi") ||
@@ -1128,6 +1139,8 @@ static int vfe_set_clock_rates(struct vfe_device *vfe)
 				dev_err(dev, "clk set rate failed: %d\n", ret);
 				return ret;
 			}
+			dev_dbg(dev, "VFE%u %s: required %llu Hz, set %ld Hz\n",
+				vfe->id, clock->name, min_rate, rate);
 		}
 	}
 
@@ -2504,3 +2517,7 @@ bool vfe_is_lite(struct vfe_device *vfe)
 {
 	return vfe->camss->res->vfe_res[vfe->id].vfe.is_lite;
 }
+
+#if IS_ENABLED(CONFIG_VIDEO_QCOM_CAMSS_KUNIT_TEST)
+#include "camss-vfe-clock-test.c"
+#endif
