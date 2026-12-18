@@ -2568,8 +2568,7 @@ static void mtk_md1_stage_unknown_smc_read_test(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, -EIO, ret);
 	KUNIT_EXPECT_EQ(test, 0x12345678, value);
 	KUNIT_EXPECT_GE(test, mtk_md1_test_find(ctx, 0, MTK_MD1_TEST_SMC_READ,
-						MTK_SIP_KERNEL_EMIMPU_READ,
-						0xdead, 0), 0);
+						0xdead, 0, 0), 0);
 }
 
 static void mtk_md1_stage_rails_failure_test(struct kunit *test)
