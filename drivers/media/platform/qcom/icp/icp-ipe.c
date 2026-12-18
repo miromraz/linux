@@ -16,6 +16,24 @@
 #include "icp-ipe.h"
 #include "icp-ipe-stripe.h"
 
+void icp_ipe_tf_history_reset(struct icp_ipe_tf_history *history)
+{
+	memset(history, 0, sizeof(*history));
+}
+
+void icp_ipe_tf_history_plan(struct icp_ipe_tf_history *history,
+			     unsigned int *read, unsigned int *write)
+{
+	*write = history->write;
+	*read = history->valid ? 1 - history->write : ICP_IPE_TF_REFERENCE_CURRENT;
+}
+
+void icp_ipe_tf_history_complete(struct icp_ipe_tf_history *history)
+{
+	history->valid = true;
+	history->write ^= 1;
+}
+
 enum icp_ipe_array_index {
 	ICP_IPE_ARRAY_ANR_FULL,
 	ICP_IPE_ARRAY_ANR_DC4,

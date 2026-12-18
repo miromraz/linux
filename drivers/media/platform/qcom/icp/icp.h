@@ -49,6 +49,7 @@ int icp_ipe_session_process_iq(struct icp_ipe_session *session, struct dma_buf *
  * A suspend error does not undo completed unmaps or restore the consumed session;
  * uncertain firmware ownership remains retained independently.
  */
+int icp_ipe_session_reset_tf(struct icp_ipe_session *session);
 int icp_ipe_session_destroy(struct icp_ipe_session *session);
 
 #endif
