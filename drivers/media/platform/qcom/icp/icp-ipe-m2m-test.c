@@ -152,6 +152,26 @@ static void ipe_m2m_ltm_payloads(struct kunit *test)
 	v4l2_ctrl_handler_free(&ctx->ctrls);
 }
 
+static void ipe_m2m_ltm_preserves_colour(struct kunit *test)
+{
+	struct icp_m2m_ctx *ctx = ipe_m2m_ctx(test);
+	struct v4l2_ctrl *stages = ipe_m2m_find(ctx, ICP_M2M_CID_STAGES);
+
+	KUNIT_ASSERT_NOT_NULL(test, stages);
+	KUNIT_EXPECT_EQ(test, v4l2_ctrl_s_ctrl(stages, ICP_M2M_STAGE_CCM |
+					       ICP_M2M_STAGE_LTM), 0);
+	KUNIT_EXPECT_TRUE(test, ctx->iq.ccm_enable);
+	KUNIT_EXPECT_TRUE(test, ctx->iq.ltm_enable);
+	KUNIT_EXPECT_EQ(test, ctx->iq.ccm.coefficient[0][0], 512);
+	KUNIT_EXPECT_EQ(test, ctx->iq.ccm.coefficient[1][1], 512);
+	KUNIT_EXPECT_EQ(test, ctx->iq.ccm.coefficient[2][2], 512);
+	/* The direct client's disabled module retains the 8-bit identity colour stage. */
+	ctx->iq.ltm.params[ICP_IPE_LTM_EN] = 0;
+	KUNIT_EXPECT_EQ(test, icp_ipe_iq_validate(&ctx->iq), 0);
+	KUNIT_EXPECT_EQ(test, stages->val, ICP_M2M_STAGE_CCM | ICP_M2M_STAGE_LTM);
+	v4l2_ctrl_handler_free(&ctx->ctrls);
+}
+
 static void ipe_m2m_format_sizes(struct kunit *test)
 {
 	struct v4l2_pix_format pix = {
@@ -213,6 +233,7 @@ static struct kunit_case ipe_m2m_test_cases[] = {
 	KUNIT_CASE(ipe_m2m_asf_defaults),
 	KUNIT_CASE(ipe_m2m_asf_payloads),
 	KUNIT_CASE(ipe_m2m_ltm_payloads),
+	KUNIT_CASE(ipe_m2m_ltm_preserves_colour),
 	KUNIT_CASE(ipe_m2m_tf_payloads),
 	{}
 };
