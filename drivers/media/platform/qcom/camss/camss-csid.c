@@ -762,6 +762,37 @@ static int csid_set_power(struct v4l2_subdev *sd, int on)
 }
 
 /*
+ * Source port n takes the virtual channel and data type of the sensor frame
+ * descriptor entry n, so a second sensor stream (the imx363 phase-detect data
+ * on VC1) reaches its own RDI. Without a descriptor every port stays on VC0
+ * with the data type of its pad format.
+ */
+static void csid_get_frame_desc(struct csid_device *csid)
+{
+	struct v4l2_mbus_frame_desc fd = {};
+	struct media_pad *sensor;
+	unsigned int i;
+
+	memset(csid->phy.vc, 0, sizeof(csid->phy.vc));
+	memset(csid->phy.dt, 0, sizeof(csid->phy.dt));
+	if (csid->testgen.enabled)
+		return;
+
+	sensor = camss_find_sensor_pad(&csid->subdev.entity);
+	if (!sensor ||
+	    v4l2_subdev_call(media_entity_to_v4l2_subdev(sensor->entity), pad,
+			     get_frame_desc, sensor->index, &fd) ||
+	    fd.type != V4L2_MBUS_FRAME_DESC_TYPE_CSI2)
+		return;
+
+	for (i = 0; i < min_t(unsigned int, fd.num_entries,
+			      MSM_CSID_MAX_SRC_STREAMS); i++) {
+		csid->phy.vc[i] = fd.entry[i].bus.csi2.vc;
+		csid->phy.dt[i] = fd.entry[i].bus.csi2.dt;
+	}
+}
+
+/*
  * csid_set_stream - Enable/disable streaming on CSID module
  * @sd: CSID V4L2 subdevice
  * @enable: Requested streaming state
@@ -807,6 +838,7 @@ static int csid_set_stream(struct v4l2_subdev *sd, int enable)
 	}
 
 	if (csid->phy.need_vc_update) {
+		csid_get_frame_desc(csid);
 		csid->res->hw_ops->configure_stream(csid, enable);
 		csid->phy.need_vc_update = false;
 	}
@@ -1339,21 +1371,15 @@ static int csid_link_setup(struct media_entity *entity,
 		struct device *dev = csid->camss->dev;
 
 		/*
-		 * With the pixel path enabled, port 3 is the IPP feeding VFEn
-		 * PIX, and it is exclusive: configure_stream() starts every
-		 * linked port, and PIX must own its VFE alone.
+		 * With the pixel path enabled, port 3 is the IPP and feeds
+		 * VFEn PIX only. RDI ports may stream beside it, as stock
+		 * runs the phase-detect RDI next to the IPP of one CSID
+		 * (cam_ife_mgr_acquire_hw_for_ctx()).
 		 */
 		if ((flags & MEDIA_LNK_FL_ENABLED) && csid->res->has_ipp &&
-		    camss_titan170_pix) {
-			u32 port = BIT(local->index - 1);
-			u32 ipp = BIT(3);
-
-			if (port == ipp &&
-			    remote->entity != &csid->camss->vfe[csid->id].line[VFE_LINE_PIX].subdev.entity)
-				return -EINVAL;
-			if (csid->phy.en_vc & ~port & (port == ipp ? ~0u : ipp))
-				return -EBUSY;
-		}
+		    camss_titan170_pix && local->index - 1 == 3 &&
+		    remote->entity != &csid->camss->vfe[csid->id].line[VFE_LINE_PIX].subdev.entity)
+			return -EINVAL;
 
 		if (flags & MEDIA_LNK_FL_ENABLED)
 			csid->phy.en_vc |= BIT(local->index - 1);

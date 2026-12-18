@@ -2621,24 +2621,17 @@ static int vfe_enable(struct vfe_line *line)
 	mutex_lock(&vfe->stream_lock);
 
 	/*
-	 * A global reset is the only stop this backend has and it takes down
-	 * every line, so with the pixel path enabled one line (PIX or RDI)
-	 * owns the VFE at a time. Reserved here, under stream_lock, in either
-	 * start order. ponytail: whole-VFE exclusivity until lines can be
-	 * stopped individually.
+	 * With the pixel path enabled, RDI lines stream beside PIX, as stock
+	 * runs the phase-detect RDI next to the pixel path of one IFE. An RDI
+	 * stops alone (vfe_rdi_disable_shared()); a PIX stop still resets the
+	 * whole VFE.
 	 */
 	if (vfe_line_is_pix(&vfe->line[VFE_LINE_PIX])) {
-		ret = 0;
-		if (READ_ONCE(vfe->wedged))
-			ret = -EIO;
-		else if (vfe->stream_count)
-			ret = -EBUSY;
-		if (ret) {
+		if (READ_ONCE(vfe->wedged)) {
 			mutex_unlock(&vfe->stream_lock);
-			dev_err(vfe->camss->dev, "VFE%u: %s\n", vfe->id,
-				ret == -EIO ? "wedged, reboot required" :
-				"one line streams at a time");
-			return ret;
+			dev_err(vfe->camss->dev, "VFE%u: wedged, reboot required\n",
+				vfe->id);
+			return -EIO;
 		}
 		if (vfe_line_is_pix(line))
 			vfe->pix_active = true;
@@ -2923,12 +2916,73 @@ static int vfe_pix_disable(struct vfe_line *line)
 	return ret;
 }
 
+/* A frame period of the slowest mode, with margin */
+#define VFE_RDI_STOP_TIMEOUT_MS	500
+
+/*
+ * vfe_rdi_disable_shared - Stop an RDI line while another line streams
+ *
+ * The global reset of vfe_disable() would stop the other lines too. Disable
+ * the write master as stock cam_vfe_bus_stop_wm() does and latch it with the
+ * RDI's register update; once that is acknowledged, at the RDI's next frame
+ * boundary, the master writes no more and the buffers can be returned.
+ * Without the acknowledge reset after all: that stops every line, but no
+ * DMA reaches a returned buffer.
+ */
+static int vfe_rdi_disable_shared(struct vfe_line *line)
+{
+	struct vfe_device *vfe = to_vfe(line);
+	struct vfe_output *output = &line->output;
+	unsigned long flags;
+	int ret = 0;
+
+	spin_lock_irqsave(&vfe->output_lock, flags);
+	vfe_wm_stop(vfe, output->wm_idx[0]);
+	reinit_completion(&output->reg_update);
+	output->wait_reg_update = 1;
+	vfe_reg_update(vfe, line->id);
+	spin_unlock_irqrestore(&vfe->output_lock, flags);
+
+	if (!wait_for_completion_timeout(&output->reg_update,
+					 msecs_to_jiffies(VFE_RDI_STOP_TIMEOUT_MS))) {
+		dev_err(vfe->camss->dev, "VFE%u RDI%u: stop not acknowledged, resetting\n",
+			vfe->id, line->id);
+		ret = vfe_reset(vfe);
+	}
+
+	spin_lock_irqsave(&vfe->output_lock, flags);
+	output->wait_reg_update = 0;
+	output->gen2.active_num = 0;
+	spin_unlock_irqrestore(&vfe->output_lock, flags);
+
+	vfe_put_output(line);
+
+	mutex_lock(&vfe->stream_lock);
+	vfe->stream_count--;
+	mutex_unlock(&vfe->stream_lock);
+
+	return ret;
+}
+
+/*
+ * The video nodes stop one at a time (camss-video.c), so stream_count cannot
+ * change between the test and the stop. ponytail: a PIX stop resets the VFE
+ * and with it a still running RDI, which then delivers nothing until its own
+ * stop; stop the RDI first (libcamera does).
+ */
 static int vfe_disable_170(struct vfe_line *line)
 {
+	struct vfe_device *vfe = to_vfe(line);
+	bool shared;
+
 	if (vfe_line_is_pix(line))
 		return vfe_pix_disable(line);
 
-	return vfe_disable(line);
+	mutex_lock(&vfe->stream_lock);
+	shared = vfe_line_is_pix(&vfe->line[VFE_LINE_PIX]) && vfe->stream_count > 1;
+	mutex_unlock(&vfe->stream_lock);
+
+	return shared ? vfe_rdi_disable_shared(line) : vfe_disable(line);
 }
 
 static const struct vfe_isr_ops vfe_isr_ops_170 = {
