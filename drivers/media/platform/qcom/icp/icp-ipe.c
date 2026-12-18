@@ -335,7 +335,7 @@ static int icp_ipe_tf_validate(const struct icp_ipe_tf *tf)
 	if (tf->params[13] > 3 || tf->params[23] > 3 || tf->params[24] > 3 ||
 	    tf->params[25] > 15 || tf->params[26] > 4 || tf->params[28] > 16 ||
 	    tf->params[35] > 3 || tf->params[36] > 3 ||
-	    tf->params[37] > 0x3fffffff || tf->params[42] || tf->params[43] != 256)
+	    tf->params[37] > 0x3fffffff || tf->params[42] || tf->params[43] > 0x1ff)
 		return -ERANGE;
 	/* These classes change the stripe topology beyond the two qualified classes. */
 	for (i = 30; i <= 34; i++)
