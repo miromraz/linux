@@ -64,6 +64,9 @@ properties:
   power-domains:
     maxItems: 1
     description: CONN power domain.
+  gps-lna-gpios:
+    maxItems: 1
+    description: Output driven high while the GNSS receiver is on.
 
 required:
   - compatible
