@@ -86,8 +86,9 @@ static void qcom_jenc_test_geometry_init(struct kunit *test, struct qcom_jenc_ge
 		t->jenc.jpeg_base = ioremap(qcom_jenc_test_resource.start,
 					    QCOM_JENC_TEST_MMIO_SIZE);
 		KUNIT_ASSERT_NOT_NULL(test, t->jenc.jpeg_base);
-		KUNIT_ASSERT_EQ(test, kunit_add_action_or_reset(test, qcom_jenc_test_iounmap,
-							       t->jenc.jpeg_base), 0);
+		rc = kunit_add_action_or_reset(test, qcom_jenc_test_iounmap,
+					       t->jenc.jpeg_base);
+		KUNIT_ASSERT_EQ(test, rc, 0);
 	}
 #endif
 	t->ctx.dev = &t->dev;
