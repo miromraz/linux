@@ -871,6 +871,13 @@ struct v4l2_pix_format {
 #define V4L2_META_FMT_UVC_MSXU_1_5  v4l2_fourcc('U', 'V', 'C', 'M') /* UVC MSXU metadata */
 #define V4L2_META_FMT_VIVID	  v4l2_fourcc('V', 'I', 'V', 'D') /* Vivid Metadata */
 
+/* 10-bit Bayer packed LSB first, 4 pixels in 5 bytes - used for MediaTek cameras */
+#define V4L2_PIX_FMT_MTISP_SGRBG10 v4l2_fourcc('M', 'B', 'g', 'A')
+#define V4L2_PIX_FMT_MTISP_SRGGB10 v4l2_fourcc('M', 'B', 'R', 'A')
+/* The same packing in MediaTek's full-G layout, written by the resizer */
+#define V4L2_PIX_FMT_MTISP_SGRBG10F v4l2_fourcc('M', 'F', 'g', 'A')
+#define V4L2_PIX_FMT_MTISP_SRGGB10F v4l2_fourcc('M', 'F', 'R', 'A')
+
 /* Vendor specific - used for RK_ISP1 camera sub-system */
 #define V4L2_META_FMT_RK_ISP1_PARAMS	v4l2_fourcc('R', 'K', '1', 'P') /* Rockchip ISP1 3A Parameters */
 #define V4L2_META_FMT_RK_ISP1_STAT_3A	v4l2_fourcc('R', 'K', '1', 'S') /* Rockchip ISP1 3A Statistics */
@@ -888,6 +895,10 @@ struct v4l2_pix_format {
 /* Vendor specific - used for Arm Mali-C55 ISP */
 #define V4L2_META_FMT_MALI_C55_PARAMS	v4l2_fourcc('C', '5', '5', 'P') /* ARM Mali-C55 Parameters */
 #define V4L2_META_FMT_MALI_C55_STATS	v4l2_fourcc('C', '5', '5', 'S') /* ARM Mali-C55 3A Statistics */
+
+/* Vendor specific - used for the MediaTek MT6797 ISP */
+#define V4L2_META_FMT_MT6797_ISP_STATS	v4l2_fourcc('M', '6', '7', 'S') /* MediaTek MT6797 ISP 3A Statistics */
+#define V4L2_META_FMT_MT6797_ISP_PARAMS	v4l2_fourcc('M', 'P', '1', 'P') /* MediaTek MT6797 ISP Pass 1 Parameters */
 
 #ifdef __KERNEL__
 /*

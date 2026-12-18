@@ -1,0 +1,39 @@
+/* SPDX-License-Identifier: GPL-2.0-only */
+/*
+ * MediaTek MT6797 ISP pass 1: parameter and command-queue support
+ *
+ * Copyright (c) 2026 Gemini PDA Mainline Project
+ */
+
+#ifndef __MT6797_CAM_P1_H
+#define __MT6797_CAM_P1_H
+
+#include <linux/spinlock.h>
+#include <linux/types.h>
+
+struct device;
+struct v4l2_subdev;
+
+enum {
+	CAM_PAD_SINK,
+	CAM_PAD_IMGO,
+	CAM_PAD_RRZO,
+	CAM_PAD_STATS,
+	CAM_PAD_PARAMS,
+	CAM_NUM_PADS
+};
+
+struct cam_params;
+
+int cam_params_init(struct device *dev, void __iomem *base,
+		    struct v4l2_subdev *sd, spinlock_t *buf_lock,
+		    bool *running, u32 *sequence, struct cam_params **params);
+int cam_params_register(struct cam_params *params);
+void cam_params_unregister(struct cam_params *params);
+void cam_params_start(struct cam_params *params, u32 ctl_en, u32 dma_en);
+void cam_params_stop(struct cam_params *params);
+void cam_params_error(struct cam_params *params);
+void cam_params_sof(struct cam_params *params);
+void cam_params_pass1_done(struct cam_params *params);
+
+#endif /* __MT6797_CAM_P1_H */
