@@ -1194,7 +1194,3 @@ err_mutex_unlock:
 
 	return rc;
 }
-
-#if IS_ENABLED(CONFIG_VIDEO_QCOM_JENC_KUNIT_TEST)
-#include "qcom_jenc_v4l2-test.c"
-#endif
