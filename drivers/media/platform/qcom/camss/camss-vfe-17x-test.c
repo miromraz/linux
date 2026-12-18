@@ -914,6 +914,19 @@ static void pix_test_reset_polled(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, t->frees, t->allocs);
 }
 
+/* The Titan170 stock reset value and 500 ms completion timeout. */
+static void pix_test_reset_matches_stock(struct kunit *test)
+{
+	struct pix_test *t = test->priv;
+
+	t->ack_reset = true;
+	KUNIT_EXPECT_EQ(test, vfe_reset(&t->vfe), 0);
+	KUNIT_EXPECT_EQ(test, VFE170_RESET_MASK, 0x3f9f);
+	KUNIT_EXPECT_EQ(test, VFE_RESET_TIMEOUT_US, 500 * USEC_PER_MSEC);
+	KUNIT_EXPECT_EQ(test, t->resets, 1);
+	KUNIT_EXPECT_EQ(test, t->ack_reset, true);
+}
+
 /*
  * A stale acknowledge is drained before the reset; one that does not clear
  * fails closed without issuing a reset it could stand in for.
@@ -3381,6 +3394,7 @@ static struct kunit_case pix_test_cases[] = {
 	KUNIT_CASE(pix_test_start_unwind_and_retry),
 	KUNIT_CASE(pix_test_start_failures),
 	KUNIT_CASE(pix_test_reset_polled),
+	KUNIT_CASE(pix_test_reset_matches_stock),
 	KUNIT_CASE(pix_test_reset_stale_ack),
 	KUNIT_CASE(pix_test_reset_stuck_ack),
 	KUNIT_CASE(pix_test_bus_fault_fails_closed),
