@@ -19,7 +19,7 @@
 
 #define MI2S_BCLK_RATE		1536000
 #define SEC_TDM_BCLK_RATE	1536000	/* 2 slots x 16 bit @ 48 kHz */
-#define TER_TDM_BCLK_RATE	3072000	/* 4 slots x 16 bit @ 48 kHz */
+#define TER_TDM_BCLK_RATE	12288000	/* 8 slots x 32 bit @ 48 kHz */
 
 /*
  * RT5514 clocking. Values mirror the codec enums/rate in
@@ -150,8 +150,8 @@ static int sm8250_snd_startup(struct snd_pcm_substream *substream)
 		break;
 	}
 	case TERTIARY_TDM_TX_0:
-		/* sunfish: RT5514 mics on tertiary TDM, capture, 4 slots x
-		 * 16 bit @ 48 kHz. */
+		/* sunfish: RT5514 mics on tertiary TDM, capture, 8 slots x
+		 * 32 bit @ 48 kHz, as stock. */
 		if (!data->is_sunfish)
 			break;
 		snd_soc_dai_set_sysclk(cpu_dai,
@@ -230,11 +230,10 @@ static int sm8250_snd_hw_params(struct snd_pcm_substream *substream,
 		/* tert TDM TX id is odd -> q6afe uses the tx mask/slots.
 		 * Each DMIC data line of the RT5514 carries one microphone,
 		 * on its left edge: mic 1 on DMIC1 (Stereo1 ADC), mic 2 on
-		 * DMIC2 (Stereo2 ADC). In 4-slot docking mode the codec sends
-		 * Stereo1 L/R in slots 0/1 and Stereo2 L/R in slots 2/3, so
-		 * capture slots 0 and 2. The AFE slot mapping wants
-		 * per-channel BYTE offsets in the frame (0 and 4 for 16-bit
-		 * slots 0 and 2). */
+		 * DMIC2 (Stereo2 ADC). Run the port as stock does: 8 x 32-bit
+		 * slots, the codec in plain TDM mode, capturing slots 0 and 1.
+		 * The AFE slot mapping wants per-channel BYTE offsets in the
+		 * frame (0 and 4 for 32-bit slots 0 and 1). */
 		unsigned int slot[2] = { 0, 4 };
 		struct snd_soc_dai *codec_dai;
 		int j;
@@ -242,7 +241,7 @@ static int sm8250_snd_hw_params(struct snd_pcm_substream *substream,
 		if (!data->is_sunfish)
 			break;
 
-		ret = snd_soc_dai_set_tdm_slot(cpu_dai, 0xf, 0, 4, 16);
+		ret = snd_soc_dai_set_tdm_slot(cpu_dai, 0xff, 0, 8, 32);
 		if (ret < 0) {
 			dev_err(rtd->dev, "failed to set tdm slots: %d\n", ret);
 			return ret;
@@ -264,7 +263,7 @@ static int sm8250_snd_hw_params(struct snd_pcm_substream *substream,
 				RT5514_SYSCLK_RATE, SND_SOC_CLOCK_IN);
 			snd_soc_dai_set_fmt(codec_dai, SND_SOC_DAIFMT_BC_FC |
 				SND_SOC_DAIFMT_DSP_A | SND_SOC_DAIFMT_NB_IF);
-			snd_soc_dai_set_tdm_slot(codec_dai, 0xf, 0, 4, 16);
+			snd_soc_dai_set_tdm_slot(codec_dai, 0x1, 0, 8, 32);
 		}
 		break;
 	}
