@@ -380,6 +380,22 @@
 			no-map;
 			status = "disabled";
 		};
+
+		scp_firmware: scp-firmware {
+			compatible = "shared-dma-pool";
+			size = <0 0x200000>;
+			alignment = <0 0x10000>;
+			alloc-ranges = <0 0x40000000 0 0x50000000>;
+			no-map;
+		};
+
+		scp_share: reserve-memory-scp_share {
+			compatible = "shared-dma-pool";
+			size = <0 0x1000000>;
+			alignment = <0 0x1000000>;
+			alloc-ranges = <0 0x40000000 0 0x50000000>;
+			no-map;
+		};
 	};
 
 	clk26m: oscillator-26m {
@@ -1294,6 +1310,18 @@
 		clocks = <&clk26m>;
 		clock-names = "clk26m";
 		#clock-cells = <1>;
+	};
+
+	scp: scp@10020000 {
+		compatible = "mediatek,mt6797-scp", "mediatek,scp";
+		reg = <0 0x10020000 0 0x80000>,
+		      <0 0x100a0000 0 0x1000>,
+		      <0 0x100a4000 0 0x1000>;
+		reg-names = "sram", "cfg", "clkctrl";
+		interrupts = <GIC_SPI 199 IRQ_TYPE_LEVEL_HIGH>;
+		memory-region = <&scp_firmware>, <&scp_share>;
+		firmware-name = "mediatek/mt6797/scp.img";
+		status = "disabled";
 	};
 
 	sysirq: interrupt-controller@10200620 {
