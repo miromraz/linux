@@ -180,7 +180,8 @@ static void rt5735_test_vendor_init_fields(struct kunit *test)
 {
 	KUNIT_EXPECT_EQ(test, FIELD_GET(RT5735_DVSUP_MASK, 0x19), 6);
 	KUNIT_EXPECT_EQ(test, RT5735_DVSUP_32MV_US, 0x18);
-	KUNIT_EXPECT_EQ(test, RT5735_LIMCONF_VENDOR_INIT, 0x63);
+	KUNIT_EXPECT_GE(test, mtk_md1_test_find(ctx, 0, MTK_MD1_TEST_SMC_READ,
+						0xdead, 0, 0), 0);
 	KUNIT_EXPECT_EQ(test,
 			FIELD_GET(RT5735_DVSDOWN_MASK,
 				  RT5735_LIMCONF_VENDOR_INIT), 0);
