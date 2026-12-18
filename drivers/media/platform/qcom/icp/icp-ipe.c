@@ -815,6 +815,10 @@ static int icp_ipe_frame_preflight(const struct icp_ipe_config *config,
 		if (!!config->tf_enable != (iq && iq->tf_enable))
 			return -EINVAL;
 		icp_ipe_iq_stripe_params(iq, &params);
+		/* The stripes would leave LTM IP off while its register enables it. */
+		if ((params.flags & ICP_IPE_STRIPE_LTM) &&
+		    !icp_ipe_stripe_ltm_ip(config->width, config->height))
+			return -EINVAL;
 		ret = icp_ipe_stripe_generate_params(NULL, 0, config->width, config->height,
 						    &params, info);
 	}

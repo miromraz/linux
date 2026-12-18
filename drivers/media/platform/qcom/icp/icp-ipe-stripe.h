@@ -43,6 +43,8 @@ int icp_ipe_stripe_validate(const void *data, size_t bytes, u32 width, u32 heigh
 int icp_ipe_stripe_generate_params(void *data, size_t capacity, u32 width, u32 height,
 				   const struct icp_ipe_stripe_params *params,
 				   struct icp_ipe_stripe_info *info);
+/* Whether the stripes of this geometry carry the LTM image processing enable. */
+bool icp_ipe_stripe_ltm_ip(u32 width, u32 height);
 int icp_ipe_stripe_validate_params(const void *data, size_t bytes, u32 width, u32 height,
 				   const struct icp_ipe_stripe_params *params,
 				   struct icp_ipe_stripe_info *info);

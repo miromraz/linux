@@ -309,6 +309,13 @@ static const struct ipe_stripe_profile *ipe_profile_find(u32 width, u32 height)
 	return NULL;
 }
 
+bool icp_ipe_stripe_ltm_ip(u32 width, u32 height)
+{
+	const struct ipe_stripe_profile *profile = ipe_profile_find(width, height);
+
+	return profile && profile->ltm_ip;
+}
+
 static void ipe_range_set(struct ipe_range *range, int first, int last)
 {
 	range->first = cpu_to_le16(first);
