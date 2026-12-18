@@ -28,6 +28,7 @@
 #include "../../common/mtk_vcodec_intr.h"
 #include "../vdec_drv_base.h"
 #include "../vdec_drv_if.h"
+#include "vdec_h264_req_common.h"
 
 /* VDEC_SYS (vdecsys syscon) */
 #define SYS_CKEN_SET			0x00
@@ -869,7 +870,7 @@ static void vp8_write_frame(struct vdec_vp8_hal_inst *inst,
 	hal_write(inst, VDEC_TOP, TOP_PIC_SIZE_MBS,
 		  (h_mbs - 1) << 16 | (w_mbs - 1));
 	hal_write(inst, VDEC_HWD, HWD_FRAME,
-		  !key | ((inst->first_part_end & 0x7ffff) << 8));
+		  (!key) | ((inst->first_part_end & 0x7ffff) << 8));
 	val = inst->clamping | seg_enabled << 4 |
 	      (seg_enabled &&
 	       (hdr->segment.flags & V4L2_VP8_SEGMENT_FLAG_UPDATE_MAP)) << 8 |
@@ -883,8 +884,8 @@ static void vp8_write_frame(struct vdec_vp8_hal_inst *inst,
 			  hdr->prob_skip_false | hdr->prob_intra << 8 |
 			  hdr->prob_last << 16 | (u32)hdr->prob_gf << 24);
 		hal_write(inst, VDEC_AV, MV_REF_SIGN_BIAS,
-			  !!(hdr->flags & V4L2_VP8_FRAME_FLAG_SIGN_BIAS_GOLDEN) |
-			  !!(hdr->flags & V4L2_VP8_FRAME_FLAG_SIGN_BIAS_ALT) << 1);
+			  (!!(hdr->flags & V4L2_VP8_FRAME_FLAG_SIGN_BIAS_GOLDEN)) |
+			  (!!(hdr->flags & V4L2_VP8_FRAME_FLAG_SIGN_BIAS_ALT)) << 1);
 	}
 
 	hal_write(inst, VDEC_CM, MC_PIC_W, w_mbs * 16);
