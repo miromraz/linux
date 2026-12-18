@@ -729,9 +729,7 @@ void mdp_m2m_device_unregister(struct mdp_dev *mdp)
 	video_unregister_device(mdp->m2m_vdev);
 }
 
-void mdp_m2m_job_finish(struct mdp_m2m_ctx *ctx)
+void mdp_m2m_job_finish(struct mdp_m2m_ctx *ctx, enum vb2_buffer_state vb_state)
 {
-	enum vb2_buffer_state vb_state = VB2_BUF_STATE_DONE;
-
 	mdp_m2m_process_done(ctx, vb_state);
 }
