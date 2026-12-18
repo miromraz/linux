@@ -533,8 +533,9 @@ static void mdp_auto_release_work(struct work_struct *work)
 		if (cmd->user_cmdq_cb) {
 			struct cmdq_cb_data user_cb_data;
 
-			user_cb_data.sta = cmd->data->sta;
-			user_cb_data.pkt = cmd->data->pkt;
+			/* The mailbox's cmdq_cb_data is callback-scoped. */
+			user_cb_data.sta = cmd->sta;
+			user_cb_data.pkt = &cmd->pkt;
 			cmd->user_cmdq_cb(user_cb_data);
 		}
 		wake_up(&mdp->callback_wq);
@@ -562,7 +563,6 @@ static void mdp_handle_cmdq_callback(struct mbox_client *cl, void *mssg)
 
 	data = (struct cmdq_cb_data *)mssg;
 	cmd = container_of(data->pkt, struct mdp_cmdq_cmd, pkt);
-	cmd->data = data;
 	cmd->sta = data->sta;
 	mdp = cmd->mdp;
 	dev = &mdp->pdev->dev;
