@@ -26,6 +26,8 @@
 #define RDMA_FRAME_END_INT				BIT(2)
 #define RDMA_FRAME_START_INT				BIT(1)
 #define RDMA_REG_UPDATE_INT				BIT(0)
+#define RDMA_ABNORMAL_INT \
+	(RDMA_FIFO_UNDERFLOW_INT | RDMA_EOF_ABNORMAL_INT)
 #define DISP_REG_RDMA_GLOBAL_CON		0x0010
 #define RDMA_ENGINE_EN					BIT(0)
 #define RDMA_MODE_MEMORY				BIT(1)
@@ -79,6 +81,7 @@ struct mtk_disp_rdma_data {
  * @data: local driver data
  */
 struct mtk_disp_rdma {
+	struct device			*dev;
 	struct clk			*clk;
 	void __iomem			*regs;
 	struct cmdq_client_reg		cmdq_reg;
@@ -91,14 +94,24 @@ struct mtk_disp_rdma {
 static irqreturn_t mtk_disp_rdma_irq_handler(int irq, void *dev_id)
 {
 	struct mtk_disp_rdma *priv = dev_id;
+	u32 status;
 
-	/* Clear frame completion interrupt */
-	writel(0x0, priv->regs + DISP_REG_RDMA_INT_STATUS);
-
-	if (!priv->vblank_cb)
+	status = readl(priv->regs + DISP_REG_RDMA_INT_STATUS);
+	if (!(status & (RDMA_FRAME_END_INT | RDMA_ABNORMAL_INT)))
 		return IRQ_NONE;
 
-	priv->vblank_cb(priv->vblank_cb_data);
+	/* Writing zero clears the pending status. */
+	writel(0x0, priv->regs + DISP_REG_RDMA_INT_STATUS);
+
+	if (status & RDMA_FIFO_UNDERFLOW_INT)
+		dev_warn_ratelimited(priv->dev, "FIFO underflow, status %#x\n",
+				     status);
+	if (status & RDMA_EOF_ABNORMAL_INT)
+		dev_warn_ratelimited(priv->dev, "abnormal EOF, status %#x\n",
+				     status);
+
+	if ((status & RDMA_FRAME_END_INT) && priv->vblank_cb)
+		priv->vblank_cb(priv->vblank_cb_data);
 
 	return IRQ_HANDLED;
 }
@@ -133,8 +146,9 @@ void mtk_rdma_unregister_vblank_cb(struct device *dev)
 
 void mtk_rdma_enable_vblank(struct device *dev)
 {
-	rdma_update_bits(dev, DISP_REG_RDMA_INT_ENABLE, RDMA_FRAME_END_INT,
-			 RDMA_FRAME_END_INT);
+	rdma_update_bits(dev, DISP_REG_RDMA_INT_ENABLE,
+			 RDMA_FRAME_END_INT | RDMA_ABNORMAL_INT,
+			 RDMA_FRAME_END_INT | RDMA_ABNORMAL_INT);
 }
 
 void mtk_rdma_disable_vblank(struct device *dev)
@@ -319,6 +333,8 @@ static int mtk_disp_rdma_probe(struct platform_device *pdev)
 	priv = devm_kzalloc_obj(dev, *priv);
 	if (!priv)
 		return -ENOMEM;
+
+	priv->dev = dev;
 
 	irq = platform_get_irq(pdev, 0);
 	if (irq < 0)
