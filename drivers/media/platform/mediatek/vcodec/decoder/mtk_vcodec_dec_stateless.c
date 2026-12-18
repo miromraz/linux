@@ -903,6 +903,10 @@ static void mtk_init_vdec_params(struct mtk_vcodec_dec_ctx *ctx)
 	/* MT6797 decodes HEVC through the "hevc" register range. */
 	if (ctx->dev->chip_name == MTK_VDEC_MT6797 && ctx->dev->reg_base[VDEC_HEVC])
 		ctx->dev->dec_capability |= MTK_VDEC_FORMAT_HEVC_FRAME;
+	/* VP8 uses the firmware-less HWD/HWB backend on the same VDEC. */
+	if (ctx->dev->chip_name == MTK_VDEC_MT6797 &&
+	    ctx->dev->reg_base[VDEC_HWD] && ctx->dev->reg_base[VDEC_HWB])
+		ctx->dev->dec_capability |= MTK_VDEC_FORMAT_VP8_FRAME;
 	mtk_vcodec_get_supported_formats(ctx);
 
 	/* Support request api for output plane */
