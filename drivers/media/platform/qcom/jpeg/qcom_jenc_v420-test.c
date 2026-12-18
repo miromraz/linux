@@ -138,7 +138,6 @@ static void qcom_jenc_h2v2_fetch_and_encode_geometry(struct kunit *test)
 		KUNIT_ASSERT_EQ(test, jpeg_setup_scale(&t->ctx), 0);
 		KUNIT_ASSERT_EQ(test, jpeg_setup_encode(&t->ctx), 0);
 
-
 		KUNIT_EXPECT_EQ(test, t->regs[JPEG_V420_REG_FE_BSIZE_0 / sizeof(u32)],
 				qcom_jenc_test_bsize(width, height));
 		KUNIT_EXPECT_EQ(test, t->regs[JPEG_V420_REG_FE_BSIZE_1 / sizeof(u32)],
