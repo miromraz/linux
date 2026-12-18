@@ -1261,6 +1261,31 @@ static void ipe_ltm_flat_device_vector(struct kunit *test)
 
 #endif
 
+static void ipe_ltm_ccm_skip_program(struct kunit *test)
+{
+	struct ipe_test_frame *frame = ipe_test_ccm_alloc(test);
+	struct icp_ipe_iq *iq = ipe_test_ltm(test);
+	const struct icp_ipe_frame_package *package;
+	const struct icp_ipe_program_array *array;
+	unsigned int i;
+
+	KUNIT_ASSERT_NOT_NULL(test, frame);
+	KUNIT_ASSERT_NOT_NULL(test, iq);
+	iq->ltm.params[ICP_IPE_LTM_EN] = 0;
+	iq->ccm_enable = true;
+	for (i = 0; i < 3; i++)
+		iq->ccm.coefficient[i][i] = 512;
+	KUNIT_ASSERT_EQ(test, ipe_test_ccm_build(frame, iq), 0);
+	KUNIT_EXPECT_EQ(test, ipe_test_ccm_validate(frame, iq), 0);
+	package = frame->buffers.package.vaddr;
+	array = &package->array[ICP_IPE_ARRAY_PRE_LTM];
+	KUNIT_EXPECT_EQ(test, le32_to_cpu(array->count), 1);
+	KUNIT_EXPECT_EQ(test, le32_to_cpu(array->program[0].type), ICP_IPE_PROGRAM_SKIP);
+	/* CC and the disabled LTM have independent enable and array semantics. */
+	for (i = 0; i < 3; i++)
+		KUNIT_EXPECT_EQ(test, iq->ccm.coefficient[i][i], 512);
+}
+
 static void ipe_tf_frame_and_program(struct kunit *test)
 {
 	struct icp_ipe_iq *iq = ipe_test_tf(test);
@@ -1344,6 +1369,7 @@ static void ipe_tf_history_sequence(struct kunit *test)
 static struct kunit_case icp_ipe_cases[] = {
 	KUNIT_CASE(ipe_ltm_ranges),
 	KUNIT_CASE(ipe_ltm_programs),
+	KUNIT_CASE(ipe_ltm_ccm_skip_program),
 #ifdef LTM_DEVICE_FLAT_PRIV
 	KUNIT_CASE(ipe_ltm_flat_device_vector),
 #endif
