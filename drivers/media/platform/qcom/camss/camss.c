@@ -2115,10 +2115,24 @@ static const struct camss_subdev_resources vfe_res_7150[] = {
 	/* VFE1 */
 	{
 		.regulators = {},
-		.clock = { "vfe1", "vfe1_src", "vfe1_axi"},
-		.clock_rate = { { 19200000, 380000000, 510000000, 637000000, 760000000 },	/* ftbl_cam_cc_ife_0_clk_src */
+		/*
+		 * Stock votes CPAS (GCC HF/SF AXI, slow AHB, CPAS AHB, CAMNOC
+		 * AXI) before every IFE (cam_vfe_soc.c cam_cpas_start(), CPAS
+		 * clocks in sdmmagpie-camera.dtsi qcom,cam-cpas). VFE1 must hold
+		 * them itself: alone, its reset was never acknowledged.
+		 */
+		.clock = { "cam_hf_axi", "cam_sf_axi", "slow_ahb_src", "cpas_ahb",
+			   "vfe1", "vfe1_src", "vfe1_axi",
+			   "camnoc_axi_src", "camnoc_axi" },
+		.clock_rate = { { 0 },
+				{ 0 },
+				{ 19200000, 80000000 },
+				{ 0 },
 				{ 19200000, 380000000, 510000000, 637000000, 760000000 },	/* ftbl_cam_cc_ife_0_clk_src */
-				{ 0 } },
+				{ 19200000, 380000000, 510000000, 637000000, 760000000 },	/* ftbl_cam_cc_ife_0_clk_src */
+				{ 0 },
+				{ 19200000, 150000000, 240000000, 320000000, 400000000, 480000000 },
+				{ 19200000, 150000000, 240000000, 320000000, 400000000, 480000000 } },
 		.reg = { "vfe1" },
 		.interrupt = { "vfe1" },
 		.vfe = {
