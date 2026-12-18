@@ -130,21 +130,56 @@ void panfrost_gpu_amlogic_quirk(struct panfrost_device *pfdev)
 #define MT6797_INFRACFG_GPULDO_RSV4	0xfc8
 #define MT6797_INFRACFG_GPULDO_EN	0xfbc
 
+static const u32 mt6797_gpuldo_init[][2] = {
+	{ MT6797_INFRACFG_GPULDO_RSV0, 0x88888888 },
+	{ MT6797_INFRACFG_GPULDO_RSV1, 0x00000008 },
+	{ MT6797_INFRACFG_GPULDO_RSV2, 0x0f0f0f0f },
+	{ MT6797_INFRACFG_GPULDO_RSV3, 0x0f0f0f0f },
+	{ MT6797_INFRACFG_GPULDO_RSV4, 0x0000000f },
+	{ MT6797_INFRACFG_GPULDO_EN, 0x000001ff },
+};
+
 void panfrost_gpu_mt6797_quirk(struct panfrost_device *pfdev)
 {
 	struct regmap *infracfg;
+	bool ldo_enabled = false;
+	unsigned int i;
+	int ret = 0;
 
 	infracfg = syscon_regmap_lookup_by_phandle(pfdev->base.dev->of_node,
 						   "mediatek,infracfg");
 	if (IS_ERR(infracfg))
 		return;
 
-	regmap_write(infracfg, MT6797_INFRACFG_GPULDO_RSV0, 0x88888888);
-	regmap_write(infracfg, MT6797_INFRACFG_GPULDO_RSV1, 0x00000008);
-	regmap_write(infracfg, MT6797_INFRACFG_GPULDO_RSV2, 0x0f0f0f0f);
-	regmap_write(infracfg, MT6797_INFRACFG_GPULDO_RSV3, 0x0f0f0f0f);
-	regmap_write(infracfg, MT6797_INFRACFG_GPULDO_RSV4, 0x0000000f);
-	regmap_write(infracfg, MT6797_INFRACFG_GPULDO_EN, 0x000001ff);
+	for (i = 0; i < ARRAY_SIZE(mt6797_gpuldo_init); i++) {
+		ret = regmap_write(infracfg, mt6797_gpuldo_init[i][0],
+				   mt6797_gpuldo_init[i][1]);
+		if (ret) {
+			dev_err(pfdev->base.dev,
+				"failed to write integrated GPU-LDO register %#x: %d\n",
+				mt6797_gpuldo_init[i][0], ret);
+			break;
+		}
+
+		if (mt6797_gpuldo_init[i][0] == MT6797_INFRACFG_GPULDO_EN)
+			ldo_enabled = true;
+	}
+
+	if (ret) {
+		/* Do not disturb a pre-existing LDO unless we enabled it. */
+		if (ldo_enabled) {
+			int disable_ret;
+
+			disable_ret = regmap_write(infracfg,
+						   MT6797_INFRACFG_GPULDO_EN, 0);
+			if (disable_ret)
+				dev_err(pfdev->base.dev,
+					"failed to disable integrated GPU-LDO: %d\n",
+					disable_ret);
+		}
+		return;
+	}
+
 	/* Let the LDO settle before the cores are powered (vendor: >= 100 us). */
 	usleep_range(100, 200);
 }

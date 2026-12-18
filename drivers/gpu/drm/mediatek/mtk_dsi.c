@@ -13,10 +13,15 @@
 #include <linux/phy/phy.h>
 #include <linux/platform_device.h>
 #include <linux/reset.h>
+#include <linux/unaligned.h>
 #include <linux/units.h>
 
 #include <video/mipi_display.h>
 #include <video/videomode.h>
+
+#if IS_REACHABLE(CONFIG_KUNIT)
+#include <kunit/test.h>
+#endif
 
 #include <drm/drm_atomic_helper.h>
 #include <drm/drm_bridge.h>
@@ -102,6 +107,7 @@
 #define DSI_RX_DATA1		0x78
 #define DSI_RX_DATA2		0x7c
 #define DSI_RX_DATA3		0x80
+#define DSI_RX_FIFO_SIZE	16
 
 #define DSI_RACK		0x84
 #define RACK				BIT(0)
@@ -1161,7 +1167,7 @@ static void mtk_dsi_wait_for_idle(struct mtk_dsi *dsi)
 	}
 }
 
-static u32 mtk_dsi_recv_cnt(u8 type, u8 *read_data)
+static u32 mtk_dsi_recv_cnt(u8 type, const u8 *read_data)
 {
 	switch (type) {
 	case MIPI_DSI_RX_GENERIC_SHORT_READ_RESPONSE_1BYTE:
@@ -1172,7 +1178,7 @@ static u32 mtk_dsi_recv_cnt(u8 type, u8 *read_data)
 		return 2;
 	case MIPI_DSI_RX_GENERIC_LONG_READ_RESPONSE:
 	case MIPI_DSI_RX_DCS_LONG_READ_RESPONSE:
-		return read_data[1] + read_data[2] * 256;
+		return get_unaligned_le16(&read_data[1]);
 	case MIPI_DSI_RX_ACKNOWLEDGE_AND_ERROR_REPORT:
 		DRM_INFO("type is 0x02, try again\n");
 		break;
@@ -1182,6 +1188,31 @@ static u32 mtk_dsi_recv_cnt(u8 type, u8 *read_data)
 	}
 
 	return 0;
+}
+
+static size_t mtk_dsi_recv_offset(u8 type)
+{
+	switch (type) {
+	case MIPI_DSI_RX_GENERIC_LONG_READ_RESPONSE:
+	case MIPI_DSI_RX_DCS_LONG_READ_RESPONSE:
+		return 4;
+	default:
+		return 1;
+	}
+}
+
+static size_t mtk_dsi_recv_copy(const u8 *read_data, void *rx_buf,
+				size_t rx_len)
+{
+	size_t offset = mtk_dsi_recv_offset(read_data[0]);
+	size_t recv_cnt;
+
+	recv_cnt = mtk_dsi_recv_cnt(read_data[0], read_data);
+	recv_cnt = min3(recv_cnt, DSI_RX_FIFO_SIZE - offset, rx_len);
+	if (recv_cnt)
+		memcpy(rx_buf, &read_data[offset], recv_cnt);
+
+	return recv_cnt;
 }
 
 static void mtk_dsi_cmdq(struct mtk_dsi *dsi, const struct mipi_dsi_msg *msg)
@@ -1246,8 +1277,7 @@ static ssize_t mtk_dsi_host_transfer(struct mipi_dsi_host *host,
 	struct mtk_dsi *dsi = host_to_dsi(host);
 	struct drm_device *drm = dsi->bridge.dev;
 	ssize_t recv_cnt;
-	u8 read_data[16];
-	void *src_addr;
+	u8 read_data[DSI_RX_FIFO_SIZE];
 	u8 irq_flag = CMD_DONE_INT_FLAG;
 	u32 dsi_mode;
 	int ret, i;
@@ -1280,24 +1310,10 @@ static ssize_t mtk_dsi_host_transfer(struct mipi_dsi_host *host,
 		goto restore_dsi_mode;
 	}
 
-	for (i = 0; i < 16; i++)
+	for (i = 0; i < DSI_RX_FIFO_SIZE; i++)
 		*(read_data + i) = readb(dsi->regs + DSI_RX_DATA0 + i);
 
-	recv_cnt = mtk_dsi_recv_cnt(read_data[0], read_data);
-
-	if (MTK_DSI_IS_LONG_RESP(read_data[0]))
-		src_addr = &read_data[4];
-	else
-		src_addr = &read_data[1];
-
-	if (recv_cnt > 10)
-		recv_cnt = 10;
-
-	if (recv_cnt > msg->rx_len)
-		recv_cnt = msg->rx_len;
-
-	if (recv_cnt)
-		memcpy(msg->rx_buf, src_addr, recv_cnt);
+	recv_cnt = mtk_dsi_recv_copy(read_data, msg->rx_buf, msg->rx_len);
 
 	drm_info(drm, "dsi get %zd byte data from the panel address(0x%x)\n",
 		 recv_cnt, *((u8 *)(msg->tx_buf)));
@@ -1477,3 +1493,66 @@ struct platform_driver mtk_dsi_driver = {
 		.of_match_table = mtk_dsi_of_match,
 	},
 };
+
+#if IS_REACHABLE(CONFIG_KUNIT)
+static void mtk_dsi_test_short_read(struct kunit *test)
+{
+	u8 data[DSI_RX_FIFO_SIZE] = {
+		MIPI_DSI_RX_DCS_SHORT_READ_RESPONSE_2BYTE, 0x12, 0x34,
+	};
+	u8 output[DSI_RX_FIFO_SIZE] = {};
+
+	KUNIT_EXPECT_EQ(test, mtk_dsi_recv_copy(data, output, sizeof(output)), 2);
+	KUNIT_EXPECT_EQ(test, output[0], 0x12);
+	KUNIT_EXPECT_EQ(test, output[1], 0x34);
+}
+
+static void mtk_dsi_test_full_fifo_long_read(struct kunit *test)
+{
+	u8 data[DSI_RX_FIFO_SIZE] = {
+		MIPI_DSI_RX_DCS_LONG_READ_RESPONSE, DSI_RX_FIFO_SIZE - 4, 0,
+	};
+	u8 output[DSI_RX_FIFO_SIZE] = {};
+	unsigned int i;
+
+	for (i = 4; i < DSI_RX_FIFO_SIZE; i++)
+		data[i] = 0x40 + i;
+
+	KUNIT_EXPECT_EQ(test, mtk_dsi_recv_copy(data, output, sizeof(output)),
+			DSI_RX_FIFO_SIZE - 4);
+	for (i = 0; i < DSI_RX_FIFO_SIZE - 4; i++)
+		KUNIT_EXPECT_EQ(test, output[i], 0x40 + i + 4);
+}
+
+static void mtk_dsi_test_short_long_packet_and_le_count(struct kunit *test)
+{
+	u8 data[DSI_RX_FIFO_SIZE] = {
+		MIPI_DSI_RX_GENERIC_LONG_READ_RESPONSE, 2, 0,
+	};
+	u8 output[DSI_RX_FIFO_SIZE] = {};
+
+	data[1] = 2;
+	data[4] = 0x5a;
+	data[5] = 0xa5;
+	KUNIT_EXPECT_EQ(test, mtk_dsi_recv_copy(data, output, sizeof(output)), 2);
+	KUNIT_EXPECT_EQ(test, output[0], 0x5a);
+	KUNIT_EXPECT_EQ(test, output[1], 0xa5);
+
+	data[1] = 1;
+	data[2] = 1;
+	KUNIT_EXPECT_EQ(test, mtk_dsi_recv_copy(data, output, 7), 7);
+}
+
+static struct kunit_case mtk_dsi_test_cases[] = {
+	KUNIT_CASE(mtk_dsi_test_short_read),
+	KUNIT_CASE(mtk_dsi_test_full_fifo_long_read),
+	KUNIT_CASE(mtk_dsi_test_short_long_packet_and_le_count),
+	{}
+};
+
+static struct kunit_suite mtk_dsi_test_suite = {
+	.name = "mtk-dsi-rx",
+	.test_cases = mtk_dsi_test_cases,
+};
+kunit_test_suite(mtk_dsi_test_suite);
+#endif
