@@ -195,7 +195,7 @@ static const struct file_operations mtk_mjc_test_fops = {
 #ifdef CONFIG_COMPAT
 	.compat_ioctl = compat_ptr_ioctl,
 #endif
-	.llseek = no_llseek,
+	.llseek = noop_llseek,
 };
 
 int mtk_mjc_debug_register(struct mtk_mjc_dev *mjc)
