@@ -37,6 +37,8 @@
 #define ICP_M2M_CID_ASF_LUT	(ICP_M2M_CID_BASE + 7)
 #define ICP_M2M_CID_ANR_PARAMS	(ICP_M2M_CID_BASE + 8)
 #define ICP_M2M_CID_ANR_REGS	(ICP_M2M_CID_BASE + 9)
+#define ICP_M2M_CID_LTM_PARAMS	(ICP_M2M_CID_BASE + 10)
+#define ICP_M2M_CID_LTM_LUTS	(ICP_M2M_CID_BASE + 11)
 
 /* Stage bits of the STAGES control. */
 #define ICP_M2M_STAGE_CCM	BIT(0)
@@ -45,6 +47,7 @@
 #define ICP_M2M_STAGE_GAMMA	BIT(3)
 #define ICP_M2M_STAGE_ASF	BIT(4)
 #define ICP_M2M_STAGE_ANR	BIT(5)
+#define ICP_M2M_STAGE_LTM	BIT(6)
 
 /* The stripe generator has profiles for these geometries only. */
 static const struct v4l2_frmsize_discrete icp_m2m_sizes[] = {
@@ -410,6 +413,7 @@ static void icp_m2m_ctrl_to_iq(struct icp_ipe_iq *iq, const struct v4l2_ctrl *ct
 		iq->glut_enable = *v & ICP_M2M_STAGE_GAMMA;
 		iq->asf_enable = *v & ICP_M2M_STAGE_ASF;
 		iq->anr_enable = *v & ICP_M2M_STAGE_ANR;
+		iq->ltm_enable = *v & ICP_M2M_STAGE_LTM;
 		break;
 	case ICP_M2M_CID_CCM:
 		for (i = 0; i < 9; i++)
@@ -460,6 +464,13 @@ static void icp_m2m_ctrl_to_iq(struct icp_ipe_iq *iq, const struct v4l2_ctrl *ct
 	case ICP_M2M_CID_ANR_REGS:
 		memcpy(iq->anr.reg, p.p_u32, sizeof(iq->anr.reg));
 		break;
+	case ICP_M2M_CID_LTM_PARAMS:
+		for (i = 0; i < ICP_IPE_LTM_PARAMS; i++)
+			iq->ltm.params[i] = v[i];
+		break;
+	case ICP_M2M_CID_LTM_LUTS:
+		memcpy(iq->ltm.lut, p.p_u32, sizeof(iq->ltm.lut));
+		break;
 	}
 }
 
@@ -486,6 +497,11 @@ static int icp_m2m_try_ctrl(struct v4l2_ctrl *ctrl)
 	iq->anr_enable = ctrl->id == ICP_M2M_CID_ANR_PARAMS || ctrl->id == ICP_M2M_CID_ANR_REGS;
 	if (ctrl->id != ICP_M2M_CID_ANR_PARAMS)
 		iq->anr.params[0] = 1;
+	iq->ltm_enable = ctrl->id == ICP_M2M_CID_LTM_PARAMS || ctrl->id == ICP_M2M_CID_LTM_LUTS;
+	if (ctrl->id != ICP_M2M_CID_LTM_PARAMS) {
+		iq->ltm.params[0] = 1;
+		iq->ltm.params[ICP_IPE_LTM_DC_EN] = 1;
+	}
 	ret = icp_ipe_iq_validate(iq);
 	kfree(iq);
 	return ret;
@@ -516,13 +532,15 @@ static const struct v4l2_ctrl_ops icp_m2m_ctrl_ops = {
  * unity 512; the ASF stage is off, with EN set and registers and tables zero,
  * and has to be loaded before bit 4 of the stages is set. The ANR controls
  * are the arrays of struct icp_ipe_anr, params[14] and reg[327] (both U32); the
- * stage (bit 5 of the stages) has to be loaded first, as ASF.
+ * stage (bit 5 of the stages) has to be loaded first, as ASF. The LTM controls
+ * are struct icp_ipe_ltm, params[23] and lut[684] (both U32); stage bit 6, loaded
+ * first as well.
  */
 static const struct v4l2_ctrl_config icp_m2m_ctrls[] = {
 	{
 		.ops = &icp_m2m_ctrl_ops, .id = ICP_M2M_CID_STAGES,
 		.name = "IPE Colour Stages", .type = V4L2_CTRL_TYPE_BITMASK,
-		.max = 0x3f, .def = ICP_M2M_STAGE_CCM,
+		.max = 0x7f, .def = ICP_M2M_STAGE_CCM,
 	}, {
 		.ops = &icp_m2m_ctrl_ops, .id = ICP_M2M_CID_CCM,
 		.name = "IPE Colour Correction", .type = V4L2_CTRL_TYPE_INTEGER,
@@ -559,6 +577,14 @@ static const struct v4l2_ctrl_config icp_m2m_ctrls[] = {
 		.ops = &icp_m2m_ctrl_ops, .id = ICP_M2M_CID_ANR_REGS,
 		.name = "IPE Noise Reduction Registers", .type = V4L2_CTRL_TYPE_U32,
 		.max = U32_MAX, .step = 1, .dims = { ICP_IPE_ANR_REGS },
+	}, {
+		.ops = &icp_m2m_ctrl_ops, .id = ICP_M2M_CID_LTM_PARAMS,
+		.name = "IPE Tone Mapping Parameters", .type = V4L2_CTRL_TYPE_U32,
+		.max = U32_MAX, .step = 1, .dims = { ICP_IPE_LTM_PARAMS },
+	}, {
+		.ops = &icp_m2m_ctrl_ops, .id = ICP_M2M_CID_LTM_LUTS,
+		.name = "IPE Tone Mapping Tables", .type = V4L2_CTRL_TYPE_U32,
+		.max = U32_MAX, .step = 1, .dims = { ICP_IPE_LTM_LUT_WORDS },
 	},
 };
 
@@ -568,7 +594,8 @@ static int icp_m2m_setup_ctrls(struct icp_m2m_ctx *ctx)
 	struct v4l2_ctrl_handler *hdl = &ctx->ctrls;
 	static const s32 asf_params[ICP_IPE_ASF_PARAMS] = { 1 };
 	static const u32 anr_params[ICP_IPE_ANR_PARAMS] = { 1 };
-	struct v4l2_ctrl *ccm = NULL, *asf = NULL, *anr = NULL;
+	static const u32 ltm_params[ICP_IPE_LTM_PARAMS] = { [0] = 1, [ICP_IPE_LTM_DC_EN] = 1 };
+	struct v4l2_ctrl *ccm = NULL, *asf = NULL, *anr = NULL, *ltm = NULL;
 	unsigned int i;
 	int ret;
 
@@ -582,6 +609,8 @@ static int icp_m2m_setup_ctrls(struct icp_m2m_ctx *ctx)
 			asf = ctrl;
 		else if (icp_m2m_ctrls[i].id == ICP_M2M_CID_ANR_PARAMS)
 			anr = ctrl;
+		else if (icp_m2m_ctrls[i].id == ICP_M2M_CID_LTM_PARAMS)
+			ltm = ctrl;
 	}
 	ret = hdl->error;
 	if (!ret) {
@@ -598,6 +627,11 @@ static int icp_m2m_setup_ctrls(struct icp_m2m_ctx *ctx)
 		v4l2_ctrl_lock(anr);
 		ret = __v4l2_ctrl_s_ctrl_compound(anr, V4L2_CTRL_TYPE_U32, anr_params);
 		v4l2_ctrl_unlock(anr);
+	}
+	if (!ret) {
+		v4l2_ctrl_lock(ltm);
+		ret = __v4l2_ctrl_s_ctrl_compound(ltm, V4L2_CTRL_TYPE_U32, ltm_params);
+		v4l2_ctrl_unlock(ltm);
 	}
 	if (!ret)
 		ret = v4l2_ctrl_handler_setup(hdl);
