@@ -7,6 +7,9 @@
 
 #include "icp-ipe.h"
 #include "icp-ipe-stripe.h"
+#ifdef LTM_DEVICE_FLAT_PRIV
+#include "ltm-device-flat.inc"
+#endif
 
 #define IPE_TEST_PACKAGE	sizeof(struct icp_ipe_frame_package)
 
@@ -1068,6 +1071,8 @@ static void ipe_ltm_ranges(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, icp_ipe_iq_validate(iq), -ERANGE);
 	iq->ltm.params[ICP_IPE_LTM_DC_EN] = 1;
 	iq->ltm.params[0] = 0;
+	KUNIT_EXPECT_EQ(test, icp_ipe_iq_validate(iq), 0);
+	iq->ltm.params[0] = 2;
 	KUNIT_EXPECT_EQ(test, icp_ipe_iq_validate(iq), -ERANGE);
 	iq->ltm_enable = false;
 	KUNIT_EXPECT_EQ(test, icp_ipe_iq_validate(iq), 0);
@@ -1208,6 +1213,54 @@ static void ipe_ltm_programs(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, ipe_test_ccm_validate(frame, iq), -EINVAL);
 }
 
+#ifdef LTM_DEVICE_FLAT_PRIV
+/* Exact qualified hardware payload: active DMI, module-off recovery, then active again. */
+static void ipe_ltm_flat_device_vector(struct kunit *test)
+{
+	struct icp_ipe_iq *iq = ipe_test_ltm(test);
+	unsigned int frame_index;
+
+	KUNIT_ASSERT_NOT_NULL(test, iq);
+	KUNIT_ASSERT_EQ(test, ARRAY_SIZE(ltm_device_flat_params), ICP_IPE_LTM_PARAMS);
+	KUNIT_ASSERT_EQ(test, ARRAY_SIZE(ltm_device_flat_lut), ICP_IPE_LTM_LUT_WORDS);
+	memcpy(iq->ltm.params, ltm_device_flat_params, sizeof(iq->ltm.params));
+	memcpy(iq->ltm.lut, ltm_device_flat_lut, sizeof(iq->ltm.lut));
+
+	for (frame_index = 0; frame_index < 7; frame_index++) {
+		const bool active = frame_index < 3 || frame_index == 6;
+		struct ipe_test_frame *frame = ipe_test_ccm_alloc(test);
+		const struct icp_ipe_frame_package *package;
+		const struct icp_ipe_program_array *array;
+
+		KUNIT_ASSERT_NOT_NULL(test, frame);
+		iq->ltm.params[ICP_IPE_LTM_EN] = active;
+		KUNIT_EXPECT_EQ(test, icp_ipe_iq_validate(iq), 0);
+		KUNIT_ASSERT_EQ(test, ipe_test_ccm_build(frame, iq), 0);
+		KUNIT_EXPECT_EQ(test, ipe_test_ccm_validate(frame, iq), 0);
+		package = frame->buffers.package.vaddr;
+		array = &package->array[ICP_IPE_ARRAY_PRE_LTM];
+		KUNIT_EXPECT_EQ(test, le32_to_cpu(array->count), 1);
+		KUNIT_EXPECT_EQ(test, le32_to_cpu(array->program[0].type),
+				active ? ICP_IPE_PROGRAM_LTM_LUT : ICP_IPE_PROGRAM_SKIP);
+		if (active) {
+			KUNIT_EXPECT_EQ(test, memcmp(frame->buffers.iq_program.vaddr +
+				offsetof(struct icp_ipe_iq_program, ltm_lut),
+				ltm_device_flat_lut, sizeof(ltm_device_flat_lut)), 0);
+		} else {
+			const u8 *dmi = frame->buffers.iq_program.vaddr +
+				offsetof(struct icp_ipe_iq_program, ltm_dmi);
+
+			/* Disabled frames leave no DMI commands or LUT payload behind. */
+			KUNIT_EXPECT_PTR_EQ(test, memchr_inv(dmi, 0,
+				sizeof_field(struct icp_ipe_iq_program, ltm_dmi) +
+				sizeof_field(struct icp_ipe_iq_program, padding_ltm) +
+				sizeof_field(struct icp_ipe_iq_program, ltm_lut)), NULL);
+		}
+	}
+}
+
+#endif
+
 static void ipe_tf_frame_and_program(struct kunit *test)
 {
 	struct icp_ipe_iq *iq = ipe_test_tf(test);
@@ -1291,6 +1344,9 @@ static void ipe_tf_history_sequence(struct kunit *test)
 static struct kunit_case icp_ipe_cases[] = {
 	KUNIT_CASE(ipe_ltm_ranges),
 	KUNIT_CASE(ipe_ltm_programs),
+#ifdef LTM_DEVICE_FLAT_PRIV
+	KUNIT_CASE(ipe_ltm_flat_device_vector),
+#endif
 	KUNIT_CASE(ipe_tf_history_sequence),
 	KUNIT_CASE(ipe_tf_ranges),
 	KUNIT_CASE(ipe_tf_frame_and_program),

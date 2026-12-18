@@ -214,6 +214,7 @@ struct icp_ipe_anr {
  * words base | (delta << 14) in 28 bits, a weight word is 16 bits.
  */
 #define ICP_IPE_LTM_PARAMS		23
+#define ICP_IPE_LTM_EN		0
 #define ICP_IPE_LTM_DC_EN		21
 #define ICP_IPE_LTM_IP_EN		22
 #define ICP_IPE_LTM_TABLES		13

@@ -143,6 +143,12 @@ static void ipe_m2m_ltm_payloads(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, ipe_m2m_set(ctx, ICP_M2M_CID_LTM_PARAMS,
 					  V4L2_CTRL_TYPE_U32, params), -ERANGE);
 	KUNIT_EXPECT_EQ(test, ctx->iq.ltm.params[10], 0);
+	/* A module-disabled payload is also accepted, preserving IDs 0x130a/b. */
+	params[0] = params[10] = 0;
+	KUNIT_EXPECT_EQ(test, ipe_m2m_set(ctx, ICP_M2M_CID_LTM_PARAMS,
+					  V4L2_CTRL_TYPE_U32, params), 0);
+	KUNIT_EXPECT_EQ(test, ctx->iq.ltm.params[0], 0);
+	KUNIT_EXPECT_EQ(test, icp_ipe_iq_validate(&ctx->iq), 0);
 	v4l2_ctrl_handler_free(&ctx->ctrls);
 }
 
