@@ -367,7 +367,7 @@
 		 * LK-provided mblock reservations take precedence at runtime.
 		 */
 		ccci_md1_memory: reserve-memory-ccci_md1 {
-			compatible = "mediatek,reserve-memory-ccci_md1";
+			compatible = "shared-dma-pool";
 			size = <0 0xa100000>;
 			alignment = <0 0x2000000>;
 			alloc-ranges = <0 0x40000000 0 0x80000000>;
@@ -376,7 +376,7 @@
 		};
 
 		ccci_shared_memory: reserve-memory-ccci_share {
-			compatible = "mediatek,reserve-memory-ccci_share";
+			compatible = "shared-dma-pool";
 			size = <0 0x600000>;
 			alignment = <0 0x4000000>;
 			alloc-ranges = <0 0x40000000 0 0x50000000>;

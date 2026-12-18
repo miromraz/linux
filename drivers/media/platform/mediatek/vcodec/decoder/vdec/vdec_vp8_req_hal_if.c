@@ -483,7 +483,7 @@ static int vp8_replay_header(struct vdec_vp8_hal_inst *inst,
 	const struct v4l2_vp8_loop_filter *lf = &hdr->lf;
 	bool key = V4L2_VP8_FRAME_IS_KEY_FRAME(hdr);
 	bool update_map = false, update_data = false;
-	unsigned int i, j;
+	unsigned int i;
 	u32 val;
 	int err;
 
