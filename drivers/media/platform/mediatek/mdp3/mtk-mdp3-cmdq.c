@@ -475,6 +475,9 @@ static void mdp_auto_release_work(struct work_struct *work)
 	cmd = container_of(work, struct mdp_cmdq_cmd, auto_release_work);
 	mdp = cmd->mdp;
 
+	if (cmd->sta)
+		dev_err(&mdp->pdev->dev, "GCE job failed: %d\n", cmd->sta);
+
 	pipe_id = __get_pipe(mdp, cmd->comps[0].public_id);
 	mutex = __get_mutex(mdp, &mdp->mdp_data->pipe_info[pipe_id]);
 	mtk_mutex_unprepare(mutex);
@@ -483,13 +486,15 @@ static void mdp_auto_release_work(struct work_struct *work)
 
 	if (refcount_dec_and_test(&mdp->job_count)) {
 		if (cmd->mdp_ctx)
-			mdp_m2m_job_finish(cmd->mdp_ctx);
+			mdp_m2m_job_finish(cmd->mdp_ctx, cmd->sta ?
+					   VB2_BUF_STATE_ERROR : VB2_BUF_STATE_DONE);
 
 		if (cmd->user_cmdq_cb) {
 			struct cmdq_cb_data user_cb_data;
 
-			user_cb_data.sta = cmd->data->sta;
-			user_cb_data.pkt = cmd->data->pkt;
+			/* The mailbox's cmdq_cb_data is callback-scoped. */
+			user_cb_data.sta = cmd->sta;
+			user_cb_data.pkt = &cmd->pkt;
 			cmd->user_cmdq_cb(user_cb_data);
 		}
 		wake_up(&mdp->callback_wq);
@@ -517,7 +522,7 @@ static void mdp_handle_cmdq_callback(struct mbox_client *cl, void *mssg)
 
 	data = (struct cmdq_cb_data *)mssg;
 	cmd = container_of(data->pkt, struct mdp_cmdq_cmd, pkt);
-	cmd->data = data;
+	cmd->sta = data->sta;
 	mdp = cmd->mdp;
 	dev = &mdp->pdev->dev;
 

@@ -42,6 +42,6 @@ struct mdp_m2m_ctx {
 
 int mdp_m2m_device_register(struct mdp_dev *mdp);
 void mdp_m2m_device_unregister(struct mdp_dev *mdp);
-void mdp_m2m_job_finish(struct mdp_m2m_ctx *ctx);
+void mdp_m2m_job_finish(struct mdp_m2m_ctx *ctx, enum vb2_buffer_state vb_state);
 
 #endif  /* __MTK_MDP3_M2M_H__ */
