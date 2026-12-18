@@ -14,3 +14,13 @@ config VIDEO_QCOM_JENC
 
 	  To compile this driver as a module, choose M here: the
 	  module will be called qcom-jenc.
+
+config VIDEO_QCOM_JENC_KUNIT_TEST
+	bool "KUnit tests for the Qualcomm JPEG encoder" if !KUNIT_ALL_TESTS
+	depends on VIDEO_QCOM_JENC && KUNIT
+	default KUNIT_ALL_TESTS
+	help
+	  Register-level and format-negotiation tests for the Qualcomm JPEG
+	  encoder geometry. The tests use RAM-backed MMIO and do not access a
+	  physical device. They cover full and fractional MCU-height layouts.
+	  Required aligned and unaligned source sizes are included.
