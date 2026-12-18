@@ -3349,6 +3349,10 @@ static void pix_baf_fixture(struct camss_params_baf *p)
 	static const u16 vertical[] = {
 		31, 32, 33, 34, 35, 36, 37, 38, 39, 40,
 	};
+	/* A52 stock coring LUT (decoded IFE buffers): 0 0x03081040 0x0b247144 0x40d */
+	static const u8 coring[] = {
+		0, 0, 0, 0, 0, 0, 1, 1, 2, 3, 4, 5, 7, 9, 11, 13, 16,
+	};
 	unsigned int i;
 
 	memset(p, 0, sizeof(*p));
@@ -3377,15 +3381,12 @@ static void pix_baf_fixture(struct camss_params_baf *p)
 	p->h_coring.gain = 16;
 	p->v_coring.gain = 17;
 	for (i = 0; i < ARRAY_SIZE(p->h_coring.index); i++) {
-		p->h_coring.index[i] = i;
-		p->v_coring.index[i] = i;
+		p->h_coring.index[i] = coring[i];
+		p->v_coring.index[i] = coring[i];
 	}
-	for (i = 0; i < CAMSS_BAF_GAMMA_ENTRIES; i++) {
-		u32 base = i * 512;
-		u32 next = i + 1 < CAMSS_BAF_GAMMA_ENTRIES ? base + 512 : 0x8000;
-
-		p->gamma[i] = base | (next - base) << 14;
-	}
+	/* Identity 14-bit knots with a 512 delta, as CamX packs a linear LUT. */
+	for (i = 0; i < CAMSS_BAF_GAMMA_ENTRIES; i++)
+		p->gamma[i] = i * 512 | 512 << 14;
 }
 
 static void pix_test_baf_parse_and_program(struct kunit *test)
@@ -3417,7 +3418,14 @@ static void pix_test_baf_parse_and_program(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, config.reg[111], 0x00280027u);
 	KUNIT_EXPECT_EQ(test, config.reg[26], 3 | 5 << 16);
 	KUNIT_EXPECT_EQ(test, config.reg[27], 1182u);
+	KUNIT_EXPECT_EQ(test, config.reg[28], 0u);
+	KUNIT_EXPECT_EQ(test, config.reg[29], 0x03081040u);
+	KUNIT_EXPECT_EQ(test, config.reg[30], 0x0b247144u);
+	KUNIT_EXPECT_EQ(test, config.reg[31], 0x40du);
 	KUNIT_EXPECT_EQ(test, config.reg[37], 2000u);
+	KUNIT_EXPECT_EQ(test, config.reg[39], 0x03081040u);
+	KUNIT_EXPECT_EQ(test, config.reg[40], 0x0b247144u);
+	KUNIT_EXPECT_EQ(test, config.reg[41], 0x40du);
 	KUNIT_EXPECT_EQ(test, config.reg[42], 16u);
 	KUNIT_EXPECT_EQ(test, config.reg[43], 17u);
 
@@ -3443,11 +3451,13 @@ static void pix_test_baf_parse_and_program(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, pix_reg(t, 0x0b78), 2000u);
 	KUNIT_EXPECT_EQ(test, pix_reg(t, 0x0b8c), 16u);
 	KUNIT_EXPECT_EQ(test, pix_reg(t, 0x0b90), 17u);
-	KUNIT_EXPECT_EQ(test, pix_reg(t, 0x0b94), 2015 | 2015 << 16);
+	KUNIT_EXPECT_EQ(test, pix_reg(t, 0x0b60), 0x40du);
+	KUNIT_EXPECT_EQ(test, pix_reg(t, 0x0b94), 2015 | 1007 << 16);
 	KUNIT_EXPECT_EQ(test, pix_reg(t, 0x0b98), 0x30040000u);
-	KUNIT_EXPECT_EQ(test, pix_reg(t, 0x0ba4), 2015 | 2015 << 16);
+	KUNIT_EXPECT_EQ(test, pix_reg(t, 0x0ba4), 2015u);
 	KUNIT_EXPECT_EQ(test, pix_reg(t, 0x0ba8), 0u);
-	KUNIT_EXPECT_EQ(test, pix_reg(t, VFE_MODULE_STATS_EN), 0x14u);
+	/* vfe_pix_enable() owns STATS_EN; programming leaves it alone. */
+	KUNIT_EXPECT_EQ(test, pix_reg(t, VFE_MODULE_STATS_EN), 0x10u);
 	KUNIT_EXPECT_EQ(test, pix_reg(t, VFE_DMI_CFG), 0u);
 	KUNIT_EXPECT_EQ(test, pix_reg(t, VFE_DMI_DATA_LO), input.gamma[31]);
 	KUNIT_EXPECT_EQ(test, pix_reg(t, VFE_DMI_DATA_HI), 0u);
@@ -3462,7 +3472,7 @@ static void pix_test_baf_invalid_inputs(struct kunit *test)
 	struct vfe_baf_config config;
 
 	pix_baf_fixture(&input);
-	input.y_q11[1]++;
+	input.y_q11[1] = 0x1000;
 	KUNIT_EXPECT_EQ(test, vfe_baf_parse(&config, &input), -ERANGE);
 	pix_baf_fixture(&input);
 	input.horizontal.shift = 16;
@@ -3471,8 +3481,12 @@ static void pix_test_baf_invalid_inputs(struct kunit *test)
 	input.h_coring.threshold = 0x20000;
 	KUNIT_EXPECT_EQ(test, vfe_baf_parse(&config, &input), -ERANGE);
 	pix_baf_fixture(&input);
-	input.gamma[10] ^= BIT(0);
-	KUNIT_EXPECT_EQ(test, vfe_baf_parse(&config, &input), -EINVAL);
+	input.gamma[10] |= BIT(28);
+	KUNIT_EXPECT_EQ(test, vfe_baf_parse(&config, &input), -ERANGE);
+	input.gamma_en = 0;
+	KUNIT_EXPECT_EQ(test, vfe_baf_parse(&config, &input), 0);
+	KUNIT_EXPECT_EQ(test, config.reg[0] & BIT(1), 0u);
+	KUNIT_EXPECT_EQ(test, config.gamma[10], 0u);
 	pix_baf_fixture(&input);
 	input._pad2 = 1;
 	KUNIT_EXPECT_EQ(test, vfe_baf_parse(&config, &input), -EINVAL);
@@ -3496,16 +3510,28 @@ static void pix_test_baf_invalid_inputs(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, vfe_baf_check(&config, 4032, 3024), -ERANGE);
 }
 
-static void pix_test_baf_missing_startup_config(struct kunit *test)
+static void pix_test_baf_optional(struct kunit *test)
 {
 	struct pix_test *t = test->priv;
+	struct vfe_line *line = pix_line(t);
 
+	/*
+	 * titan170_baf without a startup BAF block streams the other stats.
+	 * A stale BAF state from an earlier stream must not leak into this one.
+	 */
+	t->ack_reset = true;
 	vfe170_baf = true;
-	KUNIT_EXPECT_EQ(test, pix_start(t, pix_line(t)), -EINVAL);
-	KUNIT_EXPECT_EQ(test, t->allocs, 0);
 	vfe170_bhist = true;
-	KUNIT_EXPECT_EQ(test, pix_start(t, pix_line(t)), -EINVAL);
-	KUNIT_EXPECT_EQ(test, t->allocs, 0);
+	line->params.active.mask |= VFE_PARAMS_BAF;
+	line->stats.baf_on = true;
+	KUNIT_ASSERT_EQ(test, pix_start(t, line), 0);
+	KUNIT_EXPECT_FALSE(test, line->stats.baf_on);
+	KUNIT_EXPECT_EQ(test, pix_reg(t, VFE_MODULE_STATS_EN) & BIT(2), 0u);
+	KUNIT_EXPECT_EQ(test, pix_reg(t, VFE_BUS_WM_CFG(VFE_BAF_WM)), 0u);
+	KUNIT_EXPECT_EQ(test, pix_reg(t, VFE_BUS_COMP_MASK(VFE_STATS_COMP_GRP)) &
+			BIT(VFE_BAF_WM), 0u);
+	KUNIT_EXPECT_EQ(test, pix_stop(t, line), 0);
+	KUNIT_EXPECT_EQ(test, t->frees, t->allocs);
 }
 
 static void pix_test_baf_serialization(struct kunit *test)
@@ -3547,12 +3573,15 @@ static void pix_test_baf_serialization(struct kunit *test)
 	buf.vb.vb2_buf.planes[0].mem_priv = dst;
 	buf.vb.vb2_buf.planes[0].length = vfe_stats_payload_size();
 	pix_line(t)->stats.baf = config;
+	pix_line(t)->stats.baf_on = true;
 	pix_line(t)->stats.bg_mbus_code = MEDIA_BUS_FMT_SGRBG10_1X10;
 	KUNIT_EXPECT_TRUE(test, vfe170_baf);
 	KUNIT_EXPECT_EQ(test, vfe_stats_dma_size(), VFE_STATS_DMA_SIZE + VFE_BAF_DMA_SIZE);
 	KUNIT_EXPECT_EQ(test, get_unaligned_le64(frame.cpu + VFE_BAF_OFFSET),
 			0x1122334455667788ULL);
 	KUNIT_ASSERT_EQ(test, vfe_bhist_copy(NULL, &ring, &frame, &buf), 0);
+	KUNIT_EXPECT_EQ(test, vb2_get_plane_payload(&buf.vb.vb2_buf, 0),
+			vfe_stats_payload_size());
 	KUNIT_EXPECT_EQ(test, sizeof(*baf), VFE_BAF_BLOCK_SIZE);
 	baf = (void *)dst + vfe_stats_payload_size() - VFE_BAF_BLOCK_SIZE;
 	KUNIT_EXPECT_EQ(test, baf->header.type, CAMSS_STATS_BAF_EXPERIMENTAL);
@@ -3575,6 +3604,16 @@ static void pix_test_baf_serialization(struct kunit *test)
 	memset(baf, 0xa5, sizeof(*baf));
 	KUNIT_EXPECT_EQ(test, vfe_baf_serialize(baf, baf_data, &config,
 						MEDIA_BUS_FMT_SGRBG10_1X10), -EILSEQ);
+	KUNIT_EXPECT_EQ(test, vfe_bhist_copy(NULL, &ring, &frame, &buf), -EILSEQ);
+
+	/* Stream without BAF: the payload ends before the BAF block. */
+	pix_line(t)->stats.baf_on = false;
+	memset(dst, 0xa5, vfe_stats_payload_size());
+	KUNIT_ASSERT_EQ(test, vfe_bhist_copy(NULL, &ring, &frame, &buf), 0);
+	KUNIT_EXPECT_EQ(test, vb2_get_plane_payload(&buf.vb.vb2_buf, 0),
+			vfe_stats_payload_size() - VFE_BAF_BLOCK_SIZE);
+	KUNIT_EXPECT_EQ(test, dst->data_size,
+			vfe_stats_payload_size() - VFE_BAF_BLOCK_SIZE - 8);
 	buf.vb.vb2_buf.planes[0].length--;
 	KUNIT_EXPECT_EQ(test, vfe_bhist_copy(NULL, &ring, &frame, &buf), -EINVAL);
 }
@@ -3582,7 +3621,7 @@ static void pix_test_baf_serialization(struct kunit *test)
 static struct kunit_case pix_test_cases[] = {
 	KUNIT_CASE(pix_test_baf_parse_and_program),
 	KUNIT_CASE(pix_test_baf_invalid_inputs),
-	KUNIT_CASE(pix_test_baf_missing_startup_config),
+	KUNIT_CASE(pix_test_baf_optional),
 	KUNIT_CASE(pix_test_baf_serialization),
 	KUNIT_CASE(pix_test_dma_frame_lifetime),
 	KUNIT_CASE(pix_test_dma_sync_original_segments),
