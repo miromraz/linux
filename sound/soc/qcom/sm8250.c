@@ -294,6 +294,24 @@ static void sm8250_add_be_ops(struct snd_soc_card *card)
 	}
 }
 
+/*
+ * sunfish: each built-in DMIC on the RT5514 has its own load switch, enabled
+ * by a PM6150 GPIO. The vendor card turns a switch on only while a capture
+ * path uses its microphone; do the same with regulator supply widgets
+ * ("vdd-mic1-supply"/"vdd-mic2-supply"), routed to the codec inputs in DT.
+ */
+static const struct snd_soc_dapm_widget sunfish_snd_widgets[] = {
+	SND_SOC_DAPM_REGULATOR_SUPPLY("vdd-mic1", 0, 0),
+	SND_SOC_DAPM_REGULATOR_SUPPLY("vdd-mic2", 0, 0),
+};
+
+static int sunfish_snd_card_probe(struct snd_soc_card *card)
+{
+	return snd_soc_dapm_new_controls(snd_soc_card_to_dapm(card),
+					 sunfish_snd_widgets,
+					 ARRAY_SIZE(sunfish_snd_widgets));
+}
+
 static int sm8250_platform_probe(struct platform_device *pdev)
 {
 	struct snd_soc_card *card;
@@ -324,6 +342,8 @@ static int sm8250_platform_probe(struct platform_device *pdev)
 		card->driver_name = mdata->driver_name;
 		data->is_sunfish = mdata->is_sunfish;
 	}
+	if (data->is_sunfish)
+		card->probe = sunfish_snd_card_probe;
 	sm8250_add_be_ops(card);
 	return devm_snd_soc_register_card(dev, card);
 }
