@@ -101,9 +101,55 @@ static void ipe_m2m_asf_payloads(struct kunit *test)
 	v4l2_ctrl_handler_free(&ctx->ctrls);
 }
 
+static void ipe_m2m_ltm_payloads(struct kunit *test)
+{
+	struct icp_m2m_ctx *ctx = ipe_m2m_ctx(test);
+	u32 *params = kunit_kzalloc(test, sizeof(ctx->iq.ltm.params), GFP_KERNEL);
+	u32 *lut = kunit_kzalloc(test, sizeof(ctx->iq.ltm.lut), GFP_KERNEL);
+
+	KUNIT_ASSERT_NOT_NULL(test, params);
+	KUNIT_ASSERT_NOT_NULL(test, lut);
+	KUNIT_EXPECT_EQ(test, ICP_M2M_CID_LTM_PARAMS, V4L2_CID_USER_BASE + 0x130a);
+	KUNIT_EXPECT_EQ(test, ICP_M2M_CID_LTM_LUTS, V4L2_CID_USER_BASE + 0x130b);
+	/* The tables can be prepared, but LTM is never enabled by default. */
+	KUNIT_EXPECT_FALSE(test, ctx->iq.ltm_enable);
+	KUNIT_EXPECT_EQ(test, ctx->iq.ltm.params[0], 1);
+	KUNIT_EXPECT_EQ(test, ctx->iq.ltm.params[ICP_IPE_LTM_DC_EN], 1);
+	KUNIT_EXPECT_EQ(test, ctx->iq.ltm.params[ICP_IPE_LTM_IP_EN], 0);
+	KUNIT_EXPECT_EQ(test, ipe_m2m_find(ctx, ICP_M2M_CID_LTM_LUTS)->elems,
+			ICP_IPE_LTM_LUT_WORDS);
+
+	lut[0] = 1;
+	KUNIT_EXPECT_EQ(test, ipe_m2m_set(ctx, ICP_M2M_CID_LTM_LUTS,
+					  V4L2_CTRL_TYPE_U32, lut), 0);
+	KUNIT_EXPECT_EQ(test, ctx->iq.ltm.lut[0], 1);
+	KUNIT_EXPECT_EQ(test, v4l2_ctrl_s_ctrl(ipe_m2m_find(ctx, ICP_M2M_CID_STAGES),
+					       ICP_M2M_STAGE_LTM), 0);
+	KUNIT_EXPECT_TRUE(test, ctx->iq.ltm_enable);
+	KUNIT_EXPECT_EQ(test, icp_ipe_iq_validate(&ctx->iq), 0);
+
+	/* Rejections leave both the typed payload and the active program unchanged. */
+	lut[ICP_IPE_LTM_LUT_WORDS - 1] = BIT(28);
+	KUNIT_EXPECT_EQ(test, ipe_m2m_set(ctx, ICP_M2M_CID_LTM_LUTS,
+					  V4L2_CTRL_TYPE_U32, lut), -ERANGE);
+	KUNIT_EXPECT_EQ(test, ctx->iq.ltm.lut[ICP_IPE_LTM_LUT_WORDS - 1], 0);
+	params[0] = 1;
+	params[ICP_IPE_LTM_DC_EN] = 1;
+	params[ICP_IPE_LTM_IP_EN] = 1;
+	KUNIT_EXPECT_EQ(test, ipe_m2m_set(ctx, ICP_M2M_CID_LTM_PARAMS,
+					  V4L2_CTRL_TYPE_U32, params), 0);
+	KUNIT_EXPECT_EQ(test, icp_ipe_iq_stripe_asf(&ctx->iq), BIT(5));
+	params[10] = 1024;
+	KUNIT_EXPECT_EQ(test, ipe_m2m_set(ctx, ICP_M2M_CID_LTM_PARAMS,
+					  V4L2_CTRL_TYPE_U32, params), -ERANGE);
+	KUNIT_EXPECT_EQ(test, ctx->iq.ltm.params[10], 0);
+	v4l2_ctrl_handler_free(&ctx->ctrls);
+}
+
 static struct kunit_case ipe_m2m_test_cases[] = {
 	KUNIT_CASE(ipe_m2m_asf_defaults),
 	KUNIT_CASE(ipe_m2m_asf_payloads),
+	KUNIT_CASE(ipe_m2m_ltm_payloads),
 	{}
 };
 
