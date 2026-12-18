@@ -307,7 +307,10 @@ u32 icp_ipe_iq_stripe_asf(const struct icp_ipe_iq *iq)
 		return 0;
 	if (iq->anr_enable)
 		flags |= ICP_IPE_STRIPE_ANR;
-	/* With data collection on (the original always does that) only the IP enable changes the stripes. */
+	/*
+	 * With data collection on (the original always does that), only the IP
+	 * enable changes the stripes.
+	 */
 	if (iq->ltm_enable && iq->ltm.params[ICP_IPE_LTM_IP_EN])
 		flags |= ICP_IPE_STRIPE_LTM;
 	if (!iq->asf_enable)
@@ -851,8 +854,8 @@ static void icp_ipe_arrays_fill(struct icp_ipe_program_array *arrays,
 						    pre_bytes);
 			if (ltm)
 				icp_ipe_program_set(array, ICP_IPE_PROGRAM_LTM_LUT,
-						    iova + offsetof(struct icp_ipe_iq_program, ltm_dmi),
-						    sizeof_field(struct icp_ipe_iq_program, ltm_dmi));
+					iova + offsetof(struct icp_ipe_iq_program, ltm_dmi),
+					sizeof_field(struct icp_ipe_iq_program, ltm_dmi));
 			continue;
 		}
 		if (i == ICP_IPE_ARRAY_POST_LTM && (post_bytes || glut || asf)) {
