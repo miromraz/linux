@@ -277,7 +277,8 @@ static int icp_ipe_ltm_validate(const struct icp_ipe_ltm *ltm)
 {
 	unsigned int t, i, offset = 0;
 
-	if (ltm->params[0] != 1 || ltm->params[ICP_IPE_LTM_DC_EN] != 1)
+	/* moduleCfg.EN selects the stock LTM DMI/SKIP path independently of DC/IP. */
+	if (ltm->params[ICP_IPE_LTM_EN] && !ltm->params[ICP_IPE_LTM_DC_EN])
 		return -ERANGE;
 	for (i = 0; i < ICP_IPE_LTM_PARAMS; i++)
 		if (ltm->params[i] & ~icp_ipe_ltm_param_mask[i])
@@ -679,7 +680,7 @@ static void icp_ipe_iq_program_build(struct icp_ipe_iq_program *program, u64 iov
 		icp_ipe_asf_lut_build(program, iova, &iq->asf);
 	if (iq->anr_enable)
 		icp_ipe_anr_build(program, &iq->anr);
-	if (iq->ltm_enable)
+	if (iq->ltm_enable && iq->ltm.params[ICP_IPE_LTM_EN])
 		icp_ipe_ltm_build(program, iova, &iq->ltm);
 	if (iq->tf_enable)
 		icp_ipe_tf_build(program, &iq->tf);
@@ -976,7 +977,8 @@ static void icp_ipe_arrays_fill(struct icp_ipe_program_array *arrays,
 	bool glut = icp_ipe_iq_active(iq) && iq->glut_enable;
 	bool asf = icp_ipe_iq_active(iq) && iq->asf_enable;
 	bool anr = icp_ipe_iq_active(iq) && iq->anr_enable;
-	bool ltm = icp_ipe_iq_active(iq) && iq->ltm_enable;
+	bool ltm = icp_ipe_iq_active(iq) && iq->ltm_enable &&
+		iq->ltm.params[ICP_IPE_LTM_EN];
 	bool tf = icp_ipe_iq_active(iq) && iq->tf_enable;
 	unsigned int i;
 
