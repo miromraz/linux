@@ -5,6 +5,7 @@
 #include <linux/build_bug.h>
 #include <linux/stddef.h>
 #include <linux/types.h>
+#include "icp-ipe-stripe.h"
 
 #define ICP_IPE_NUM_PORTS		14
 #define ICP_IPE_NUM_PLANES		2
@@ -39,6 +40,7 @@ struct icp_ipe_config {
 	u32 width;
 	u32 height;
 	u32 stride;
+	bool tf_enable;
 };
 
 /* Firmware returns these separately for each CONFIG_IO transaction. */
@@ -221,6 +223,21 @@ struct icp_ipe_ltm {
 	u32 lut[ICP_IPE_LTM_LUT_WORDS];
 };
 
+/*
+ * Temporal filter, full pass only. params and refinement are the corresponding
+ * firmware fields; reg is the continuous 94-word block at ICP_IPE_TF_REG_BASE.
+ * Both ghost-disable switches must agree. Dither and input substitution are
+ * outside the qualified linear-NV12 topology and are rejected. Full-reference
+ * history is owned by the IPE session, not supplied in this structure.
+ */
+#define ICP_IPE_TF_PARAMS		86
+#define ICP_IPE_TF_REFINEMENT		28
+struct icp_ipe_tf {
+	u32 params[ICP_IPE_TF_PARAMS];
+	u32 reg[ICP_IPE_TF_REGS];
+	u32 refinement[ICP_IPE_TF_REFINEMENT];
+};
+
 /* Optional per-frame IQ stages. A NULL icp_ipe_iq, or all disabled, is bypass. */
 struct icp_ipe_iq {
 	bool ccm_enable;
@@ -230,6 +247,7 @@ struct icp_ipe_iq {
 	bool asf_enable;
 	bool anr_enable;
 	bool ltm_enable;
+	bool tf_enable;
 	struct icp_ipe_ccm ccm;
 	struct icp_ipe_cst cst;
 	struct icp_ipe_cv cv;
@@ -237,6 +255,7 @@ struct icp_ipe_iq {
 	struct icp_ipe_asf asf;
 	struct icp_ipe_anr anr;
 	struct icp_ipe_ltm ltm;
+	struct icp_ipe_tf tf;
 };
 
 /*
@@ -248,6 +267,7 @@ struct icp_ipe_iq {
  * is its nine register runs, each behind its continuous write header.
  */
 #define ICP_IPE_ANR_PROGRAM_WORDS	(2 * ICP_IPE_ANR_RUNS + ICP_IPE_ANR_REGS)
+#define ICP_IPE_TF_PROGRAM_WORDS	(ICP_IPE_TF_REGS + 2)
 #define ICP_IPE_ASF_DMI_TABLES		9
 #define ICP_IPE_ASF_LUT_WORDS		(8 * 256 + ICP_IPE_ASF_SKIN_ENTRIES)
 struct icp_ipe_iq_program {
@@ -262,6 +282,7 @@ struct icp_ipe_iq_program {
 	__le32 ltm_dmi[3 * ICP_IPE_LTM_TABLES];
 	__le32 padding_ltm[15];
 	__le32 ltm_lut[ICP_IPE_LTM_LUT_WORDS];
+	__le32 tf[ICP_IPE_TF_PROGRAM_WORDS];
 };
 
 struct icp_ipe_image_info {
@@ -388,7 +409,7 @@ struct icp_ipe_iq_settings {
 	struct icp_ipe_ica_settings ica[2];
 	__le32 anr[ICP_IPE_ANR_PARAMS];
 	__le32 disabled_anr_passes[3][ICP_IPE_ANR_PARAMS];
-	__le32 disabled_tf[4][86];
+	__le32 tf[4][ICP_IPE_TF_PARAMS];
 	__le32 tf_rounding[2];
 	__le32 disabled_ds4[20];
 	__le32 disabled_cac[3];
@@ -411,7 +432,7 @@ struct icp_ipe_iq_settings {
 	__le32 display_rounding[2];
 	struct icp_ipe_clamp_settings video_clamp;
 	struct icp_ipe_clamp_settings display_clamp;
-	__le32 disabled_refinement[28];
+	__le32 refinement[ICP_IPE_TF_REFINEMENT];
 };
 
 struct icp_ipe_program {
@@ -454,6 +475,8 @@ struct icp_ipe_frame_buffers {
 	struct icp_ipe_buffer iq_program;
 	struct icp_ipe_buffer input[ICP_IPE_NUM_PLANES];
 	struct icp_ipe_buffer output[ICP_IPE_NUM_PLANES];
+	struct icp_ipe_buffer reference_input[ICP_IPE_NUM_PLANES];
+	struct icp_ipe_buffer reference_output[ICP_IPE_NUM_PLANES];
 };
 
 static_assert(sizeof(struct icp_ipe_image_info) == 52);
@@ -490,11 +513,12 @@ static_assert(offsetof(struct icp_ipe_iq_program, asf_lut) == 3712);
 static_assert(offsetof(struct icp_ipe_iq_program, anr) == 11972);
 static_assert(offsetof(struct icp_ipe_iq_program, ltm_dmi) == 13352);
 static_assert(offsetof(struct icp_ipe_iq_program, ltm_lut) == 13568);
-static_assert(sizeof(struct icp_ipe_iq_program) == 16304);
+static_assert(offsetof(struct icp_ipe_iq_program, tf) == 16304);
+static_assert(sizeof(struct icp_ipe_iq_program) == 16688);
 static_assert(offsetof(struct icp_ipe_iq_settings, ltm) == 2096);
 static_assert(offsetof(struct icp_ipe_iq_settings, anr) == 384);
 static_assert(offsetof(struct icp_ipe_iq_settings, disabled_anr_passes) == 440);
-static_assert(offsetof(struct icp_ipe_iq_settings, disabled_tf) == 608);
+static_assert(offsetof(struct icp_ipe_iq_settings, tf) == 608);
 static_assert(offsetof(struct icp_ipe_iq_settings, video_clamp) == 2440);
 static_assert(offsetof(struct icp_ipe_iq_settings, display_clamp) == 2456);
 static_assert(sizeof(struct icp_ipe_program) == 24);
@@ -508,6 +532,8 @@ int icp_ipe_config_build(struct icp_ipe_config_io *dst,
 int icp_ipe_iq_validate(const struct icp_ipe_iq *iq);
 bool icp_ipe_iq_active(const struct icp_ipe_iq *iq);
 u32 icp_ipe_iq_stripe_asf(const struct icp_ipe_iq *iq);
+void icp_ipe_iq_stripe_params(const struct icp_ipe_iq *iq,
+			      struct icp_ipe_stripe_params *params);
 int icp_ipe_frame_build(const struct icp_ipe_config *config,
 			const struct icp_ipe_requirements *requirements,
 			const struct icp_ipe_frame_buffers *buffers,

@@ -1074,6 +1074,93 @@ static void ipe_ltm_ranges(struct kunit *test)
 	KUNIT_EXPECT_FALSE(test, icp_ipe_iq_active(iq));
 }
 
+static struct icp_ipe_iq *ipe_test_tf(struct kunit *test)
+{
+	struct icp_ipe_iq *iq = kunit_kzalloc(test, sizeof(*iq), GFP_KERNEL);
+	unsigned int i;
+
+	if (!iq)
+		return NULL;
+	iq->tf_enable = true;
+	iq->tf.params[0] = 1;
+	iq->tf.params[38] = (u32)-123456;
+	iq->tf.params[39] = (u32)-234567;
+	iq->tf.params[40] = 17;
+	iq->tf.params[41] = 29;
+	iq->tf.params[43] = 256;
+	iq->tf.refinement[27] = 1;
+	for (i = 0; i < ICP_IPE_TF_REGS; i++)
+		iq->tf.reg[i] = icp_ipe_tf_reg_mask[i] & 0x55555555;
+	return iq;
+}
+
+static struct ipe_test_frame *ipe_test_tf_frame(struct kunit *test,
+						 struct icp_ipe_iq *iq)
+{
+	struct ipe_test_frame *frame = ipe_test_alloc(test, 128, 96);
+	unsigned int i;
+
+	if (!frame)
+		return NULL;
+	frame->config.tf_enable = true;
+	frame->buffers.iq_program = (struct icp_ipe_buffer) {
+		kunit_kzalloc(test, sizeof(struct icp_ipe_iq_program), GFP_KERNEL), 0x16000000,
+		sizeof(struct icp_ipe_iq_program),
+	};
+	if (!frame->buffers.iq_program.vaddr)
+		return NULL;
+	for (i = 0; i < 2; i++) {
+		/* The first frame borrows the current input as its valid reference. */
+		frame->buffers.reference_input[i] = frame->buffers.input[i];
+		frame->buffers.reference_output[i].iova = 0x30000000 + i * 0x04000000;
+		frame->buffers.reference_output[i].size = frame->buffers.output[i].size;
+	}
+	return frame;
+}
+
+static void ipe_tf_ranges(struct kunit *test)
+{
+	struct icp_ipe_iq *iq = ipe_test_tf(test);
+	unsigned int i;
+
+	KUNIT_ASSERT_NOT_NULL(test, iq);
+	KUNIT_EXPECT_EQ(test, icp_ipe_iq_validate(iq), 0);
+	for (i = 0; i < ICP_IPE_TF_REGS; i++) {
+		u32 outside = ~icp_ipe_tf_reg_mask[i];
+		u32 saved = iq->tf.reg[i];
+
+		if (outside) {
+			iq->tf.reg[i] |= outside & -outside;
+			KUNIT_EXPECT_EQ(test, icp_ipe_iq_validate(iq), -ERANGE);
+		}
+		iq->tf.reg[i] = icp_ipe_tf_reg_mask[i];
+		KUNIT_EXPECT_EQ(test, icp_ipe_iq_validate(iq), 0);
+		iq->tf.reg[i] = saved;
+	}
+	iq->tf.params[4] = iq->tf.params[5] = 1;
+	KUNIT_EXPECT_EQ(test, icp_ipe_iq_validate(iq), 0);
+	iq->tf.params[5] = 0;
+	KUNIT_EXPECT_EQ(test, icp_ipe_iq_validate(iq), -ERANGE);
+	iq->tf.params[5] = 1;
+	iq->tf.params[30] = 1;
+	KUNIT_EXPECT_EQ(test, icp_ipe_iq_validate(iq), -ERANGE);
+	iq->tf.params[30] = 0;
+	iq->tf.params[33] = 1;
+	KUNIT_EXPECT_EQ(test, icp_ipe_iq_validate(iq), -ERANGE);
+	iq->tf.params[33] = 0;
+	iq->tf.refinement[27] = 0;
+	KUNIT_EXPECT_EQ(test, icp_ipe_iq_validate(iq), -ERANGE);
+	iq->tf.refinement[27] = 1;
+	iq->tf.refinement[0] = 1;
+	KUNIT_EXPECT_EQ(test, icp_ipe_iq_validate(iq), -ERANGE);
+	iq->tf.refinement[0] = 0;
+	iq->tf.params[0] = 0;
+	KUNIT_EXPECT_EQ(test, icp_ipe_iq_validate(iq), -ERANGE);
+	iq->tf_enable = false;
+	KUNIT_EXPECT_EQ(test, icp_ipe_iq_validate(iq), 0);
+	KUNIT_EXPECT_FALSE(test, icp_ipe_iq_active(iq));
+}
+
 /* The thirteen DMI uploads, the pre-LTM program array and the firmware words. */
 static void ipe_ltm_programs(struct kunit *test)
 {
@@ -1121,9 +1208,67 @@ static void ipe_ltm_programs(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, ipe_test_ccm_validate(frame, iq), -EINVAL);
 }
 
+static void ipe_tf_frame_and_program(struct kunit *test)
+{
+	struct icp_ipe_iq *iq = ipe_test_tf(test);
+	struct ipe_test_frame *frame = ipe_test_tf_frame(test, iq);
+	struct icp_ipe_stripe_params stripe;
+	const struct icp_ipe_frame_package *package;
+	const struct icp_ipe_program_array *array;
+	const u8 *bytes, *words;
+	u64 base;
+	unsigned int i;
+
+	KUNIT_ASSERT_NOT_NULL(test, iq);
+	KUNIT_ASSERT_NOT_NULL(test, frame);
+	icp_ipe_iq_stripe_params(iq, &stripe);
+	KUNIT_EXPECT_EQ(test, stripe.flags, ICP_IPE_STRIPE_TF);
+	KUNIT_EXPECT_EQ(test, stripe.lnr_start[0], -123456);
+	KUNIT_EXPECT_EQ(test, stripe.lnr_scale[0], 17);
+	KUNIT_ASSERT_EQ(test, icp_ipe_frame_build(&frame->config, &frame->requirements,
+						 &frame->buffers, iq, 0x12345678, 0), 0);
+	KUNIT_EXPECT_EQ(test, icp_ipe_frame_validate(&frame->config, &frame->requirements,
+						    &frame->buffers, iq), 0);
+	bytes = frame->buffers.iq.vaddr;
+	for (i = 0; i < ICP_IPE_TF_PARAMS; i++)
+		KUNIT_EXPECT_EQ(test, get_unaligned_le32(bytes + 608 + 4 * i), iq->tf.params[i]);
+	KUNIT_EXPECT_PTR_EQ(test, memchr_inv(bytes + 608 + 344, 0, 3 * 344), NULL);
+	for (i = 0; i < ICP_IPE_TF_REFINEMENT; i++)
+		KUNIT_EXPECT_EQ(test, get_unaligned_le32(bytes + 2472 + 4 * i), iq->tf.refinement[i]);
+	words = frame->buffers.iq_program.vaddr + offsetof(struct icp_ipe_iq_program, tf);
+	KUNIT_EXPECT_EQ(test, get_unaligned_le32(words), 0x0300005e);
+	KUNIT_EXPECT_EQ(test, get_unaligned_le32(words + 4), ICP_IPE_TF_REG_BASE);
+	for (i = 0; i < ICP_IPE_TF_REGS; i++)
+		KUNIT_EXPECT_EQ(test, get_unaligned_le32(words + 8 + 4 * i), iq->tf.reg[i]);
+	package = frame->buffers.package.vaddr;
+	array = &package->array[ICP_IPE_ARRAY_TF_FULL];
+	base = 0x16000000ULL + offsetof(struct icp_ipe_iq_program, tf);
+	KUNIT_EXPECT_EQ(test, le32_to_cpu(array->count), 1);
+	KUNIT_EXPECT_EQ(test, le32_to_cpu(array->program[0].type), ICP_IPE_PROGRAM_TF);
+	KUNIT_EXPECT_EQ(test, le64_to_cpu(array->program[0].base_length),
+			base | ((u64)(4 * ICP_IPE_TF_PROGRAM_WORDS - 1) << 44));
+	for (i = ICP_IPE_ARRAY_TF_DC4; i <= ICP_IPE_ARRAY_TF_DC64; i++) {
+		array = &package->array[i];
+		KUNIT_EXPECT_EQ(test, le32_to_cpu(array->program[0].type), ICP_IPE_PROGRAM_SKIP);
+	}
+	for (i = 0; i < 2; i++) {
+		const struct icp_ipe_image_address *image = &package->frame.data.frame_set[0].image[0];
+
+		KUNIT_EXPECT_EQ(test, le32_to_cpu(image[ICP_IPE_INPUT_FULL_REF].plane[i]),
+				frame->buffers.reference_input[i].iova);
+		KUNIT_EXPECT_EQ(test, le32_to_cpu(image[ICP_IPE_OUTPUT_FULL_REF].plane[i]),
+				frame->buffers.reference_output[i].iova);
+	}
+	memset(&frame->buffers.reference_output[0], 0, sizeof(frame->buffers.reference_output[0]));
+	KUNIT_EXPECT_EQ(test, icp_ipe_frame_validate(&frame->config, &frame->requirements,
+						    &frame->buffers, iq), -ENOSPC);
+}
+
 static struct kunit_case icp_ipe_cases[] = {
 	KUNIT_CASE(ipe_ltm_ranges),
 	KUNIT_CASE(ipe_ltm_programs),
+	KUNIT_CASE(ipe_tf_ranges),
+	KUNIT_CASE(ipe_tf_frame_and_program),
 	KUNIT_CASE(ipe_anr_ranges),
 	KUNIT_CASE(ipe_anr_programs),
 	KUNIT_CASE(ipe_asf_ranges),
