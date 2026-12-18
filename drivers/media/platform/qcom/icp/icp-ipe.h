@@ -14,6 +14,7 @@
 #define ICP_IPE_FORMAT_LINEAR_NV12	20
 #define ICP_IPE_NUM_PROGRAM_ARRAYS	12
 #define ICP_IPE_MAX_PROGRAMS		3
+#define ICP_IPE_PROGRAM_LTM_LUT		11
 #define ICP_IPE_PROGRAM_GLUT_LUT	12
 #define ICP_IPE_PROGRAM_ASF_LUT		14
 #define ICP_IPE_PROGRAM_ANR		18
@@ -186,6 +187,33 @@ struct icp_ipe_anr {
 	u32 reg[ICP_IPE_ANR_REGS];
 };
 
+/*
+ * Local tone mapping (stock ltm13, IPE LTM v1.3). Only the 13 look-up tables
+ * and the firmware LtmParameters are written; the module registers belong to the
+ * firmware. The values are the integer results of the stock calculation; the
+ * driver only checks that they fit the hardware fields.
+ *
+ * params is IpeIQSettings LtmParameters: EN, RGAMMA_EN, LA_EN, MASK_EN,
+ * dcBinInitCnt, rgb2yC1..C4, ipLceThd, ipYRatioMax, maskD0..D5, maskShift,
+ * maskScale, downscaleMNHorTermination, downscaleMNVerTermination,
+ * dataCollectionEnabled and ltmImgProcessEn. EN must be 1 for an enabled stage.
+ *
+ * lut holds the tables back to back in DMI select order (select = index + 1):
+ * weight[12], LA0[64], LA1[64], curve[64], scale[64], mask[64], LCE+[16],
+ * LCE-[16], reverse gamma 0..4[64 each]; 684 words. Each 64 and 16 entry table
+ * word is base | (delta to the next entry << 12) in 24 bits, the reverse gamma
+ * words base | (delta << 14) in 28 bits, a weight word is 16 bits.
+ */
+#define ICP_IPE_LTM_PARAMS		23
+#define ICP_IPE_LTM_DC_EN		21
+#define ICP_IPE_LTM_IP_EN		22
+#define ICP_IPE_LTM_TABLES		13
+#define ICP_IPE_LTM_LUT_WORDS		684
+struct icp_ipe_ltm {
+	u32 params[ICP_IPE_LTM_PARAMS];
+	u32 lut[ICP_IPE_LTM_LUT_WORDS];
+};
+
 /* Optional per-frame IQ stages. A NULL icp_ipe_iq, or all disabled, is bypass. */
 struct icp_ipe_iq {
 	bool ccm_enable;
@@ -194,12 +222,14 @@ struct icp_ipe_iq {
 	bool cv_enable;
 	bool asf_enable;
 	bool anr_enable;
+	bool ltm_enable;
 	struct icp_ipe_ccm ccm;
 	struct icp_ipe_cst cst;
 	struct icp_ipe_cv cv;
 	struct icp_ipe_glut glut;
 	struct icp_ipe_asf asf;
 	struct icp_ipe_anr anr;
+	struct icp_ipe_ltm ltm;
 };
 
 /*
@@ -222,6 +252,9 @@ struct icp_ipe_iq_program {
 	__le32 glut_lut[3][256];
 	__le32 asf_lut[ICP_IPE_ASF_LUT_WORDS];
 	__le32 anr[ICP_IPE_ANR_PROGRAM_WORDS];
+	__le32 ltm_dmi[3 * ICP_IPE_LTM_TABLES];
+	__le32 padding_ltm[15];
+	__le32 ltm_lut[ICP_IPE_LTM_LUT_WORDS];
 };
 
 struct icp_ipe_image_info {
@@ -354,7 +387,7 @@ struct icp_ipe_iq_settings {
 	__le32 disabled_cac[3];
 	__le32 chroma_upscaler[2];
 	__le32 color_transform_enable;
-	__le32 disabled_ltm[23];
+	__le32 ltm[ICP_IPE_LTM_PARAMS];
 	__le32 color_correct_enable;
 	__le32 gamma_enable;
 	__le32 disabled_lut2d;
@@ -448,7 +481,10 @@ static_assert(offsetof(struct icp_ipe_iq_program, asf_dmi) == 476);
 static_assert(offsetof(struct icp_ipe_iq_program, glut_lut) == 640);
 static_assert(offsetof(struct icp_ipe_iq_program, asf_lut) == 3712);
 static_assert(offsetof(struct icp_ipe_iq_program, anr) == 11972);
-static_assert(sizeof(struct icp_ipe_iq_program) == 13352);
+static_assert(offsetof(struct icp_ipe_iq_program, ltm_dmi) == 13352);
+static_assert(offsetof(struct icp_ipe_iq_program, ltm_lut) == 13568);
+static_assert(sizeof(struct icp_ipe_iq_program) == 16304);
+static_assert(offsetof(struct icp_ipe_iq_settings, ltm) == 2096);
 static_assert(offsetof(struct icp_ipe_iq_settings, anr) == 384);
 static_assert(offsetof(struct icp_ipe_iq_settings, disabled_anr_passes) == 440);
 static_assert(offsetof(struct icp_ipe_iq_settings, disabled_tf) == 608);
