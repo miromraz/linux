@@ -163,6 +163,8 @@ struct vfe_output {
 	struct camss_buffer *buf[2];
 	struct camss_buffer *last_buffer;
 	struct list_head pending_bufs;
+	/* Its stop failed: buf[] and last_buffer may still be DMA targets */
+	bool stop_unconfirmed;
 
 	unsigned int drop_update_idx;
 
@@ -273,7 +275,9 @@ struct vfe_device {
 	bool pix_active;
 	/* A reset was not acknowledged; sticky until reboot (titan170_pix) */
 	bool wedged;
-	/* PIX DMA frames retained after an unconfirmed reset */
+	/* A line stop failed: no stream starts until the VFE powers off */
+	bool stop_failed;
+	/* DMA memory retained after an unconfirmed reset or stop */
 	size_t quarantined;
 	/* CPU wakeup latency limit held while PIX streams (titan170_pix) */
 	struct pm_qos_request pix_qos;

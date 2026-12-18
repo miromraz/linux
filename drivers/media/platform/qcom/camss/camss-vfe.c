@@ -9,6 +9,7 @@
  */
 #include <linux/clk.h>
 #include <linux/completion.h>
+#include <linux/dma-buf.h>
 #include <linux/interrupt.h>
 #include <linux/iommu.h>
 #include <linux/mutex.h>
@@ -1363,6 +1364,8 @@ void vfe_put(struct vfe_device *vfe)
 		vfe_camnoc_drop(vfe);
 		pm_runtime_put_sync(vfe->camss->dev);
 		vfe->res->hw_ops->pm_domain_off(vfe);
+		/* vfe_get() resets it again, or fails, before the next use */
+		WRITE_ONCE(vfe->stop_failed, false);
 	}
 
 	vfe->power_count--;
@@ -1372,12 +1375,55 @@ exit:
 }
 
 /*
+ * vfe_buf_retain - Keep the memory of a buffer the write master may target
+ * @vfe: VFE device
+ * @buf: buffer given to the hardware by a line whose stop failed
+ *
+ * vb2 must get every buffer back at stop and then frees or reuses it, while
+ * the write master may still write it: stock powers the IFE off after a
+ * reset it ignores (cam_vfe_core.c cam_vfe_deinit_hw()), but here another
+ * line can keep the VFE powered. Hold a dma-buf reference for good, as the
+ * PIX path abandons its DMA frames. MMAP buffers keep their pages and IOVA;
+ * DMA-BUF imports keep their pages, but vb2 unmaps their IOVA at detach.
+ * ponytail: until the VFE powers off, a write to such a reused IOVA lands in
+ * another camss buffer; closing that needs the vb2 attachment kept too.
+ *
+ * Return the number of bytes retained
+ */
+static size_t vfe_buf_retain(struct vfe_device *vfe, struct camss_buffer *buf)
+{
+	struct vb2_buffer *vb = &buf->vb.vb2_buf;
+	const struct vb2_mem_ops *mem_ops = vb->vb2_queue->mem_ops;
+	size_t retained = 0;
+	unsigned int i;
+
+	for (i = 0; i < vb->num_planes; i++) {
+		struct vb2_plane *p = &vb->planes[i];
+
+		if (vb->memory == VB2_MEMORY_DMABUF)
+			get_dma_buf(p->dbuf);
+		else if (!mem_ops->get_dmabuf ||
+			 !mem_ops->get_dmabuf(vb, p->mem_priv, O_RDWR)) {
+			dev_crit(vfe->camss->dev,
+				 "VFE%u: cannot retain a buffer the hardware may write\n",
+				 vfe->id);
+			continue;
+		}
+		retained += p->length;
+	}
+
+	return retained;
+}
+
+/*
  * vfe_flush_buffers - Return all vb2 buffers
  * @vid: Video device structure
  * @state: vb2 buffer state of the returned buffers
  *
  * Return all buffers to vb2. This includes queued pending buffers (still
  * unused) and any buffers given to the hardware but again still not used.
+ * If the line's stop failed, the ones given to the hardware are retained
+ * first (vfe_buf_retain()).
  *
  * Return 0 on success or a negative error code otherwise
  */
@@ -1387,7 +1433,11 @@ int vfe_flush_buffers(struct camss_video *vid,
 	struct vfe_line *line = container_of(vid, struct vfe_line, video_out);
 	struct vfe_device *vfe = to_vfe(line);
 	struct vfe_output *output;
+	struct camss_buffer *hw[3];
 	unsigned long flags;
+	size_t retained = 0;
+	bool retain;
+	unsigned int i;
 
 	output = &line->output;
 
@@ -1395,16 +1445,11 @@ int vfe_flush_buffers(struct camss_video *vid,
 
 	vfe_buf_flush_pending(output, state);
 
-	if (output->buf[0])
-		vb2_buffer_done(&output->buf[0]->vb.vb2_buf, state);
-
-	if (output->buf[1])
-		vb2_buffer_done(&output->buf[1]->vb.vb2_buf, state);
-
-	if (output->last_buffer) {
-		vb2_buffer_done(&output->last_buffer->vb.vb2_buf, state);
-		output->last_buffer = NULL;
-	}
+	hw[0] = output->buf[0];
+	hw[1] = output->buf[1];
+	hw[2] = output->last_buffer;
+	retain = output->stop_unconfirmed;
+	output->stop_unconfirmed = false;
 
 	/*
 	 * Fully reset the output state so no stale buffer pointer or active
@@ -1414,9 +1459,27 @@ int vfe_flush_buffers(struct camss_video *vid,
 	 */
 	output->buf[0] = NULL;
 	output->buf[1] = NULL;
+	output->last_buffer = NULL;
 	output->gen2.active_num = 0;
 
 	spin_unlock_irqrestore(&vfe->output_lock, flags);
+
+	for (i = 0; i < ARRAY_SIZE(hw); i++) {
+		if (!hw[i])
+			continue;
+		if (retain)
+			retained += vfe_buf_retain(vfe, hw[i]);
+		vb2_buffer_done(&hw[i]->vb.vb2_buf, state);
+	}
+
+	if (retained) {
+		spin_lock_irqsave(&vfe->output_lock, flags);
+		vfe->quarantined += retained;
+		spin_unlock_irqrestore(&vfe->output_lock, flags);
+		dev_crit(vfe->camss->dev,
+			 "VFE%u line %u: stop not confirmed, %zu bytes of DMA buffers retained\n",
+			 vfe->id, line->id, retained);
+	}
 
 	return 0;
 }
@@ -1461,6 +1524,12 @@ static int vfe_set_stream(struct v4l2_subdev *sd, int enable)
 	int ret;
 
 	if (enable) {
+		if (READ_ONCE(vfe->stop_failed)) {
+			dev_err(vfe->camss->dev,
+				"VFE%u: a stop failed, not used until powered off\n",
+				vfe->id);
+			return -EIO;
+		}
 		line->output.state = VFE_OUTPUT_RESERVED;
 		ret = vfe->res->hw_ops->vfe_enable(line);
 		if (ret < 0)
@@ -1468,9 +1537,13 @@ static int vfe_set_stream(struct v4l2_subdev *sd, int enable)
 				"Failed to enable vfe outputs\n");
 	} else {
 		ret = vfe->res->hw_ops->vfe_disable(line);
-		if (ret < 0)
+		if (ret < 0) {
 			dev_err(vfe->camss->dev,
 				"Failed to disable vfe outputs\n");
+			/* the write master is not confirmed idle */
+			line->output.stop_unconfirmed = true;
+			WRITE_ONCE(vfe->stop_failed, true);
+		}
 	}
 
 	return ret;
@@ -2577,4 +2650,5 @@ bool vfe_is_lite(struct vfe_device *vfe)
 
 #if IS_ENABLED(CONFIG_VIDEO_QCOM_CAMSS_KUNIT_TEST)
 #include "camss-vfe-clock-test.c"
+#include "camss-vfe-stop-test.c"
 #endif
