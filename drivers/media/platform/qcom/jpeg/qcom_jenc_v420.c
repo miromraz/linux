@@ -639,12 +639,10 @@ static void jpeg_setup_fe_size(struct jenc_context *ectx, struct qcom_jenc_queue
 		u32 width = sfmt->width;
 		u32 height = sfmt->height;
 
-		/* H2V2 chroma planes contain half the samples in each axis. */
+		/* Pseudo-planar H2V2 chroma has full-width rows, half as many. */
 		if (pln && (sfmt->pixelformat == V4L2_PIX_FMT_NV12M ||
-			    sfmt->pixelformat == V4L2_PIX_FMT_NV21M)) {
-			width /= 2;
+			    sfmt->pixelformat == V4L2_PIX_FMT_NV21M))
 			height /= 2;
-		}
 
 		jpeg_rw_bits(jenc, jpeg_v420_fe_bsize[pln], JPEG_V420_PLN_RD_BUFF_SIZE_WIDTH_MSK,
 			     width - 1);
@@ -1191,7 +1189,8 @@ irqreturn_t qcom_jenc_v420_irq_bot(int irq, void *data)
 
 	/* A session error with SESSION_DONE is reported by the error path below */
 	if (FIELD_GET(JPEG_V420_IRQ_STATUS_SESSION_DONE, irq_status) &&
-	    !FIELD_GET(JPEG_V420_IRQ_STATUS_SESION_ERROR_MSK, irq_status)) {
+	    !FIELD_GET(JPEG_V420_IRQ_STATUS_SESION_ERROR_MSK, irq_status) &&
+	    !(irq_status & JPEG_V420_IRQ_STATUS_BUS_ERROR)) {
 		struct jenc_context *ctx;
 
 		spin_lock_irqsave(&jenc->hw_lock, flags);
@@ -1220,7 +1219,8 @@ irqreturn_t qcom_jenc_v420_irq_bot(int irq, void *data)
 		}
 	}
 
-	if (FIELD_GET(JPEG_V420_IRQ_STATUS_SESION_ERROR_MSK, irq_status)) {
+	if (FIELD_GET(JPEG_V420_IRQ_STATUS_SESION_ERROR_MSK, irq_status) ||
+	    (irq_status & JPEG_V420_IRQ_STATUS_BUS_ERROR)) {
 		struct jenc_context *ctx;
 
 		spin_lock_irqsave(&jenc->hw_lock, flags);
