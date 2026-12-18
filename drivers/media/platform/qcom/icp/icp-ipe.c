@@ -854,8 +854,10 @@ static void icp_ipe_arrays_fill(struct icp_ipe_program_array *arrays,
 						    pre_bytes);
 			if (ltm)
 				icp_ipe_program_set(array, ICP_IPE_PROGRAM_LTM_LUT,
-					iova + offsetof(struct icp_ipe_iq_program, ltm_dmi),
-					sizeof_field(struct icp_ipe_iq_program, ltm_dmi));
+						    iova + offsetof(struct icp_ipe_iq_program,
+									    ltm_dmi),
+						    sizeof_field(struct icp_ipe_iq_program,
+								 ltm_dmi));
 			continue;
 		}
 		if (i == ICP_IPE_ARRAY_POST_LTM && (post_bytes || glut || asf)) {
