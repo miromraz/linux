@@ -590,7 +590,8 @@ int icp_ipe_stripe_generate_params(void *data, size_t capacity, u32 width, u32 h
 	/* Unlike stripes_forward, this is subtracted from the pass address. */
 	pass->formats_backward = cpu_to_le32(offsetof(struct ipe_striping_header, pass) -
 					   offsetof(struct ipe_striping_header, formats));
-	pass->ltm_ip_enable = cpu_to_le16(profile->ltm_ip && (asf & ICP_IPE_STRIPE_LTM));
+	pass->ltm_ip_enable = cpu_to_le16(profile->ltm_ip &&
+					    (params->flags & ICP_IPE_STRIPE_LTM));
 	pass->num_stripes = cpu_to_le16(count);
 	pass->stripes_forward = cpu_to_le32(offsetof(struct ipe_striping, stripes) -
 					  offsetof(struct ipe_striping_header, pass));
