@@ -512,6 +512,12 @@ static int mtk_vdec_s_ctrl(struct v4l2_ctrl *ctrl)
 	case V4L2_CID_STATELESS_VP9_FRAME:
 		frame = (struct v4l2_ctrl_vp9_frame *)hdr_ctrl->p_new.p;
 
+		if (ctx->dev->chip_name == MTK_VDEC_MT6797 &&
+		    (frame->profile != V4L2_MPEG_VIDEO_VP9_PROFILE_0 ||
+		     frame->bit_depth != 8)) {
+			mtk_v4l2_vdec_err(ctx, "VP9: only profile 0, 8-bit is supported");
+			return -EINVAL;
+		}
 		if (frame->bit_depth == 10) {
 			ctx->is_10bit_bitstream = true;
 		} else if (frame->bit_depth != 8) {
@@ -658,6 +664,10 @@ static void mtk_vcodec_dec_fill_vp9_level(struct v4l2_ctrl_config *cfg,
 	case MTK_VDEC_MT8186:
 		cfg->max = V4L2_MPEG_VIDEO_VP9_LEVEL_4_1;
 		break;
+	case MTK_VDEC_MT6797:
+		/* 3840x2160 needs level 5.0. */
+		cfg->max = V4L2_MPEG_VIDEO_VP9_LEVEL_5_0;
+		break;
 	default:
 		cfg->max = V4L2_MPEG_VIDEO_VP9_LEVEL_4_0;
 		break;
@@ -668,6 +678,13 @@ static void mtk_vcodec_dec_fill_vp9_profile(struct v4l2_ctrl_config *cfg,
 					    struct mtk_vcodec_dec_ctx *ctx)
 {
 	switch (ctx->dev->chip_name) {
+	case MTK_VDEC_MT6797:
+		/* The firmware-less backend implements 8-bit 4:2:0 only. */
+		cfg->min = V4L2_MPEG_VIDEO_VP9_PROFILE_0;
+		cfg->def = V4L2_MPEG_VIDEO_VP9_PROFILE_0;
+		cfg->max = V4L2_MPEG_VIDEO_VP9_PROFILE_0;
+		cfg->menu_skip_mask = 0;
+		break;
 	case MTK_VDEC_MT8188:
 	case MTK_VDEC_MT8195:
 		cfg->max = V4L2_MPEG_VIDEO_VP9_PROFILE_2;
@@ -907,6 +924,10 @@ static void mtk_init_vdec_params(struct mtk_vcodec_dec_ctx *ctx)
 	if (ctx->dev->chip_name == MTK_VDEC_MT6797 &&
 	    ctx->dev->reg_base[VDEC_HWD] && ctx->dev->reg_base[VDEC_HWB])
 		ctx->dev->dec_capability |= MTK_VDEC_FORMAT_VP8_FRAME;
+	/* VP9 VLD is at VDEC_HEVC + 0x400 and VLD2 is VDEC_HWB. */
+	if (ctx->dev->chip_name == MTK_VDEC_MT6797 &&
+	    ctx->dev->reg_base[VDEC_HEVC] && ctx->dev->reg_base[VDEC_HWB])
+		ctx->dev->dec_capability |= MTK_VDEC_FORMAT_VP9_FRAME;
 	mtk_vcodec_get_supported_formats(ctx);
 
 	/* Support request api for output plane */
