@@ -21,8 +21,8 @@ properties:
   power-domains:
     maxItems: 1
   clocks:
-    minItems: 8
-    maxItems: 8
+    minItems: 9
+    maxItems: 9
   clock-names:
     items:
       - const: smi-common
