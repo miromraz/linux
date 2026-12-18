@@ -238,6 +238,12 @@ struct icp_ipe_tf {
 	u32 refinement[ICP_IPE_TF_REFINEMENT];
 };
 
+#define ICP_IPE_TF_REFERENCE_CURRENT	2
+struct icp_ipe_tf_history {
+	unsigned int write;
+	bool valid;
+};
+
 /* Optional per-frame IQ stages. A NULL icp_ipe_iq, or all disabled, is bypass. */
 struct icp_ipe_iq {
 	bool ccm_enable;
@@ -526,6 +532,11 @@ static_assert(sizeof(struct icp_ipe_program_array) == 80);
 static_assert(offsetof(struct icp_ipe_program_array, program) == 8);
 static_assert(sizeof(struct icp_ipe_frame_package) == 4776);
 static_assert(offsetof(struct icp_ipe_frame_package, array) == 3816);
+
+void icp_ipe_tf_history_reset(struct icp_ipe_tf_history *history);
+void icp_ipe_tf_history_plan(struct icp_ipe_tf_history *history,
+			     unsigned int *read, unsigned int *write);
+void icp_ipe_tf_history_complete(struct icp_ipe_tf_history *history);
 
 int icp_ipe_config_build(struct icp_ipe_config_io *dst,
 			 const struct icp_ipe_config *config, u64 user_arg);

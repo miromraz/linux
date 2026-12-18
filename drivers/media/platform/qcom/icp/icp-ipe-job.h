@@ -3,6 +3,7 @@
 #define QCOM_ICP_IPE_JOB_H
 
 #include <linux/types.h>
+#include "icp-ipe.h"
 
 struct device;
 struct dma_buf;
@@ -14,7 +15,7 @@ struct icp_ipe_job;
 
 /* Resource policy for coherent working memory, not an IPE hardware limit. */
 #define ICP_IPE_JOB_WORK_LIMIT	(128UL * 1024 * 1024)
-#define ICP_IPE_JOB_MAX_REGIONS	8
+#define ICP_IPE_JOB_MAX_REGIONS	10
 
 /* Page-aligned extents owned by the job, for the private firmware MEM_MAP. */
 struct icp_ipe_job_region {
@@ -45,6 +46,14 @@ int icp_ipe_job_prepare(struct device *dma_dev,
 			const struct icp_ipe_requirements *requirements,
 			const struct icp_ipe_iq *iq,
 			struct dma_buf *input, struct dma_buf *output,
+			u32 request_id, u64 user_arg, struct icp_ipe_job **out);
+int icp_ipe_job_prepare_tf(struct device *dma_dev,
+			const struct icp_ipe_config *config,
+			const struct icp_ipe_requirements *requirements,
+			const struct icp_ipe_iq *iq,
+			struct dma_buf *input, struct dma_buf *output,
+			const struct icp_ipe_buffer *reference_input,
+			const struct icp_ipe_buffer *reference_output,
 			u32 request_id, u64 user_arg, struct icp_ipe_job **out);
 u32 icp_ipe_job_frame_iova(const struct icp_ipe_job *job);
 const struct icp_ipe_job_region *icp_ipe_job_regions(const struct icp_ipe_job *job,

@@ -106,8 +106,13 @@ static int icp_ipe_job_layout(const struct icp_ipe_config *config,
 	ret = icp_ipe_config_build(&checked, config, 0);
 	if (ret)
 		return ret;
-	ret = icp_ipe_stripe_generate(NULL, 0, config->width, config->height,
-				      icp_ipe_iq_stripe_asf(iq), &info);
+	{
+		struct icp_ipe_stripe_params params;
+
+		icp_ipe_iq_stripe_params(iq, &params);
+		ret = icp_ipe_stripe_generate_params(NULL, 0, config->width, config->height,
+						    &params, &info);
+	}
 	if (ret != -ENOSPC)
 		return ret ?: -EINVAL;
 
@@ -252,11 +257,13 @@ void icp_ipe_job_release(struct icp_ipe_job *job)
 	kfree(job);
 }
 
-int icp_ipe_job_prepare(struct device *dma_dev,
+int icp_ipe_job_prepare_tf(struct device *dma_dev,
 			const struct icp_ipe_config *config,
 			const struct icp_ipe_requirements *requirements,
 			const struct icp_ipe_iq *iq,
 			struct dma_buf *input, struct dma_buf *output,
+			const struct icp_ipe_buffer *reference_input,
+			const struct icp_ipe_buffer *reference_output,
 			u32 request_id, u64 user_arg, struct icp_ipe_job **out)
 {
 	struct icp_ipe_job_sizes sizes;
@@ -267,8 +274,12 @@ int icp_ipe_job_prepare(struct device *dma_dev,
 	unsigned int i;
 	int ret;
 
-	if (!dma_dev || !out || IS_ERR_OR_NULL(input) || IS_ERR_OR_NULL(output) ||
+	if (!dma_dev || !config || !out || IS_ERR_OR_NULL(input) || IS_ERR_OR_NULL(output) ||
 	    input == output)
+		return -EINVAL;
+	if ((iq && iq->tf_enable) != config->tf_enable ||
+	    (config->tf_enable && !reference_output) ||
+	    (!config->tf_enable && (reference_input || reference_output)))
 		return -EINVAL;
 	job = kzalloc(sizeof(*job), GFP_KERNEL);
 	if (!job)
@@ -321,6 +332,40 @@ int icp_ipe_job_prepare(struct device *dma_dev,
 		planes[1].iova = planes[0].iova + sizes.luma;
 		planes[1].size = sizes.chroma;
 	}
+	if (config->tf_enable) {
+		const struct icp_ipe_buffer *input_ref = reference_input;
+		size_t plane_offset = 0;
+		unsigned int plane;
+		int region_ret;
+
+		if (!input_ref)
+			input_ref = &(const struct icp_ipe_buffer) { 0 };
+		for (plane = 0; plane < ICP_IPE_NUM_PLANES; plane++) {
+			size_t bytes = plane ? sizes.chroma : sizes.luma;
+
+			job->buffers.reference_output[plane].iova = reference_output->iova + plane_offset;
+			job->buffers.reference_output[plane].size = bytes;
+			if (input_ref->iova) {
+				job->buffers.reference_input[plane].iova = input_ref->iova + plane_offset;
+				job->buffers.reference_input[plane].size = bytes;
+			} else {
+				job->buffers.reference_input[plane] = job->buffers.input[plane];
+			}
+			plane_offset += bytes;
+		}
+		if (reference_output->size < plane_offset ||
+		    (input_ref->iova && input_ref->size < plane_offset))
+			goto fail;
+		region_ret = icp_ipe_job_add_region(job, reference_output->iova,
+						    reference_output->size);
+		if (region_ret)
+			goto fail;
+		if (input_ref->iova) {
+			region_ret = icp_ipe_job_add_region(job, input_ref->iova, input_ref->size);
+			if (region_ret)
+				goto fail;
+		}
+	}
 	ret = icp_ipe_frame_build(config, requirements, &job->buffers,
 				  job->iq_enabled ? &job->iq : NULL, request_id, user_arg);
 	if (ret)
@@ -335,6 +380,17 @@ fail:
 	/* No HFI command has been sent, so all partially prepared memory is safe. */
 	icp_ipe_job_release(job);
 	return ret;
+}
+
+int icp_ipe_job_prepare(struct device *dma_dev,
+			const struct icp_ipe_config *config,
+			const struct icp_ipe_requirements *requirements,
+			const struct icp_ipe_iq *iq,
+			struct dma_buf *input, struct dma_buf *output,
+			u32 request_id, u64 user_arg, struct icp_ipe_job **out)
+{
+	return icp_ipe_job_prepare_tf(dma_dev, config, requirements, iq, input, output,
+				      NULL, NULL, request_id, user_arg, out);
 }
 
 u32 icp_ipe_job_frame_iova(const struct icp_ipe_job *job)

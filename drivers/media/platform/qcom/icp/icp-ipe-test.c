@@ -1264,9 +1264,34 @@ static void ipe_tf_frame_and_program(struct kunit *test)
 						    &frame->buffers, iq), -ENOSPC);
 }
 
+static void ipe_tf_history_sequence(struct kunit *test)
+{
+	struct icp_ipe_tf_history history;
+	unsigned int read, write, i;
+
+	memset(&history, 0xa5, sizeof(history));
+	icp_ipe_tf_history_reset(&history);
+	KUNIT_EXPECT_EQ(test, history.write, 0);
+	KUNIT_EXPECT_FALSE(test, history.valid);
+	for (i = 0; i < 4; i++) {
+		icp_ipe_tf_history_plan(&history, &read, &write);
+		KUNIT_EXPECT_EQ(test, write, i & 1);
+		KUNIT_EXPECT_EQ(test, read, i ? 1 - (i & 1) : ICP_IPE_TF_REFERENCE_CURRENT);
+		icp_ipe_tf_history_plan(&history, &read, &write);
+		KUNIT_EXPECT_EQ(test, write, i & 1);
+		KUNIT_EXPECT_EQ(test, read, i ? 1 - (i & 1) : ICP_IPE_TF_REFERENCE_CURRENT);
+		icp_ipe_tf_history_complete(&history);
+	}
+	icp_ipe_tf_history_reset(&history);
+	icp_ipe_tf_history_plan(&history, &read, &write);
+	KUNIT_EXPECT_EQ(test, read, ICP_IPE_TF_REFERENCE_CURRENT);
+	KUNIT_EXPECT_EQ(test, write, 0);
+}
+
 static struct kunit_case icp_ipe_cases[] = {
 	KUNIT_CASE(ipe_ltm_ranges),
 	KUNIT_CASE(ipe_ltm_programs),
+	KUNIT_CASE(ipe_tf_history_sequence),
 	KUNIT_CASE(ipe_tf_ranges),
 	KUNIT_CASE(ipe_tf_frame_and_program),
 	KUNIT_CASE(ipe_anr_ranges),
