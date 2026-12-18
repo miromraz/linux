@@ -23,6 +23,8 @@
 #define IPE_STRIPE_FETCH_MARGIN	4
 #define IPE_STRIPE_ANR_MARGIN	12
 #define IPE_STRIPE_LTM_MARGIN	2
+#define IPE_STRIPE_TF_MARGIN	6
+#define IPE_STRIPE_TF_NO_GHOST_MARGIN	2
 #define IPE_STRIPE_ALLOC_UNIT	200
 #define IPE_STRIPE_ALLOC_EXTRA	8
 #define IPE_STRIPE_ALLOC_BYTES	632
@@ -142,7 +144,9 @@ struct ipe_mnds_config {
 
 struct ipe_isp_config {
 	struct ipe_zoom_config zoom;
-	u8 disabled_temporal_filter[20];
+	__le32 tf_input_enable;
+	__le32 tf_output_enable;
+	u8 disabled_temporal_filter[12];
 	u8 disabled_temporal_refine[145];
 	u8 padding[3];
 	u8 disabled_upscaler[28];
@@ -410,9 +414,15 @@ static u32 ipe_stripe_margin(u32 asf)
 }
 
 static void ipe_stripe_set(struct ipe_stripe *stripe,
-			   const struct ipe_stripe_profile *profile, u32 asf, u32 margin,
+			   const struct ipe_stripe_profile *profile,
+			   const struct icp_ipe_stripe_params *params, u32 margin,
 			   u32 start, u32 end)
 {
+	u32 asf = params->flags;
+	u32 tf_margin = asf & ICP_IPE_STRIPE_TF ?
+			((asf & ICP_IPE_STRIPE_TF_GHOST_DISABLE) ?
+			 IPE_STRIPE_TF_NO_GHOST_MARGIN : IPE_STRIPE_TF_MARGIN) : 0;
+	u32 tf_crop = margin - tf_margin;
 	/* The ANR full pass widens only the fetch and its own start; every other view keeps the ASF margin. */
 	u32 anr = asf & ICP_IPE_STRIPE_ANR ? IPE_STRIPE_ANR_MARGIN : 0;
 	u32 anr_start = start > margin + anr ? start - margin - anr : 0;
@@ -422,15 +432,19 @@ static void ipe_stripe_set(struct ipe_stripe *stripe,
 	u32 fetch_start = start > margin ? start - margin : 0;
 	u32 fetch_end = min(width, end + margin);
 	u32 fetch_length = fetch_end - fetch_start;
-	u32 extra = margin - IPE_STRIPE_FETCH_MARGIN;
+	u32 base_margin = margin - tf_margin;
+	u32 base_fetch_start = start > base_margin ? start - base_margin : 0;
+	u32 base_fetch_end = min(width, end + base_margin);
+	u32 extra = base_margin - IPE_STRIPE_FETCH_MARGIN;
 	u32 ext_start = start > extra ? start - extra : 0;
 	u32 ext_end = min(width, end + extra);
 	/* The ASF radial view does not see the LTM margin. */
 	u32 asf_extra = extra - (asf & ICP_IPE_STRIPE_LTM ? IPE_STRIPE_LTM_MARGIN : 0);
 	u32 asf_start = start > asf_extra ? start - asf_extra : 0;
+	u32 tf_ext_start = ext_start > tf_margin ? ext_start - tf_margin : 0;
 	s32 x = (s32)asf_start - (s32)(width / 2);
 	s32 y = -(s32)(height / 2);
-	s32 hnr_x = (s32)fetch_start - (s32)(width / 2) + 2;
+	s32 hnr_x = (s32)base_fetch_start - (s32)(width / 2) + 2;
 	s32 hnr_y = -(s32)(height / 2) + 2;
 	unsigned int i;
 
@@ -438,11 +452,28 @@ static void ipe_stripe_set(struct ipe_stripe *stripe,
 	ipe_range_set(&stripe->pixels[4], start, end - 1);
 	stripe->edge[0][0] = !start;
 	stripe->edge[0][1] = end == width;
-	ipe_axis_set(&stripe->horizontal, end - start, fetch_length, start,
-		     fetch_start, ext_start, ext_end - ext_start, profile->cell_x, false,
+	ipe_axis_set(&stripe->horizontal, end - start, base_fetch_end - base_fetch_start, start,
+		     base_fetch_start, ext_start, ext_end - ext_start, profile->cell_x, false,
 		     asf & ICP_IPE_STRIPE_ASF_CONTRAST, start, end < width);
+	if (asf & ICP_IPE_STRIPE_TF) {
+		ipe_range_set(&stripe->pixels[1], fetch_start, fetch_end - 1);
+		ipe_range_set(&stripe->pixels[7], start, end - 1);
+		ipe_range_set(&stripe->pixels[8], start, end - 1);
+		ipe_range_set(&stripe->horizontal.tf_image, 0, fetch_length - 1);
+		stripe->horizontal.tf_motion = stripe->horizontal.tf_image;
+		stripe->horizontal.anr.face_offset = cpu_to_le16(tf_ext_start);
+		stripe->horizontal.anr.lnr_start = cpu_to_le16(fetch_start);
+		ipe_range_set(&stripe->horizontal.crop[6], tf_ext_start - fetch_start,
+			      tf_ext_start - fetch_start + ext_end - ext_start - 1);
+		ipe_range_set(&stripe->horizontal.crop[0], start ? tf_crop : 0,
+			      end - start - 1 + (start ? tf_crop : 0));
+		stripe->horizontal.crop[1] = stripe->horizontal.crop[0];
+		stripe->enable[0] = 1;
+		stripe->enable[1] = 1;
+	}
 	if (anr) {
-		stripe->horizontal.anr.face_offset = cpu_to_le16(ext_start > anr ? ext_start - anr : 0);
+		stripe->horizontal.anr.face_offset =
+			cpu_to_le16(ext_start > tf_margin + anr ? ext_start - tf_margin - anr : 0);
 		stripe->horizontal.anr.lnr_start = cpu_to_le16(anr_start);
 	}
 	stripe->anr.x = stripe->horizontal.anr;
@@ -453,7 +484,7 @@ static void ipe_stripe_set(struct ipe_stripe *stripe,
 	ipe_range_set(&stripe->tf.indications_output_h, 0, -1);
 	ipe_range_set(&stripe->tf.indications_output_v, 0, -1);
 	stripe->tf.reference_range = cpu_to_le32(1);
-	stripe->lenr.face_x = cpu_to_le16(fetch_start);
+	stripe->lenr.face_x = cpu_to_le16(base_fetch_start);
 	stripe->lenr.boundary_distance_left = cpu_to_le16(start ? 16 : 0);
 	stripe->lenr.output_width = cpu_to_le16(1);
 	stripe->asf.face_x = cpu_to_le16(asf_start);
@@ -467,15 +498,21 @@ static void ipe_stripe_set(struct ipe_stripe *stripe,
 	stripe->hnr.radial.radius_squared = cpu_to_le32(hnr_x * hnr_x + hnr_y * hnr_y);
 	stripe->hnr.radial.shift = cpu_to_le16(profile->radial_shift);
 	stripe->hnr.radial.scale = cpu_to_le16(profile->hnr_scale);
-	stripe->hnr.face_x = cpu_to_le16(fetch_start);
+	stripe->hnr.face_x = cpu_to_le16(base_fetch_start);
 	stripe->work_pixels = cpu_to_le32((anr_end - anr_start) * height);
 	stripe->tf_work_start = cpu_to_le16(fetch_start);
+	if (asf & ICP_IPE_STRIPE_TF) {
+		stripe->tf.lnr_start_h = cpu_to_le32(params->lnr_start[0] +
+						       fetch_start * params->lnr_scale[0]);
+		stripe->tf.lnr_start_v = cpu_to_le32(params->lnr_start[1]);
+	}
 	for (i = 6; i < 16; i++)
 		stripe->enable[i] = 1;
 }
 
-int icp_ipe_stripe_generate(void *data, size_t capacity, u32 width, u32 height,
-			    u32 asf, struct icp_ipe_stripe_info *info)
+int icp_ipe_stripe_generate_params(void *data, size_t capacity, u32 width, u32 height,
+				   const struct icp_ipe_stripe_params *params,
+				   struct icp_ipe_stripe_info *info)
 {
 	struct ipe_striping *striping = data;
 	const struct ipe_stripe_profile *profile;
@@ -484,16 +521,19 @@ int icp_ipe_stripe_generate(void *data, size_t capacity, u32 width, u32 height,
 	u32 count, maximum, margin, fetch_margin;
 	unsigned int i, j;
 
-	if (!info)
+	if (!info || !params)
 		return -EINVAL;
 	memset(info, 0, sizeof(*info));
 	profile = ipe_profile_find(width, height);
 	if (!profile)
 		return -EOPNOTSUPP;
-	if (asf & ~ICP_IPE_STRIPE_MASK)
+	if (params->flags & ~ICP_IPE_STRIPE_MASK)
 		return -EINVAL;
-	margin = ipe_stripe_margin(asf);
-	fetch_margin = margin + (asf & ICP_IPE_STRIPE_ANR ? IPE_STRIPE_ANR_MARGIN : 0);
+	margin = ipe_stripe_margin(params->flags);
+	if (params->flags & ICP_IPE_STRIPE_TF)
+		margin += params->flags & ICP_IPE_STRIPE_TF_GHOST_DISABLE ?
+			  IPE_STRIPE_TF_NO_GHOST_MARGIN : IPE_STRIPE_TF_MARGIN;
+	fetch_margin = margin + (params->flags & ICP_IPE_STRIPE_ANR ? IPE_STRIPE_ANR_MARGIN : 0);
 	count = DIV_ROUND_UP(width, IPE_STRIPE_MAX_FETCH - 2 * fetch_margin);
 	maximum = DIV_ROUND_UP(width, IPE_STRIPE_ALLOC_UNIT) + IPE_STRIPE_ALLOC_EXTRA;
 	info->stripes = count;
@@ -510,12 +550,27 @@ int icp_ipe_stripe_generate(void *data, size_t capacity, u32 width, u32 height,
 	pass = &header->pass[0];
 	header->recalculate = 1;
 	header->formats[1] = cpu_to_le16(20);
+	if (params->flags & ICP_IPE_STRIPE_TF) {
+		header->formats[2] = cpu_to_le16(20);
+		header->formats[6] = cpu_to_le16(20);
+		header->isp.tf_input_enable = cpu_to_le32(1);
+		header->isp.tf_output_enable = cpu_to_le32(
+			params->flags & ICP_IPE_STRIPE_TF_GHOST_DISABLE ? 1 : 2);
+	}
 	header->num_stripes = cpu_to_le16(count);
 	header->stripe_capacity = cpu_to_le16(maximum);
 	header->num_passes = cpu_to_le32(1);
 	header->work_pixels = cpu_to_le32(info->work_pixels);
 	ipe_axis_set(&pass->vertical, height, height, 0, 0, 0, height,
 		     profile->cell_y, true, false, false, false);
+	if (params->flags & ICP_IPE_STRIPE_TF) {
+		pass->vertical.tf_motion = pass->vertical.tf_image;
+		ipe_range_set(&pass->vertical.crop[0], 0, height - 1);
+		ipe_range_set(&pass->vertical.crop[1], 0, height / 2 - 1);
+		ipe_range_set(&pass->lines[1], 0, height - 1);
+		ipe_range_set(&pass->lines[7], 0, height - 1);
+		ipe_range_set(&pass->lines[8], 0, height - 1);
+	}
 	for (i = 0; i < 2; i++) {
 		pass->zoom[i].width = cpu_to_le16(width);
 		pass->zoom[i].height = cpu_to_le16(height);
@@ -548,22 +603,31 @@ int icp_ipe_stripe_generate(void *data, size_t capacity, u32 width, u32 height,
 		u32 start = 2 * (width * index / (2 * count));
 		u32 end = 2 * (width * (index + 1) / (2 * count));
 
-		ipe_stripe_set(&striping->stripes[i], profile, asf, margin, start, end);
+		ipe_stripe_set(&striping->stripes[i], profile, params, margin, start, end);
 	}
 	return 0;
 }
 
-int icp_ipe_stripe_validate(const void *data, size_t bytes, u32 width, u32 height,
+int icp_ipe_stripe_generate(void *data, size_t capacity, u32 width, u32 height,
 			    u32 asf, struct icp_ipe_stripe_info *info)
+{
+	struct icp_ipe_stripe_params params = { .flags = asf };
+
+	return icp_ipe_stripe_generate_params(data, capacity, width, height, &params, info);
+}
+
+int icp_ipe_stripe_validate_params(const void *data, size_t bytes, u32 width, u32 height,
+				   const struct icp_ipe_stripe_params *params,
+				   struct icp_ipe_stripe_info *info)
 {
 	struct icp_ipe_stripe_info expected;
 	void *canonical;
 	int ret;
 
-	if (!info)
+	if (!info || !params)
 		return -EINVAL;
 	memset(info, 0, sizeof(*info));
-	ret = icp_ipe_stripe_generate(NULL, 0, width, height, asf, &expected);
+	ret = icp_ipe_stripe_generate_params(NULL, 0, width, height, params, &expected);
 	if (ret != -ENOSPC)
 		return ret;
 	if (!data || bytes != expected.bytes)
@@ -571,14 +635,22 @@ int icp_ipe_stripe_validate(const void *data, size_t bytes, u32 width, u32 heigh
 	canonical = kvzalloc(expected.bytes, GFP_KERNEL);
 	if (!canonical)
 		return -ENOMEM;
-	ret = icp_ipe_stripe_generate(canonical, expected.bytes, width, height, asf,
-				      &expected);
+	ret = icp_ipe_stripe_generate_params(canonical, expected.bytes, width, height, params,
+					     &expected);
 	if (!ret && memcmp(data, canonical, expected.bytes))
 		ret = -EINVAL;
 	kvfree(canonical);
 	if (!ret)
 		*info = expected;
 	return ret;
+}
+
+int icp_ipe_stripe_validate(const void *data, size_t bytes, u32 width, u32 height,
+			    u32 asf, struct icp_ipe_stripe_info *info)
+{
+	struct icp_ipe_stripe_params params = { .flags = asf };
+
+	return icp_ipe_stripe_validate_params(data, bytes, width, height, &params, info);
 }
 
 #if IS_ENABLED(CONFIG_VIDEO_QCOM_ICP_KUNIT_TEST)

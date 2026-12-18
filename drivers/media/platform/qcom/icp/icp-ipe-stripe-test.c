@@ -343,12 +343,103 @@ static void ipe_stripe_asf_native(struct kunit *test)
 	}
 }
 
+struct ipe_tf_geometry {
+	u32 flags;
+	bool lnr;
+	u32 width;
+	u32 height;
+	u16 stripes;
+	u32 pixels;
+	const char *sha256;
+};
+
+/* Whole original-library buffers. The nonzero LNR vector is synthetic test data. */
+static const struct ipe_tf_geometry ipe_tf_native[] = {
+	{ 32, 0, 128, 96, 1, 12288, "be7d7d3883915659e01c380179325029f311f24ccbe5af0863c7e53949a67175" },
+	{ 32, 0, 1920, 1080, 7, 2203200, "01ae1532f717c5c795278b2f288a533856d3600d260a7ac9ceef2a469ccd9662" },
+	{ 32, 0, 2016, 1512, 7, 3229632, "66715cf930c252d33cbce1bc3d5878cf1d87ae356e6be3511d80bbbdf51fce83" },
+	{ 32, 0, 3264, 2448, 11, 8479872, "55542ae41433fb06d6a1fab33400e5e8c00039f6bd197697247b9df99bd665ec" },
+	{ 32, 0, 4032, 3024, 13, 12918528, "bd47d7fbd7821a88b8924c873ab8223819fcbe765941c3aac07650ff525c40bc" },
+	{ 96, 0, 128, 96, 1, 12288, "540b771e62fe8ceed9df1f6098f0fa1127b2360e61d86d47cd5bc4e483496a9e" },
+	{ 96, 0, 1920, 1080, 6, 2138400, "cc3e1f087da812e691a48230cf62034be44ed5d7dd946420e43fd65a880c5ba6" },
+	{ 96, 0, 2016, 1512, 7, 3157056, "1659a5e01948a67b8a646c4bea35f92b11784c81f6a0b47dc63eed919d88a17f" },
+	{ 96, 0, 3264, 2448, 11, 8284032, "c499f009aa335ef0c006c6b6cc069454c99b2a56024e9f2978931fe56e464859" },
+	{ 96, 0, 4032, 3024, 13, 12628224, "ab210f19a9d0fe6cb6f0467c42ebbcb4cc99af71951bea7e0e875816f4aa2f99" },
+	{ 32, 1, 128, 96, 1, 12288, "2c442b80aa8bf5c5924674b91485e55278a2c8855f11f685923a0fd6488bc1ba" },
+	{ 32, 1, 1920, 1080, 7, 2203200, "de0d6d28b7e56957376e4d90fbbebedddb9cf889a7e8a3eea388b2a9262d624b" },
+	{ 32, 1, 2016, 1512, 7, 3229632, "903c7b1088a17051fbf072440472c72528ef36b1547c7481cdb9e2b577430314" },
+	{ 32, 1, 3264, 2448, 11, 8479872, "0f0b305a4aee4d89c5b3f8361a5be863cc75e696190911f7c63c849403b295b0" },
+	{ 32, 1, 4032, 3024, 13, 12918528, "4c03b8a9929f6a1852062116b7e2fcbbaa541348b013a8316ec31eaf64dc2b6e" },
+	{ 96, 1, 128, 96, 1, 12288, "a653844efc109d919a4fcbda39acb8307c84ad68fa4221785c46a671eeaa6eb0" },
+	{ 96, 1, 1920, 1080, 6, 2138400, "f080b2e1f69714f68b1cf58b826e07b28e348674ea00e36b55703875a0b10125" },
+	{ 96, 1, 2016, 1512, 7, 3157056, "5fc4a7d27d1c5eb67705a08e5b20865ef3650e85d92dc4a65a6bb80a20ec6cde" },
+	{ 96, 1, 3264, 2448, 11, 8284032, "2f834890579366e4c5212ebe66c4ed012b3988dd6ed8e8351d6635ce94b0bb2f" },
+	{ 96, 1, 4032, 3024, 13, 12628224, "0a9662433b42e5b716f606ebd98bcd95aff8d1e5ab745b1cf3f14e006fbd332d" },
+	{ 48, 0, 128, 96, 1, 12288, "be7d7d3883915659e01c380179325029f311f24ccbe5af0863c7e53949a67175" },
+	{ 48, 0, 1920, 1080, 7, 2358720, "abe3cc423c13831fd7b90cb74ce7b0ba304ec6426ea881f2fa81bcddf274cfc6" },
+	{ 48, 0, 2016, 1512, 7, 3447360, "26490efe0a1e6bd9ca78aac4c94584d15abd6ad5d0fbe7bc5866c49f391de6f3" },
+	{ 48, 0, 3264, 2448, 12, 9175104, "603638f0f200ce5f180cf72de2fc3a71eb1183130aaa8dda850def057fa0e6d5" },
+	{ 48, 0, 4032, 3024, 14, 13922496, "ea27c191b5351bfacb2487c01c7af84fe90785c287bd6632fb2f918b164beeaa" },
+	{ 108, 0, 128, 96, 1, 12288, "540b771e62fe8ceed9df1f6098f0fa1127b2360e61d86d47cd5bc4e483496a9e" },
+	{ 108, 0, 1920, 1080, 7, 2306880, "0d6d275799c309bd61049b076ac82a7216c12040e41c81e337171034e70c7a5f" },
+	{ 108, 0, 2016, 1512, 7, 3374784, "b73274599b171106537ebf1bc951bf066c20654cf08ba3d05e002b05070baeae" },
+	{ 108, 0, 3264, 2448, 11, 8871552, "b006e093497f833b283052b5b9a63bbdd6bd9afa1470a01b84fa81230c8361e0" },
+	{ 108, 0, 4032, 3024, 14, 13608000, "99056f0b0c6c7ceca3d7c1fb48c6273a2eaf58735195293d039b0bc1d3a87426" },
+};
+
+static void ipe_stripe_tf_native(struct kunit *test)
+{
+	unsigned int i, j;
+
+	for (i = 0; i < ARRAY_SIZE(ipe_tf_native); i++) {
+		const struct ipe_tf_geometry *native = &ipe_tf_native[i];
+		struct icp_ipe_stripe_params params = { .flags = native->flags };
+		struct icp_ipe_stripe_info info, check;
+		struct ipe_striping *data;
+		u8 digest[SHA256_DIGEST_SIZE];
+		char hex[2 * SHA256_DIGEST_SIZE + 1];
+		int ret;
+
+		if (native->lnr) {
+			params.lnr_start[0] = -123456;
+			params.lnr_start[1] = -234567;
+			params.lnr_scale[0] = 17;
+			params.lnr_scale[1] = 29;
+		}
+		ret = icp_ipe_stripe_generate_params(NULL, 0, native->width, native->height,
+						    &params, &info);
+		KUNIT_ASSERT_EQ(test, ret, -ENOSPC);
+		data = kunit_kzalloc(test, info.bytes, GFP_KERNEL);
+		KUNIT_ASSERT_NOT_NULL(test, data);
+		ret = icp_ipe_stripe_generate_params(data, info.bytes, native->width,
+						    native->height, &params, &info);
+		KUNIT_ASSERT_EQ(test, ret, 0);
+		KUNIT_EXPECT_EQ(test, info.stripes, native->stripes);
+		KUNIT_EXPECT_EQ(test, info.work_pixels, native->pixels);
+		sha256((const u8 *)data, info.bytes, digest);
+		snprintf(hex, sizeof(hex), "%*phN", (int)sizeof(digest), digest);
+		KUNIT_EXPECT_STREQ(test, hex, native->sha256);
+		ret = icp_ipe_stripe_validate_params(data, info.bytes, native->width,
+						    native->height, &params, &check);
+		KUNIT_EXPECT_EQ(test, ret, 0);
+		for (j = 0; j < info.stripes; j++) {
+			u32 start = le16_to_cpu(data->stripes[j].pixels[1].first);
+			s32 lnr = native->lnr ? -123456 + start * 17 : 0;
+
+			KUNIT_EXPECT_EQ(test, (s32)le32_to_cpu(data->stripes[j].tf.lnr_start_h),
+					lnr);
+			KUNIT_EXPECT_EQ(test, (s32)le32_to_cpu(data->stripes[j].tf.lnr_start_v),
+					native->lnr ? -234567 : 0);
+		}
+	}
+}
+
 static void ipe_stripe_asf_flags(struct kunit *test)
 {
 	struct icp_ipe_stripe_info info;
 	int ret;
 
-	ret = icp_ipe_stripe_generate(NULL, 0, 2016, 1512, BIT(6), &info);
+	ret = icp_ipe_stripe_generate(NULL, 0, 2016, 1512, BIT(8), &info);
 	KUNIT_EXPECT_EQ(test, ret, -EINVAL);
 	/* 128x96 is one stripe at any margin. */
 	ret = icp_ipe_stripe_generate(NULL, 0, 128, 96, ICP_IPE_STRIPE_ASF_MASK, &info);
@@ -406,6 +497,7 @@ static struct kunit_case ipe_stripe_cases[] = {
 	KUNIT_CASE(ipe_stripe_radial_profiles),
 	KUNIT_CASE(ipe_stripe_output_partition),
 	KUNIT_CASE(ipe_stripe_asf_native),
+	KUNIT_CASE(ipe_stripe_tf_native),
 	KUNIT_CASE(ipe_stripe_asf_flags),
 	KUNIT_CASE(ipe_stripe_failure_preserves_output),
 	KUNIT_CASE(ipe_stripe_rejects_noncanonical),
