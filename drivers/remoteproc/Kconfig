@@ -66,6 +66,25 @@ config MTK_SCP
 
 	  It's safe to say N here.
 
+config MTK_MT6797_SCP
+	tristate "MediaTek MT6797 SCP support"
+	depends on ARCH_MEDIATEK || COMPILE_TEST
+	depends on OF
+	help
+	  Support the first-generation MT6797 System Companion Processor through
+	  remoteproc and its native IPI mailbox.  The driver can attach to the
+	  LK-loaded DVFS image or load the same two-section partition image.
+	  The later-SoC ELF/rpmsg protocol, audio offload, VOW and sensor hub are
+	  not part of this driver.  Hardware validation is still required.
+
+config MTK_MT6797_SCP_KUNIT_TEST
+	tristate "KUnit tests for the MT6797 SCP firmware parser"
+	depends on MTK_MT6797_SCP && KUNIT
+	default KUNIT_ALL_TESTS
+	help
+	  Build parser tests for valid, aligned and malformed two-section MT6797
+	  SCP partition images.  These tests do not access SCP hardware.
+
 config OMAP_REMOTEPROC
 	tristate "OMAP remoteproc support"
 	depends on ARCH_OMAP4 || SOC_OMAP5 || SOC_DRA7XX

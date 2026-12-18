@@ -56,6 +56,28 @@ config MTK_MT6797_SPM
 	  of the MediaTek MT6797. It loads and validates the SPM PCM
 	  firmware. It does not implement any low-power state yet.
 
+config MTK_MJC
+	tristate "MediaTek MT6797 MJC execution core"
+	depends on OF && MTK_CMDQ && MTK_IOMMU && COMMON_CLK_MT6797_MJCSYS
+	depends on PM
+	help
+	  Register and command submission engine for MT6797 MJC experiments.
+	  General interpolation algorithms remain in userspace. If unsure, say N.
+
+config MTK_MJC_DEBUG
+	bool "Controlled MT6797 MJC test device"
+	depends on MTK_MJC
+	help
+	  Expose a CAP_SYS_ADMIN, root-mode-0600 test device only when the
+	  test_device module parameter is explicitly selected. If unsure, say N.
+
+config MTK_MJC_KUNIT_TEST
+	tristate "KUnit tests for the MT6797 MJC execution core"
+	depends on MTK_MJC && KUNIT
+	default KUNIT_ALL_TESTS
+	help
+	  Exercise program validation, DMA address resolution and GCE emission.
+
 config MTK_MT6797_MD1
 	tristate "MediaTek MT6797 MD1 resource and power foundation"
 	depends on OF && REGULATOR

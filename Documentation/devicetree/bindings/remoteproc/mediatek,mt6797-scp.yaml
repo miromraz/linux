@@ -1,0 +1,49 @@
+# SPDX-License-Identifier: (GPL-2.0-only OR BSD-2-Clause)
+%YAML 1.2
+---
+$id: http://devicetree.org/schemas/remoteproc/mediatek,mt6797-scp.yaml#
+$schema: http://devicetree.org/meta-schemas/core.yaml#
+title: MediaTek MT6797 System Companion Processor
+maintainers:
+  - Miroslav Mraz <miroslav.mraz@techmania.cz>
+properties:
+  compatible:
+    items:
+      - const: mediatek,mt6797-scp
+      - const: mediatek,scp
+  reg:
+    maxItems: 3
+  reg-names:
+    items:
+      - const: sram
+      - const: cfg
+      - const: clkctrl
+  interrupts:
+    maxItems: 1
+  memory-region:
+    minItems: 2
+    maxItems: 2
+    description: SCP firmware and shared-memory reservations.
+  firmware-name:
+    description: Two-section SCP partition image loaded by Linux instead of LK.
+  status: true
+required:
+  - compatible
+  - reg
+  - reg-names
+  - interrupts
+  - memory-region
+additionalProperties: false
+examples:
+  - |
+    #include <dt-bindings/interrupt-controller/arm-gic.h>
+    #include <dt-bindings/interrupt-controller/irq.h>
+    scp@10020000 {
+        compatible = "mediatek,mt6797-scp", "mediatek,scp";
+        reg = <0 0x10020000 0 0x80000>, <0 0x100a0000 0 0x1000>, <0 0x100a4000 0 0x1000>;
+        reg-names = "sram", "cfg", "clkctrl";
+        interrupts = <GIC_SPI 199 IRQ_TYPE_LEVEL_HIGH>;
+        memory-region = <&scp_firmware>, <&scp_share>;
+        firmware-name = "mediatek/mt6797/scp.img";
+        status = "disabled";
+    };
