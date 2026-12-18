@@ -55,14 +55,14 @@ static inline size_t vfe_stats_payload_size(void)
 	return sizeof(struct vfe_bhist_buffer) +
 		(vfe_stats_has_bg() ? VFE_BG_BLOCK_SIZE : 0) +
 		(vfe170_3a ? VFE_BG_BLOCK_SIZE + sizeof(struct camss_stats_hdr_bhist) : 0) +
-		(vfe170_tlbg ? VFE_TL_BG_BLOCK_SIZE : 0);
+		(vfe_stats_has_bg() && vfe170_tlbg ? VFE_TL_BG_BLOCK_SIZE : 0);
 }
 
 static inline size_t vfe_stats_dma_size(void)
 {
 	return VFE_STATS_DMA_SIZE + (vfe_stats_has_bg() ? VFE_BG_DMA_SIZE : 0) +
 		(vfe170_3a ? VFE_BG_DMA_SIZE + VFE_HDR_BHIST_DMA_SIZE : 0) +
-		(vfe170_tlbg ? VFE_TL_BG_DMA_SIZE : 0);
+		(vfe_stats_has_bg() && vfe170_tlbg ? VFE_TL_BG_DMA_SIZE : 0);
 }
 
 struct vfe_bg_geometry {

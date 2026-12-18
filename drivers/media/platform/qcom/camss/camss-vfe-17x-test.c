@@ -2413,6 +2413,7 @@ static void pix_test_stock_stats_gate(struct kunit *test)
 
 	vfe170_tlbg = true;
 	KUNIT_EXPECT_EQ(test, vfe_stats_payload_size(), sizeof(struct vfe_bhist_buffer));
+	KUNIT_EXPECT_EQ(test, vfe_stats_dma_size(), VFE_STATS_DMA_SIZE);
 	KUNIT_EXPECT_EQ(test, pix_start(t, pix_line(t)), -EINVAL);
 	vfe170_tlbg = false;
 	vfe170_3a = true;
