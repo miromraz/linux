@@ -221,6 +221,17 @@
 			reg = <0 0x46000000 0 0x400000>;
 			no-map;
 		};
+
+		/*
+		 * No-map firmware carveout for the CONSYS Wi-Fi EMI window.
+		 * 0xbfa00000 is free System RAM and matches the vendor-proven
+		 * CONSYS EMI base; the connectivity driver copies the WLAN
+		 * firmware here and programs the EMI remap.
+		 */
+		consys_reserved: consys@bfa00000 {
+			reg = <0 0xbfa00000 0 0x200000>;
+			no-map;
+		};
 	};
 
 	backlight: backlight {
@@ -383,6 +394,25 @@
  */
 &cci {
 	proc-supply = <&da9214_bucka>;
+	status = "okay";
+};
+
+/*
+ * MT6797 connectivity (Wi-Fi/BT combo). The SoC blocks live in mt6797.dtsi;
+ * the board adds the MT6351 VCN supplies, the firmware carveout and enables
+ * them. power-domains = <&spm MT6797_POWER_DOMAIN_CONN> is intentionally
+ * not set: the out-of-tree module drives the CONN island via SPM, and genpd
+ * would otherwise power it on at attach before the module's rail sequence. The
+ * CONN domain is instead shut down at boot (MTK_SCPD_OFF_AT_BOOT) so an
+ * unclaimed island is safe; a future runtime-PM driver adds power-domains here.
+ */
+&consys {
+	vcn18-supply = <&mt6351_vcn18_reg>;
+	vcn28-supply = <&mt6351_vcn28_reg>;
+	vcn33-bt-supply = <&mt6351_vcn33_reg>;
+	vcn33-wifi-supply = <&mt6351_vcn33_reg>;
+	gps-lna-gpios = <&pio 69 GPIO_ACTIVE_HIGH>;
+	memory-region = <&consys_reserved>;
 	status = "okay";
 };
 
@@ -1505,5 +1535,15 @@
 };
 
 &vcodec_enc {
+	status = "okay";
+};
+
+/*
+ * The BTIF (serial@1100c000) and its AP-DMA channels stay disabled: the
+ * out-of-tree connectivity module drives BTIF raw and only needs its interrupt
+ * and clock, which it reads from the disabled node, so 8250_of / mtk-uart-apdma
+ * must not claim them.
+ */
+&wifi {
 	status = "okay";
 };
