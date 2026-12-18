@@ -24,10 +24,10 @@ struct mdp_cmdq_param {
 
 struct mdp_cmdq_cmd {
 	struct work_struct auto_release_work;
+	int sta;
 	struct cmdq_pkt pkt;
 	s32 *event;
 	struct mdp_dev *mdp;
-	struct cmdq_cb_data *data;
 	void (*user_cmdq_cb)(struct cmdq_cb_data data);
 	void *user_cb_data;
 	struct mdp_comp *comps;
