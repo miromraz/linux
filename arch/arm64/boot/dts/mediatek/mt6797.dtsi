@@ -14,6 +14,7 @@
 #include <dt-bindings/phy/phy.h>
 #include <dt-bindings/reset/mt6797-resets.h>
 #include <dt-bindings/thermal/thermal.h>
+#include <dt-bindings/reset/mediatek,mt6797-wdt.h>
 
 / {
 	compatible = "mediatek,mt6797";
@@ -2912,6 +2913,33 @@
 		interrupts = <GIC_SPI 286 IRQ_TYPE_LEVEL_LOW>;
 		mediatek,infracfg = <&infrasys>;
 		mediatek,offset = <0xf00 0x800 0xfd0 0xfd4 0xfd8>;
+		status = "disabled";
+	};
+
+	/*
+	 * Connectivity (Wi-Fi/BT combo, CONSYS). The CONSYS MCU control
+	 * block, the BTIF STP transport (serial@1100c000) and its AP-DMA
+	 * channels, and the Wi-Fi AHB HIF are described in this file; boards that
+	 * fit the combo add the supplies, the firmware carveout and status = "okay".
+	 */
+	consys: consys@18070000 {
+		compatible = "mediatek,mt6797-consys";
+		reg = <0 0x18070000 0 0x200>;
+		reg-names = "conn-mcu";
+		interrupts = <GIC_SPI 284 IRQ_TYPE_LEVEL_LOW>,
+			     <GIC_SPI 285 IRQ_TYPE_LEVEL_LOW>;
+		interrupt-names = "bgf", "wdt";
+		resets = <&watchdog MT6797_TOPRGU_CONN_MCU_RST>;
+		reset-names = "con-mcu";
+		status = "disabled";
+	};
+
+	wifi: wifi@180f0000 {
+		compatible = "mediatek,mt6797-wlan";
+		reg = <0 0x180f0000 0 0x1100>;
+		interrupts = <GIC_SPI 283 IRQ_TYPE_LEVEL_LOW>;
+		clocks = <&infrasys CLK_INFRA_AP_DMA>;
+		clock-names = "wifi-dma";
 		status = "disabled";
 	};
 
