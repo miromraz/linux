@@ -23,3 +23,4 @@ config VIDEO_QCOM_JENC_KUNIT_TEST
 	  Register-level and format-negotiation tests for the Qualcomm JPEG
 	  encoder geometry. The tests use RAM-backed MMIO and do not access a
 	  physical device. They cover full and fractional MCU-height layouts.
+	  Required aligned and unaligned source sizes are included.
