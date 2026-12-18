@@ -297,6 +297,29 @@
 		pinctrl-0 = <&touch_power_default>;
 	};
 
+	/*
+	 * Each built-in DMIC on the RT5514 is powered through its own load
+	 * switch, enabled by a PM6150 GPIO (vendor audio_ldo1/audio_ldo2). The
+	 * sound card switches them with the capture path.
+	 */
+	vreg_mic1: regulator-mic1 {
+		compatible = "regulator-fixed";
+
+		regulator-name = "vreg_mic1";
+
+		gpio = <&pm6150_gpios 6 GPIO_ACTIVE_HIGH>;
+		enable-active-high;
+	};
+
+	vreg_mic2: regulator-mic2 {
+		compatible = "regulator-fixed";
+
+		regulator-name = "vreg_mic2";
+
+		gpio = <&pm6150_gpios 7 GPIO_ACTIVE_HIGH>;
+		enable-active-high;
+	};
+
 	wcd9375: audio-codec {
 		compatible = "qcom,wcd9375-codec", "qcom,wcd9370-codec";
 
@@ -331,7 +354,12 @@
 		audio-routing = "IN1_HPHL", "HPHL_OUT",
 				"IN2_HPHR", "HPHR_OUT",
 				"AMIC2", "MIC BIAS2",
-				"TX SWR_ADC1", "ADC2_OUTPUT";
+				"TX SWR_ADC1", "ADC2_OUTPUT",
+				"DMIC1L", "vdd-mic1",
+				"DMIC2L", "vdd-mic2";
+
+		vdd-mic1-supply = <&vreg_mic1>;
+		vdd-mic2-supply = <&vreg_mic2>;
 
 		mm1-dai-link {
 			link-name = "MultiMedia1";
