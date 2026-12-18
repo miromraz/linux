@@ -22,6 +22,7 @@
 #define IPE_STRIPE_MAX_FETCH	336
 #define IPE_STRIPE_FETCH_MARGIN	4
 #define IPE_STRIPE_ANR_MARGIN	12
+#define IPE_STRIPE_LTM_MARGIN	2
 #define IPE_STRIPE_ALLOC_UNIT	200
 #define IPE_STRIPE_ALLOC_EXTRA	8
 #define IPE_STRIPE_ALLOC_BYTES	632
@@ -277,6 +278,7 @@ struct ipe_stripe_profile {
 	u16 radial_shift;
 	u16 asf_scale;
 	u16 hnr_scale;
+	bool ltm_ip;	/* the original routine leaves the LTM image processing off at this size */
 };
 
 /*
@@ -285,11 +287,11 @@ struct ipe_stripe_profile {
  * cell selection are deliberately not extrapolated to unqualified geometries.
  */
 static const struct ipe_stripe_profile ipe_profiles[] = {
-	{ 128, 96, 27, 27, 0, 40, 43 },
-	{ 1920, 1080, 160, 120, 8, 55, 55 },
-	{ 2016, 1512, 168, 168, 8, 42, 42 },
-	{ 3264, 2448, 272, 272, 9, 32, 32 },
-	{ 4032, 3024, 336, 336, 10, 42, 42 },
+	{ 128, 96, 27, 27, 0, 40, 43, false },
+	{ 1920, 1080, 160, 120, 8, 55, 55, true },
+	{ 2016, 1512, 168, 168, 8, 42, 42, true },
+	{ 3264, 2448, 272, 272, 9, 32, 32, true },
+	{ 4032, 3024, 336, 336, 10, 42, 42, true },
 };
 
 static const struct ipe_stripe_profile *ipe_profile_find(u32 width, u32 height)
@@ -401,6 +403,8 @@ static u32 ipe_stripe_margin(u32 asf)
 		margin = max(margin, 12U);
 	if (asf & ICP_IPE_STRIPE_ASF_EDGE_ALIGN)
 		margin += 4;
+	if (asf & ICP_IPE_STRIPE_LTM)
+		margin += IPE_STRIPE_LTM_MARGIN;
 	return margin;
 }
 
@@ -420,7 +424,10 @@ static void ipe_stripe_set(struct ipe_stripe *stripe,
 	u32 extra = margin - IPE_STRIPE_FETCH_MARGIN;
 	u32 ext_start = start > extra ? start - extra : 0;
 	u32 ext_end = min(width, end + extra);
-	s32 x = (s32)ext_start - (s32)(width / 2);
+	/* The ASF radial view does not see the LTM margin. */
+	u32 asf_extra = extra - (asf & ICP_IPE_STRIPE_LTM ? IPE_STRIPE_LTM_MARGIN : 0);
+	u32 asf_start = start > asf_extra ? start - asf_extra : 0;
+	s32 x = (s32)asf_start - (s32)(width / 2);
 	s32 y = -(s32)(height / 2);
 	s32 hnr_x = (s32)fetch_start - (s32)(width / 2) + 2;
 	s32 hnr_y = -(s32)(height / 2) + 2;
@@ -448,7 +455,7 @@ static void ipe_stripe_set(struct ipe_stripe *stripe,
 	stripe->lenr.face_x = cpu_to_le16(fetch_start);
 	stripe->lenr.boundary_distance_left = cpu_to_le16(start ? 16 : 0);
 	stripe->lenr.output_width = cpu_to_le16(1);
-	stripe->asf.face_x = cpu_to_le16(ext_start);
+	stripe->asf.face_x = cpu_to_le16(asf_start);
 	stripe->asf.radial_shift = cpu_to_le16(profile->radial_shift);
 	stripe->asf.radial_scale = cpu_to_le16(profile->asf_scale);
 	stripe->asf.radius_squared = cpu_to_le32(x * x + y * y);
@@ -527,6 +534,7 @@ int icp_ipe_stripe_generate(void *data, size_t capacity, u32 width, u32 height,
 	/* Unlike stripes_forward, this is subtracted from the pass address. */
 	pass->formats_backward = cpu_to_le32(offsetof(struct ipe_striping_header, pass) -
 					   offsetof(struct ipe_striping_header, formats));
+	pass->ltm_ip_enable = cpu_to_le16(profile->ltm_ip && (asf & ICP_IPE_STRIPE_LTM));
 	pass->num_stripes = cpu_to_le16(count);
 	pass->stripes_forward = cpu_to_le32(offsetof(struct ipe_striping, stripes) -
 					  offsetof(struct ipe_striping_header, pass));

@@ -13,7 +13,9 @@
 #define ICP_IPE_STRIPE_ASF_MASK		GENMASK(3, 0)
 /* The ANR full pass adds 12 pixels of fetch margin on each side (measured with the original routine). */
 #define ICP_IPE_STRIPE_ANR		BIT(4)
-#define ICP_IPE_STRIPE_MASK		GENMASK(4, 0)
+/* LTM image processing (DC and IP both enabled) adds 2 pixels and sets the pass IP enable. */
+#define ICP_IPE_STRIPE_LTM		BIT(5)
+#define ICP_IPE_STRIPE_MASK		GENMASK(5, 0)
 
 /* First-frame, unscaled, linear NV12 with the optional IQ modules disabled except ASF. */
 struct icp_ipe_stripe_info {
