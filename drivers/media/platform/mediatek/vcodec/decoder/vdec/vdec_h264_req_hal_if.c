@@ -11,7 +11,8 @@
  * the headers of the other slices of the picture itself.
  *
  * Supported so far: frame pictures with I, P and B slices, 8-bit 4:2:0,
- * MM21 output.
+ * MM21 output. Live CAPTURE buffers are rebalanced over the 17 hardware
+ * picture slots as in ixoo v7.3.8 patch 0936.
  *
  * The driver programs the initial reference lists (8.2.4.2) and the
  * hardware applies ref_pic_list_modification() and parses
@@ -221,7 +222,7 @@ struct vdec_h264_hal_slice {
  * struct vdec_h264_hal_ref - a picture as the reference list registers see it
  * @y: luma address, the chroma follows at the MC 0x55c offset
  * @mv: motion vector buffer address
- * @id: CAPTURE buffer index; the hardware matches co-located references by it
+ * @id: hardware picture slot; the hardware matches co-located references by it
  * @lt: long-term reference
  * @pic_num: FrameNumWrap, or LongTermFrameIdx for a long-term reference
  * @top_poc: TopFieldOrderCnt
@@ -244,6 +245,7 @@ struct vdec_h264_hal_ref {
  * @mc_buf0: MC working buffer (MC 0xa20)
  * @mc_buf1: MC working buffer (MC 0xa24)
  * @mv_buf: motion vector buffer of each CAPTURE buffer, by index
+ * @slot: hardware picture slot + 1 for each live CAPTURE buffer
  * @cur: the picture being decoded
  * @p_list: initial P reference list
  * @b0_list: initial B list 0
@@ -262,6 +264,7 @@ struct vdec_h264_hal_inst {
 	u8 *nal_buf;
 	size_t nal_buf_sz;
 	struct mtk_vcodec_mem mv_buf[VB2_MAX_FRAME];
+	u8 slot[VB2_MAX_FRAME];
 	struct vdec_h264_hal_ref cur;
 	struct vdec_h264_hal_ref p_list[V4L2_H264_NUM_DPB_ENTRIES];
 	struct vdec_h264_hal_ref b0_list[V4L2_H264_NUM_DPB_ENTRIES];
@@ -978,7 +981,7 @@ static int hal_get_pic(struct vdec_h264_hal_inst *inst, struct vb2_buffer *vb,
 	 * luma address. The stateless OUTPUT format, and with it the picture
 	 * info, may change while CAPTURE buffers of the old size exist.
 	 */
-	if (vb->index >= ARRAY_SIZE(inst->mv_buf) ||
+	if (vb->index >= ARRAY_SIZE(inst->mv_buf) || !inst->slot[vb->index] ||
 	    vb2_plane_size(vb, 0) < pic->fb_sz[0] + pic->fb_sz[1])
 		return -EINVAL;
 
@@ -990,9 +993,30 @@ static int hal_get_pic(struct vdec_h264_hal_inst *inst, struct vb2_buffer *vb,
 
 	r->y = vb2_dma_contig_plane_dma_addr(vb, 0);
 	r->mv = mv->dma_addr;
-	r->id = vb->index;
+	r->id = inst->slot[vb->index] - 1;
 
 	return 0;
+}
+
+/* Keep the current picture and its DPB in the 17 hardware picture slots. */
+static int hal_setup_slots(struct vdec_h264_hal_inst *inst,
+			   const struct v4l2_ctrl_h264_decode_params *dec,
+			   struct vb2_buffer *dst)
+{
+	struct vb2_queue *vq = v4l2_m2m_get_dst_vq(inst->ctx->m2m_ctx);
+	u64 bufs = BIT_ULL(dst->index);
+	unsigned int i;
+
+	for (i = 0; i < V4L2_H264_NUM_DPB_ENTRIES; i++) {
+		struct vb2_buffer *vb;
+
+		if (!(dec->dpb[i].flags & V4L2_H264_DPB_ENTRY_FLAG_ACTIVE))
+			continue;
+		vb = vb2_find_buffer(vq, dec->dpb[i].reference_ts);
+		if (vb)
+			bufs |= BIT_ULL(vb->index);
+	}
+	return mtk_vdec_hal_map_slots(inst->slot, bufs);
 }
 
 /* Build the initial reference lists of the frame from the DPB (8.2.4.2). */
@@ -1012,6 +1036,9 @@ static int hal_setup_refs(struct vdec_h264_hal_inst *inst,
 	unsigned int i, l;
 	int err;
 
+	err = hal_setup_slots(inst, dec, dst);
+	if (err)
+		return err;
 	err = hal_get_pic(inst, dst, &inst->cur);
 	if (err)
 		return err;

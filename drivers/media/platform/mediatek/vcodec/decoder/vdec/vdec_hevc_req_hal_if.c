@@ -16,8 +16,10 @@
  * checked against a decompile of the vendor HAL.
  *
  * Supported: frame-based decoding with Annex-B start codes, Main profile,
- * 8-bit 4:2:0, CTB 16 to 64, single-plane MM21 output. Hardware-verified in
- * the prototype for I and P pictures only; B pictures, weighted prediction,
+ * 8-bit 4:2:0, CTB 16 to 64, single-plane MM21 output. Live CAPTURE buffers
+ * are rebalanced over the 17 hardware picture slots as in ixoo v7.3.8
+ * patch 0936. Hardware-verified in the prototype for I and P pictures only;
+ * B pictures, weighted prediction,
  * list modification, long-term references, scaling lists, tiles and PCM
  * follow the same register model but are untested.
  */
@@ -156,7 +158,6 @@
 /* Tile bitmap words: 0x140..0x17c and 0x1c0 (rows: 0x180..0x1bc and 0x1d0) */
 #define HEVC_BITMAP_WORDS		17
 /* The slot id is 5 bits, programmed as slot + 1; the vendor uses 17 slots. */
-#define HEVC_SLOTS			17
 
 /* The vendor HAL ends the picture data with this marker. */
 static const u8 vdec_hevc_hal_end_marker[] = { 0, 0, 0, 1, 0xff };
@@ -174,7 +175,7 @@ static const u8 vdec_hevc_hal_end_marker[] = { 0, 0, 0, 1, 0xff };
  * @c: chroma address, right after the luma (single-plane MM21)
  * @mv: motion vector buffer address
  * @poc: PicOrderCntVal
- * @slot: hardware picture slot, the CAPTURE buffer index
+ * @slot: hardware picture slot for a live DPB buffer, undefined for other EC candidates
  * @lt: long-term reference
  */
 struct vdec_hevc_hal_buf {
@@ -247,6 +248,8 @@ struct vdec_hevc_hal_slice {
  * @nal_buf: cached copy of the OUTPUT buffer, searched for slices
  * @nal_buf_sz: size of @nal_buf
  * @mv_buf: motion vector buffer of each CAPTURE buffer, by index
+ * @slot: hardware picture slot + 1 for each live CAPTURE buffer
+ * @cur_index: VB2 index of the current picture
  * @held: CAPTURE buffers holding a decoded picture, by index
  * @poc: POC last decoded into each CAPTURE buffer
  * @last_rps_count: HEVC_VLD 0xc8[13:8], kept across pictures
@@ -273,9 +276,11 @@ struct vdec_hevc_hal_inst {
 	struct mtk_vcodec_mem bs_buf;
 	u8 *nal_buf;
 	size_t nal_buf_sz;
-	struct mtk_vcodec_mem mv_buf[HEVC_SLOTS];
-	u32 held;
-	s32 poc[HEVC_SLOTS];
+	struct mtk_vcodec_mem mv_buf[VB2_MAX_FRAME];
+	u8 slot[VB2_MAX_FRAME];
+	unsigned int cur_index;
+	u64 held;
+	s32 poc[VB2_MAX_FRAME];
 	u32 last_rps_count;
 
 	const struct v4l2_ctrl_hevc_sps *sps;
@@ -1174,7 +1179,8 @@ static int hal_get_pic(struct vdec_hevc_hal_inst *inst, struct vb2_buffer *vb,
 	dma_addr_t y;
 	int err;
 
-	if (vb->index >= HEVC_SLOTS || vb2_plane_size(vb, 0) < pic->fb_sz[0] + pic->fb_sz[1]) {
+	if (vb->index >= ARRAY_SIZE(inst->mv_buf) ||
+	    vb2_plane_size(vb, 0) < pic->fb_sz[0] + pic->fb_sz[1]) {
 		mtk_vdec_err(inst->ctx, "CAPTURE buffer %u unusable", vb->index);
 		return -EINVAL;
 	}
@@ -1190,7 +1196,8 @@ static int hal_get_pic(struct vdec_hevc_hal_inst *inst, struct vb2_buffer *vb,
 	b->y = y;
 	b->c = y + pic->fb_sz[0];
 	b->mv = inst->mv_buf[vb->index].dma_addr;
-	b->slot = vb->index;
+	/* Unused for an error-concealment candidate outside the current DPB. */
+	b->slot = inst->slot[vb->index] - 1;
 	b->lt = false;
 	return 0;
 }
@@ -1217,6 +1224,25 @@ static int hal_get_ref(struct vdec_hevc_hal_inst *inst, unsigned int idx,
 	b->poc = e->pic_order_cnt_val;
 	b->lt = e->flags & V4L2_HEVC_DPB_ENTRY_LONG_TERM_REFERENCE;
 	return 0;
+}
+
+/* Keep the current picture and every DPB picture in the hardware slots. */
+static int hal_setup_slots(struct vdec_hevc_hal_inst *inst, struct vb2_buffer *dst)
+{
+	struct vb2_queue *vq = v4l2_m2m_get_dst_vq(inst->ctx->m2m_ctx);
+	const struct v4l2_ctrl_hevc_decode_params *dec = inst->dec;
+	u64 bufs = BIT_ULL(dst->index);
+	unsigned int i;
+
+	if (dec->num_active_dpb_entries > V4L2_HEVC_DPB_ENTRIES_NUM_MAX)
+		return -EINVAL;
+	for (i = 0; i < dec->num_active_dpb_entries; i++) {
+		struct vb2_buffer *vb = vb2_find_buffer(vq, dec->dpb[i].timestamp);
+
+		if (vb)
+			bufs |= BIT_ULL(vb->index);
+	}
+	return mtk_vdec_hal_map_slots(inst->slot, bufs);
 }
 
 /*
@@ -1279,7 +1305,7 @@ static int hal_setup_refs(struct vdec_hevc_hal_inst *inst)
  * the other CAPTURE buffers that hold a decoded picture, the one with the
  * nearest POC, the lowest index winning ties; otherwise the current buffer.
  */
-static void hal_choose_ec(struct vdec_hevc_hal_inst *inst)
+static void hal_choose_ec(struct vdec_hevc_hal_inst *inst, unsigned int cur)
 {
 	struct vb2_queue *vq = v4l2_m2m_get_dst_vq(inst->ctx->m2m_ctx);
 	s64 d, best_d = S64_MAX;
@@ -1288,8 +1314,8 @@ static void hal_choose_ec(struct vdec_hevc_hal_inst *inst)
 	unsigned int i;
 
 	inst->ec = inst->cur;
-	for (i = 0; i < HEVC_SLOTS; i++) {
-		if (i == inst->cur.slot || !(inst->held & BIT(i)))
+	for (i = 0; i < ARRAY_SIZE(inst->mv_buf); i++) {
+		if (i == cur || !(inst->held & BIT_ULL(i)))
 			continue;
 		vb = vb2_get_buffer(vq, i);
 		if (!vb || hal_get_pic(inst, vb, &b))
@@ -1365,6 +1391,7 @@ static int vdec_hevc_hal_decode_pic(struct vdec_hevc_hal_inst *inst,
 {
 	struct mtk_vcodec_dec_ctx *ctx = inst->ctx;
 	u32 bs = inst->bs_buf.dma_addr;
+	u32 prev_rps_count = inst->last_rps_count;
 	int err;
 
 	memcpy(inst->bs_buf.va + len, vdec_hevc_hal_end_marker,
@@ -1401,12 +1428,15 @@ static int vdec_hevc_hal_decode_pic(struct vdec_hevc_hal_inst *inst,
 
 	err = hal_check_result(inst);
 	if (!err) {
-		inst->held |= BIT(inst->cur.slot);
-		inst->poc[inst->cur.slot] = inst->dec->pic_order_cnt_val;
+		inst->held |= BIT_ULL(inst->cur_index);
+		inst->poc[inst->cur_index] = inst->dec->pic_order_cnt_val;
+		return 0;
 	}
-	return err;
+	goto out;
 
 out:
+	/* The hardware needed the new value, but a failed frame cannot own it. */
+	inst->last_rps_count = prev_rps_count;
 	/* A timed out step may have left the decoder or its DMA running. */
 	if (err == -ETIMEDOUT)
 		hal_recover(inst);
@@ -1476,24 +1506,29 @@ static int vdec_hevc_hal_decode(void *h_vdec, struct mtk_vcodec_mem *bs,
 	dst_buf = container_of(fb, struct mtk_video_dec_buf, frame_buffer);
 	v4l2_m2m_buf_copy_metadata(&src_buf->m2m_buf.vb, &dst_buf->m2m_buf.vb);
 
-	err = hal_get_pic(inst, &dst_buf->m2m_buf.vb.vb2_buf, &inst->cur);
+	inst->cur_index = dst_buf->m2m_buf.vb.vb2_buf.index;
+	err = hal_setup_slots(inst, &dst_buf->m2m_buf.vb.vb2_buf);
+	if (!err)
+		err = hal_get_pic(inst, &dst_buf->m2m_buf.vb.vb2_buf, &inst->cur);
 	if (!err)
 		err = hal_setup_refs(inst);
 	if (err)
-		return err;
-	hal_choose_ec(inst);
+		goto err_clear_held;
+	hal_choose_ec(inst, inst->cur_index);
 
 	/* Both buffers are sized for the OUTPUT plane, which is fixed per queue. */
 	plane_sz = vb2_plane_size(&src_buf->m2m_buf.vb.vb2_buf, 0);
 	err = hal_alloc(inst, &inst->bs_buf, plane_sz + BS_PAD);
 	if (err)
-		return err;
+		goto err_clear_held;
 	if (inst->nal_buf_sz != plane_sz) {
 		kvfree(inst->nal_buf);
 		inst->nal_buf_sz = 0;
 		inst->nal_buf = kvmalloc(plane_sz, GFP_KERNEL);
-		if (!inst->nal_buf)
-			return -ENOMEM;
+		if (!inst->nal_buf) {
+			err = -ENOMEM;
+			goto err_clear_held;
+		}
 		inst->nal_buf_sz = plane_sz;
 	}
 
@@ -1521,19 +1556,29 @@ static int vdec_hevc_hal_decode(void *h_vdec, struct mtk_vcodec_mem *bs,
 
 	if (!len) {
 		mtk_vdec_err(ctx, "no slice NAL unit in the OUTPUT buffer");
-		return -EINVAL;
+		err = -EINVAL;
+		goto err_clear_held;
 	}
 	/* VCL NAL unit types 0..9 and 16..21 only */
 	type = inst->sh.nal_type;
 	if ((type > 9 && type < 16) || type > 21) {
 		mtk_vdec_err(ctx, "unsupported NAL unit type %u", type);
-		return -EINVAL;
+		err = -EINVAL;
+		goto err_clear_held;
 	}
 	inst->sh.idr = type == HEVC_NAL_IDR_W_RADL || type == HEVC_NAL_IDR_N_LP;
 	if (inst->sh.idr != !!(inst->dec->flags & V4L2_HEVC_DECODE_PARAM_FLAG_IDR_PIC))
 		mtk_vdec_err(ctx, "slice NAL unit type disagrees with decode params");
 
-	return vdec_hevc_hal_decode_pic(inst, scaling, len);
+	err = vdec_hevc_hal_decode_pic(inst, scaling, len);
+	if (err)
+		goto err_clear_held;
+	return 0;
+
+err_clear_held:
+	/* A failed picture must not become an error-concealment reference. */
+	inst->held &= ~BIT_ULL(inst->cur_index);
+	return err;
 }
 
 static int vdec_hevc_hal_init(struct mtk_vcodec_dec_ctx *ctx)
