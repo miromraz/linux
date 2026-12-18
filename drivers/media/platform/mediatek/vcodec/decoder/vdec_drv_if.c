@@ -37,7 +37,10 @@ int vdec_if_init(struct mtk_vcodec_dec_ctx *ctx, unsigned int fourcc)
 		ctx->hw_id = MTK_VDEC_CORE;
 		break;
 	case V4L2_PIX_FMT_VP8_FRAME:
-		ctx->dec_if = &vdec_vp8_slice_if;
+		if (ctx->dev->chip_name == MTK_VDEC_MT6797)
+			ctx->dec_if = &vdec_vp8_slice_hal_if;
+		else
+			ctx->dec_if = &vdec_vp8_slice_if;
 		ctx->hw_id = MTK_VDEC_CORE;
 		break;
 	case V4L2_PIX_FMT_VP8:
