@@ -984,6 +984,59 @@ int vfe_pm_domain_on(struct vfe_device *vfe)
 	return 0;
 }
 
+static bool vfe_is_camnoc(struct camss_clock *clock)
+{
+	return !strcmp(clock->name, "camnoc_axi") ||
+	       !strcmp(clock->name, "camnoc_rt_axi");
+}
+
+/*
+ * CAMNOC is one clock shared by all VFEs. Stock CPAS re-aggregates every
+ * client's vote on each start and stop before it sets the CAMNOC rate
+ * (cam_cpas_hw.c cam_cpas_util_apply_client_axi_vote(),
+ * cam_cpas_util_set_camnoc_axi_clk_rate(), stop votes 0). Keep the highest
+ * rate any powered VFE needs, so a later start cannot lower it under a
+ * running VFE, and fall back to the remaining need when a VFE powers off.
+ * ponytail: one lock for all camss instances; there is one per SoC.
+ */
+static DEFINE_MUTEX(vfe_camnoc_lock);
+
+static unsigned long vfe_camnoc_max(struct camss *camss)
+{
+	unsigned long rate = 0;
+	int i;
+
+	for (i = 0; i < camss->res->vfe_num; i++)
+		rate = max(rate, camss->vfe[i].camnoc_rate);
+
+	return rate;
+}
+
+static int vfe_camnoc_vote(struct vfe_device *vfe, struct camss_clock *clock,
+			   unsigned long rate)
+{
+	unsigned long max_rate;
+	int ret = 0;
+
+	mutex_lock(&vfe_camnoc_lock);
+	vfe->camnoc_rate = rate;
+	max_rate = vfe_camnoc_max(vfe->camss);
+	if (max_rate)
+		ret = clk_set_rate(clock->clk, max_rate);
+	mutex_unlock(&vfe_camnoc_lock);
+
+	return ret;
+}
+
+static void vfe_camnoc_drop(struct vfe_device *vfe)
+{
+	int i;
+
+	for (i = 0; vfe->camnoc_rate && i < vfe->nclocks; i++)
+		if (vfe_is_camnoc(&vfe->clock[i]))
+			vfe_camnoc_vote(vfe, &vfe->clock[i], 0);
+}
+
 static int vfe_match_clock_names(struct vfe_device *vfe,
 				 struct camss_clock *clock)
 {
@@ -1007,8 +1060,7 @@ static int vfe_match_clock_names(struct vfe_device *vfe,
 		 !strcmp(clock->name, vfe_src_name)) ||
 		!strcmp(clock->name, vfe_lite_name) ||
 		!strcmp(clock->name, "vfe_lite") ||
-		!strcmp(clock->name, "camnoc_axi") ||
-		!strcmp(clock->name, "camnoc_rt_axi"));
+		vfe_is_camnoc(clock));
 }
 
 /*
@@ -1134,7 +1186,10 @@ static int vfe_set_clock_rates(struct vfe_device *vfe)
 				return -EINVAL;
 			}
 
-			ret = clk_set_rate(clock->clk, rate);
+			if (vfe_is_camnoc(clock))
+				ret = vfe_camnoc_vote(vfe, clock, rate);
+			else
+				ret = clk_set_rate(clock->clk, rate);
 			if (ret < 0) {
 				dev_err(dev, "clk set rate failed: %d\n", ret);
 				return ret;
@@ -1277,6 +1332,7 @@ error_reset:
 	camss_disable_clocks(vfe->nclocks, vfe->clock);
 
 error_pm_runtime_get:
+	vfe_camnoc_drop(vfe);
 	pm_runtime_put_sync(vfe->camss->dev);
 error_domain_off:
 	vfe->res->hw_ops->pm_domain_off(vfe);
@@ -1304,6 +1360,7 @@ void vfe_put(struct vfe_device *vfe)
 			vfe->res->hw_ops->vfe_halt(vfe);
 		}
 		camss_disable_clocks(vfe->nclocks, vfe->clock);
+		vfe_camnoc_drop(vfe);
 		pm_runtime_put_sync(vfe->camss->dev);
 		vfe->res->hw_ops->pm_domain_off(vfe);
 	}

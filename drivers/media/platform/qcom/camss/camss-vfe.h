@@ -265,6 +265,8 @@ struct vfe_device {
 	struct completion halt_complete;
 	struct mutex power_lock;
 	int power_count;
+	/* CAMNOC rate this VFE needs while powered, 0 otherwise */
+	unsigned long camnoc_rate;
 	struct mutex stream_lock;
 	int stream_count;
 	/* PIX owns the VFE exclusively (titan170_pix), under stream_lock */

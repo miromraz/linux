@@ -77,10 +77,34 @@ static void vfe_clock_test_source_is_scoped_to_pix(struct kunit *test)
 	vfe_clock_test_exit(fixture);
 }
 
+/* Front starts first at 320 MHz, rear later wants 240 MHz: keep 320 */
+static void vfe_clock_test_camnoc_max(struct kunit *test)
+{
+	struct camss_resources res = { .vfe_num = 2 };
+	struct camss camss = { .res = &res };
+	struct camss_clock clock = { .name = "camnoc_axi" };	/* NULL clk */
+	struct vfe_device *vfe = kunit_kcalloc(test, 2, sizeof(*vfe), GFP_KERNEL);
+
+	KUNIT_ASSERT_NOT_NULL(test, vfe);
+	camss.vfe = vfe;
+	vfe[0].camss = &camss;
+	vfe[1].camss = &camss;
+
+	KUNIT_EXPECT_EQ(test, vfe_camnoc_vote(&vfe[1], &clock, 320000000), 0);
+	KUNIT_EXPECT_EQ(test, vfe_camnoc_vote(&vfe[0], &clock, 240000000), 0);
+	KUNIT_EXPECT_EQ(test, vfe_camnoc_max(&camss), 320000000UL);
+	/* front stops: drop to what rear still needs */
+	KUNIT_EXPECT_EQ(test, vfe_camnoc_vote(&vfe[1], &clock, 0), 0);
+	KUNIT_EXPECT_EQ(test, vfe_camnoc_max(&camss), 240000000UL);
+	KUNIT_EXPECT_EQ(test, vfe_camnoc_vote(&vfe[0], &clock, 0), 0);
+	KUNIT_EXPECT_EQ(test, vfe_camnoc_max(&camss), 0UL);
+}
+
 static struct kunit_case vfe_clock_test_cases[] = {
 	KUNIT_CASE(vfe_clock_test_front_pix),
 	KUNIT_CASE(vfe_clock_test_rear_pix),
 	KUNIT_CASE(vfe_clock_test_source_is_scoped_to_pix),
+	KUNIT_CASE(vfe_clock_test_camnoc_max),
 	{}
 };
 
