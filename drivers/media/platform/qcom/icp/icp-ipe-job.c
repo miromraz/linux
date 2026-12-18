@@ -37,6 +37,8 @@ struct icp_ipe_job_sizes {
 	size_t image;
 };
 
+static const struct icp_ipe_buffer icp_ipe_job_no_reference;
+
 struct icp_ipe_job_import {
 	struct dma_buf *dmabuf;
 	struct dma_buf_attachment *attachment;
@@ -336,10 +338,9 @@ int icp_ipe_job_prepare_tf(struct device *dma_dev,
 		const struct icp_ipe_buffer *input_ref = reference_input;
 		size_t plane_offset = 0;
 		unsigned int plane;
-		int region_ret;
 
 		if (!input_ref)
-			input_ref = &(const struct icp_ipe_buffer) { 0 };
+			input_ref = &icp_ipe_job_no_reference;
 		for (plane = 0; plane < ICP_IPE_NUM_PLANES; plane++) {
 			size_t bytes = plane ? sizes.chroma : sizes.luma;
 
@@ -354,15 +355,17 @@ int icp_ipe_job_prepare_tf(struct device *dma_dev,
 			plane_offset += bytes;
 		}
 		if (reference_output->size < plane_offset ||
-		    (input_ref->iova && input_ref->size < plane_offset))
+		    (input_ref->iova && input_ref->size < plane_offset)) {
+			ret = -ENOSPC;
 			goto fail;
-		region_ret = icp_ipe_job_add_region(job, reference_output->iova,
-						    reference_output->size);
-		if (region_ret)
+		}
+		ret = icp_ipe_job_add_region(job, reference_output->iova,
+					     reference_output->size);
+		if (ret)
 			goto fail;
 		if (input_ref->iova) {
-			region_ret = icp_ipe_job_add_region(job, input_ref->iova, input_ref->size);
-			if (region_ret)
+			ret = icp_ipe_job_add_region(job, input_ref->iova, input_ref->size);
+			if (ret)
 				goto fail;
 		}
 	}

@@ -464,7 +464,79 @@ static void icp_ipe_job_ccm_ownership(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, output->released, 1);
 }
 
+static void icp_ipe_job_tf_references(struct kunit *test)
+{
+	const struct icp_ipe_config config = { 128, 96, 128, .tf_enable = true };
+	const struct icp_ipe_requirements requirements = { PAGE_SIZE, PAGE_SIZE };
+	struct icp_ipe_buffer refs[2] = {
+		{ .iova = ICP_IPE_IMAGE_IOVA + 6 * SZ_1M, .size = 8 * PAGE_SIZE },
+		{ .iova = ICP_IPE_IMAGE_IOVA + 8 * SZ_1M, .size = 8 * PAGE_SIZE },
+	};
+	struct icp_ipe_ccm_dma_test state = { .next = ICP_IPE_IMAGE_IOVA + SZ_16M };
+	struct icp_ipe_job_test_export *input = icp_ipe_job_test_export_size(test, 8 * PAGE_SIZE);
+	struct icp_ipe_job_test_export *output = icp_ipe_job_test_export_size(test, 8 * PAGE_SIZE);
+	struct icp_ipe_iq *iq;
+	struct device *dev = kunit_device_register(test, "ipe-tf-dma");
+	struct icp_ipe_job *job, *blocked;
+	int ret;
+
+	KUNIT_ASSERT_NOT_NULL(test, input);
+	KUNIT_ASSERT_NOT_NULL(test, output);
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, dev);
+	iq = kunit_kzalloc(test, sizeof(*iq), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, iq);
+	iq->tf_enable = true;
+	iq->tf.params[0] = 1;
+	iq->tf.params[43] = 0;
+	iq->tf.refinement[27] = 1;
+	output->iova += SZ_1M;
+	dev->coherent_dma_mask = DMA_BIT_MASK(32);
+	dev->dma_mask = &dev->coherent_dma_mask;
+	dev_set_drvdata(dev, &state);
+	set_dma_ops(dev, &icp_ipe_ccm_test_dma_ops);
+	if (get_dma_ops(dev) != &icp_ipe_ccm_test_dma_ops) {
+		kunit_skip(test, "fake coherent operations require ARCH_HAS_DMA_OPS");
+		return;
+	}
+	/* Current-input first frame, followed by separate ping-pong references. */
+	job = NULL;
+	KUNIT_ASSERT_EQ(test, icp_ipe_job_prepare_tf(dev, &config, &requirements, iq,
+		input->caller, output->caller, NULL, &refs[0], 1, 0, &job), 0);
+	KUNIT_ASSERT_NOT_NULL(test, job);
+	KUNIT_EXPECT_EQ(test, job->num_regions, 9);
+	KUNIT_EXPECT_EQ(test, job->buffers.reference_input[0].iova, job->buffers.input[0].iova);
+	KUNIT_EXPECT_EQ(test, icp_ipe_frame_validate(&config, &requirements, &job->buffers, iq), 0);
+	icp_ipe_job_release(job);
+	job = NULL;
+	KUNIT_ASSERT_EQ(test, icp_ipe_job_prepare_tf(dev, &config, &requirements, iq,
+		input->caller, output->caller, &refs[0], &refs[1], 2, 0, &job), 0);
+	KUNIT_ASSERT_NOT_NULL(test, job);
+	KUNIT_EXPECT_EQ(test, job->num_regions, 10);
+	icp_ipe_job_release(job);
+	/* A bad reference is an error, never success with a dangling NULL job. */
+	blocked = ERR_PTR(-ELOOP);
+	refs[1].iova = input->iova;
+	ret = icp_ipe_job_prepare_tf(dev, &config, &requirements, iq, input->caller,
+		output->caller, &refs[0], &refs[1], 3, 0, &blocked);
+	KUNIT_EXPECT_EQ(test, ret, -EINVAL);
+	KUNIT_EXPECT_TRUE(test, IS_ERR(blocked) && PTR_ERR(blocked) == -ELOOP);
+	blocked = ERR_PTR(-ELOOP);
+	refs[1].size = PAGE_SIZE;
+	ret = icp_ipe_job_prepare_tf(dev, &config, &requirements, iq, input->caller,
+		output->caller, NULL, &refs[1], 4, 0, &blocked);
+	KUNIT_EXPECT_EQ(test, ret, -ENOSPC);
+	KUNIT_EXPECT_TRUE(test, IS_ERR(blocked) && PTR_ERR(blocked) == -ELOOP);
+	icp_ipe_job_test_drop_caller(input);
+	icp_ipe_job_test_drop_caller(output);
+	KUNIT_EXPECT_EQ(test, state.allocations, state.frees);
+	KUNIT_EXPECT_EQ(test, input->attached, input->detached);
+	KUNIT_EXPECT_EQ(test, input->mapped, input->unmapped);
+	KUNIT_EXPECT_EQ(test, output->attached, output->detached);
+	KUNIT_EXPECT_EQ(test, output->mapped, output->unmapped);
+}
+
 static struct kunit_case icp_ipe_job_test_cases[] = {
+	KUNIT_CASE(icp_ipe_job_tf_references),
 	KUNIT_CASE(icp_ipe_job_ccm_ownership),
 	KUNIT_CASE(icp_ipe_job_test_layout),
 	KUNIT_CASE(icp_ipe_job_test_regions),
