@@ -100,11 +100,14 @@ struct pix_test {
 	spinlock_t lock;
 
 	struct delayed_work release_work, release2_work;
+	/* the ISR's RDI1 register update acknowledge */
+	struct delayed_work rdi_ack_work;
 	struct kunit *test;
 };
 
 static void pix_test_release_copy(struct work_struct *work);
 static void pix_test_release_copy2(struct work_struct *work);
+static void pix_test_rdi_ack(struct work_struct *work);
 
 static const struct camss_resources pix_test_res = {
 	.csid_num = 1,
@@ -395,6 +398,7 @@ static int pix_test_init(struct kunit *test)
 	spin_lock_init(&t->lock);
 	INIT_DELAYED_WORK(&t->release_work, pix_test_release_copy);
 	INIT_DELAYED_WORK(&t->release2_work, pix_test_release_copy2);
+	INIT_DELAYED_WORK(&t->rdi_ack_work, pix_test_rdi_ack);
 
 	camss_titan170_pix = true;
 	vfe170_bhist = false;
@@ -442,6 +446,7 @@ static void pix_test_exit(struct kunit *test)
 	complete_all(&t->copy2_release);
 	cancel_delayed_work_sync(&t->release_work);
 	cancel_delayed_work_sync(&t->release2_work);
+	cancel_delayed_work_sync(&t->rdi_ack_work);
 	if (t->vfe.pix_active)
 		vfe_pix_disable(&t->vfe.line[VFE_LINE_PIX]);
 	for (unsigned int i = 0; i < VFE_PIX_RINGS; i++) {
@@ -601,11 +606,39 @@ static void pix_assert_released(struct kunit *test, struct pix_test *t)
 	}
 }
 
-/* PIX first: an RDI start on the same VFE is refused, nothing is touched */
+static void pix_test_rdi_ack(struct work_struct *work)
+{
+	struct pix_test *t = container_of(to_delayed_work(work), struct pix_test,
+					  rdi_ack_work);
+
+	t->vfe.isr_ops.reg_update(&t->vfe, VFE_LINE_RDI1);
+}
+
+/* Start RDI1, as the phase-detect stream, with one queued buffer */
+static int pix_rdi_start(struct pix_test *t)
+{
+	struct vfe_line *rdi = &t->vfe.line[VFE_LINE_RDI1];
+	unsigned long flags;
+
+	/* no upstream link: camss_find_sensor_pad() finds no sensor */
+	rdi->subdev.entity.pads = rdi->pads;
+	spin_lock_irqsave(&t->vfe.output_lock, flags);
+	vfe_buf_add_pending(&rdi->output, &t->buf[2]);
+	spin_unlock_irqrestore(&t->vfe.output_lock, flags);
+
+	return pix_start(t, rdi);
+}
+
+/*
+ * PIX first, then RDI1 beside it (stock runs the phase-detect RDI next to the
+ * pixel path): the RDI stops alone on its register update acknowledge,
+ * without the global reset that would stop PIX; the PIX stop resets.
+ */
 static void pix_test_pix_then_rdi(struct kunit *test)
 {
 	struct pix_test *t = test->priv;
-	struct vfe_line *rdi = &t->vfe.line[VFE_LINE_RDI0];
+	struct vfe_line *rdi = &t->vfe.line[VFE_LINE_RDI1];
+	unsigned int resets;
 
 	t->ack_reset = true;
 	KUNIT_ASSERT_EQ(test, pix_start(t, pix_line(t)), 0);
@@ -614,38 +647,64 @@ static void pix_test_pix_then_rdi(struct kunit *test)
 	KUNIT_EXPECT_TRUE(test, cpu_latency_qos_request_active(&t->vfe.pix_qos));
 	KUNIT_EXPECT_LE(test, cpu_latency_qos_limit(), 30);
 
-	KUNIT_EXPECT_EQ(test, pix_start(t, rdi), -EBUSY);
+	KUNIT_ASSERT_EQ(test, pix_rdi_start(t), 0);
+	KUNIT_EXPECT_EQ(test, t->vfe.stream_count, 2);
+	KUNIT_EXPECT_EQ(test, t->vfe.wm_output_map[VFE_LINE_RDI1], VFE_LINE_RDI1);
+	KUNIT_EXPECT_NE(test, pix_reg(t, VFE_BUS_WM_CFG(VFE_LINE_RDI1)), 0);
+	KUNIT_EXPECT_EQ(test, pix_reg(t, VFE_BUS_WM_IMAGE_ADDR(VFE_LINE_RDI1)), PIX_TEST_VB2(2));
+
+	resets = t->resets;
+	schedule_delayed_work(&t->rdi_ack_work, msecs_to_jiffies(10));
+	KUNIT_EXPECT_EQ(test, pix_stop(t, rdi), 0);
+	KUNIT_EXPECT_EQ(test, t->resets, resets);
+	KUNIT_EXPECT_EQ(test, pix_reg(t, VFE_BUS_WM_CFG(VFE_LINE_RDI1)), 0);
+	KUNIT_EXPECT_EQ(test, t->vfe.wm_output_map[VFE_LINE_RDI1], VFE_LINE_NONE);
+	KUNIT_EXPECT_EQ(test, rdi->output.state, VFE_OUTPUT_OFF);
 	KUNIT_EXPECT_EQ(test, t->vfe.stream_count, 1);
-	KUNIT_EXPECT_EQ(test, t->vfe.wm_output_map[VFE_LINE_RDI0], VFE_LINE_NONE);
+	KUNIT_EXPECT_TRUE(test, t->vfe.pix_active);
 
 	KUNIT_EXPECT_EQ(test, pix_stop(t, pix_line(t)), 0);
+	KUNIT_EXPECT_EQ(test, t->resets, resets + 1);
 	pix_assert_released(test, t);
 	KUNIT_EXPECT_EQ(test, t->frees, t->allocs);
 }
 
-/* One line at a time: a second RDI is refused too */
-static void pix_test_rdi_then_rdi(struct kunit *test)
+/* An RDI stop beside PIX that is never acknowledged falls back to the reset */
+static void pix_test_rdi_stop_unacknowledged(struct kunit *test)
 {
 	struct pix_test *t = test->priv;
+	unsigned int resets;
 
-	t->vfe.stream_count = 1;	/* RDI0 streaming, as left by vfe_enable() */
-	KUNIT_EXPECT_EQ(test, pix_start(t, &t->vfe.line[VFE_LINE_RDI1]), -EBUSY);
-	KUNIT_EXPECT_EQ(test, t->vfe.stream_count, 1);
+	t->ack_reset = true;
+	KUNIT_ASSERT_EQ(test, pix_start(t, pix_line(t)), 0);
+	KUNIT_ASSERT_EQ(test, pix_rdi_start(t), 0);
+
+	resets = t->resets;
+	KUNIT_EXPECT_EQ(test, pix_stop(t, &t->vfe.line[VFE_LINE_RDI1]), 0);
+	KUNIT_EXPECT_EQ(test, t->resets, resets + 1);
 	KUNIT_EXPECT_EQ(test, t->vfe.wm_output_map[VFE_LINE_RDI1], VFE_LINE_NONE);
+	KUNIT_EXPECT_EQ(test, t->vfe.stream_count, 1);
+
+	t->ack_reset = true;
+	KUNIT_EXPECT_EQ(test, pix_stop(t, pix_line(t)), 0);
+	pix_assert_released(test, t);
 }
 
-/* RDI first (stream_count as left by vfe_enable()): PIX is refused */
+/* RDI first (stream_count as left by vfe_enable()): PIX starts beside it */
 static void pix_test_rdi_then_pix(struct kunit *test)
 {
 	struct pix_test *t = test->priv;
 
+	t->ack_reset = true;
 	t->vfe.stream_count = 1;
-	KUNIT_EXPECT_EQ(test, pix_start(t, pix_line(t)), -EBUSY);
+	KUNIT_ASSERT_EQ(test, pix_start(t, pix_line(t)), 0);
+	KUNIT_EXPECT_EQ(test, t->vfe.stream_count, 2);
+	KUNIT_EXPECT_TRUE(test, t->vfe.pix_active);
+	KUNIT_EXPECT_EQ(test, pix_stop(t, pix_line(t)), 0);
 	KUNIT_EXPECT_EQ(test, t->vfe.stream_count, 1);
-	KUNIT_EXPECT_FALSE(test, t->vfe.pix_active);
-	KUNIT_EXPECT_EQ(test, t->allocs, 0);
-	KUNIT_EXPECT_EQ(test, t->vfe.wm_output_map[VFE_PIX_WM_Y], VFE_LINE_NONE);
-	KUNIT_EXPECT_FALSE(test, cpu_latency_qos_request_active(&t->vfe.pix_qos));
+	t->vfe.stream_count = 0;
+	pix_assert_released(test, t);
+	KUNIT_EXPECT_EQ(test, t->frees, t->allocs);
 }
 
 /* A negative titan170_cpu_latency_us streams without a CPU latency request */
@@ -3669,7 +3728,7 @@ static struct kunit_case pix_test_cases[] = {
 	KUNIT_CASE(pix_test_pix_then_rdi),
 	KUNIT_CASE(pix_test_rdi_then_pix),
 	KUNIT_CASE(pix_test_cpu_latency_disabled),
-	KUNIT_CASE(pix_test_rdi_then_rdi),
+	KUNIT_CASE(pix_test_rdi_stop_unacknowledged),
 	KUNIT_CASE(pix_test_arm_driver_frames),
 	KUNIT_CASE(pix_test_copy_order_and_starvation),
 	KUNIT_CASE(pix_test_frame_error),

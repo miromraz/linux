@@ -240,6 +240,19 @@ static void video_test_start_unwind(struct kunit *test)
 	KUNIT_EXPECT_STREQ(test, video_test_log, "+0+1+2+3");
 }
 
+/* A second line starts only its VFE line: CSID, CSIPHY, sensor already stream */
+static void video_test_start_shared(struct kunit *test)
+{
+	struct video_test_sd sds[5];
+	struct v4l2_subdev *sd[5];
+
+	video_test_subdevs(sds, sd, 5);
+	KUNIT_EXPECT_EQ(test, camss_video_start_subdevs(sd, 4), 0);
+	sd[0] = sd[4];
+	KUNIT_EXPECT_EQ(test, camss_video_start_subdevs(sd, 4), 0);
+	KUNIT_EXPECT_STREQ(test, video_test_log, "+0+1+2+3+4");
+}
+
 /* A subdev without s_stream counts as started */
 static void video_test_start_no_stream_op(struct kunit *test)
 {
@@ -261,6 +274,7 @@ static struct kunit_case video_test_cases[] = {
 	KUNIT_CASE(video_test_format_switch),
 	KUNIT_CASE(video_test_io_modes),
 	KUNIT_CASE(video_test_start_unwind),
+	KUNIT_CASE(video_test_start_shared),
 	KUNIT_CASE(video_test_start_no_stream_op),
 	{}
 };

@@ -275,13 +275,41 @@ static unsigned int video_io_modes(const struct camss_video *video)
 }
 
 /*
+ * The subdevs upstream of a VFE line (CSID, CSIPHY, sensor) can feed several
+ * lines, as the imx363 image (PIX) and its phase-detect data (RDI) through
+ * one CSID. Video nodes start and stop them under this lock: the first node
+ * starts them, the last one stops them.
+ */
+static DEFINE_MUTEX(camss_video_stream_lock);
+
+/* Whether @entity feeds a streaming subdev through an enabled link */
+static bool camss_entity_feeds_stream(struct media_entity *entity)
+{
+	struct media_link *link;
+
+	for_each_media_entity_data_link(entity, link) {
+		struct media_entity *sink = link->sink->entity;
+
+		if (link->source->entity == entity &&
+		    link->flags & MEDIA_LNK_FL_ENABLED &&
+		    is_media_entity_v4l2_subdev(sink) &&
+		    v4l2_subdev_is_streaming(media_entity_to_v4l2_subdev(sink)))
+			return true;
+	}
+
+	return false;
+}
+
+/*
  * camss_video_start_subdevs - Start a pipeline, unwinding on failure
  * @sd: subdevs from the video node upstream
  * @n: number of subdevs
  *
- * Start downstream first. If one fails, stop the ones already started,
- * upstream first, so that each releases its hardware (and, for the VFE,
- * its DMA targets) before the caller returns the buffers.
+ * Start downstream first, up to the first subdev that already streams for
+ * another video node: so does everything upstream of it. If one fails, stop
+ * the ones already started, upstream first, so that each releases its
+ * hardware (and, for the VFE, its DMA targets) before the caller returns the
+ * buffers.
  *
  * Return 0 on success or the error of the failing subdev
  */
@@ -291,6 +319,9 @@ static int camss_video_start_subdevs(struct v4l2_subdev **sd, unsigned int n)
 	int ret;
 
 	for (i = 0; i < n; i++) {
+		if (v4l2_subdev_is_streaming(sd[i]))
+			break;
+
 		ret = v4l2_subdev_call(sd[i], video, s_stream, 1);
 		if (ret < 0 && ret != -ENOIOCTLCMD)
 			goto unwind;
@@ -346,7 +377,9 @@ static int video_start_streaming(struct vb2_queue *q, unsigned int count)
 		sd[n++] = subdev;
 	}
 
+	mutex_lock(&camss_video_stream_lock);
 	ret = camss_video_start_subdevs(sd, n);
+	mutex_unlock(&camss_video_stream_lock);
 	if (ret < 0)
 		goto error;
 
@@ -370,6 +403,7 @@ static void video_stop_streaming(struct vb2_queue *q)
 	struct v4l2_subdev *subdev;
 	int ret;
 
+	mutex_lock(&camss_video_stream_lock);
 	entity = &vdev->entity;
 	while (1) {
 		pad = &entity->pads[0];
@@ -383,12 +417,17 @@ static void video_stop_streaming(struct vb2_queue *q)
 		entity = pad->entity;
 		subdev = media_entity_to_v4l2_subdev(entity);
 
+		/* Another video node still needs it, and all upstream of it. */
+		if (camss_entity_feeds_stream(entity))
+			break;
+
 		ret = v4l2_subdev_call(subdev, video, s_stream, 0);
 
 		/* Still stop upstream and return every buffer after a stop error. */
 		if (ret)
 			dev_err(video->camss->dev, "Video pipeline stop failed: %d\n", ret);
 	}
+	mutex_unlock(&camss_video_stream_lock);
 
 	video_device_pipeline_stop(vdev);
 

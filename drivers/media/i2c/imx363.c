@@ -10,6 +10,7 @@
 #include <linux/module.h>
 #include <linux/pm_runtime.h>
 #include <linux/regulator/consumer.h>
+#include <media/mipi-csi2.h>
 #include <media/v4l2-cci.h>
 #include <media/v4l2-ctrls.h>
 #include <media/v4l2-device.h>
@@ -1220,6 +1221,37 @@ static int imx363_identify_module(struct imx363 *imx363)
 	return -EIO;
 }
 
+/*
+ * Every mode streams the image on VC0 and the dual-pixel phase-detect data,
+ * mode width x mode height / 4 RAW10 samples, on VC1 (stream records of the
+ * stock com.qti.sensormodule.metric_imx363.bin; the mode tables carry the
+ * 0x31a0/0x734a/0x734f values of its PD modes). The PD lines arrive with data
+ * type 0x30, measured on the CSID; the stock record says 0x2b.
+ */
+static int imx363_get_frame_desc(struct v4l2_subdev *sd, unsigned int pad,
+				 struct v4l2_mbus_frame_desc *fd)
+{
+	struct imx363 *imx363 = to_imx363(sd);
+	unsigned int i;
+	u32 code;
+
+	mutex_lock(&imx363->mutex);
+	code = imx363_get_format_code(imx363);
+	mutex_unlock(&imx363->mutex);
+
+	fd->type = V4L2_MBUS_FRAME_DESC_TYPE_CSI2;
+	fd->num_entries = 2;
+	for (i = 0; i < fd->num_entries; i++) {
+		fd->entry[i].stream = i;
+		fd->entry[i].pixelcode = code;
+		fd->entry[i].bus.csi2.vc = i;
+	}
+	fd->entry[0].bus.csi2.dt = MIPI_CSI2_DT_RAW10;
+	fd->entry[1].bus.csi2.dt = MIPI_CSI2_DT_USER_DEFINED(0);
+
+	return 0;
+}
+
 static const struct v4l2_subdev_video_ops imx363_video_ops = {
 	.s_stream = imx363_set_stream,
 };
@@ -1230,6 +1262,7 @@ static const struct v4l2_subdev_pad_ops imx363_pad_ops = {
 	.set_fmt = imx363_set_pad_format,
 	.enum_frame_size = imx363_enum_frame_size,
 	.get_selection = imx363_get_selection,
+	.get_frame_desc = imx363_get_frame_desc,
 };
 
 static const struct v4l2_subdev_ops imx363_subdev_ops = {
