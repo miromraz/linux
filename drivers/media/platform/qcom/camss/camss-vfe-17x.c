@@ -313,10 +313,13 @@ MODULE_PARM_DESC(titan170_cpu_latency_us,
 #define		STATUS2_DUAL_COMP_OVERWRITE		BIT(7)
 
 #define VFE_BUS_IRQ_CLEAR_GLOBAL		(0x2068)
+#define VFE_BUS_COMP_ERROR_STATUS		(0x206c)
+#define VFE_BUS_COMP_OVERWRITE_STATUS		(0x2070)
 
 #define VFE_BUS_WM_DEBUG_STATUS_CFG		(0x226c)
 #define		DEBUG_STATUS_CFG_STATUS0(n)	BIT(n)
 #define		DEBUG_STATUS_CFG_STATUS1(n)	BIT(8 + (n))
+#define VFE_BUS_WM_DEBUG_STATUS_0		(0x2270)
 
 #define VFE_BUS_WM_ADDR_SYNC_FRAME_HEADER	(0x2080)
 
@@ -2404,6 +2407,14 @@ static void vfe_pix_error(struct vfe_device *vfe, u32 status0, u32 status1,
 	bool fault = false;
 	unsigned long flags;
 	unsigned int i;
+	u32 debug0 = 0, comp_err = 0, comp_ovr = 0;
+
+	/* Which client violated: cam_vfe_bus_err_bottom_half() debug_status_0 */
+	if (bus_status0 & VFE_PIX_BUS_FAULT) {
+		debug0 = readl_relaxed(vfe->base + VFE_BUS_WM_DEBUG_STATUS_0);
+		comp_err = readl_relaxed(vfe->base + VFE_BUS_COMP_ERROR_STATUS);
+		comp_ovr = readl_relaxed(vfe->base + VFE_BUS_COMP_OVERWRITE_STATUS);
+	}
 
 	spin_lock_irqsave(&vfe->output_lock, flags);
 	if (output->state == VFE_OUTPUT_ON) {
@@ -2438,6 +2449,10 @@ static void vfe_pix_error(struct vfe_device *vfe, u32 status0, u32 status1,
 			    "VFE%u PIX: %s status0 0x%08x status1 0x%08x bus0 0x%08x\n",
 			    vfe->id, fault ? "fault, capture stopped:" : "error",
 			    status0, status1, bus_status0);
+	if (bus_status0 & VFE_PIX_BUS_FAULT)
+		dev_err_ratelimited(vfe->camss->dev,
+				    "VFE%u PIX: bus debug_status_0 0x%08x comp_error 0x%08x comp_overwrite 0x%08x\n",
+				    vfe->id, debug0, comp_err, comp_ovr);
 }
 
 /*
