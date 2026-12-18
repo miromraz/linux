@@ -1159,6 +1159,14 @@ static void ipe_tf_ranges(struct kunit *test)
 	iq->tf.refinement[0] = 1;
 	KUNIT_EXPECT_EQ(test, icp_ipe_iq_validate(iq), -ERANGE);
 	iq->tf.refinement[0] = 0;
+	/* NCLib emits zero here too; only the 9-bit hardware type bounds it. */
+	iq->tf.params[43] = 0;
+	KUNIT_EXPECT_EQ(test, icp_ipe_iq_validate(iq), 0);
+	iq->tf.params[43] = 0x1ff;
+	KUNIT_EXPECT_EQ(test, icp_ipe_iq_validate(iq), 0);
+	iq->tf.params[43] = 0x200;
+	KUNIT_EXPECT_EQ(test, icp_ipe_iq_validate(iq), -ERANGE);
+	iq->tf.params[43] = 0;
 	iq->tf.params[0] = 0;
 	KUNIT_EXPECT_EQ(test, icp_ipe_iq_validate(iq), -ERANGE);
 	iq->tf_enable = false;
