@@ -7,7 +7,12 @@
 
 #define VFE_BAF_REG_WORDS 114
 #define VFE_BAF_GAMMA_WORDS 32
-#define VFE_BAF_DMA_SIZE (sizeof(u64) + 4 * sizeof(u64))
+/*
+ * Frame tag + one 32-byte ROI record (40 bytes parsed), reserved in whole
+ * 32-byte units: A52 stock WM14 BUFFER_WIDTH_CFG is (ROIs + 1) * 32, 0x200
+ * for its 15-ROI and 0x160 for its 10-ROI table (parity2-ife-r41).
+ */
+#define VFE_BAF_DMA_SIZE 64
 
 /* Startup-validated BF v2.4 register values, independent of userspace memory. */
 struct vfe_baf_config {
