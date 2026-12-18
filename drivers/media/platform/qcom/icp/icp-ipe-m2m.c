@@ -236,6 +236,11 @@ static void icp_m2m_work(struct work_struct *work)
 		bool reset = ctx->tf_reset;
 
 		ctx->tf_reset = false;
+		/*
+		 * The snapshot is taken; the firmware round trips below touch only
+		 * work-owned state and must not block S_CTRL.
+		 */
+		mutex_unlock(ctx->ctrls.lock);
 		if (ctx->session && ctx->session_tf != ctx->job_iq.tf_enable) {
 			ret = icp_ipe_session_destroy(ctx->session);
 			ctx->session = NULL;
@@ -261,7 +266,6 @@ static void icp_m2m_work(struct work_struct *work)
 		if (!ret && reset && ctx->session_tf)
 			ret = icp_ipe_session_reset_tf(ctx->session);
 	}
-	mutex_unlock(ctx->ctrls.lock);
 	if (!ret)
 		ret = icp_ipe_session_process_iq(ctx->session, icp_m2m_dmabuf(src),
 						 icp_m2m_dmabuf(dst), &ctx->job_iq,

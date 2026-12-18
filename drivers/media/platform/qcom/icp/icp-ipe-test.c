@@ -1186,6 +1186,10 @@ static void ipe_ltm_programs(struct kunit *test)
 
 	KUNIT_ASSERT_NOT_NULL(test, frame);
 	KUNIT_ASSERT_NOT_NULL(test, iq);
+	/* 128x96 stripes keep the LTM IP off, so its register may not enable it. */
+	KUNIT_EXPECT_EQ(test, ipe_test_ccm_build(frame, iq), -EINVAL);
+	KUNIT_EXPECT_EQ(test, ipe_test_ccm_validate(frame, iq), -EINVAL);
+	iq->ltm.params[ICP_IPE_LTM_IP_EN] = 0;
 	KUNIT_ASSERT_EQ(test, ipe_test_ccm_build(frame, iq), 0);
 	KUNIT_EXPECT_EQ(test, ipe_test_ccm_validate(frame, iq), 0);
 	bytes = frame->buffers.iq_program.vaddr;
@@ -1280,6 +1284,7 @@ static void ipe_ltm_ccm_skip_program(struct kunit *test)
 	KUNIT_ASSERT_NOT_NULL(test, frame);
 	KUNIT_ASSERT_NOT_NULL(test, iq);
 	iq->ltm.params[ICP_IPE_LTM_EN] = 0;
+	iq->ltm.params[ICP_IPE_LTM_IP_EN] = 0;	/* no LTM IP at 128x96 */
 	iq->ccm_enable = true;
 	for (i = 0; i < 3; i++)
 		iq->ccm.coefficient[i][i] = 512;
