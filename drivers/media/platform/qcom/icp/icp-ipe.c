@@ -228,6 +228,51 @@ static int icp_ipe_anr_validate(const struct icp_ipe_anr *anr)
 	return 0;
 }
 
+/*
+ * LTM tables in DMI select order (select = index + 1): words and the bits
+ * the stock packing uses (24 bits for the base/delta tables, 28 for reverse
+ * gamma, 16 for the weights).
+ */
+static const struct {
+	u8 words;
+	u32 mask;
+} icp_ipe_ltm_tables[ICP_IPE_LTM_TABLES] = {
+	{ 12, 0x0000ffff },
+	{ 64, 0x00ffffff }, { 64, 0x00ffffff }, { 64, 0x00ffffff }, { 64, 0x00ffffff },
+	{ 64, 0x00ffffff }, { 16, 0x00ffffff }, { 16, 0x00ffffff },
+	{ 64, 0x0fffffff }, { 64, 0x0fffffff }, { 64, 0x0fffffff }, { 64, 0x0fffffff },
+	{ 64, 0x0fffffff },
+};
+
+/* Bits the hardware fields of each LtmParameters word occupy. */
+static const u32 icp_ipe_ltm_param_mask[ICP_IPE_LTM_PARAMS] = {
+	0x1, 0x1, 0x1, 0x1,		/* EN, RGAMMA_EN, LA_EN, MASK_EN */
+	0xf,				/* dcBinInitCnt */
+	0x3f, 0x3f, 0x3f, 0x7f,		/* rgb2yC1..C4 */
+	0x3ff, 0x3ff,			/* ipLceThd, ipYRatioMax */
+	0x7, 0x7, 0x7, 0x3, 0x3, 0x3,	/* maskD0..D5 */
+	0x1f, 0xfff,			/* maskShift, maskScale */
+	0x1, 0x1, 0x1, 0x1,		/* terminations, DC, IP */
+};
+
+static int icp_ipe_ltm_validate(const struct icp_ipe_ltm *ltm)
+{
+	unsigned int t, i, offset = 0;
+
+	if (ltm->params[0] != 1 || ltm->params[ICP_IPE_LTM_DC_EN] != 1)
+		return -ERANGE;
+	for (i = 0; i < ICP_IPE_LTM_PARAMS; i++)
+		if (ltm->params[i] & ~icp_ipe_ltm_param_mask[i])
+			return -ERANGE;
+	for (t = 0; t < ICP_IPE_LTM_TABLES; t++) {
+		for (i = 0; i < icp_ipe_ltm_tables[t].words; i++)
+			if (ltm->lut[offset + i] & ~icp_ipe_ltm_tables[t].mask)
+				return -ERANGE;
+		offset += icp_ipe_ltm_tables[t].words;
+	}
+	return 0;
+}
+
 static int icp_ipe_asf_validate(const struct icp_ipe_asf *asf)
 {
 	unsigned int i, row;
@@ -250,7 +295,7 @@ static int icp_ipe_asf_validate(const struct icp_ipe_asf *asf)
 bool icp_ipe_iq_active(const struct icp_ipe_iq *iq)
 {
 	return iq && (iq->ccm_enable || iq->cst_enable || iq->glut_enable || iq->cv_enable ||
-		      iq->asf_enable || iq->anr_enable);
+		      iq->asf_enable || iq->anr_enable || iq->ltm_enable);
 }
 
 /* The modules that change the stripes (ASF layers, ANR), for icp_ipe_stripe_generate(). */
@@ -262,6 +307,9 @@ u32 icp_ipe_iq_stripe_asf(const struct icp_ipe_iq *iq)
 		return 0;
 	if (iq->anr_enable)
 		flags |= ICP_IPE_STRIPE_ANR;
+	/* With data collection on (the original always does that) only the IP enable changes the stripes. */
+	if (iq->ltm_enable && iq->ltm.params[ICP_IPE_LTM_IP_EN])
+		flags |= ICP_IPE_STRIPE_LTM;
 	if (!iq->asf_enable)
 		return flags;
 	if (iq->asf.params[ICP_IPE_ASF_LAYER_1_EN])
@@ -293,6 +341,8 @@ int icp_ipe_iq_validate(const struct icp_ipe_iq *iq)
 		ret = icp_ipe_asf_validate(&iq->asf);
 	if (!ret && iq->anr_enable)
 		ret = icp_ipe_anr_validate(&iq->anr);
+	if (!ret && iq->ltm_enable)
+		ret = icp_ipe_ltm_validate(&iq->ltm);
 	return ret;
 }
 
@@ -448,6 +498,24 @@ static void icp_ipe_asf_lut_build(struct icp_ipe_iq_program *program, u64 iova,
 	}
 }
 
+/* LTM tables: thirteen DMI uploads (DMI_CFG 0x5c08, select 1..13). */
+static void icp_ipe_ltm_build(struct icp_ipe_iq_program *program, u64 iova,
+			      const struct icp_ipe_ltm *ltm)
+{
+	unsigned int t, offset = 0;
+
+	memcpy(program->ltm_lut, ltm->lut, sizeof(ltm->lut));
+	for (t = 0; t < ICP_IPE_LTM_TABLES; t++) {
+		program->ltm_dmi[t * 3] =
+			cpu_to_le32(0x01000000 | (4 * icp_ipe_ltm_tables[t].words - 1));
+		program->ltm_dmi[t * 3 + 1] =
+			cpu_to_le32((u32)iova + offsetof(struct icp_ipe_iq_program, ltm_lut) +
+				    4 * offset);
+		program->ltm_dmi[t * 3 + 2] = cpu_to_le32(0x5c08 | ((t + 1) << 24));
+		offset += icp_ipe_ltm_tables[t].words;
+	}
+}
+
 /* ANR registers: nine continuous runs (see struct icp_ipe_anr). */
 static void icp_ipe_anr_build(struct icp_ipe_iq_program *program, const struct icp_ipe_anr *anr)
 {
@@ -497,6 +565,8 @@ static void icp_ipe_iq_program_build(struct icp_ipe_iq_program *program, u64 iov
 		icp_ipe_asf_lut_build(program, iova, &iq->asf);
 	if (iq->anr_enable)
 		icp_ipe_anr_build(program, &iq->anr);
+	if (iq->ltm_enable)
+		icp_ipe_ltm_build(program, iova, &iq->ltm);
 }
 
 static u64 icp_ipe_base_length(u64 iova, size_t bytes)
@@ -711,6 +781,9 @@ static void icp_ipe_iq_init(struct icp_ipe_iq_settings *iq,
 	if (active && stages->anr_enable)
 		for (i = 0; i < ICP_IPE_ANR_PARAMS; i++)
 			iq->anr[i] = cpu_to_le32(stages->anr.params[i]);
+	if (active && stages->ltm_enable)
+		for (i = 0; i < ICP_IPE_LTM_PARAMS; i++)
+			iq->ltm[i] = cpu_to_le32(stages->ltm.params[i]);
 }
 
 static bool icp_ipe_iq_valid(const struct icp_ipe_iq_settings *iq,
@@ -756,6 +829,7 @@ static void icp_ipe_arrays_fill(struct icp_ipe_program_array *arrays,
 	bool glut = icp_ipe_iq_active(iq) && iq->glut_enable;
 	bool asf = icp_ipe_iq_active(iq) && iq->asf_enable;
 	bool anr = icp_ipe_iq_active(iq) && iq->anr_enable;
+	bool ltm = icp_ipe_iq_active(iq) && iq->ltm_enable;
 	unsigned int i;
 
 	memset(arrays, 0, ICP_IPE_NUM_PROGRAM_ARRAYS * sizeof(*arrays));
@@ -771,8 +845,14 @@ static void icp_ipe_arrays_fill(struct icp_ipe_program_array *arrays,
 					    sizeof_field(struct icp_ipe_iq_program, anr));
 			continue;
 		}
-		if (i == ICP_IPE_ARRAY_PRE_LTM && pre_bytes) {
-			icp_ipe_program_set(array, ICP_IPE_PROGRAM_GENERIC, iova + pre, pre_bytes);
+		if (i == ICP_IPE_ARRAY_PRE_LTM && (pre_bytes || ltm)) {
+			if (pre_bytes)
+				icp_ipe_program_set(array, ICP_IPE_PROGRAM_GENERIC, iova + pre,
+						    pre_bytes);
+			if (ltm)
+				icp_ipe_program_set(array, ICP_IPE_PROGRAM_LTM_LUT,
+						    iova + offsetof(struct icp_ipe_iq_program, ltm_dmi),
+						    sizeof_field(struct icp_ipe_iq_program, ltm_dmi));
 			continue;
 		}
 		if (i == ICP_IPE_ARRAY_POST_LTM && (post_bytes || glut || asf)) {
