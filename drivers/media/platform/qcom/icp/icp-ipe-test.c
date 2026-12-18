@@ -1073,13 +1073,15 @@ static void ipe_ltm_programs(struct kunit *test)
 	for (t = 0; t < ICP_IPE_LTM_TABLES; t++) {
 		const u8 *dmi = bytes + offsetof(struct icp_ipe_iq_program, ltm_dmi) + 12 * t;
 
-		KUNIT_EXPECT_EQ(test, get_unaligned_le32(dmi), 0x01000000 | (4 * ipe_ltm_tables[t].words - 1));
+		KUNIT_EXPECT_EQ(test, get_unaligned_le32(dmi),
+				0x01000000 | (4 * ipe_ltm_tables[t].words - 1));
 		KUNIT_EXPECT_EQ(test, get_unaligned_le32(dmi + 4),
 				0x16000000 + offsetof(struct icp_ipe_iq_program, ltm_lut) + 4 * n);
 		KUNIT_EXPECT_EQ(test, get_unaligned_le32(dmi + 8), 0x5c08 | ((t + 1) << 24));
 		for (i = 0; i < ipe_ltm_tables[t].words; i++, n++)
 			KUNIT_EXPECT_EQ(test, get_unaligned_le32(bytes +
-				offsetof(struct icp_ipe_iq_program, ltm_lut) + 4 * n), iq->ltm.lut[n]);
+				offsetof(struct icp_ipe_iq_program, ltm_lut) + 4 * n),
+					iq->ltm.lut[n]);
 	}
 	KUNIT_EXPECT_EQ(test, n, ICP_IPE_LTM_LUT_WORDS);
 
