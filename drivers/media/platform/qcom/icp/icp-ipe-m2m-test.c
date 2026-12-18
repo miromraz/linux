@@ -29,18 +29,18 @@ static void ipe_m2m_asf_defaults(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, ICP_M2M_CID_ASF_PARAMS, V4L2_CID_USER_BASE + 0x1305);
 	KUNIT_EXPECT_EQ(test, ICP_M2M_CID_ASF_REGS, V4L2_CID_USER_BASE + 0x1306);
 	KUNIT_EXPECT_EQ(test, ICP_M2M_CID_ASF_LUT, V4L2_CID_USER_BASE + 0x1307);
-	KUNIT_EXPECT_EQ(test, stages->maximum, 0x7f);
+	KUNIT_EXPECT_EQ(test, stages->maximum, 0xff);
 	KUNIT_EXPECT_TRUE(test, ctx->iq.ccm_enable);
 	KUNIT_EXPECT_FALSE(test, ctx->iq.asf_enable);
 	KUNIT_EXPECT_EQ(test, ctx->iq.asf.params[ICP_IPE_ASF_EN], 1);
 	KUNIT_EXPECT_EQ(test, icp_ipe_iq_validate(&ctx->iq), 0);
 	KUNIT_EXPECT_EQ(test, ipe_m2m_find(ctx, ICP_M2M_CID_ASF_LUT)->elems,
 			ICP_IPE_ASF_LUT_ROWS * ICP_IPE_ASF_LUT_SIZE);
-	/* Bit 4 turns the stage on; bit 7 is not a stage and is masked off. */
+	/* Bit 4 turns the stage on; bit 8 is not a stage and is masked off. */
 	KUNIT_EXPECT_EQ(test, v4l2_ctrl_s_ctrl(stages, ICP_M2M_STAGE_ASF), 0);
 	KUNIT_EXPECT_TRUE(test, ctx->iq.asf_enable);
 	KUNIT_EXPECT_FALSE(test, ctx->iq.ccm_enable);
-	KUNIT_EXPECT_EQ(test, v4l2_ctrl_s_ctrl(stages, BIT(7)), 0);
+	KUNIT_EXPECT_EQ(test, v4l2_ctrl_s_ctrl(stages, BIT(8)), 0);
 	KUNIT_EXPECT_EQ(test, v4l2_ctrl_g_ctrl(stages), 0);
 	KUNIT_EXPECT_FALSE(test, ctx->iq.asf_enable);
 	v4l2_ctrl_handler_free(&ctx->ctrls);
@@ -160,11 +160,54 @@ static void ipe_m2m_format_sizes(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, pix.pixelformat, V4L2_PIX_FMT_NV12);
 }
 
+static void ipe_m2m_tf_payloads(struct kunit *test)
+{
+	struct icp_m2m_ctx *ctx = ipe_m2m_ctx(test);
+	struct v4l2_ctrl *stages = ipe_m2m_find(ctx, ICP_M2M_CID_STAGES);
+	u32 params[ICP_IPE_TF_PARAMS] = { 1, [4] = 1, [5] = 1, [43] = 256 };
+	u32 refinement[ICP_IPE_TF_REFINEMENT] = { [27] = 1 };
+	u32 regs[ICP_IPE_TF_REGS] = {};
+
+	KUNIT_EXPECT_EQ(test, ICP_M2M_CID_TF_PARAMS, V4L2_CID_USER_BASE + 0x130c);
+	KUNIT_EXPECT_EQ(test, ICP_M2M_CID_TF_RESET, V4L2_CID_USER_BASE + 0x130f);
+	KUNIT_EXPECT_FALSE(test, ctx->iq.tf_enable);
+	KUNIT_EXPECT_EQ(test, ctx->iq.tf.params[0], 1);
+	KUNIT_EXPECT_EQ(test, ctx->iq.tf.params[43], 256);
+	KUNIT_EXPECT_EQ(test, ctx->iq.tf.refinement[27], 1);
+	params[38] = (u32)-123456;
+	params[39] = (u32)-234567;
+	params[40] = 17;
+	params[41] = 29;
+	KUNIT_EXPECT_EQ(test, ipe_m2m_set(ctx, ICP_M2M_CID_TF_PARAMS,
+					  V4L2_CTRL_TYPE_U32, params), 0);
+	KUNIT_EXPECT_EQ(test, ctx->iq.tf.params[4], 1);
+	KUNIT_EXPECT_EQ(test, (s32)ctx->iq.tf.params[38], -123456);
+	KUNIT_EXPECT_EQ(test, ipe_m2m_set(ctx, ICP_M2M_CID_TF_REGS,
+					  V4L2_CTRL_TYPE_U32, regs), 0);
+	KUNIT_EXPECT_EQ(test, ipe_m2m_set(ctx, ICP_M2M_CID_TF_REFINEMENT,
+					  V4L2_CTRL_TYPE_U32, refinement), 0);
+	KUNIT_EXPECT_EQ(test, v4l2_ctrl_s_ctrl(stages, ICP_M2M_STAGE_TF), 0);
+	KUNIT_EXPECT_TRUE(test, ctx->iq.tf_enable);
+	KUNIT_EXPECT_EQ(test, icp_ipe_iq_validate(&ctx->iq), 0);
+	params[30] = 1;
+	KUNIT_EXPECT_EQ(test, ipe_m2m_set(ctx, ICP_M2M_CID_TF_PARAMS,
+					  V4L2_CTRL_TYPE_U32, params), -ERANGE);
+	KUNIT_EXPECT_EQ(test, ctx->iq.tf.params[30], 0);
+	regs[1] = BIT(18);
+	KUNIT_EXPECT_EQ(test, ipe_m2m_set(ctx, ICP_M2M_CID_TF_REGS,
+					  V4L2_CTRL_TYPE_U32, regs), -ERANGE);
+	KUNIT_EXPECT_EQ(test, ctx->iq.tf.reg[1], 0);
+	KUNIT_EXPECT_EQ(test, v4l2_ctrl_s_ctrl(ipe_m2m_find(ctx, ICP_M2M_CID_TF_RESET), 0), 0);
+	KUNIT_EXPECT_TRUE(test, ctx->tf_reset);
+	v4l2_ctrl_handler_free(&ctx->ctrls);
+}
+
 static struct kunit_case ipe_m2m_test_cases[] = {
 	KUNIT_CASE(ipe_m2m_format_sizes),
 	KUNIT_CASE(ipe_m2m_asf_defaults),
 	KUNIT_CASE(ipe_m2m_asf_payloads),
 	KUNIT_CASE(ipe_m2m_ltm_payloads),
+	KUNIT_CASE(ipe_m2m_tf_payloads),
 	{}
 };
 

@@ -130,6 +130,8 @@ struct icp_ipe_session {
 	struct icp_config_buffer config;
 	struct icp_ipe_config format;
 	struct icp_ipe_requirements requirements;
+	struct icp_ipe_buffer tf_reference[2];
+	struct icp_ipe_tf_history tf_history;
 	struct icp_ipe_job *job;
 	unsigned int job_mapped;
 	u64 cookie;
@@ -727,6 +729,50 @@ static int icp_session_command(struct icp_ipe_session *session, u32 opcode,
 				      session->cookie, cookie, result);
 }
 
+static void icp_session_tf_free(struct icp_ipe_session *session)
+{
+	unsigned int i;
+
+	for (i = 0; i < ARRAY_SIZE(session->tf_reference); i++) {
+		struct icp_ipe_buffer *reference = &session->tf_reference[i];
+
+		if (reference->vaddr)
+			dma_free_coherent(&session->icp->context->dev, reference->size,
+					  reference->vaddr, reference->iova);
+		memset(reference, 0, sizeof(*reference));
+	}
+}
+
+/* Both slots are session-owned; only a completed frame advances their history. */
+static int icp_session_tf_allocate(struct icp_ipe_session *session)
+{
+	const struct icp_ipe_config *config = &session->format;
+	size_t luma, size;
+	unsigned int i;
+
+	if (!config->tf_enable || session->tf_reference[0].vaddr)
+		return 0;
+	if (check_mul_overflow((size_t)config->stride, (size_t)config->height, &luma) ||
+	    check_add_overflow(luma, luma / 2, &size))
+		return -EOVERFLOW;
+	size = PAGE_ALIGN(size);
+	for (i = 0; i < ARRAY_SIZE(session->tf_reference); i++) {
+		struct icp_ipe_buffer *reference = &session->tf_reference[i];
+		dma_addr_t iova;
+
+		reference->vaddr = dma_alloc_coherent(&session->icp->context->dev, size,
+						       &iova, GFP_KERNEL);
+		if (!reference->vaddr) {
+			icp_session_tf_free(session);
+			return -ENOMEM;
+		}
+		reference->iova = iova;
+		reference->size = size;
+	}
+	icp_ipe_tf_history_reset(&session->tf_history);
+	return 0;
+}
+
 static int icp_session_map(struct icp_ipe_session *session, bool map)
 {
 	const struct icp_hfi_mem_map region = {
@@ -776,6 +822,7 @@ static int icp_retire_sessions(struct icp_a5 *icp)
 		icp_ipe_job_release(session->job);
 		session->job = NULL;
 		session->job_mapped = 0;
+		icp_session_tf_free(session);
 		ret = icp->buffer_ops->release(icp, &session->config);
 		if (ret) {
 			dev_warn(icp->dev, "retaining ICP configuration after release failure: %d\n", ret);
@@ -952,6 +999,7 @@ int icp_ipe_session_configure(struct icp_ipe_session *session,
 	requirements->cdm_bytes = result.cdm_size;
 	session->format = *config;
 	session->requirements = *requirements;
+	icp_ipe_tf_history_reset(&session->tf_history);
 	session->configured = true;
 unlock:
 	mutex_unlock(&icp->session_lock);
@@ -987,6 +1035,8 @@ int icp_ipe_session_process_iq(struct icp_ipe_session *session, struct dma_buf *
 			       struct dma_buf *output, const struct icp_ipe_iq *iq,
 			       u32 request_id, struct icp_ipe_process_status *status)
 {
+	const struct icp_ipe_buffer *reference_input = NULL, *reference_output = NULL;
+	unsigned int reference_read, reference_write;
 	struct icp_hfi_frame_result result;
 	struct icp_a5 *icp;
 	__le32 packet[10], address;
@@ -1016,9 +1066,22 @@ int icp_ipe_session_process_iq(struct icp_ipe_session *session, struct dma_buf *
 	if (ret)
 		goto unlock;
 	/* Active optional IQ still needs a qualified hardware client. */
-	ret = icp_ipe_job_prepare(&icp->context->dev, &session->format,
-				  &session->requirements, iq, input, output,
-				  request_id, 0, &session->job);
+	if (session->format.tf_enable != (iq && iq->tf_enable)) {
+		ret = -EINVAL;
+		goto unlock;
+	}
+	ret = icp_session_tf_allocate(session);
+	if (ret)
+		goto unlock;
+	if (session->format.tf_enable) {
+		icp_ipe_tf_history_plan(&session->tf_history, &reference_read, &reference_write);
+		reference_output = &session->tf_reference[reference_write];
+		if (reference_read != ICP_IPE_TF_REFERENCE_CURRENT)
+			reference_input = &session->tf_reference[reference_read];
+	}
+	ret = icp_ipe_job_prepare_tf(&icp->context->dev, &session->format,
+				     &session->requirements, iq, input, output,
+				     reference_input, reference_output, request_id, 0, &session->job);
 	if (ret)
 		goto unlock;
 	ret = icp_session_job_map(session, true);
@@ -1062,6 +1125,8 @@ int icp_ipe_session_process_iq(struct icp_ipe_session *session, struct dma_buf *
 		goto unlock;
 	icp_ipe_job_release(session->job);
 	session->job = NULL;
+	if (session->format.tf_enable)
+		icp_ipe_tf_history_complete(&session->tf_history);
 unlock:
 	status->frame_completed = completed;
 	status->dma_retained = !!session->job;
@@ -1076,6 +1141,29 @@ int icp_ipe_session_process(struct icp_ipe_session *session, struct dma_buf *inp
 			    struct icp_ipe_process_status *status)
 {
 	return icp_ipe_session_process_iq(session, input, output, NULL, request_id, status);
+}
+
+int icp_ipe_session_reset_tf(struct icp_ipe_session *session)
+{
+	struct icp_a5 *icp;
+	int ret = 0;
+
+	if (!session)
+		return -EINVAL;
+	icp = session->icp;
+	device_lock(icp->dev);
+	mutex_lock(&icp->session_lock);
+	if (icp->removing || session->dead)
+		ret = -ENODEV;
+	else if (session->job)
+		ret = -EBUSY;
+	else if (!session->configured || !session->format.tf_enable)
+		ret = -EINVAL;
+	if (!ret)
+		icp_ipe_tf_history_reset(&session->tf_history);
+	mutex_unlock(&icp->session_lock);
+	device_unlock(icp->dev);
+	return ret;
 }
 
 int icp_ipe_session_destroy(struct icp_ipe_session *session)
@@ -1111,6 +1199,7 @@ int icp_ipe_session_destroy(struct icp_ipe_session *session)
 		if (!ret) {
 			icp_ipe_job_release(session->job);
 			session->job = NULL;
+			icp_session_tf_free(session);
 		}
 		if (ret)
 			icp_fail(icp, ret);
