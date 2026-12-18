@@ -636,10 +636,20 @@ static void jpeg_setup_fe_size(struct jenc_context *ectx, struct qcom_jenc_queue
 	}
 
 	for (pln = 0; pln < sfmt->num_planes; pln++) {
+		u32 width = sfmt->width;
+		u32 height = sfmt->height;
+
+		/* H2V2 chroma planes contain half the samples in each axis. */
+		if (pln && (sfmt->pixelformat == V4L2_PIX_FMT_NV12M ||
+			    sfmt->pixelformat == V4L2_PIX_FMT_NV21M)) {
+			width /= 2;
+			height /= 2;
+		}
+
 		jpeg_rw_bits(jenc, jpeg_v420_fe_bsize[pln], JPEG_V420_PLN_RD_BUFF_SIZE_WIDTH_MSK,
-			     sfmt->width - 1);
+			     width - 1);
 		jpeg_rw_bits(jenc, jpeg_v420_fe_bsize[pln], JPEG_V420_PLN_RD_BUFF_SIZE_HEIGHT_MSK,
-			     sfmt->height - 1);
+			     height - 1);
 		jpeg_rw_bits(jenc, jpeg_v420_fe_stride[pln], JPEG_V420_PLN_RD_STRIDE_MSK,
 			     sfmt->plane_fmt[pln].bytesperline);
 
@@ -1601,3 +1611,7 @@ int qcom_jenc_v420_resume(struct qcom_jenc_dev *jenc)
 
 	return rc;
 }
+
+#if IS_ENABLED(CONFIG_VIDEO_QCOM_JENC_KUNIT_TEST)
+#include "qcom_jenc_v420-test.c"
+#endif
