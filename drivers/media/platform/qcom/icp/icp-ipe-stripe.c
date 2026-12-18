@@ -289,6 +289,7 @@ struct ipe_stripe_profile {
 static const struct ipe_stripe_profile ipe_profiles[] = {
 	{ 128, 96, 27, 27, 0, 40, 43, false },
 	{ 1920, 1080, 160, 120, 8, 55, 55, true },
+	{ 2016, 1136, 168, 127, 8, 50, 50, true },
 	{ 2016, 1512, 168, 168, 8, 42, 42, true },
 	{ 3264, 2448, 272, 272, 9, 32, 32, true },
 	{ 4032, 3024, 336, 336, 10, 42, 42, true },
