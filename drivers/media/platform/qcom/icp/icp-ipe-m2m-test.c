@@ -146,7 +146,22 @@ static void ipe_m2m_ltm_payloads(struct kunit *test)
 	v4l2_ctrl_handler_free(&ctx->ctrls);
 }
 
+static void ipe_m2m_format_sizes(struct kunit *test)
+{
+	struct v4l2_pix_format pix = {
+		.width = 2016, .height = 1136, .bytesperline = 2016,
+	};
+
+	icp_m2m_prepare_format(&pix);
+	KUNIT_EXPECT_EQ(test, pix.width, 2016);
+	KUNIT_EXPECT_EQ(test, pix.height, 1136);
+	KUNIT_EXPECT_EQ(test, pix.bytesperline, 2016);
+	KUNIT_EXPECT_EQ(test, pix.sizeimage, 2016 * 1136 * 3 / 2);
+	KUNIT_EXPECT_EQ(test, pix.pixelformat, V4L2_PIX_FMT_NV12);
+}
+
 static struct kunit_case ipe_m2m_test_cases[] = {
+	KUNIT_CASE(ipe_m2m_format_sizes),
 	KUNIT_CASE(ipe_m2m_asf_defaults),
 	KUNIT_CASE(ipe_m2m_asf_payloads),
 	KUNIT_CASE(ipe_m2m_ltm_payloads),

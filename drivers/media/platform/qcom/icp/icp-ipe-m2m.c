@@ -51,7 +51,8 @@
 
 /* The stripe generator has profiles for these geometries only. */
 static const struct v4l2_frmsize_discrete icp_m2m_sizes[] = {
-	{ 128, 96 }, { 1920, 1080 }, { 2016, 1512 }, { 3264, 2448 }, { 4032, 3024 },
+	{ 128, 96 }, { 1920, 1080 }, { 2016, 1136 }, { 2016, 1512 },
+	{ 3264, 2448 }, { 4032, 3024 },
 };
 
 struct icp_ipe_m2m {
