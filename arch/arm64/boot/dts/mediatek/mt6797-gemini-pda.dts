@@ -264,6 +264,7 @@
 	vcn28-supply = <&mt6351_vcn28_reg>;
 	vcn33-bt-supply = <&mt6351_vcn33_reg>;
 	vcn33-wifi-supply = <&mt6351_vcn33_reg>;
+	gps-lna-gpios = <&pio 69 GPIO_ACTIVE_HIGH>;
 	memory-region = <&consys_reserved>;
 	status = "okay";
 };
