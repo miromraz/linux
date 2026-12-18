@@ -84,6 +84,13 @@ MODULE_PARM_DESC(titan170_cpu_latency_us,
 #define		GLOBAL_RESET_CMD_VFE_DOMAIN	BIT(30)
 #define		GLOBAL_RESET_CMD_RESET_BYPASS	BIT(31)
 
+#define VFE170_RESET_MASK (GLOBAL_RESET_CMD_CORE | GLOBAL_RESET_CMD_CAMIF | \
+			   GLOBAL_RESET_CMD_BUS | GLOBAL_RESET_CMD_BUS_BDG | \
+			   GLOBAL_RESET_CMD_REGISTER | GLOBAL_RESET_CMD_TESTGEN | \
+			   GLOBAL_RESET_CMD_DSP | GLOBAL_RESET_CMD_IDLE_CGC | \
+			   GLOBAL_RESET_CMD_RDI0 | GLOBAL_RESET_CMD_RDI1 | \
+			   GLOBAL_RESET_CMD_RDI2 | GLOBAL_RESET_CMD_RDI3)
+
 #define VFE_MODULE_CGC_OVERRIDE(n)		(0x02c + (n) * 4) /* lens, stats, color, zoom, bus */
 #define VFE_MODULE_LENS_EN			(0x040)
 #define		LENS_EN_BPC			BIT(6)
@@ -391,25 +398,12 @@ static inline void vfe_reg_set(struct vfe_device *vfe, u32 reg, u32 set_bits)
 
 static void vfe_global_reset(struct vfe_device *vfe)
 {
-	u32 reset_bits = GLOBAL_RESET_CMD_CORE		|
-			 GLOBAL_RESET_CMD_CAMIF		|
-			 GLOBAL_RESET_CMD_BUS		|
-			 GLOBAL_RESET_CMD_BUS_BDG	|
-			 GLOBAL_RESET_CMD_REGISTER	|
-			 GLOBAL_RESET_CMD_TESTGEN	|
-			 GLOBAL_RESET_CMD_DSP		|
-			 GLOBAL_RESET_CMD_IDLE_CGC	|
-			 GLOBAL_RESET_CMD_RDI0		|
-			 GLOBAL_RESET_CMD_RDI1		|
-			 GLOBAL_RESET_CMD_RDI2		|
-			 GLOBAL_RESET_CMD_RDI3;
-
 	writel_relaxed(BIT(31), vfe->base + VFE_IRQ_MASK_0);
 
 	/* Make sure IRQ mask has been written before resetting */
 	wmb();
 
-	writel_relaxed(reset_bits, vfe->base + VFE_GLOBAL_RESET_CMD);
+	writel_relaxed(VFE170_RESET_MASK, vfe->base + VFE_GLOBAL_RESET_CMD);
 }
 
 static void vfe_bus_common_init(struct vfe_device *vfe)

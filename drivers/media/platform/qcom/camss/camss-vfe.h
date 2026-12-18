@@ -32,7 +32,7 @@
 #define MSM_VFE_COMPOSITE_IRQ_NUM 4
 
 /* VFE reset acknowledge timeout (polled) */
-#define VFE_RESET_TIMEOUT_US (50 * USEC_PER_MSEC)
+#define VFE_RESET_TIMEOUT_US (500 * USEC_PER_MSEC)
 
 /* VFE halt timeout */
 #define VFE_HALT_TIMEOUT_MS 100
