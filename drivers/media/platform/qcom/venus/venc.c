@@ -681,17 +681,38 @@ static const struct {
 };
 
 /*
+ * The bitrate the level must hold, in kbit/s: in VBR the firmware may go up
+ * to the peak (layer bitrates are not counted).
+ */
+static u32 venc_level_kbps(struct venus_inst *inst)
+{
+	struct venc_controls *ctr = &inst->controls.enc;
+	u32 br = ctr->bitrate;
+
+	if (ctr->bitrate_mode == V4L2_MPEG_VIDEO_BITRATE_MODE_VBR)
+		br = max(br, ctr->bitrate_peak);
+
+	return DIV_ROUND_UP(br, 1000);
+}
+
+/*
  * The level control has no "unset" value and defaults to 1.0, which tags a
  * 1080p stream as level 1. Downstream leaves an unset level to the firmware
  * (HFI_LEVEL_UNKNOWN). Send the lowest level the stream fits instead, or the
  * client's level if that is higher.
+ *
+ * The raised level is not written back to the control: the control value
+ * persists, so a later, smaller stream would keep the raised level, and
+ * clients read the control while negotiating the format, before
+ * STREAMON, so a write-back here would come too late for them. The SPS
+ * carries the level that applies.
  */
 static u32 venc_h264_level(struct venus_inst *inst)
 {
 	struct venc_controls *ctr = &inst->controls.enc;
 	u32 fs = DIV_ROUND_UP(inst->width, 16) * DIV_ROUND_UP(inst->height, 16);
 	u64 mbps = (u64)fs * inst->fps;
-	u32 br = DIV_ROUND_UP(ctr->bitrate, 1000);
+	u32 br = venc_level_kbps(inst);
 	unsigned int i;
 
 	/* High and above: cpbBrVclFactor 1250 instead of 1000 */
