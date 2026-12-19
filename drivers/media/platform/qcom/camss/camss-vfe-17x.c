@@ -375,6 +375,7 @@ MODULE_PARM_DESC(titan170_cpu_latency_us,
 #define		DS_CROP_ROUNDING		0x18
 /* Stock 4:1 filter taps 125/91/144 (9-bit fields at 0, 10, 20) */
 #define VFE_DS_COEFF_STOCK		0x09016c7d
+#define		ZOOM_EN_DS_CENTERED		(GENMASK(15, 10) | BIT(8))
 #define		ZOOM_EN_DS			(GENMASK(15, 10) | GENMASK(8, 5))
 #define		PACKER_FMT_PLAIN_128		0x0
 #define VFE_PIX_COMP_GRP		0
@@ -974,7 +975,7 @@ struct vfe_pix_ds {
 	u32 w, h, bytes, stride, lines;
 };
 
-static int vfe_pix_ds_geometry(u32 ow, u32 oh, struct vfe_pix_ds ds[2])
+static int vfe_pix_ds_geometry(u32 ow, u32 oh, struct vfe_pix_ds ds[2], bool centered)
 {
 	unsigned int i;
 
@@ -982,6 +983,15 @@ static int vfe_pix_ds_geometry(u32 ow, u32 oh, struct vfe_pix_ds ds[2])
 	ds[0].h = oh / 4;
 	ds[1].w = DIV_ROUND_UP(ds[0].w, 4);
 	ds[1].h = DIV_ROUND_UP(ds[0].h, 4);
+	/*
+	 * The centered SM7150 path negotiates an even output in each
+	 * dimension. Keep the actual DS4 input window for the second
+	 * scaler, e.g. 504x378 gives 126x96 using 378/189 input lines.
+	 */
+	if (centered) {
+		ds[1].w = ALIGN(ds[1].w, 2);
+		ds[1].h = ALIGN(ds[1].h, 2);
+	}
 	for (i = 0; i < 2; i++) {
 		if (ds[i].w % 2 || ds[i].h % 2)
 			return -EINVAL;
@@ -993,7 +1003,7 @@ static int vfe_pix_ds_geometry(u32 ow, u32 oh, struct vfe_pix_ds ds[2])
 }
 
 static void vfe_pix_ds_config(struct vfe_device *vfe, u32 ow, u32 oh,
-			      const struct vfe_pix_ds ds[2])
+			      const struct vfe_pix_ds ds[2], bool centered)
 {
 	/* Stage inputs: the video output, then the DS4 output. */
 	const u32 in_w[2] = { ow, ds[0].w }, in_h[2] = { oh, ds[0].h };
@@ -1009,8 +1019,13 @@ static void vfe_pix_ds_config(struct vfe_device *vfe, u32 ow, u32 oh,
 		writel_relaxed(pace[n], vfe->base + VFE_DS_4TO1_CFG(n) + 12);
 		for (c = 0; c < 2; c++) {
 			base = VFE_DS_CROP(n, c);
-			writel_relaxed((in_h[n] >> c) - 1, vfe->base + base + DS_CROP_PRE_LINE);
-			writel_relaxed(in_w[n] - 1, vfe->base + base + DS_CROP_PRE_PIXEL);
+			/* Centered single IFE uses only the DS4 pre-crop. */
+			if (!centered || !n) {
+				writel_relaxed((in_h[n] >> c) - 1,
+					       vfe->base + base + DS_CROP_PRE_LINE);
+				writel_relaxed(in_w[n] - 1,
+					       vfe->base + base + DS_CROP_PRE_PIXEL);
+			}
 			writel_relaxed(OUT_CROP_EN | OUT_ROUND_EN | OUT_CLAMP_EN,
 				       vfe->base + base + DS_CROP_RND_CLAMP);
 			writel_relaxed((ds[n].h >> c) - 1, vfe->base + base + DS_CROP_LINE);
@@ -1027,7 +1042,7 @@ static void vfe_pix_ds_config(struct vfe_device *vfe, u32 ow, u32 oh,
 		writel_relaxed(ds[n].stride * ds[n].lines,
 			       vfe->base + VFE_BUS_WM_FRAME_INC(VFE_PIX_WM_DS(n)));
 	}
-	vfe_reg_set(vfe, VFE_MODULE_ZOOM_EN, ZOOM_EN_DS);
+	vfe_reg_set(vfe, VFE_MODULE_ZOOM_EN, centered ? ZOOM_EN_DS_CENTERED : ZOOM_EN_DS);
 }
 
 /* Program an image frame's plane addresses into the next slot of both WMs */
@@ -1824,6 +1839,7 @@ static int vfe_pix_enable(struct vfe_line *line)
 	u32 ds_offset[2] = {};
 	u32 w = sink->width, h = sink->height;
 	u32 ow = src->width, oh = src->height;
+	bool centered = vfe->camss->res->version == CAMSS_7150 && w == ow && h == oh;
 	u32 bpl = pix->plane_fmt[0].bytesperline;
 	unsigned long flags;
 	size_t size;
@@ -1856,7 +1872,7 @@ static int vfe_pix_enable(struct vfe_line *line)
 	size = (size_t)bpl * oh * 3 / 2;
 	/* Optional PD10 pyramid after the NV12 planes, each page aligned. */
 	if (vfe170_ds) {
-		if (vfe_pix_ds_geometry(ow, oh, ds))
+		if (vfe_pix_ds_geometry(ow, oh, ds, centered))
 			return -EINVAL;
 		ds_offset[0] = ALIGN(size, PAGE_SIZE);
 		ds_offset[1] = ALIGN(ds_offset[0] + ds[0].stride * ds[0].lines, PAGE_SIZE);
@@ -1935,7 +1951,7 @@ static int vfe_pix_enable(struct vfe_line *line)
 	vfe_pix_wm_config(vfe, VFE_PIX_WM_Y, ow, oh, bpl);
 	vfe_pix_wm_config(vfe, VFE_PIX_WM_C, ow, oh / 2, bpl);
 	if (vfe170_ds)
-		vfe_pix_ds_config(vfe, ow, oh, ds);
+		vfe_pix_ds_config(vfe, ow, oh, ds, centered);
 
 	vfe_pix_ring_start(vfe, img, &vfe_pix_image_ops, &output->pending_bufs,
 			   frame, size);

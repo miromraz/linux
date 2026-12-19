@@ -2981,21 +2981,21 @@ static void pix_test_ds_stock_registers(struct kunit *test)
 	};
 	unsigned int i;
 
-	KUNIT_EXPECT_EQ(test, vfe_pix_ds_geometry(2000, 1128, ds), -EINVAL);
+	KUNIT_EXPECT_EQ(test, vfe_pix_ds_geometry(2000, 1128, ds, false), -EINVAL);
 	/* Stock IPE_RT at 1920x1440: DS4 1920x180, DS16 576x48 (192-byte strides). */
-	KUNIT_ASSERT_EQ(test, vfe_pix_ds_geometry(1920, 1440, ds), 0);
+	KUNIT_ASSERT_EQ(test, vfe_pix_ds_geometry(1920, 1440, ds, false), 0);
 	KUNIT_EXPECT_EQ(test, ds[0].stride, 1920u);
 	KUNIT_EXPECT_EQ(test, ds[0].lines, 180u);
 	KUNIT_EXPECT_EQ(test, ds[1].bytes, 480u);
 	KUNIT_EXPECT_EQ(test, ds[1].stride, 576u);
 	KUNIT_EXPECT_EQ(test, ds[1].lines, 48u);
-	KUNIT_ASSERT_EQ(test, vfe_pix_ds_geometry(1440, 1080, ds), 0);
+	KUNIT_ASSERT_EQ(test, vfe_pix_ds_geometry(1440, 1080, ds, false), 0);
 	KUNIT_EXPECT_EQ(test, ds[0].w, 360u);
 	KUNIT_EXPECT_EQ(test, ds[0].h, 270u);
 	KUNIT_EXPECT_EQ(test, ds[1].w, 90u);
 	KUNIT_EXPECT_EQ(test, ds[1].h, 68u);
 	writel(ZOOM_EN_CST, vfe->base + VFE_MODULE_ZOOM_EN);
-	vfe_pix_ds_config(vfe, 1440, 1080, ds);
+	vfe_pix_ds_config(vfe, 1440, 1080, ds, false);
 	for (i = 0; i < ARRAY_SIZE(stock); i++)
 		KUNIT_EXPECT_EQ_MSG(test, readl(vfe->base + stock[i][0]), stock[i][1],
 				    "offset 0x%x", stock[i][0]);
@@ -3011,6 +3011,88 @@ static void pix_test_ds_stock_registers(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, readl(vfe->base + VFE_BUS_WM_BUFFER_HEIGHT_CFG(6)), 34u);
 	KUNIT_EXPECT_EQ(test, readl(vfe->base + VFE_BUS_WM_PACKER_CFG(5)), 0u);
 	KUNIT_EXPECT_EQ(test, readl(vfe->base + VFE_MODULE_ZOOM_EN), 0xfde1u);
+}
+
+/* Pixel CamX centered full video, DS4 and DS16, no split or extra zoom mask. */
+static void pix_check_ds_centered(struct kunit *test, u32 h, u32 rows4, u32 rows16)
+{
+	static const struct camss_resources pixel_res = {
+		.version = CAMSS_7150, .csid_num = 1,
+	};
+	struct pix_test *t = test->priv;
+	struct vfe_line *line = pix_line(t);
+	struct v4l2_pix_format_mplane *pix = &line->video_out.active_fmt.fmt.pix_mp;
+	u32 off4 = PAGE_ALIGN(2016 * h * 3 / 2);
+	u32 off16 = PAGE_ALIGN(off4 + 2112 * rows4);
+	u32 size = off16 + 576 * rows16;
+	unsigned int i;
+
+	t->camss.res = &pixel_res;
+	t->ack_reset = true;
+	vfe170_ds = true;
+	line->fmt[MSM_VFE_PAD_SINK].width = 2016;
+	line->fmt[MSM_VFE_PAD_SINK].height = h;
+	line->fmt[MSM_VFE_PAD_SRC].width = 2016;
+	line->fmt[MSM_VFE_PAD_SRC].height = h;
+	pix->width = 2016;
+	pix->height = h;
+	pix->plane_fmt[0].bytesperline = 2016;
+	pix->plane_fmt[0].sizeimage = size - 1;
+	KUNIT_EXPECT_EQ(test, pix_start(t, line), -EINVAL);
+	KUNIT_EXPECT_EQ(test, t->allocs, 0u);
+	pix->plane_fmt[0].sizeimage = size;
+	/* DS16 pre-crop registers should be untouched. */
+	writel(0xdead, t->vfe.base + 0xdc4);
+	writel(0xbeef, t->vfe.base + 0xde4);
+	pix_queue(t, 0);
+	KUNIT_ASSERT_EQ(test, pix_start(t, line), 0);
+	KUNIT_EXPECT_EQ(test, pix_reg(t, VFE_MODULE_ZOOM_EN), 0xfd19u);
+	KUNIT_EXPECT_EQ(test, pix_reg(t, 0xd70), (h / 4 << 16) | 0xf00);
+	KUNIT_EXPECT_EQ(test, pix_reg(t, 0xd78), (h / 8 << 16) | 0xf00);
+	KUNIT_EXPECT_EQ(test, pix_reg(t, 0xd84), h - 1);
+	KUNIT_EXPECT_EQ(test, pix_reg(t, 0xda4), h / 2 - 1);
+	KUNIT_EXPECT_EQ(test, pix_reg(t, 0xdc4), 0xdeadu);
+	KUNIT_EXPECT_EQ(test, pix_reg(t, 0xde4), 0xbeefu);
+	KUNIT_EXPECT_EQ(test, pix_reg(t, 0xdd0), 2 * rows16 - 1);
+	KUNIT_EXPECT_EQ(test, pix_reg(t, 0xdf0), rows16 - 1);
+	KUNIT_EXPECT_EQ(test, pix_reg(t, 0xdd4), 125u);
+	KUNIT_EXPECT_EQ(test, pix_reg(t, 0xdf4), 125u);
+	KUNIT_EXPECT_EQ(test, pix_reg(t, VFE_BUS_WM_BUFFER_WIDTH_CFG(5)), 2016u);
+	KUNIT_EXPECT_EQ(test, pix_reg(t, VFE_BUS_WM_BUFFER_HEIGHT_CFG(5)), h / 8);
+	KUNIT_EXPECT_EQ(test, pix_reg(t, VFE_BUS_WM_BUFFER_WIDTH_CFG(6)), 512u);
+	KUNIT_EXPECT_EQ(test, pix_reg(t, VFE_BUS_WM_BUFFER_HEIGHT_CFG(6)), rows16);
+	KUNIT_EXPECT_EQ(test, pix_reg(t, VFE_BUS_WM_STRIDE(5)), 2112u);
+	KUNIT_EXPECT_EQ(test, pix_reg(t, VFE_BUS_WM_STRIDE(6)), 576u);
+	KUNIT_EXPECT_EQ(test, pix_reg(t, VFE_BUS_WM_FRAME_INC(5)), 2112 * rows4);
+	KUNIT_EXPECT_EQ(test, pix_reg(t, VFE_BUS_WM_FRAME_INC(6)), 576 * rows16);
+	KUNIT_EXPECT_EQ(test, pix_reg(t, VFE_BUS_COMP_MASK(VFE_PIX_COMP_GRP)), GENMASK(6, 3));
+	for (i = 0; i <= VFE_PIX_STAGING_NUM; i++)
+		KUNIT_EXPECT_EQ(test, t->dma_size[i], (size_t)size);
+	KUNIT_EXPECT_EQ(test, pix_reg(t, VFE_BUS_WM_IMAGE_ADDR(5)), PIX_TEST_DMA(1) + off4);
+	KUNIT_EXPECT_EQ(test, pix_reg(t, VFE_BUS_WM_IMAGE_ADDR(6)), PIX_TEST_DMA(1) + off16);
+	pix_frame(t);
+	KUNIT_EXPECT_EQ(test, t->nreturned, 1u);
+	KUNIT_EXPECT_EQ(test, t->state[0], VB2_BUF_STATE_DONE);
+	KUNIT_EXPECT_EQ(test, pix_reg(t, VFE_BUS_WM_IMAGE_ADDR(5)), PIX_TEST_DMA(2) + off4);
+	KUNIT_EXPECT_EQ(test, pix_reg(t, VFE_BUS_WM_IMAGE_ADDR(6)), PIX_TEST_DMA(2) + off16);
+	KUNIT_EXPECT_EQ(test, pix_stop(t, line), 0);
+	for (i = 5; i <= 6; i++) {
+		KUNIT_EXPECT_EQ(test, pix_reg(t, VFE_BUS_WM_CFG(i)), 0u);
+		KUNIT_EXPECT_EQ(test, t->vfe.wm_output_map[i], VFE_LINE_NONE);
+	}
+	KUNIT_EXPECT_EQ(test, t->bad_handoff, 0u);
+	KUNIT_EXPECT_EQ(test, t->frees, t->allocs);
+	pix_assert_released(test, t);
+}
+
+static void pix_test_ds_centered_1512(struct kunit *test)
+{
+	pix_check_ds_centered(test, 1512, 192, 48);
+}
+
+static void pix_test_ds_centered_1136(struct kunit *test)
+{
+	pix_check_ds_centered(test, 1136, 144, 36);
 }
 
 static void pix_test_lsc_registers(struct kunit *test)
@@ -3742,6 +3824,8 @@ static struct kunit_case pix_test_cases[] = {
 	KUNIT_CASE(pix_test_stock_scaler_and_replay),
 	KUNIT_CASE(pix_test_iq_replay_dmi64_halves),
 	KUNIT_CASE(pix_test_ds_stock_registers),
+	KUNIT_CASE(pix_test_ds_centered_1512),
+	KUNIT_CASE(pix_test_ds_centered_1136),
 	KUNIT_CASE(pix_test_bg_registers_and_lifetime),
 	KUNIT_CASE(pix_test_bg_mode_gate),
 	KUNIT_CASE(pix_test_bg_pixel_geometry),
