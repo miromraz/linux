@@ -16,6 +16,13 @@
 #include "q6dsp-common.h"
 #include "q6afe.h"
 
+/* DEBUG knobs for the tert TDM TX sweep (mic 2); -1 = DT value. Not for merge. */
+static int ter_sync_mode = -1, ter_invert_sync = -1, ter_data_delay = -1, ter_sync_src = -1;
+module_param(ter_sync_mode, int, 0644);
+module_param(ter_invert_sync, int, 0644);
+module_param(ter_data_delay, int, 0644);
+module_param(ter_sync_src, int, 0644);
+
 
 struct q6afe_dai_priv_data {
 	uint32_t sd_line_mask;
@@ -281,6 +288,22 @@ static int q6tdm_hw_params(struct snd_pcm_substream *substream,
 	tdm->ctrl_data_out_enable = dai_data->priv[dai->id].data_out_enable;
 	tdm->ctrl_invert_sync_pulse = dai_data->priv[dai->id].invert_sync;
 	tdm->ctrl_sync_data_delay = dai_data->priv[dai->id].data_delay;
+	if (dai->id == TERTIARY_TDM_TX_0) {
+		if (ter_sync_mode >= 0)
+			tdm->sync_mode = ter_sync_mode;
+		if (ter_invert_sync >= 0)
+			tdm->ctrl_invert_sync_pulse = ter_invert_sync;
+		if (ter_data_delay >= 0)
+			tdm->ctrl_sync_data_delay = ter_data_delay;
+		if (ter_sync_src >= 0)
+			tdm->sync_src = ter_sync_src;
+		dev_info(dai->dev, "terdbg: tdm nch %d rate %d bw %d slots %d sw %d mask %#x sync %d src %d inv %d delay %d align %d map %d,%d\n",
+			 tdm->num_channels, tdm->sample_rate, tdm->bit_width,
+			 tdm->nslots_per_frame, tdm->slot_width, tdm->slot_mask,
+			 tdm->sync_mode, tdm->sync_src, tdm->ctrl_invert_sync_pulse,
+			 tdm->ctrl_sync_data_delay, tdm->data_align_type,
+			 tdm->ch_mapping[0], tdm->ch_mapping[1]);
+	}
 
 	return 0;
 }

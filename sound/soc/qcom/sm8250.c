@@ -21,6 +21,19 @@
 #define SEC_TDM_BCLK_RATE	1536000	/* 2 slots x 16 bit @ 48 kHz */
 #define TER_TDM_BCLK_RATE	12288000	/* 8 slots x 32 bit @ 48 kHz */
 
+/* DEBUG knobs for the tert TDM TX sweep (mic 2); not for merge. */
+static int ter_slots = 8, ter_width = 32, ter_mask = 0x5, ter_off0 = 0, ter_off1 = 8;
+static int ter_codec_mask = 1, ter_codec_inv = 0, ter_bclk = 12288000, ter_nch = 2;
+module_param(ter_slots, int, 0644);
+module_param(ter_width, int, 0644);
+module_param(ter_mask, int, 0644);
+module_param(ter_off0, int, 0644);
+module_param(ter_off1, int, 0644);
+module_param(ter_codec_mask, int, 0644);
+module_param(ter_codec_inv, int, 0644);
+module_param(ter_bclk, int, 0644);
+module_param(ter_nch, int, 0644);
+
 /*
  * RT5514 clocking. Values mirror the codec enums/rate in
  * sound/soc/codecs/rt5514.h (RT5514_SCLK_S_PLL1, RT5514_PLL1_S_BCLK); that
@@ -156,7 +169,7 @@ static int sm8250_snd_startup(struct snd_pcm_substream *substream)
 			break;
 		snd_soc_dai_set_sysclk(cpu_dai,
 			Q6AFE_LPASS_CLK_ID_TER_TDM_IBIT,
-			TER_TDM_BCLK_RATE, SNDRV_PCM_STREAM_CAPTURE);
+			ter_bclk, SNDRV_PCM_STREAM_CAPTURE);
 		break;
 	case TERTIARY_MI2S_RX:
 		codec_dai_fmt |= SND_SOC_DAIFMT_NB_NF | SND_SOC_DAIFMT_I2S;
@@ -234,20 +247,23 @@ static int sm8250_snd_hw_params(struct snd_pcm_substream *substream,
 		 * slots, the codec in plain TDM mode, capturing slots 0 and 1.
 		 * The AFE slot mapping wants per-channel BYTE offsets in the
 		 * frame (0 and 4 for 32-bit slots 0 and 1). */
-		unsigned int slot[2] = { 0, 4 };
+		unsigned int slot[2] = { ter_off0, ter_off1 };
 		struct snd_soc_dai *codec_dai;
 		int j;
 
 		if (!data->is_sunfish)
 			break;
 
-		ret = snd_soc_dai_set_tdm_slot(cpu_dai, 0xff, 0, 8, 32);
+		dev_info(rtd->dev, "terdbg: slots %d width %d mask %#x off %d,%d nch %d codec mask %#x inv %d bclk %d\n",
+			 ter_slots, ter_width, ter_mask, ter_off0, ter_off1, ter_nch,
+			 ter_codec_mask, ter_codec_inv, ter_bclk);
+		ret = snd_soc_dai_set_tdm_slot(cpu_dai, ter_mask, 0, ter_slots, ter_width);
 		if (ret < 0) {
 			dev_err(rtd->dev, "failed to set tdm slots: %d\n", ret);
 			return ret;
 		}
 
-		ret = snd_soc_dai_set_channel_map(cpu_dai, 2, slot, 0, NULL);
+		ret = snd_soc_dai_set_channel_map(cpu_dai, ter_nch, slot, 0, NULL);
 		if (ret < 0) {
 			dev_err(rtd->dev, "failed to set channel map: %d\n",
 				ret);
@@ -258,12 +274,13 @@ static int sm8250_snd_hw_params(struct snd_pcm_substream *substream,
 			/* No MCLK on this board: lock the RT5514 PLL to the
 			 * TDM bit clock and use it as the 12.288 MHz sysclk. */
 			snd_soc_dai_set_pll(codec_dai, 0, RT5514_PLL1_S_BCLK,
-				TER_TDM_BCLK_RATE, RT5514_SYSCLK_RATE);
+				ter_bclk, RT5514_SYSCLK_RATE);
 			snd_soc_dai_set_sysclk(codec_dai, RT5514_SCLK_S_PLL1,
 				RT5514_SYSCLK_RATE, SND_SOC_CLOCK_IN);
 			snd_soc_dai_set_fmt(codec_dai, SND_SOC_DAIFMT_BC_FC |
-				SND_SOC_DAIFMT_DSP_A | SND_SOC_DAIFMT_NB_IF);
-			snd_soc_dai_set_tdm_slot(codec_dai, 0x1, 0, 8, 32);
+				SND_SOC_DAIFMT_DSP_A |
+				(ter_codec_inv ? SND_SOC_DAIFMT_NB_IF : SND_SOC_DAIFMT_NB_NF));
+			snd_soc_dai_set_tdm_slot(codec_dai, ter_codec_mask, 0, ter_slots, ter_width);
 		}
 		break;
 	}
