@@ -2,11 +2,14 @@
 #ifndef QCOM_ICP_IPE_JOB_H
 #define QCOM_ICP_IPE_JOB_H
 
+#include <linux/dma-direction.h>
 #include <linux/types.h>
 #include "icp-ipe.h"
 
 struct device;
 struct dma_buf;
+struct dma_buf_attachment;
+struct sg_table;
 struct icp_hfi_frame_result;
 struct icp_ipe_config;
 struct icp_ipe_iq;
@@ -16,6 +19,36 @@ struct icp_ipe_job;
 /* Resource policy for coherent working memory, not an IPE hardware limit. */
 #define ICP_IPE_JOB_WORK_LIMIT	(128UL * 1024 * 1024)
 #define ICP_IPE_JOB_MAX_REGIONS	10
+
+/* One DMA-BUF import: a reference, a static attachment and its DMA mapping. */
+struct icp_ipe_job_import {
+	struct dma_buf *dmabuf;
+	struct dma_buf_attachment *attachment;
+	struct sg_table *sgt;
+	enum dma_data_direction direction;
+	u32 iova;
+	u32 size;
+	u64 used;
+};
+
+/*
+ * Imports kept across frames, keyed by (dma_buf, direction), as stock
+ * cam_smmu keeps a mapping from CAM_REQ_MGR_MAP_BUF until RELEASE_BUF or
+ * close. Each entry holds its own dma_buf reference, so a cached pointer is
+ * never a freed and reallocated buffer. A job borrows entries: release the
+ * cache only where the owning session's job is released (or none exists),
+ * never while a frame may still access it. No per-frame cache maintenance is
+ * done: CPU access must use the DMA-BUF begin/end_cpu_access protocol.
+ * ponytail: LRU over a fixed array; buffers freed while streaming stay pinned
+ * until eviction or stream stop (a vb2 buf_cleanup hook would release them).
+ */
+#define ICP_IPE_IMPORT_CACHE_SIZE	16
+struct icp_ipe_import_cache {
+	struct icp_ipe_job_import entry[ICP_IPE_IMPORT_CACHE_SIZE];
+	u64 clock;
+};
+
+void icp_ipe_import_cache_release(struct icp_ipe_import_cache *cache);
 
 /* Page-aligned extents owned by the job, for the private firmware MEM_MAP. */
 struct icp_ipe_job_region {
@@ -55,6 +88,16 @@ int icp_ipe_job_prepare_tf(struct device *dma_dev,
 			const struct icp_ipe_buffer *reference_input,
 			const struct icp_ipe_buffer *reference_output,
 			u32 request_id, u64 user_arg, struct icp_ipe_job **out);
+/* As above; the images named in keep (ICP_IPE_KEEP_*, icp.h) are borrowed from cache. */
+int icp_ipe_job_prepare_cached(struct device *dma_dev,
+			       const struct icp_ipe_config *config,
+			       const struct icp_ipe_requirements *requirements,
+			       const struct icp_ipe_iq *iq,
+			       struct dma_buf *input, struct dma_buf *output,
+			       const struct icp_ipe_buffer *reference_input,
+			       const struct icp_ipe_buffer *reference_output,
+			       struct icp_ipe_import_cache *cache, unsigned int keep,
+			       u32 request_id, u64 user_arg, struct icp_ipe_job **out);
 u32 icp_ipe_job_frame_iova(const struct icp_ipe_job *job);
 const struct icp_ipe_job_region *icp_ipe_job_regions(const struct icp_ipe_job *job,
 						 unsigned int *count);

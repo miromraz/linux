@@ -19,6 +19,7 @@
 #include "icp-ipe.h"
 #include "icp-ipe-job.h"
 #include "icp-ipe-stripe.h"
+#include "icp.h"
 
 enum icp_ipe_job_work {
 	ICP_IPE_JOB_PACKAGE,
@@ -39,18 +40,10 @@ struct icp_ipe_job_sizes {
 
 static const struct icp_ipe_buffer icp_ipe_job_no_reference;
 
-struct icp_ipe_job_import {
-	struct dma_buf *dmabuf;
-	struct dma_buf_attachment *attachment;
-	struct sg_table *sgt;
-	enum dma_data_direction direction;
-	u32 iova;
-	u32 size;
-};
-
 struct icp_ipe_job {
 	struct device *dma_dev;
 	struct icp_ipe_frame_buffers buffers;
+	/* Owned imports; a cached image fills only iova/size, so release skips it. */
 	struct icp_ipe_job_import image[2];
 	struct icp_ipe_job_region regions[ICP_IPE_JOB_MAX_REGIONS];
 	unsigned int num_regions;
@@ -168,6 +161,21 @@ static void icp_ipe_job_import_put(struct icp_ipe_job_import *image)
 	memset(image, 0, sizeof(*image));
 }
 
+/* Producer fences: a read waits for writers, a write for every user. */
+static int icp_ipe_job_wait(struct dma_buf *dmabuf, enum dma_data_direction direction,
+			    unsigned long deadline)
+{
+	unsigned long now = jiffies;
+	long remaining;
+
+	if (time_after_eq(now, deadline))
+		return -ETIMEDOUT;
+	remaining = dma_resv_wait_timeout(dmabuf->resv,
+			dma_resv_usage_rw(direction == DMA_FROM_DEVICE), true,
+			deadline - now);
+	return remaining > 0 ? 0 : remaining ?: -ETIMEDOUT;
+}
+
 static int icp_ipe_job_import_map(struct device *dev, struct dma_buf *dmabuf,
 				 enum dma_data_direction direction, size_t minimum,
 				 unsigned long deadline, struct icp_ipe_job_import *image)
@@ -175,8 +183,6 @@ static int icp_ipe_job_import_map(struct device *dev, struct dma_buf *dmabuf,
 	struct dma_buf_attachment *attachment;
 	struct sg_table *sgt;
 	size_t size;
-	unsigned long now;
-	long remaining;
 	int ret;
 
 	if (dmabuf->size < minimum)
@@ -189,14 +195,9 @@ static int icp_ipe_job_import_map(struct device *dev, struct dma_buf *dmabuf,
 	get_dma_buf(dmabuf);
 	image->dmabuf = dmabuf;
 	image->direction = direction;
-	now = jiffies;
-	if (time_after_eq(now, deadline))
-		return -ETIMEDOUT;
-	remaining = dma_resv_wait_timeout(dmabuf->resv,
-			dma_resv_usage_rw(direction == DMA_FROM_DEVICE), true,
-			deadline - now);
-	if (remaining <= 0)
-		return remaining ?: -ETIMEDOUT;
+	ret = icp_ipe_job_wait(dmabuf, direction, deadline);
+	if (ret)
+		return ret;
 
 	attachment = dma_buf_attach(dmabuf, dev);
 	if (IS_ERR(attachment))
@@ -215,6 +216,59 @@ static int icp_ipe_job_import_map(struct device *dev, struct dma_buf *dmabuf,
 	image->iova = sg_dma_address(sgt->sgl);
 	image->size = size;
 	return 0;
+}
+
+/*
+ * Borrow (dmabuf, direction) from cache, importing it on a miss into a free or
+ * the least recently used entry. The caller's session runs one job at a time
+ * and no job holds a cache entry between frames, so any entry may be evicted
+ * here except the one just borrowed for this job's other image, which carries
+ * the newest stamp. image gets iova/size only and owns nothing.
+ */
+static int icp_ipe_job_import_cached(struct device *dev, struct icp_ipe_import_cache *cache,
+				     struct dma_buf *dmabuf, enum dma_data_direction direction,
+				     size_t minimum, unsigned long deadline,
+				     struct icp_ipe_job_import *image)
+{
+	struct icp_ipe_job_import *entry, *victim = &cache->entry[0];
+	unsigned int i;
+	int ret;
+
+	for (i = 0; i < ARRAY_SIZE(cache->entry); i++) {
+		entry = &cache->entry[i];
+		if (entry->dmabuf == dmabuf && entry->direction == direction)
+			break;
+		if (victim->dmabuf && (!entry->dmabuf || entry->used < victim->used))
+			victim = entry;
+	}
+	if (i < ARRAY_SIZE(cache->entry)) {
+		if (dmabuf->size < minimum)
+			return -ENOSPC;
+		ret = icp_ipe_job_wait(dmabuf, direction, deadline);
+		if (ret)
+			return ret;
+	} else {
+		entry = victim;
+		icp_ipe_job_import_put(entry);
+		ret = icp_ipe_job_import_map(dev, dmabuf, direction, minimum, deadline, entry);
+		if (ret) {
+			icp_ipe_job_import_put(entry);
+			return ret;
+		}
+	}
+	entry->used = ++cache->clock;
+	image->iova = entry->iova;
+	image->size = entry->size;
+	return 0;
+}
+
+void icp_ipe_import_cache_release(struct icp_ipe_import_cache *cache)
+{
+	unsigned int i;
+
+	for (i = 0; i < ARRAY_SIZE(cache->entry); i++)
+		icp_ipe_job_import_put(&cache->entry[i]);
+	cache->clock = 0;
 }
 
 static int icp_ipe_job_add_region(struct icp_ipe_job *job, u64 iova, size_t size)
@@ -259,15 +313,17 @@ void icp_ipe_job_release(struct icp_ipe_job *job)
 	kfree(job);
 }
 
-int icp_ipe_job_prepare_tf(struct device *dma_dev,
-			const struct icp_ipe_config *config,
-			const struct icp_ipe_requirements *requirements,
-			const struct icp_ipe_iq *iq,
-			struct dma_buf *input, struct dma_buf *output,
-			const struct icp_ipe_buffer *reference_input,
-			const struct icp_ipe_buffer *reference_output,
-			u32 request_id, u64 user_arg, struct icp_ipe_job **out)
+int icp_ipe_job_prepare_cached(struct device *dma_dev,
+			       const struct icp_ipe_config *config,
+			       const struct icp_ipe_requirements *requirements,
+			       const struct icp_ipe_iq *iq,
+			       struct dma_buf *input, struct dma_buf *output,
+			       const struct icp_ipe_buffer *reference_input,
+			       const struct icp_ipe_buffer *reference_output,
+			       struct icp_ipe_import_cache *cache, unsigned int keep,
+			       u32 request_id, u64 user_arg, struct icp_ipe_job **out)
 {
+	struct dma_buf *images[2] = { input, output };
 	struct icp_ipe_job_sizes sizes;
 	struct icp_ipe_buffer *buffer;
 	struct icp_ipe_job *job;
@@ -279,7 +335,7 @@ int icp_ipe_job_prepare_tf(struct device *dma_dev,
 	if (!dma_dev || !config || !out || IS_ERR_OR_NULL(input) || IS_ERR_OR_NULL(output) ||
 	    input == output)
 		return -EINVAL;
-	if ((iq && iq->tf_enable) != config->tf_enable ||
+	if ((keep && !cache) || (iq && iq->tf_enable) != config->tf_enable ||
 	    (config->tf_enable && !reference_output) ||
 	    (!config->tf_enable && (reference_input || reference_output)))
 		return -EINVAL;
@@ -299,14 +355,18 @@ int icp_ipe_job_prepare_tf(struct device *dma_dev,
 	}
 	job->dma_dev = get_device(dma_dev);
 	deadline = jiffies + msecs_to_jiffies(1000);
-	ret = icp_ipe_job_import_map(dma_dev, input, DMA_TO_DEVICE, sizes.image,
-				     deadline, &job->image[0]);
-	if (ret)
-		goto fail;
-	ret = icp_ipe_job_import_map(dma_dev, output, DMA_FROM_DEVICE, sizes.image,
-				     deadline, &job->image[1]);
-	if (ret)
-		goto fail;
+	for (i = 0; i < ARRAY_SIZE(job->image); i++) {
+		enum dma_data_direction direction = i ? DMA_FROM_DEVICE : DMA_TO_DEVICE;
+
+		if (keep & (i ? ICP_IPE_KEEP_OUTPUT : ICP_IPE_KEEP_INPUT))
+			ret = icp_ipe_job_import_cached(dma_dev, cache, images[i], direction,
+							sizes.image, deadline, &job->image[i]);
+		else
+			ret = icp_ipe_job_import_map(dma_dev, images[i], direction, sizes.image,
+						     deadline, &job->image[i]);
+		if (ret)
+			goto fail;
+	}
 	for (i = 0; i < ARRAY_SIZE(sizes.work); i++) {
 		if (!sizes.work[i])
 			continue;
@@ -383,6 +443,20 @@ fail:
 	/* No HFI command has been sent, so all partially prepared memory is safe. */
 	icp_ipe_job_release(job);
 	return ret;
+}
+
+int icp_ipe_job_prepare_tf(struct device *dma_dev,
+			const struct icp_ipe_config *config,
+			const struct icp_ipe_requirements *requirements,
+			const struct icp_ipe_iq *iq,
+			struct dma_buf *input, struct dma_buf *output,
+			const struct icp_ipe_buffer *reference_input,
+			const struct icp_ipe_buffer *reference_output,
+			u32 request_id, u64 user_arg, struct icp_ipe_job **out)
+{
+	return icp_ipe_job_prepare_cached(dma_dev, config, requirements, iq, input, output,
+					  reference_input, reference_output, NULL, 0,
+					  request_id, user_arg, out);
 }
 
 int icp_ipe_job_prepare(struct device *dma_dev,

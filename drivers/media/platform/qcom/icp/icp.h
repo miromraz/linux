@@ -2,6 +2,7 @@
 #ifndef QCOM_ICP_H
 #define QCOM_ICP_H
 
+#include <linux/bits.h>
 #include <linux/types.h>
 
 struct device;
@@ -43,6 +44,18 @@ int icp_ipe_session_process(struct icp_ipe_session *session, struct dma_buf *inp
 int icp_ipe_session_process_iq(struct icp_ipe_session *session, struct dma_buf *input,
 			       struct dma_buf *output, const struct icp_ipe_iq *iq,
 			       u32 request_id, struct icp_ipe_process_status *status);
+/*
+ * As above. The images named in keep stay attached and mapped in the session
+ * until it is destroyed (or until they are evicted), instead of per frame. Only
+ * for DMA-BUFs whose CPU writers and readers use DMA_BUF_IOCTL_SYNC (the
+ * exporter then keeps them coherent); V4L2 MMAP exports of vmalloc memory do not.
+ */
+#define ICP_IPE_KEEP_INPUT	BIT(0)
+#define ICP_IPE_KEEP_OUTPUT	BIT(1)
+int icp_ipe_session_process_keep(struct icp_ipe_session *session, struct dma_buf *input,
+				 struct dma_buf *output, const struct icp_ipe_iq *iq,
+				 unsigned int keep, u32 request_id,
+				 struct icp_ipe_process_status *status);
 /*
  * Consumes session even on error. Return the first cleanup error, otherwise a
  * negative runtime-suspend result; nonnegative PM results count as success.

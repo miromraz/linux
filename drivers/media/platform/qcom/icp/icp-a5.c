@@ -134,6 +134,8 @@ struct icp_ipe_session {
 	struct icp_ipe_buffer tf_reference[2];
 	struct icp_ipe_tf_history tf_history;
 	struct icp_ipe_job *job;
+	/* Kept image imports; released with the job's owner, see icp-ipe-job.h. */
+	struct icp_ipe_import_cache imports;
 	unsigned int job_mapped;
 	u64 cookie;
 	u32 handle;
@@ -201,6 +203,8 @@ static void icp_session_free(struct icp_ipe_session *session)
 {
 	struct icp_a5 *icp = session->icp;
 
+	/* Freed sessions own no job; normally the release paths emptied this. */
+	icp_ipe_import_cache_release(&session->imports);
 	list_del(&session->list);
 	kfree(session);
 	kref_put(&icp->reference, icp_release);
@@ -872,6 +876,7 @@ static int icp_retire_sessions(struct icp_a5 *icp)
 		icp_ipe_job_release(session->job);
 		session->job = NULL;
 		session->job_mapped = 0;
+		icp_ipe_import_cache_release(&session->imports);
 		icp_session_tf_free(session);
 		ret = icp->buffer_ops->release(icp, &session->config);
 		if (ret) {
@@ -1081,9 +1086,10 @@ static int icp_session_job_map(struct icp_ipe_session *session, bool map)
 	return 0;
 }
 
-int icp_ipe_session_process_iq(struct icp_ipe_session *session, struct dma_buf *input,
-			       struct dma_buf *output, const struct icp_ipe_iq *iq,
-			       u32 request_id, struct icp_ipe_process_status *status)
+int icp_ipe_session_process_keep(struct icp_ipe_session *session, struct dma_buf *input,
+				 struct dma_buf *output, const struct icp_ipe_iq *iq,
+				 unsigned int keep, u32 request_id,
+				 struct icp_ipe_process_status *status)
 {
 	const struct icp_ipe_buffer *reference_input = NULL, *reference_output = NULL;
 	unsigned int reference_read, reference_write;
@@ -1145,9 +1151,10 @@ int icp_ipe_session_process_iq(struct icp_ipe_session *session, struct dma_buf *
 		if (reference_read != ICP_IPE_TF_REFERENCE_CURRENT)
 			reference_input = &session->tf_reference[reference_read];
 	}
-	ret = icp_ipe_job_prepare_tf(&icp->context->dev, &session->format,
-				     &session->requirements, iq, input, output,
-				     reference_input, reference_output, request_id, 0, &session->job);
+	ret = icp_ipe_job_prepare_cached(&icp->context->dev, &session->format,
+					 &session->requirements, iq, input, output,
+					 reference_input, reference_output, &session->imports,
+					 keep, request_id, 0, &session->job);
 	if (ret)
 		goto unlock;
 	ret = icp_session_job_map(session, true);
@@ -1200,6 +1207,13 @@ unlock:
 	mutex_unlock(&icp->session_lock);
 	device_unlock(icp->dev);
 	return ret;
+}
+
+int icp_ipe_session_process_iq(struct icp_ipe_session *session, struct dma_buf *input,
+			       struct dma_buf *output, const struct icp_ipe_iq *iq,
+			       u32 request_id, struct icp_ipe_process_status *status)
+{
+	return icp_ipe_session_process_keep(session, input, output, iq, 0, request_id, status);
 }
 
 int icp_ipe_session_process(struct icp_ipe_session *session, struct dma_buf *input,
@@ -1265,6 +1279,7 @@ int icp_ipe_session_destroy(struct icp_ipe_session *session)
 		if (!ret) {
 			icp_ipe_job_release(session->job);
 			session->job = NULL;
+			icp_ipe_import_cache_release(&session->imports);
 			icp_session_tf_free(session);
 		}
 		if (ret)
