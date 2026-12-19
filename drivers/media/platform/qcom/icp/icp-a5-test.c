@@ -1864,7 +1864,23 @@ static void icp_boot_publishes_after_cpu_start(struct kunit *test)
 				    expected[i].value, "HFI register %#x", expected[i].offset);
 }
 
+/* Stock IPE clock rule: pixels x 30 / 0.73 rounded up to the next stock level. */
+static void icp_ipe_rate_levels(struct kunit *test)
+{
+	KUNIT_EXPECT_EQ(test, icp_ipe_rate(0), 340000000UL);
+	/* 2016x1512, 7 stripes with a 16-pixel fetch margin: 2208 x 1512 */
+	KUNIT_EXPECT_EQ(test, icp_ipe_rate(2208ULL * 1512), 340000000UL);
+	/* 340 MHz x 0.73 / 30 = 8273333.3 pixels */
+	KUNIT_EXPECT_EQ(test, icp_ipe_rate(8273333), 340000000UL);
+	KUNIT_EXPECT_EQ(test, icp_ipe_rate(8273334), 430000000UL);
+	/* 4032x3024, 14 stripes: 4448 x 3024 */
+	KUNIT_EXPECT_EQ(test, icp_ipe_rate(4448ULL * 3024), 600000000UL);
+	/* two such sessions stay at the top level */
+	KUNIT_EXPECT_EQ(test, icp_ipe_rate(2 * 4448ULL * 3024), 600000000UL);
+}
+
 static struct kunit_case icp_dispatch_cases[] = {
+	KUNIT_CASE(icp_ipe_rate_levels),
 	KUNIT_CASE(icp_halt_wfi_withdraws_after_disable),
 	KUNIT_CASE(icp_halt_initial_wfi_timeout_retains_owner),
 	KUNIT_CASE(icp_halt_stuck_control_retains_owner),
