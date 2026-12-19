@@ -474,6 +474,10 @@ enum venus_inst_modes {
  * @drain_active:	Drain sequence is in progress
  * @flags:	bitmask flags describing current instance mode
  * @dpb_ids:	DPB buffer ID's
+ * @enc_frames:	encoder input frames queued (timestamp ring slot)
+ * @enc_ts_us:	encoder rate control clock, next input timestamp in us
+ * @enc_out_ts:	client timestamps of the encoder input buffers, by index
+ * @enc_out_fw:	encoder input buffers that carry a clock timestamp
  */
 struct venus_inst {
 	struct list_head list;
@@ -545,6 +549,10 @@ struct venus_inst {
 	bool drain_active;
 	enum venus_inst_modes flags;
 	struct ida dpb_ids;
+	u64 enc_frames;
+	u64 enc_ts_us;
+	u64 enc_out_ts[VIDEO_MAX_FRAME];
+	DECLARE_BITMAP(enc_out_fw, VIDEO_MAX_FRAME);
 };
 
 #define IS_V1(core)	((core)->res->hfi_version == HFI_VERSION_1XX)
