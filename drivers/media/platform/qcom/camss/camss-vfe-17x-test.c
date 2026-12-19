@@ -2267,6 +2267,7 @@ static void pix_test_bg_source_qualification(struct kunit *test)
 	static const u32 sizes[][2] = {
 		{ 2016, 1512 }, { 2016, 1136 }, { 4032, 3024 }, { 2000, 1128 },
 		{ 3280, 2464 }, { 3264, 2448 }, { 3268, 2448 },
+		{ 1920, 1080 }, { 1924, 1080 }, { 1920, 1082 },
 	};
 	struct pix_test *t = test->priv;
 	struct vfe_stats *stats = &pix_line(t)->stats;
@@ -2285,7 +2286,8 @@ static void pix_test_bg_source_qualification(struct kunit *test)
 			/* Only the measured RGGB full modes of the two sensors. */
 			bool measured = codes[i] == MEDIA_BUS_FMT_SRGGB10_1X10 &&
 				(sizes[j][0] == 4032 || sizes[j][0] == 2016 ||
-				 sizes[j][0] == 3280 || sizes[j][0] == 3264);
+				 sizes[j][0] == 3280 || sizes[j][0] == 3264 ||
+				 (sizes[j][0] == 1920 && sizes[j][1] == 1080));
 
 			vfe_bg_capture_snapshot(stats, vfe_bg_source(&t->camss),
 						codes[i], sizes[j][0], sizes[j][1]);
