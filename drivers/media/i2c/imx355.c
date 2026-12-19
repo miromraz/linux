@@ -348,7 +348,7 @@ static const struct imx355_mode supported_modes[] = {
 			.left = 0,
 			.top = 0,
 		},
-		.fll_def = 2615,
+		.fll_def = 2614,
 		.llp = 3672,
 		.reg_list = {
 			.num_of_regs = ARRAY_SIZE(mode_3280x2464_regs),
@@ -364,7 +364,7 @@ static const struct imx355_mode supported_modes[] = {
 			.left = 8,
 			.top = 8,
 		},
-		.fll_def = 2615,
+		.fll_def = 2614,
 		.llp = 3672,
 		.reg_list = {
 			.num_of_regs = ARRAY_SIZE(mode_3268x2448_regs),
@@ -380,7 +380,7 @@ static const struct imx355_mode supported_modes[] = {
 			.left = 8,
 			.top = 8,
 		},
-		.fll_def = 2615,
+		.fll_def = 2614,
 		.llp = 3672,
 		.reg_list = {
 			.num_of_regs = ARRAY_SIZE(mode_3264x2448_regs),
