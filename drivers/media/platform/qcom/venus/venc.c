@@ -870,13 +870,18 @@ static int venc_set_properties(struct venus_inst *inst)
 	if (ret)
 		return ret;
 
-	/* only HFI 4xx (SM7150) was looked at; not yet run on hardware */
-	if (IS_V4(inst->core) && (inst->fmt_cap->pixfmt == V4L2_PIX_FMT_H264 ||
-				  inst->fmt_cap->pixfmt == V4L2_PIX_FMT_HEVC)) {
+	/*
+	 * Only the SM7150 firmware was looked at. The return value covers the
+	 * packet only: a firmware refusal comes back later as a session error
+	 * event (UNSUPPORTED_SETTING is only logged at debug level).
+	 */
+	if (of_device_is_compatible(inst->core->dev->of_node, "qcom,sm7150-venus") &&
+	    (inst->fmt_cap->pixfmt == V4L2_PIX_FMT_H264 ||
+	     inst->fmt_cap->pixfmt == V4L2_PIX_FMT_HEVC)) {
 		ret = venc_set_signal_info(inst);
 		if (ret)
 			dev_warn_once(inst->core->dev,
-				      "VUI signal info not taken: %d\n", ret);
+				      "VUI signal info not sent: %d\n", ret);
 	}
 
 	if (inst->fmt_cap->pixfmt == V4L2_PIX_FMT_H264) {
