@@ -1491,6 +1491,80 @@ error:
 	return ret;
 }
 
+/*
+ * The AR50 firmware rate control budgets bits by the deltas of the input
+ * timestamps, also with HFI_PROPERTY_PARAM_VENC_DISABLE_RC_TIMESTAMP set
+ * (measured on SM7150: 75 Mb/s for 17 Mb/s either way). OUTPUT timestamps are
+ * opaque to the driver: GStreamer queues frame numbers as seconds, which
+ * leaves the stream at the minimum QP whatever the bitrate. Give the firmware
+ * a constant-rate clock from the S_PARM frame interval instead, as the encoder
+ * API defines the frame rate, and give the client its own timestamps back: on
+ * OUTPUT buffers by index before vb2 returns them (buf_finish), on CAPTURE
+ * buffers through the timestamp ring, looked up by value. The clock only
+ * advances, so its values are unique and an S_PARM change alters later deltas
+ * only.
+ */
+static bool venc_rc_clock(struct venus_inst *inst)
+{
+	struct device_node *np = inst->core->dev->of_node;
+
+	return of_device_is_compatible(np, "qcom,sm7150-venus") ||
+	       of_device_is_compatible(np, "qcom,sc7180-venus");
+}
+
+static void venc_ts_restore(struct venus_inst *inst, struct vb2_buffer *vb)
+{
+	if (test_and_clear_bit(vb->index, inst->enc_out_fw))
+		vb->timestamp = inst->enc_out_ts[vb->index];
+}
+
+static void venc_ts_to_fw(struct venus_inst *inst, struct vb2_buffer *vb)
+{
+	struct venus_ts_metadata *ts;
+	u64 us_per_frame;
+
+	/* a buffer handed back by a failed STREAMON is queued again */
+	venc_ts_restore(inst, vb);
+
+	/* the same bounds as the HFI frame rate from venc_s_parm() */
+	us_per_frame = div_u64((u64)inst->timeperframe.numerator * USEC_PER_SEC,
+			       inst->timeperframe.denominator);
+	us_per_frame = clamp_t(u64, us_per_frame, USEC_PER_SEC / VENUS_MAX_FPS,
+			       USEC_PER_SEC);
+
+	/* the clock starts at one interval: the EOS input carries 0 */
+	inst->enc_ts_us += us_per_frame;
+	ts = &inst->tss[inst->enc_frames++ % ARRAY_SIZE(inst->tss)];
+	ts->used = true;
+	ts->ts_us = inst->enc_ts_us;
+	ts->ts_ns = vb->timestamp;
+	inst->enc_out_ts[vb->index] = vb->timestamp;
+	set_bit(vb->index, inst->enc_out_fw);
+	vb->timestamp = inst->enc_ts_us * NSEC_PER_USEC;
+}
+
+static u64 venc_ts_from_fw(struct venus_inst *inst, u64 ts_us)
+{
+	unsigned int i;
+
+	for (i = 0; i < ARRAY_SIZE(inst->tss); i++) {
+		if (inst->tss[i].used && inst->tss[i].ts_us == ts_us)
+			return inst->tss[i].ts_ns;
+	}
+
+	dev_warn_ratelimited(inst->core->dev, "no client timestamp for %llu us\n",
+			     ts_us);
+	return ts_us * NSEC_PER_USEC;
+}
+
+static void venc_vb2_buf_finish(struct vb2_buffer *vb)
+{
+	struct venus_inst *inst = vb2_get_drv_priv(vb->vb2_queue);
+
+	if (vb->type == V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE)
+		venc_ts_restore(inst, vb);
+}
+
 static void venc_vb2_buf_queue(struct vb2_buffer *vb)
 {
 	struct venus_inst *inst = vb2_get_drv_priv(vb->vb2_queue);
@@ -1509,6 +1583,9 @@ static void venc_vb2_buf_queue(struct vb2_buffer *vb)
 		return;
 	}
 
+	if (vb->type == V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE && venc_rc_clock(inst))
+		venc_ts_to_fw(inst, vb);
+
 	venus_helper_vb2_buf_queue(vb);
 	mutex_unlock(&inst->lock);
 }
@@ -1518,6 +1595,7 @@ static const struct vb2_ops venc_vb2_ops = {
 	.buf_init = venc_buf_init,
 	.buf_cleanup = venc_buf_cleanup,
 	.buf_prepare = venus_helper_vb2_buf_prepare,
+	.buf_finish = venc_vb2_buf_finish,
 	.start_streaming = venc_start_streaming,
 	.stop_streaming = venus_helper_vb2_stop_streaming,
 	.buf_queue = venc_vb2_buf_queue,
@@ -1549,6 +1627,9 @@ static void venc_buf_done(struct venus_inst *inst, unsigned int buf_type,
 		vb2_set_plane_payload(vb, 0, bytesused + data_offset);
 		vb->planes[0].data_offset = data_offset;
 		vb->timestamp = timestamp_us * NSEC_PER_USEC;
+		/* an empty buffer (drain, flush) answers no input frame */
+		if (venc_rc_clock(inst) && bytesused)
+			vb->timestamp = venc_ts_from_fw(inst, timestamp_us);
 		vbuf->sequence = inst->sequence_cap++;
 		if ((vbuf->flags & V4L2_BUF_FLAG_LAST) &&
 		    inst->enc_state == VENUS_ENC_STATE_DRAIN) {
@@ -1600,6 +1681,8 @@ static int m2m_queue_init(void *priv, struct vb2_queue *src_vq,
 	src_vq->buf_struct_size = sizeof(struct venus_buffer);
 	src_vq->allow_zero_bytesused = 1;
 	src_vq->min_queued_buffers = 1;
+	/* enc_out_ts[] and enc_out_fw are indexed by the OUTPUT buffer index */
+	src_vq->max_num_buffers = ARRAY_SIZE(inst->enc_out_ts);
 	src_vq->dev = inst->core->dev;
 	src_vq->lock = &inst->ctx_q_lock;
 	if (inst->core->res->hfi_version == HFI_VERSION_1XX)
