@@ -1522,13 +1522,14 @@
 		qcom,tdm-data-align = <0>;
 	};
 
-	/* RT5514 mic on tertiary TDM TX (capture); mirrors sec TDM config */
+	/* RT5514 mics on tertiary TDM TX (capture), 8 x 32-bit slots with a
+	 * short, non-inverted frame sync as stock */
 	dai@39 {
 		reg = <TERTIARY_TDM_TX_0>;
-		qcom,tdm-sync-mode = <1>;
+		qcom,tdm-sync-mode = <0>;
 		qcom,tdm-sync-src = <1>;
 		qcom,tdm-data-out = <0>;
-		qcom,tdm-invert-sync = <1>;
+		qcom,tdm-invert-sync = <0>;
 		qcom,tdm-data-delay = <1>;
 		qcom,tdm-data-align = <0>;
 	};

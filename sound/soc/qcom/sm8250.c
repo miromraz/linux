@@ -19,7 +19,7 @@
 
 #define MI2S_BCLK_RATE		1536000
 #define SEC_TDM_BCLK_RATE	1536000	/* 2 slots x 16 bit @ 48 kHz */
-#define TER_TDM_BCLK_RATE	1536000	/* 2 slots x 16 bit @ 48 kHz */
+#define TER_TDM_BCLK_RATE	12288000	/* 8 slots x 32 bit @ 48 kHz */
 
 /*
  * RT5514 clocking. Values mirror the codec enums/rate in
@@ -160,8 +160,8 @@ static int sm8250_snd_startup(struct snd_pcm_substream *substream)
 		break;
 	}
 	case TERTIARY_TDM_TX_0:
-		/* sunfish: RT5514 mic on tertiary TDM, capture, 2 slots x
-		 * 16 bit @ 48 kHz (same stock TDM config as the sec TDM). */
+		/* sunfish: RT5514 mics on tertiary TDM, capture, 8 slots x
+		 * 32 bit @ 48 kHz, as stock. */
 		if (!data->is_sunfish)
 			break;
 		snd_soc_dai_set_sysclk(cpu_dai,
@@ -262,17 +262,23 @@ static int sm8250_snd_hw_params(struct snd_pcm_substream *substream,
 		break;
 	case TERTIARY_TDM_TX_0: {
 		/* tert TDM TX id is odd -> q6afe uses the tx mask/slots.
-		 * RT5514 drives 2 x 16 bit slots into the SoC; the AFE slot
-		 * mapping wants per-channel BYTE offsets in the frame (0 and
-		 * 2 for 16-bit slots), same as the sec TDM speaker path. */
-		unsigned int slot[2] = { 0, 2 };
+		 * Each DMIC data line of the RT5514 carries one microphone,
+		 * on its left edge: mic 1 on DMIC1 (Stereo1 ADC), mic 2 on
+		 * DMIC2 (Stereo2 ADC). As stock, the codec runs plain 8 x
+		 * 32-bit TDM (Stereo1 L/R in slots 0/1, Stereo2 L/R in slots
+		 * 2/3) and the SoC captures slots 0 and 2. The AFE wants one
+		 * slot_mask bit per captured channel (DEVICE_START fails with
+		 * ADSP_EFAILED otherwise) and per-channel BYTE offsets in the
+		 * frame for the slot mapping (0 and 8 for 32-bit slots 0 and
+		 * 2). */
+		unsigned int slot[2] = { 0, 8 };
 		struct snd_soc_dai *codec_dai;
 		int j;
 
 		if (!data->is_sunfish)
 			break;
 
-		ret = snd_soc_dai_set_tdm_slot(cpu_dai, 0x3, 0, 2, 16);
+		ret = snd_soc_dai_set_tdm_slot(cpu_dai, BIT(0) | BIT(2), 0, 8, 32);
 		if (ret < 0) {
 			dev_err(rtd->dev, "failed to set tdm slots: %d\n", ret);
 			return ret;
@@ -293,8 +299,8 @@ static int sm8250_snd_hw_params(struct snd_pcm_substream *substream,
 			snd_soc_dai_set_sysclk(codec_dai, RT5514_SCLK_S_PLL1,
 				RT5514_SYSCLK_RATE, SND_SOC_CLOCK_IN);
 			snd_soc_dai_set_fmt(codec_dai, SND_SOC_DAIFMT_BC_FC |
-				SND_SOC_DAIFMT_DSP_A | SND_SOC_DAIFMT_NB_IF);
-			snd_soc_dai_set_tdm_slot(codec_dai, 0x3, 0, 2, 16);
+				SND_SOC_DAIFMT_DSP_A | SND_SOC_DAIFMT_NB_NF);
+			snd_soc_dai_set_tdm_slot(codec_dai, 0x1, 0, 8, 32);
 		}
 		break;
 	}
