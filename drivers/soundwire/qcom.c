@@ -8,10 +8,12 @@
 #include <linux/kernel.h>
 #include <linux/module.h>
 #include <linux/debugfs.h>
+#include <linux/notifier.h>
 #include <linux/of.h>
 #include <linux/of_irq.h>
 #include <linux/pm_runtime.h>
 #include <linux/regmap.h>
+#include <linux/remoteproc/qcom_rproc.h>
 #include <linux/reset.h>
 #include <linux/slab.h>
 #include <linux/pm_wakeirq.h>
@@ -229,6 +231,17 @@ struct qcom_swrm_ctrl {
 	s16 page1_cache[SDW_MAX_DEVICES + 1];
 	s16 page2_cache[SDW_MAX_DEVICES + 1];
 	unsigned int reg_layout_local[SWRM_OFFSET_DP_SAMPLECTRL2_BANK + 1];
+	struct notifier_block ssr_nb;
+	void *ssr_notifier;
+	/*
+	 * Set from the SSR notifier once the ADSP goes down, never cleared.
+	 * This controller lives inside LPASS and its register space is only
+	 * accessible while the LPASS clocks voted for by the q6afe clock
+	 * provider are on.  Those clocks are unregistered when the ADSP dies
+	 * and the votes are not re-acquired when it comes back, so from that
+	 * point on any MMIO access takes a synchronous external abort.
+	 */
+	bool adsp_down;
 };
 
 struct qcom_swrm_data {
@@ -425,6 +438,11 @@ static int qcom_swrm_ahb_reg_write(struct qcom_swrm_ctrl *ctrl,
 static int qcom_swrm_cpu_reg_read(struct qcom_swrm_ctrl *ctrl, int reg,
 				  u32 *val)
 {
+	if (READ_ONCE(ctrl->adsp_down)) {
+		*val = 0;
+		return SDW_CMD_FAIL;
+	}
+
 	*val = readl(ctrl->mmio + reg);
 	return SDW_CMD_OK;
 }
@@ -432,6 +450,9 @@ static int qcom_swrm_cpu_reg_read(struct qcom_swrm_ctrl *ctrl, int reg,
 static int qcom_swrm_cpu_reg_write(struct qcom_swrm_ctrl *ctrl, int reg,
 				   int val)
 {
+	if (READ_ONCE(ctrl->adsp_down))
+		return SDW_CMD_FAIL;
+
 	writel(val, ctrl->mmio + reg);
 	return SDW_CMD_OK;
 }
@@ -778,6 +799,17 @@ static irqreturn_t qcom_swrm_irq_handler(int irq, void *dev_id)
 	u32 i;
 	int devnum;
 	int ret = IRQ_HANDLED;
+
+	if (READ_ONCE(ctrl->adsp_down)) {
+		/*
+		 * The block that raises this interrupt is unclocked, so it
+		 * cannot deassert the line anymore.  Keep it masked instead of
+		 * spinning in the handler.
+		 */
+		disable_irq_nosync(ctrl->irq);
+		return IRQ_HANDLED;
+	}
+
 	clk_prepare_enable(ctrl->hclk);
 
 	ctrl->reg_read(ctrl, ctrl->reg_layout[SWRM_REG_INTERRUPT_STATUS],
@@ -1032,6 +1064,13 @@ static enum sdw_command_response qcom_swrm_xfer_msg(struct sdw_bus *bus,
 {
 	struct qcom_swrm_ctrl *ctrl = to_qcom_sdw(bus);
 	int ret, i, len;
+
+	/*
+	 * Fail the whole message instead of letting every single command run
+	 * into the fifo timeouts below.
+	 */
+	if (READ_ONCE(ctrl->adsp_down))
+		return SDW_CMD_FAIL;
 
 	if (msg->page) {
 		if (ctrl->page1_cache[msg->dev_num] != msg->addr_page1) {
@@ -1613,6 +1652,44 @@ static int swrm_reg_show(struct seq_file *s_file, void *data)
 DEFINE_SHOW_ATTRIBUTE(swrm_reg);
 #endif
 
+static int qcom_swrm_ssr_notify(struct notifier_block *nb, unsigned long action,
+				void *data)
+{
+	struct qcom_swrm_ctrl *ctrl = container_of(nb, struct qcom_swrm_ctrl,
+						   ssr_nb);
+
+	if (action != QCOM_SSR_BEFORE_SHUTDOWN || READ_ONCE(ctrl->adsp_down))
+		return NOTIFY_DONE;
+
+	/*
+	 * The LPASS clock votes this controller depends on are owned by the
+	 * q6afe clock provider, which goes away with the ADSP and does not
+	 * hand them back on restart.  There is no way to recover the link, so
+	 * shut it down for good rather than fault on dead registers.
+	 */
+	dev_warn(ctrl->dev, "ADSP is going down, SoundWire link is now dead\n");
+	WRITE_ONCE(ctrl->adsp_down, true);
+
+	/*
+	 * Drain any handler or transfer that read adsp_down as false and is
+	 * already on its way to the (about to be dead) register space, so that
+	 * once this notifier returns nothing new touches the hardware.  The
+	 * flag is read with READ_ONCE() everywhere else for the same reason.
+	 */
+	synchronize_irq(ctrl->irq);
+	if (ctrl->wake_irq > 0)
+		synchronize_irq(ctrl->wake_irq);
+
+	return NOTIFY_DONE;
+}
+
+static void qcom_swrm_ssr_unregister(void *data)
+{
+	struct qcom_swrm_ctrl *ctrl = data;
+
+	qcom_unregister_ssr_notifier(ctrl->ssr_notifier, &ctrl->ssr_nb);
+}
+
 static int qcom_swrm_probe(struct platform_device *pdev)
 {
 	struct device *dev = &pdev->dev;
@@ -1687,6 +1764,25 @@ static int qcom_swrm_probe(struct platform_device *pdev)
 	ctrl->bus.port_ops = &qcom_swrm_port_ops;
 	ctrl->bus.compute_params = &qcom_swrm_compute_params;
 	ctrl->bus.clk_stop_timeout = 300;
+
+	ctrl->ssr_nb.notifier_call = qcom_swrm_ssr_notify;
+	ctrl->ssr_notifier = qcom_register_ssr_notifier("lpass", &ctrl->ssr_nb);
+	if (IS_ERR(ctrl->ssr_notifier)) {
+		ret = PTR_ERR(ctrl->ssr_notifier);
+		goto err_clk;
+	}
+
+	/*
+	 * A NULL handle means remoteproc SSR tracking is not built in
+	 * (!QCOM_RPROC_COMMON): the stub registers nothing, so there is
+	 * nothing to unregister and adsp_down simply stays false.
+	 */
+	if (ctrl->ssr_notifier) {
+		ret = devm_add_action_or_reset(dev, qcom_swrm_ssr_unregister,
+					       ctrl);
+		if (ret)
+			goto err_clk;
+	}
 
 	ret = qcom_swrm_get_port_config(ctrl);
 	if (ret)
@@ -1795,6 +1891,19 @@ static int __maybe_unused swrm_runtime_resume(struct device *dev)
 	struct qcom_swrm_ctrl *ctrl = dev_get_drvdata(dev);
 	int ret;
 
+	/*
+	 * Once the ADSP is gone, do not touch anything - not even hclk.  hclk
+	 * is the LPASS macro's gate clock and its enable/disable ops write the
+	 * same dead LPASS register space, under the clk framework prepare_lock;
+	 * its provider (q6afe, an APR device) is torn down with the ADSP, so the
+	 * clk references are stale.  Enabling it here would take a synchronous
+	 * external abort and wedge the machine.  swrm_runtime_suspend() bails
+	 * out the same way, so the enable count stays put on a provider that no
+	 * longer exists - bookkeeping, not a live power vote.
+	 */
+	if (READ_ONCE(ctrl->adsp_down))
+		return 0;
+
 	if (ctrl->wake_irq > 0) {
 		if (!irqd_irq_disabled(irq_get_irq_data(ctrl->wake_irq)))
 			disable_irq_nosync(ctrl->wake_irq);
@@ -1863,6 +1972,15 @@ static int __maybe_unused swrm_runtime_suspend(struct device *dev)
 {
 	struct qcom_swrm_ctrl *ctrl = dev_get_drvdata(dev);
 	int ret;
+
+	/*
+	 * Mirror swrm_runtime_resume(): once the ADSP is gone, hclk's gate ops
+	 * would fault on the dead LPASS register space through a stale q6afe
+	 * provider, so leave the clock alone here too and let its enable count
+	 * rest on that defunct provider.
+	 */
+	if (READ_ONCE(ctrl->adsp_down))
+		return 0;
 
 	swrm_wait_for_wr_fifo_done(ctrl);
 	if (!ctrl->clock_stop_not_supported) {
