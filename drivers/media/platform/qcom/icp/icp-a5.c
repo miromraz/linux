@@ -463,8 +463,8 @@ static int icp_ipe_set_rate(struct icp_a5 *icp)
 	ret = clk_set_rate(icp->clocks[15].clk, rate);
 	if (!ret)
 		ret = clk_set_rate(icp->clocks[19].clk, rate);
-	if (!ret)
-		icp->ipe_rate = rate;
+	/* After a failure the shared RCG rate is unknown: set it again next time. */
+	icp->ipe_rate = ret ? 0 : rate;
 	return ret;
 }
 
@@ -1131,9 +1131,11 @@ int icp_ipe_session_process_iq(struct icp_ipe_session *session, struct dma_buf *
 						   &info) == -ENOSPC)
 			session->work_pixels = info.work_pixels;
 	}
+	/* A rate the clock refuses only slows the IPE; the frame stays safe. */
 	ret = icp_ipe_set_rate(icp);
 	if (ret)
-		goto unlock;
+		dev_warn_ratelimited(icp->dev, "IPE clock not raised: %d, running at the current rate\n",
+				     ret);
 	ret = icp_session_tf_allocate(session);
 	if (ret)
 		goto unlock;
