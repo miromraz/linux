@@ -659,6 +659,54 @@ static void venc_pm_touch(struct venus_inst *inst)
 	pm_runtime_mark_last_busy(inst->core->dev_enc);
 }
 
+/* H.264 Table A-1: MaxMBPS, MaxFS (macroblocks), MaxBR (kbit/s, Baseline/Main) */
+static const struct {
+	u32 level, mbps, fs, br;
+} venc_h264_limits[] = {
+	{ V4L2_MPEG_VIDEO_H264_LEVEL_1_0, 1485, 99, 64 },
+	{ V4L2_MPEG_VIDEO_H264_LEVEL_1_1, 3000, 396, 192 },
+	{ V4L2_MPEG_VIDEO_H264_LEVEL_1_2, 6000, 396, 384 },
+	{ V4L2_MPEG_VIDEO_H264_LEVEL_1_3, 11880, 396, 768 },
+	{ V4L2_MPEG_VIDEO_H264_LEVEL_2_0, 11880, 396, 2000 },
+	{ V4L2_MPEG_VIDEO_H264_LEVEL_2_1, 19800, 792, 4000 },
+	{ V4L2_MPEG_VIDEO_H264_LEVEL_2_2, 20250, 1620, 4000 },
+	{ V4L2_MPEG_VIDEO_H264_LEVEL_3_0, 40500, 1620, 10000 },
+	{ V4L2_MPEG_VIDEO_H264_LEVEL_3_1, 108000, 3600, 14000 },
+	{ V4L2_MPEG_VIDEO_H264_LEVEL_3_2, 216000, 5120, 20000 },
+	{ V4L2_MPEG_VIDEO_H264_LEVEL_4_0, 245760, 8192, 20000 },
+	{ V4L2_MPEG_VIDEO_H264_LEVEL_4_1, 245760, 8192, 50000 },
+	{ V4L2_MPEG_VIDEO_H264_LEVEL_4_2, 522240, 8704, 50000 },
+	{ V4L2_MPEG_VIDEO_H264_LEVEL_5_0, 589824, 22080, 135000 },
+	{ V4L2_MPEG_VIDEO_H264_LEVEL_5_1, 983040, 36864, 240000 },
+};
+
+/*
+ * The level control has no "unset" value and defaults to 1.0, which tags a
+ * 1080p stream as level 1. Downstream leaves an unset level to the firmware
+ * (HFI_LEVEL_UNKNOWN). Send the lowest level the stream fits instead, or the
+ * client's level if that is higher.
+ */
+static u32 venc_h264_level(struct venus_inst *inst)
+{
+	struct venc_controls *ctr = &inst->controls.enc;
+	u32 fs = DIV_ROUND_UP(inst->width, 16) * DIV_ROUND_UP(inst->height, 16);
+	u64 mbps = (u64)fs * inst->fps;
+	u32 br = DIV_ROUND_UP(ctr->bitrate, 1000);
+	unsigned int i;
+
+	/* High and above: cpbBrVclFactor 1250 instead of 1000 */
+	if (ctr->profile.h264 >= V4L2_MPEG_VIDEO_H264_PROFILE_HIGH)
+		br = DIV_ROUND_UP(br * 4, 5);
+
+	for (i = 0; i < ARRAY_SIZE(venc_h264_limits) - 1; i++)
+		if (fs <= venc_h264_limits[i].fs &&
+		    mbps <= venc_h264_limits[i].mbps &&
+		    br <= venc_h264_limits[i].br)
+			break;
+
+	return max_t(u32, ctr->level.h264, venc_h264_limits[i].level);
+}
+
 static int venc_set_properties(struct venus_inst *inst)
 {
 	struct venc_controls *ctr = &inst->controls.enc;
@@ -950,7 +998,7 @@ static int venc_set_properties(struct venus_inst *inst)
 	switch (inst->hfi_codec) {
 	case HFI_VIDEO_CODEC_H264:
 		profile = ctr->profile.h264;
-		level = ctr->level.h264;
+		level = venc_h264_level(inst);
 		break;
 	case HFI_VIDEO_CODEC_MPEG4:
 		profile = ctr->profile.mpeg4;
