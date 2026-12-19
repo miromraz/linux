@@ -797,6 +797,18 @@ static int cci_probe(struct platform_device *pdev)
 			goto error_i2c;
 	}
 
+	/*
+	 * probe leaves the device runtime-active with the clocks it enabled, and
+	 * nothing here holds a usage reference, so without arming the
+	 * autosuspend timer the runtime PM core is never asked whether the
+	 * device is idle. On a board where nothing ever uses the camera that
+	 * means the CCI and camnoc clocks stay on forever - which on SM7150
+	 * keeps the RPMh XO vote up and stops the SoC reaching its low power
+	 * modes at all.
+	 */
+	pm_runtime_mark_last_busy(dev);
+	pm_request_autosuspend(dev);
+
 	return 0;
 
 error_i2c:
@@ -814,14 +826,26 @@ disable_clocks:
 static void cci_remove(struct platform_device *pdev)
 {
 	struct cci *cci = platform_get_drvdata(pdev);
-	int i;
+	int ret, i;
+
+	/*
+	 * The controller is normally runtime suspended with its clocks off by
+	 * the time it is unbound, so resume it before writing CCI_HALT_REQ: an
+	 * unclocked register write faults the interconnect on Qualcomm SoCs.
+	 */
+	ret = pm_runtime_resume_and_get(&pdev->dev);
 
 	for (i = 0; i < cci->data->num_masters; i++) {
 		if (cci->master[i].cci) {
 			i2c_del_adapter(&cci->master[i].adap);
-			cci_halt(cci, i);
+			if (ret >= 0)
+				cci_halt(cci, i);
 		}
 	}
+
+	/* Runtime PM itself is torn down by the devm action from probe. */
+	if (ret >= 0)
+		pm_runtime_put_noidle(&pdev->dev);
 }
 
 static const struct cci_data cci_v1_data = {
