@@ -267,6 +267,7 @@ config VIDEO_IMX335
 
 	  To compile this driver as a module, choose M here: the
 	  module will be called imx335.
+
 config VIDEO_IMX363
 	tristate "Sony IMX363 sensor support"
 	select V4L2_CCI_I2C
@@ -869,6 +870,16 @@ config VIDEO_S5K5BAF
 	tristate "Samsung S5K5BAF sensor support"
 	help
 	  This is a V4L2 sensor driver for Samsung S5K5BAF 2M
+	  camera sensor with an embedded SoC image signal processor.
+
+config VIDEO_S5K3L6XX
+	tristate "Samsung S5K3L6XX sensor support"
+	depends on I2C && VIDEO_DEV
+	select MEDIA_CONTROLLER
+	select VIDEO_V4L2_SUBDEV_API
+	select V4L2_FWNODE
+	help
+	  This is a V4L2 sensor driver for Samsung S5K3L6XX 13M
 	  camera sensor with an embedded SoC image signal processor.
 
 config VIDEO_S5K6A3
