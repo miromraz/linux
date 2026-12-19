@@ -268,10 +268,17 @@ static void icp_m2m_work(struct work_struct *work)
 		if (!ret && reset && ctx->session_tf)
 			ret = icp_ipe_session_reset_tf(ctx->session);
 	}
+	/*
+	 * Imported DMA-BUFs stay mapped for the session (the stream): CPU users
+	 * sync through their exporter. MMAP exports of our vmalloc memory have no
+	 * such protocol and keep the per-frame map, whose sync covers them.
+	 */
 	if (!ret)
-		ret = icp_ipe_session_process_iq(ctx->session, icp_m2m_dmabuf(src),
-						 icp_m2m_dmabuf(dst), &ctx->job_iq,
-						 ctx->sequence, &status);
+		ret = icp_ipe_session_process_keep(ctx->session, icp_m2m_dmabuf(src),
+			icp_m2m_dmabuf(dst), &ctx->job_iq,
+			(src->vb2_buf.memory == VB2_MEMORY_DMABUF ? ICP_IPE_KEEP_INPUT : 0) |
+			(dst->vb2_buf.memory == VB2_MEMORY_DMABUF ? ICP_IPE_KEEP_OUTPUT : 0),
+			ctx->sequence, &status);
 	if (ret)
 		dev_err_ratelimited(m2m->provider, "IPE frame %u failed: %d\n", ctx->sequence, ret);
 	else

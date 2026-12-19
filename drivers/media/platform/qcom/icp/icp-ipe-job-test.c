@@ -293,6 +293,85 @@ static void icp_ipe_job_test_import_failures(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, state->released, 0);
 }
 
+static void icp_ipe_job_test_cache_release(void *data)
+{
+	icp_ipe_import_cache_release(data);
+	flush_delayed_fput();
+}
+
+/* Kept imports: one attach/map per (dma_buf, direction), LRU eviction, release. */
+static void icp_ipe_job_test_import_cache(struct kunit *test)
+{
+	struct icp_ipe_job_test_export *state[ICP_IPE_IMPORT_CACHE_SIZE + 1];
+	struct device *dev = kunit_device_register(test, "icp-ipe-job-cache");
+	struct icp_ipe_import_cache *cache;
+	struct icp_ipe_job_import image = {};
+	unsigned int i;
+
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, dev);
+	cache = kunit_kzalloc(test, sizeof(*cache), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, cache);
+	for (i = 0; i < ARRAY_SIZE(state); i++) {
+		state[i] = icp_ipe_job_test_export(test);
+		KUNIT_ASSERT_NOT_NULL(test, state[i]);
+		state[i]->iova += i * SZ_1M;
+	}
+	KUNIT_ASSERT_EQ(test, kunit_add_action_or_reset(test, icp_ipe_job_test_cache_release,
+							cache), 0);
+	/* Frames 1..3 reuse one import; the borrowed image owns nothing. */
+	for (i = 0; i < 3; i++) {
+		KUNIT_ASSERT_EQ(test, icp_ipe_job_import_cached(dev, cache, state[0]->caller,
+			DMA_TO_DEVICE, PAGE_SIZE, jiffies + HZ, &image), 0);
+		KUNIT_EXPECT_EQ(test, image.iova, ICP_IPE_IMAGE_IOVA);
+		KUNIT_EXPECT_PTR_EQ(test, image.dmabuf, NULL);
+		KUNIT_EXPECT_PTR_EQ(test, image.sgt, NULL);
+		icp_ipe_job_import_put(&image);
+	}
+	KUNIT_EXPECT_EQ(test, state[0]->attached, 1);
+	KUNIT_EXPECT_EQ(test, state[0]->mapped, 1);
+	KUNIT_EXPECT_EQ(test, state[0]->unmapped, 0);
+	KUNIT_EXPECT_EQ(test, icp_ipe_job_import_cached(dev, cache, state[0]->caller,
+		DMA_TO_DEVICE, 8 * PAGE_SIZE, jiffies + HZ, &image), -ENOSPC);
+	/* The other direction is a separate attachment. */
+	KUNIT_ASSERT_EQ(test, icp_ipe_job_import_cached(dev, cache, state[0]->caller,
+		DMA_FROM_DEVICE, PAGE_SIZE, jiffies + HZ, &image), 0);
+	KUNIT_EXPECT_EQ(test, state[0]->attached, 2);
+	/* The cache holds its own reference: dropping the caller's frees nothing. */
+	icp_ipe_job_test_drop_caller(state[0]);
+	KUNIT_EXPECT_EQ(test, state[0]->released, 0);
+	/* Filling the cache evicts the least recently used entry first. */
+	for (i = 1; i < ICP_IPE_IMPORT_CACHE_SIZE - 1; i++)
+		KUNIT_ASSERT_EQ(test, icp_ipe_job_import_cached(dev, cache, state[i]->caller,
+			DMA_TO_DEVICE, PAGE_SIZE, jiffies + HZ, &image), 0);
+	KUNIT_EXPECT_EQ(test, state[0]->unmapped, 0);
+	KUNIT_ASSERT_EQ(test, icp_ipe_job_import_cached(dev, cache,
+		state[ICP_IPE_IMPORT_CACHE_SIZE - 1]->caller, DMA_TO_DEVICE, PAGE_SIZE,
+		jiffies + HZ, &image), 0);
+	KUNIT_EXPECT_EQ(test, state[0]->unmapped, 1);
+	KUNIT_EXPECT_EQ(test, state[0]->detached, 1);
+	KUNIT_EXPECT_EQ(test, state[0]->released, 0);
+	KUNIT_ASSERT_EQ(test, icp_ipe_job_import_cached(dev, cache,
+		state[ICP_IPE_IMPORT_CACHE_SIZE]->caller, DMA_TO_DEVICE, PAGE_SIZE,
+		jiffies + HZ, &image), 0);
+	flush_delayed_fput();
+	KUNIT_EXPECT_EQ(test, state[0]->unmapped, 2);
+	KUNIT_EXPECT_EQ(test, state[0]->released, 1);
+	KUNIT_EXPECT_EQ(test, state[1]->unmapped, 0);
+	/* A failed import leaves its slot empty, not a half-mapped entry. */
+	state[1]->map_error = -EIO;
+	KUNIT_EXPECT_EQ(test, icp_ipe_job_import_cached(dev, cache, state[1]->caller,
+		DMA_FROM_DEVICE, PAGE_SIZE, jiffies + HZ, &image), -EIO);
+	KUNIT_EXPECT_EQ(test, state[1]->attached, state[1]->detached);
+	KUNIT_EXPECT_EQ(test, state[1]->mapped, state[1]->unmapped);
+	/* Stream stop: everything left is unmapped, detached and put. */
+	kunit_release_action(test, icp_ipe_job_test_cache_release, cache);
+	for (i = 1; i < ARRAY_SIZE(state); i++) {
+		KUNIT_EXPECT_EQ(test, state[i]->mapped, state[i]->unmapped);
+		KUNIT_EXPECT_EQ(test, state[i]->attached, state[i]->detached);
+	}
+	KUNIT_EXPECT_PTR_EQ(test, cache->entry[0].dmabuf, NULL);
+}
+
 struct icp_ipe_job_test_fence {
 	struct dma_fence fence;
 	spinlock_t lock;
@@ -543,6 +622,7 @@ static struct kunit_case icp_ipe_job_test_cases[] = {
 	KUNIT_CASE(icp_ipe_job_test_result_ranges),
 	KUNIT_CASE(icp_ipe_job_test_import_lifetime),
 	KUNIT_CASE(icp_ipe_job_test_import_failures),
+	KUNIT_CASE(icp_ipe_job_test_import_cache),
 	KUNIT_CASE(icp_ipe_job_test_producer_fences),
 	{}
 };
