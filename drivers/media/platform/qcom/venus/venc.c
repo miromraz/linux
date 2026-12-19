@@ -659,6 +659,33 @@ static void venc_pm_touch(struct venus_inst *inst)
 	pm_runtime_mark_last_busy(inst->core->dev_enc);
 }
 
+#define VENC_CBR_MB_LIMIT	(((1280 + 15) / 16) * ((720 + 15) / 16) * 30)
+
+/*
+ * Downstream rule for the VPP pipes of an encode (msm_vidc_decide_work_route()):
+ * two, but one for VP8, and for CBR up to 720p30 or byte-limited slices unless
+ * the rate control is CQ.
+ */
+static void venc_decide_work_route(struct venus_inst *inst)
+{
+	struct venc_controls *ctr = &inst->controls.enc;
+	u32 mbs = (ALIGN(inst->width, 16) / 16) * (ALIGN(inst->height, 16) / 16) *
+		  inst->fps;
+
+	inst->clk_data.work_route = 0;
+	if (!IS_V4(inst->core) || inst->core->res->num_vpp_pipes < 2)
+		return;
+
+	inst->clk_data.work_route = 2;
+	if (inst->fmt_cap->pixfmt == V4L2_PIX_FMT_VP8)
+		inst->clk_data.work_route = 1;
+	else if (ctr->bitrate_mode != V4L2_MPEG_VIDEO_BITRATE_MODE_CQ &&
+		 (ctr->multi_slice_mode == V4L2_MPEG_VIDEO_MULTI_SLICE_MODE_MAX_BYTES ||
+		  (ctr->bitrate_mode == V4L2_MPEG_VIDEO_BITRATE_MODE_CBR &&
+		   mbs <= VENC_CBR_MB_LIMIT)))
+		inst->clk_data.work_route = 1;
+}
+
 static int venc_set_properties(struct venus_inst *inst)
 {
 	struct venc_controls *ctr = &inst->controls.enc;
@@ -672,6 +699,7 @@ static int venc_set_properties(struct venus_inst *inst)
 	struct hfi_enable en;
 	struct hfi_ltr_mode ltr_mode;
 	struct hfi_intra_refresh intra_refresh = {};
+	struct hfi_video_work_route work_route;
 	u32 ptype, rate_control, bitrate;
 	u32 profile, level;
 	int ret;
@@ -679,6 +707,14 @@ static int venc_set_properties(struct venus_inst *inst)
 	ret = venus_helper_set_work_mode(inst);
 	if (ret)
 		return ret;
+
+	if (inst->clk_data.work_route) {
+		ptype = HFI_PROPERTY_PARAM_WORK_ROUTE;
+		work_route.video_work_route = inst->clk_data.work_route;
+		ret = hfi_session_set_property(inst, ptype, &work_route);
+		if (ret)
+			return ret;
+	}
 
 	ptype = HFI_PROPERTY_CONFIG_FRAME_RATE;
 	frate.buffer_type = HFI_BUFFER_OUTPUT;
@@ -1271,6 +1307,8 @@ static int venc_start_streaming(struct vb2_queue *q, unsigned int count)
 	ret = venc_pm_get(inst);
 	if (ret)
 		goto error;
+
+	venc_decide_work_route(inst);
 
 	ret = venus_pm_acquire_core(inst);
 	if (ret)
