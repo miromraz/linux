@@ -475,7 +475,7 @@ enum venus_inst_modes {
  * @flags:	bitmask flags describing current instance mode
  * @dpb_ids:	DPB buffer ID's
  * @enc_frames:	encoder input frames queued (timestamp ring slot)
- * @enc_ts_us:	encoder rate control clock, next input timestamp in us
+ * @enc_ts_us:	encoder rate control clock, last input timestamp in us
  * @enc_out_ts:	client timestamps of the encoder input buffers, by index
  * @enc_out_fw:	encoder input buffers that carry a clock timestamp
  */
