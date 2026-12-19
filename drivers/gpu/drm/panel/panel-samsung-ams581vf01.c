@@ -7,6 +7,7 @@
 #include <linux/delay.h>
 #include <linux/gpio/consumer.h>
 #include <linux/module.h>
+#include <linux/mutex.h>
 #include <linux/of.h>
 #include <linux/regulator/consumer.h>
 
@@ -26,6 +27,9 @@ struct ams581vf01 {
 	struct mipi_dsi_device *dsi;
 	struct gpio_desc *reset_gpio;
 	struct regulator_bulk_data *supplies;
+	/* Serialize brightness transfers with changes to bl_ready. */
+	struct mutex bl_lock;
+	bool bl_ready;
 };
 
 static const struct regulator_bulk_data ams581vf01_supplies[] = {
@@ -107,6 +111,12 @@ static void ams581vf01_off(struct ams581vf01 *ctx)
 	mipi_dsi_msleep(&dsi_ctx, 120);
 }
 
+static void ams581vf01_set_bl_ready(struct ams581vf01 *ctx, bool ready)
+{
+	guard(mutex)(&ctx->bl_lock);
+	ctx->bl_ready = ready;
+}
+
 static int ams581vf01_prepare(struct drm_panel *panel)
 {
 	struct ams581vf01 *ctx = to_ams581vf01(panel);
@@ -127,6 +137,8 @@ static int ams581vf01_prepare(struct drm_panel *panel)
 		return ret;
 	}
 
+	ams581vf01_set_bl_ready(ctx, true);
+
 	return 0;
 }
 
@@ -134,6 +146,7 @@ static int ams581vf01_unprepare(struct drm_panel *panel)
 {
 	struct ams581vf01 *ctx = to_ams581vf01(panel);
 
+	ams581vf01_set_bl_ready(ctx, false);
 	ams581vf01_off(ctx);
 
 	gpiod_set_value_cansleep(ctx->reset_gpio, 1);
@@ -173,18 +186,23 @@ static const struct drm_panel_funcs ams581vf01_panel_funcs = {
 static int ams581vf01_bl_update_status(struct backlight_device *bl)
 {
 	struct mipi_dsi_device *dsi = bl_get_data(bl);
+	struct ams581vf01 *ctx = mipi_dsi_get_drvdata(dsi);
 	u16 brightness = backlight_get_brightness(bl);
 	int ret;
+
+	guard(mutex)(&ctx->bl_lock);
+	/* The backlight core replays the cached level at panel enable. */
+	if (!ctx->bl_ready)
+		return 0;
 
 	dsi->mode_flags &= ~MIPI_DSI_MODE_LPM;
 
 	ret = mipi_dsi_dcs_set_display_brightness_large(dsi, brightness);
-	if (ret < 0)
-		return ret;
 
+	/* The init and off sequences must go out in LP mode, even after an error */
 	dsi->mode_flags |= MIPI_DSI_MODE_LPM;
 
-	return 0;
+	return ret < 0 ? ret : 0;
 }
 
 static const struct backlight_ops ams581vf01_bl_ops = {
@@ -229,6 +247,7 @@ static int ams581vf01_probe(struct mipi_dsi_device *dsi)
 		return dev_err_probe(dev, PTR_ERR(ctx->reset_gpio),
 					"Failed to get reset-gpios\n");
 
+	mutex_init(&ctx->bl_lock);
 	ctx->dsi = dsi;
 	mipi_dsi_set_drvdata(dsi, ctx);
 
@@ -259,6 +278,7 @@ static void ams581vf01_remove(struct mipi_dsi_device *dsi)
 {
 	struct ams581vf01 *ctx = mipi_dsi_get_drvdata(dsi);
 
+	ams581vf01_set_bl_ready(ctx, false);
 	drm_panel_remove(&ctx->panel);
 }
 
