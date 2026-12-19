@@ -370,6 +370,7 @@ struct clock_data {
 	unsigned long vpp_freq;
 	unsigned long vsp_freq;
 	unsigned long low_power_freq;
+	u32 work_route;
 };
 
 #define to_venus_buffer(ptr)	container_of(ptr, struct venus_buffer, vb)
