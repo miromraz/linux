@@ -520,7 +520,18 @@ static void dpu_encoder_phys_wb_handle_post_kickoff(
 static void dpu_encoder_phys_wb_enable(struct dpu_encoder_phys *phys_enc)
 {
 	DPU_DEBUG("[wb:%d]\n", phys_enc->hw_wb->idx - WB_0);
-	phys_enc->enable_state = DPU_ENC_ENABLED;
+
+	/*
+	 * dpu_encoder_helper_phys_cleanup() ends the previous session with a
+	 * CTL flush and start that nothing waits for. Reset the CTL before the
+	 * first kickoff, as the WB done timeout handler does, so that kickoff
+	 * does not time out. Not with CWB: there the CTL also drives the live
+	 * interface.
+	 */
+	if (dpu_encoder_helper_get_cwb_mask(phys_enc))
+		phys_enc->enable_state = DPU_ENC_ENABLED;
+	else
+		phys_enc->enable_state = DPU_ENC_ERR_NEEDS_HW_RESET;
 }
 /**
  * dpu_encoder_phys_wb_disable - disable writeback encoder
