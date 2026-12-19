@@ -84,6 +84,7 @@ enum camss_version {
 	CAMSS_2290,
 	CAMSS_6150,
 	CAMSS_6350,
+	CAMSS_7150,
 	CAMSS_7280,
 	CAMSS_8x16,
 	CAMSS_8x39,
@@ -165,6 +166,8 @@ struct parent_dev_ops {
 	int (*put)(struct camss *camss, int id);
 	void __iomem *(*get_base_address)(struct camss *camss, int id);
 };
+
+extern bool camss_titan170_pix;
 
 void camss_add_clock_margin(u64 *rate);
 int camss_enable_clocks(int nclocks, struct camss_clock *clock,

@@ -1,0 +1,359 @@
+// SPDX-License-Identifier: GPL-2.0-only
+/* Included from icp-ipe-stripe.c to check the firmware-private wire layout. */
+#include <crypto/sha2.h>
+#include <kunit/test.h>
+#include <linux/unaligned.h>
+
+struct ipe_native_geometry {
+	u32 width;
+	u32 height;
+	u32 bytes;
+	u32 used;
+	u32 cdm;
+	u32 pixels;
+	u16 stripes;
+	u16 radial_shift;
+	u16 radial_scale;
+};
+
+/* Measured original Pixel host outputs, not expectations computed by the DUT. */
+static const struct ipe_native_geometry ipe_native[] = {
+	{ 128, 96, 7984, 2924, 121184, 12288, 1, 0, 40 },
+	{ 1920, 1080, 13672, 6064, 229760, 2116800, 6, 8, 55 },
+	{ 2016, 1512, 14304, 6692, 241824, 3120768, 7, 8, 42 },
+	{ 3264, 2448, 18096, 8576, 314208, 8166528, 10, 9, 32 },
+	{ 4032, 3024, 20624, 10460, 362464, 12483072, 13, 10, 42 },
+};
+
+static void ipe_stripe_native_sizes(struct kunit *test)
+{
+	struct icp_ipe_stripe_info info;
+	unsigned int i;
+
+	for (i = 0; i < ARRAY_SIZE(ipe_native); i++) {
+		const struct ipe_native_geometry *native = &ipe_native[i];
+
+		KUNIT_ASSERT_EQ(test, icp_ipe_stripe_generate(NULL, 0, native->width,
+						    native->height, 0, &info), -ENOSPC);
+		KUNIT_EXPECT_EQ(test, info.bytes, native->bytes);
+		KUNIT_EXPECT_EQ(test, info.used_bytes, native->used);
+		KUNIT_EXPECT_EQ(test, info.cdm_bytes, native->cdm);
+		KUNIT_EXPECT_EQ(test, info.work_pixels, native->pixels);
+		KUNIT_EXPECT_EQ(test, info.stripes, native->stripes);
+	}
+}
+
+static void ipe_stripe_native_fields(struct kunit *test)
+{
+	struct icp_ipe_stripe_info info;
+	struct ipe_striping *data;
+	u8 *raw;
+	unsigned int i;
+
+	data = kunit_kzalloc(test, 20624, GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, data);
+	raw = (u8 *)data;
+	KUNIT_ASSERT_EQ(test, icp_ipe_stripe_generate(data, 20624, 4032, 3024, 0, &info), 0);
+	/* Firmware offsets checked independently of the host C declarations. */
+	KUNIT_EXPECT_EQ(test, get_unaligned_le16(raw + 4), 20);
+	KUNIT_EXPECT_EQ(test, get_unaligned_le32(raw + 428), 22);
+	KUNIT_EXPECT_EQ(test, get_unaligned_le32(raw + 436), 2272);
+	KUNIT_EXPECT_EQ(test, get_unaligned_le32(raw + 1688), 12483072);
+	KUNIT_EXPECT_EQ(test, get_unaligned_le32(raw + 1820), 190U << 16);
+	KUNIT_EXPECT_EQ(test, get_unaligned_le16(raw + 2296), 3716);
+	KUNIT_EXPECT_EQ(test, get_unaligned_le16(raw + 2298), 4031);
+	KUNIT_EXPECT_EQ(test, get_unaligned_le16(raw + 2312), 3720);
+	KUNIT_EXPECT_EQ(test, get_unaligned_le16(raw + 2314), 4031);
+	for (i = 0; i < info.stripes; i++) {
+		const struct ipe_stripe *stripe = &data->stripes[i];
+
+		KUNIT_EXPECT_EQ(test, le16_to_cpu(stripe->asf.radial_shift), 10);
+		KUNIT_EXPECT_EQ(test, le16_to_cpu(stripe->asf.radial_scale), 42);
+		KUNIT_EXPECT_EQ(test, le16_to_cpu(stripe->hnr.radial.scale), 42);
+	}
+	KUNIT_EXPECT_EQ(test, le32_to_cpu(data->stripes[12].asf.radius_squared), 6350400);
+	KUNIT_EXPECT_EQ(test, le32_to_cpu(data->stripes[12].hnr.radial.radius_squared), 6336296);
+}
+
+static void ipe_stripe_radial_profiles(struct kunit *test)
+{
+	struct icp_ipe_stripe_info info;
+	unsigned int i;
+	int ret;
+
+	for (i = 0; i < ARRAY_SIZE(ipe_native); i++) {
+		const struct ipe_native_geometry *native = &ipe_native[i];
+		struct ipe_striping *data;
+
+		data = kunit_kzalloc(test, native->bytes, GFP_KERNEL);
+		KUNIT_ASSERT_NOT_NULL(test, data);
+		ret = icp_ipe_stripe_generate(data, native->bytes, native->width,
+					      native->height, 0, &info);
+		KUNIT_ASSERT_EQ(test, ret, 0);
+		KUNIT_EXPECT_EQ(test, le16_to_cpu(data->stripes[0].asf.radial_shift),
+				native->radial_shift);
+		KUNIT_EXPECT_EQ(test, le16_to_cpu(data->stripes[0].asf.radial_scale),
+				native->radial_scale);
+	}
+}
+
+static void ipe_stripe_output_partition(struct kunit *test)
+{
+	struct icp_ipe_stripe_info info;
+	unsigned int i, j;
+
+	for (i = 0; i < ARRAY_SIZE(ipe_native); i++) {
+		const struct ipe_native_geometry *native = &ipe_native[i];
+		struct ipe_striping *data;
+		u32 output_end = native->width;
+		u32 work = 0;
+
+		data = kunit_kzalloc(test, native->bytes, GFP_KERNEL);
+		KUNIT_ASSERT_NOT_NULL(test, data);
+		KUNIT_ASSERT_EQ(test, icp_ipe_stripe_generate(data, native->bytes,
+						    native->width, native->height, 0, &info), 0);
+		for (j = 0; j < info.stripes; j++) {
+			const struct ipe_stripe *stripe = &data->stripes[j];
+			u32 start = le16_to_cpu(stripe->pixels[4].first);
+			u32 end = le16_to_cpu(stripe->pixels[4].last) + 1;
+			u32 fetch_start = le16_to_cpu(stripe->pixels[0].first);
+			u32 fetch_end = le16_to_cpu(stripe->pixels[0].last) + 1;
+
+			KUNIT_EXPECT_EQ(test, end, output_end);
+			KUNIT_EXPECT_LT(test, start, end);
+			KUNIT_EXPECT_EQ(test, start - fetch_start, start ? 4 : 0);
+			KUNIT_EXPECT_EQ(test, fetch_end - end, end == native->width ? 0 : 4);
+			KUNIT_EXPECT_EQ(test, stripe->edge[0][0], !start);
+			KUNIT_EXPECT_EQ(test, stripe->edge[0][1], !j);
+			work += le32_to_cpu(stripe->work_pixels);
+			output_end = start;
+		}
+		KUNIT_EXPECT_EQ(test, output_end, 0);
+		KUNIT_EXPECT_EQ(test, work, native->pixels);
+	}
+}
+
+/* SHA-256 of the whole striping buffer, measured with the original routine, ASF and ANR on. */
+struct ipe_asf_geometry {
+	u32 asf;
+	u32 margin;
+	u32 width;
+	u32 height;
+	u16 stripes;
+	u32 pixels;
+	const char *sha256;
+};
+
+static const struct ipe_asf_geometry ipe_asf_native[] = {
+	{ 1, 8, 1920, 1080, 6, 2160000,
+	  "0c9ef99ff37afcee312378c17e53d25e6609979e556d90cfcbc415dbf92060f9" },
+	{ 1, 8, 2016, 1512, 7, 3193344,
+	  "516f3b0e697823ed1c76e4f8a9c18e8433ea967e10e523c8610a25dfe75e6f16" },
+	{ 1, 8, 3264, 2448, 11, 8381952,
+	  "d1bde4f28e855c0593a8d014d86c7cd93e021b1cb628fd4f94956cacd022439f" },
+	{ 1, 8, 4032, 3024, 13, 12773376,
+	  "1726da7b3430afa1a0368c4d74061823d52f38f549572a5ab27dd2e9bbcbde5f" },
+	{ 2, 10, 1920, 1080, 7, 2203200,
+	  "0a8772987b49e808b3b41b2253638e7675ffd3eec4fad7aade34dbaa8fa5b44e" },
+	{ 2, 10, 2016, 1512, 7, 3229632,
+	  "fab714dc16284c45685c001f99b833c65a1b41789cc88b91f2087d5c15cab4e1" },
+	{ 2, 10, 3264, 2448, 11, 8479872,
+	  "367d29c4823563a898ee1336639a55cd6a94a14bbbaad1d11bc9a0f6360bf36f" },
+	{ 2, 10, 4032, 3024, 13, 12918528,
+	  "1ef7db00a68791d47f5b203073d00e9cb599a1c350a10e0a3afd2aca8c8fd4e9" },
+	{ 4, 12, 1920, 1080, 7, 2229120,
+	  "940bde1044bae1565fdd528a3377944da208f6c6297da17be39ba29694e14e32" },
+	{ 4, 12, 2016, 1512, 7, 3265920,
+	  "af73462a8b615f89fb7994101f2d4df0528e317407c04dbf6386a85498f14b63" },
+	{ 4, 12, 3264, 2448, 11, 8577792,
+	  "e5961b8ee053967cdb684f27bcebc6017b640f1a8a8195cf3cb6e431a3b8c2cb" },
+	{ 4, 12, 4032, 3024, 13, 13063680,
+	  "9a64d23f40f97f639453e0710aa84d594accc5af9e0f3a806f0357559193e3f9" },
+	{ 8, 8, 1920, 1080, 6, 2160000,
+	  "0c9ef99ff37afcee312378c17e53d25e6609979e556d90cfcbc415dbf92060f9" },
+	{ 8, 8, 2016, 1512, 7, 3193344,
+	  "516f3b0e697823ed1c76e4f8a9c18e8433ea967e10e523c8610a25dfe75e6f16" },
+	{ 8, 8, 3264, 2448, 11, 8381952,
+	  "d1bde4f28e855c0593a8d014d86c7cd93e021b1cb628fd4f94956cacd022439f" },
+	{ 8, 8, 4032, 3024, 13, 12773376,
+	  "1726da7b3430afa1a0368c4d74061823d52f38f549572a5ab27dd2e9bbcbde5f" },
+	{ 9, 12, 1920, 1080, 7, 2229120,
+	  "2989d48bdb03fd7dd9efa4bf8124a292bdc4d34f35eb9e58ff22421b27434da7" },
+	{ 9, 12, 2016, 1512, 7, 3265920,
+	  "28d50cc45dc40d669c9595fc6b5ec503567e666addb4d326aafc5194f6a5bb60" },
+	{ 9, 12, 3264, 2448, 11, 8577792,
+	  "2f044fe951eee485fdcb87dd1081019246b1321e9f9e2fbc4051f508c6cfbdb7" },
+	{ 9, 12, 4032, 3024, 13, 13063680,
+	  "73030239e864d5da19400f1613d82bc485bd76a22312caa3d66f43a25dc98b46" },
+	{ 10, 14, 1920, 1080, 7, 2255040,
+	  "72f5f33051ca39005ab4447993291f25ae95f9531e8a2d528f1f2ad3e225d7d3" },
+	{ 10, 14, 2016, 1512, 7, 3302208,
+	  "de825060d6904749197e2b42a616a6f4ad6070757ccabfe19ef55ea823baa3e1" },
+	{ 10, 14, 3264, 2448, 11, 8675712,
+	  "6db605f215094974a48ceee803ee2c605fe21736ebac04f425b280da22d9491b" },
+	{ 10, 14, 4032, 3024, 14, 13293504,
+	  "e000969ead2e3a64cb166dcb813266464ccfbeac55bde0149a4ed80cc0bfba69" },
+	{ 12, 16, 1920, 1080, 7, 2280960,
+	  "7574ad3b3e279e18d16ba3a4a398bd6401a8c29321c19d20d1ed146cf170f387" },
+	{ 12, 16, 2016, 1512, 7, 3338496,
+	  "71b78a4e4a2ac6b6d873f20e140914e9a1ab1789d67d7601ec857c9c1a675391" },
+	{ 12, 16, 3264, 2448, 11, 8773632,
+	  "501b45b014327488c0062c113a4d5a2b37cb67768229c6183733648ec58ca94f" },
+	{ 12, 16, 4032, 3024, 14, 13450752,
+	  "378988c50cf8ce7f29247d3320a4762c571f5483fa78542abe27ac18070d3e36" },
+	{ 15, 16, 1920, 1080, 7, 2280960,
+	  "7574ad3b3e279e18d16ba3a4a398bd6401a8c29321c19d20d1ed146cf170f387" },
+	{ 15, 16, 2016, 1512, 7, 3338496,
+	  "71b78a4e4a2ac6b6d873f20e140914e9a1ab1789d67d7601ec857c9c1a675391" },
+	{ 15, 16, 3264, 2448, 11, 8773632,
+	  "501b45b014327488c0062c113a4d5a2b37cb67768229c6183733648ec58ca94f" },
+	{ 15, 16, 4032, 3024, 14, 13450752,
+	  "378988c50cf8ce7f29247d3320a4762c571f5483fa78542abe27ac18070d3e36" },
+	{ 16, 16, 1920, 1080, 7, 2280960,
+	  "4a6066121d166ab391641f81492ec5df4e702825d8bb661d5778f21b86ba70fb" },
+	{ 16, 16, 2016, 1512, 7, 3338496,
+	  "b45922dcd9a6710944a3d2c1b6a492475194209243305adaaf92a16829a236d2" },
+	{ 16, 16, 3264, 2448, 11, 8773632,
+	  "bd85260f42c806a0343301c746f101f39bf5482b339e5388c0f3b159af31ecd6" },
+	{ 16, 16, 4032, 3024, 14, 13450752,
+	  "ee279fdc6380cfc877e6c135302a41037714bc57e723c560610b9f6b4a303860" },
+	{ 17, 20, 2016, 1512, 7, 3411072,
+	  "53334d72cd762fdbda6ebf417f24b99d71c7a3783fd182fbe33fd0d111b23743" },
+	{ 17, 20, 4032, 3024, 14, 13765248,
+	  "1472921e2a32d698b9ee8b203d398e49dc1ea554a949835c1303ed5f8c62f703" },
+	{ 26, 26, 2016, 1512, 8, 3598560,
+	  "4022fb00f11d1f85ccd43639798678047e8025a7f6c6727b7d2ed805d82ae3e7" },
+	{ 26, 26, 4032, 3024, 15, 14394240,
+	  "9e165aecd56b5d5913ef9ba3c339bf4c6e98a7dd2973258595e5f48b3f86b5c2" },
+	{ 31, 28, 1920, 1080, 7, 2436480,
+	  "23ca4361584d5c401f6e6738ceb5fbb1e4923f6cffe5a9d39b1046ddfa6026a5" },
+	{ 31, 28, 2016, 1512, 8, 3640896,
+	  "191161c6f483f8dd6d8babd31772e2bb0c9ca3cea50d4cddefb5f60e3561b04e" },
+	{ 31, 28, 3264, 2448, 12, 9498240,
+	  "25ba8c76cf9e0108848cc76b866562519d64e7f61cbd06b286632730e07ab65e" },
+	{ 31, 28, 4032, 3024, 15, 14563584,
+	  "428da5e188279446211dcbd5f35e352c911951b801804f53fe4df938f5234fac" },
+};
+
+static void ipe_stripe_asf_native(struct kunit *test)
+{
+	unsigned int i, j;
+	int ret;
+
+	for (i = 0; i < ARRAY_SIZE(ipe_asf_native); i++) {
+		const struct ipe_asf_geometry *n = &ipe_asf_native[i];
+		struct icp_ipe_stripe_info info, check;
+		struct ipe_striping *data;
+		u8 digest[SHA256_DIGEST_SIZE];
+		char hex[2 * SHA256_DIGEST_SIZE + 1];
+		u32 output_end = n->width;
+
+		ret = icp_ipe_stripe_generate(NULL, 0, n->width, n->height, n->asf, &info);
+		KUNIT_ASSERT_EQ(test, ret, -ENOSPC);
+		data = kunit_kzalloc(test, info.bytes, GFP_KERNEL);
+		KUNIT_ASSERT_NOT_NULL(test, data);
+		ret = icp_ipe_stripe_generate(data, info.bytes, n->width, n->height, n->asf,
+					      &info);
+		KUNIT_ASSERT_EQ(test, ret, 0);
+		KUNIT_EXPECT_EQ(test, info.stripes, n->stripes);
+		KUNIT_EXPECT_EQ(test, info.work_pixels, n->pixels);
+		sha256((const u8 *)data, info.bytes, digest);
+		snprintf(hex, sizeof(hex), "%*phN", (int)sizeof(digest), digest);
+		KUNIT_EXPECT_STREQ(test, hex, n->sha256);
+		ret = icp_ipe_stripe_validate(data, info.bytes, n->width, n->height, n->asf,
+					      &check);
+		KUNIT_EXPECT_EQ(test, ret, 0);
+		ret = icp_ipe_stripe_validate(data, info.bytes, n->width, n->height, 0, &check);
+		KUNIT_EXPECT_EQ(test, ret, -EINVAL);
+		for (j = 0; j < info.stripes; j++) {
+			const struct ipe_stripe *stripe = &data->stripes[j];
+			u32 start = le16_to_cpu(stripe->pixels[4].first);
+			u32 end = le16_to_cpu(stripe->pixels[4].last) + 1;
+			u32 fetch_start = le16_to_cpu(stripe->pixels[0].first);
+			u32 fetch_end = le16_to_cpu(stripe->pixels[0].last) + 1;
+
+			KUNIT_EXPECT_EQ(test, end, output_end);
+			KUNIT_EXPECT_EQ(test, start - fetch_start, start ? n->margin : 0);
+			KUNIT_EXPECT_EQ(test, fetch_end - end,
+					end == n->width ? 0 : n->margin);
+			output_end = start;
+		}
+		KUNIT_EXPECT_EQ(test, output_end, 0);
+	}
+}
+
+static void ipe_stripe_asf_flags(struct kunit *test)
+{
+	struct icp_ipe_stripe_info info;
+	int ret;
+
+	ret = icp_ipe_stripe_generate(NULL, 0, 2016, 1512, BIT(5), &info);
+	KUNIT_EXPECT_EQ(test, ret, -EINVAL);
+	/* 128x96 is one stripe at any margin. */
+	ret = icp_ipe_stripe_generate(NULL, 0, 128, 96, ICP_IPE_STRIPE_ASF_MASK, &info);
+	KUNIT_EXPECT_EQ(test, ret, -ENOSPC);
+	KUNIT_EXPECT_EQ(test, info.stripes, 1);
+	KUNIT_EXPECT_EQ(test, info.work_pixels, 12288);
+}
+
+static void ipe_stripe_failure_preserves_output(struct kunit *test)
+{
+	struct icp_ipe_stripe_info info;
+	u8 *data;
+	unsigned int i;
+
+	data = kunit_kmalloc(test, 7984, GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, data);
+	memset(data, 0xa5, 7984);
+	KUNIT_EXPECT_EQ(test, icp_ipe_stripe_generate(data, 7983, 128, 96, 0, &info), -ENOSPC);
+	KUNIT_EXPECT_EQ(test, info.bytes, 7984);
+	KUNIT_EXPECT_EQ(test, icp_ipe_stripe_generate(data, 7984, 130, 96, 0, &info), -EOPNOTSUPP);
+	KUNIT_EXPECT_EQ(test, info.bytes, 0);
+	KUNIT_EXPECT_EQ(test, icp_ipe_stripe_generate(data + 1, 7984, 128, 96, 0, &info), -EINVAL);
+	KUNIT_EXPECT_EQ(test, icp_ipe_stripe_generate(data, 7984, 128, 96, 0, NULL), -EINVAL);
+	for (i = 0; i < 7984; i++)
+		KUNIT_ASSERT_EQ(test, data[i], 0xa5);
+}
+
+static void ipe_stripe_rejects_noncanonical(struct kunit *test)
+{
+	/* Count, relative formats, fetch, module enable, unused pass and slack. */
+	static const unsigned int offsets[] = { 16, 428, 2296, 2912, 440, 7983 };
+	struct icp_ipe_stripe_info info;
+	u8 *data;
+	unsigned int i;
+	int ret;
+
+	data = kunit_kzalloc(test, 7984, GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, data);
+	KUNIT_ASSERT_EQ(test, icp_ipe_stripe_generate(data, 7984, 128, 96, 0, &info), 0);
+	KUNIT_EXPECT_EQ(test, icp_ipe_stripe_validate(data, 7984, 128, 96, 0, &info), 0);
+	for (i = 0; i < ARRAY_SIZE(offsets); i++) {
+		data[offsets[i]] ^= 1;
+		ret = icp_ipe_stripe_validate(data, 7984, 128, 96, 0, &info);
+		KUNIT_EXPECT_EQ(test, ret, -EINVAL);
+		KUNIT_EXPECT_EQ(test, info.bytes, 0);
+		data[offsets[i]] ^= 1;
+	}
+	KUNIT_EXPECT_EQ(test, icp_ipe_stripe_validate(data, 7983, 128, 96, 0, &info), -EINVAL);
+	KUNIT_EXPECT_EQ(test, icp_ipe_stripe_validate(NULL, 7984, 128, 96, 0, &info), -EINVAL);
+}
+
+static struct kunit_case ipe_stripe_cases[] = {
+	KUNIT_CASE(ipe_stripe_native_sizes),
+	KUNIT_CASE(ipe_stripe_native_fields),
+	KUNIT_CASE(ipe_stripe_radial_profiles),
+	KUNIT_CASE(ipe_stripe_output_partition),
+	KUNIT_CASE(ipe_stripe_asf_native),
+	KUNIT_CASE(ipe_stripe_asf_flags),
+	KUNIT_CASE(ipe_stripe_failure_preserves_output),
+	KUNIT_CASE(ipe_stripe_rejects_noncanonical),
+	{}
+};
+
+static struct kunit_suite ipe_stripe_suite = {
+	.name = "qcom-icp-ipe-stripe",
+	.test_cases = ipe_stripe_cases,
+};
+
+kunit_test_suite(ipe_stripe_suite);

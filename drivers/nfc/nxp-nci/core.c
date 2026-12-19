@@ -123,6 +123,78 @@ static const struct nci_driver_ops nxp_nci_core_ops[] = {
 	},
 };
 
+/*
+ * NCI leaves RF protocol values 0x80-0xff to the controller vendor, so the core
+ * hands them back to us. The ST54J reports MIFARE Classic as 0x90: a card that
+ * activates with it answers ATQA 0x0004 / SAK 0x08, which is MIFARE Classic 1K.
+ * Without this mapping the core has no protocol to offer and drops the target
+ * with "the target found does not have the desired protocol", even though the
+ * controller activated it and granted a data connection.
+ */
+#define ST54J_RF_PROTOCOL_MIFARE_CLASSIC 0x90
+
+static __u32 nxp_nci_st54j_get_rfprotocol(struct nci_dev *ndev,
+					  __u8 rf_protocol)
+{
+	if (rf_protocol == ST54J_RF_PROTOCOL_MIFARE_CLASSIC)
+		return NFC_PROTO_MIFARE_MASK;
+
+	return 0;
+}
+
+/*
+ * After CORE_INIT the ST54J must be switched to NFC mode ON with a proprietary
+ * command, as ST's own stack does. Without it the controller stays usable for a
+ * few seconds and then drops into a low-power state from which it no longer
+ * acknowledges its I2C address, so every later command fails with -ENXIO until
+ * VEN is cycled.
+ *
+ * The controller answers the command with a response and then resets itself,
+ * announcing it with CORE_RESET_NTF. The response therefore only completes the
+ * request on error; on success the core's CORE_RESET_NTF handler completes it,
+ * and the controller is then initialised again.
+ */
+#define ST54J_PROP_NFC_MODE_OID		0x02
+#define ST54J_PROP_NFC_MODE_SET		0x02
+#define ST54J_NFC_MODE_ON		0x01
+
+static int nxp_nci_st54j_prop_mode_rsp(struct nci_dev *ndev,
+				       struct sk_buff *skb)
+{
+	if (skb->data[0] != NCI_STATUS_OK)
+		nci_req_complete(ndev, skb->data[0]);
+
+	return 0;
+}
+
+static const struct nci_driver_ops nxp_nci_st54j_prop_ops[] = {
+	{
+		.opcode = nci_opcode_pack(NCI_GID_PROPRIETARY,
+					  ST54J_PROP_NFC_MODE_OID),
+		.rsp = nxp_nci_st54j_prop_mode_rsp,
+	},
+};
+
+static int nxp_nci_st54j_post_setup(struct nci_dev *ndev)
+{
+	static const __u8 mode_on[] = { ST54J_PROP_NFC_MODE_SET,
+					ST54J_NFC_MODE_ON };
+	struct nci_core_init_v2_cmd init = {
+		.feature1 = NCI_FEATURE_DISABLE,
+		.feature2 = NCI_FEATURE_DISABLE,
+	};
+	int r;
+
+	r = nci_prop_cmd(ndev, ST54J_PROP_NFC_MODE_OID, sizeof(mode_on),
+			 mode_on);
+	if (r)
+		return r;
+
+	return nci_core_cmd(ndev, NCI_OP_CORE_INIT_CMD, sizeof(init),
+			    (__u8 *)&init);
+}
+
+/* NXP controllers: reachable firmware-download mode, no vendor RF protocols. */
 static const struct nci_ops nxp_nci_ops = {
 	.open = nxp_nci_open,
 	.close = nxp_nci_close,
@@ -132,13 +204,35 @@ static const struct nci_ops nxp_nci_ops = {
 	.n_core_ops = ARRAY_SIZE(nxp_nci_core_ops),
 };
 
+/*
+ * The ST54J has no NXP firmware-download mode, so .fw_download is left out and
+ * the NFC core never offers it (a download would otherwise push NXP vendor
+ * frames to the ST part). It does report a proprietary RF protocol to map, and
+ * needs NFC mode switched on after CORE_INIT.
+ */
+static const struct nci_ops nxp_nci_st54j_ops = {
+	.open = nxp_nci_open,
+	.close = nxp_nci_close,
+	.send = nxp_nci_send,
+	.post_setup = nxp_nci_st54j_post_setup,
+	.get_rfprotocol = nxp_nci_st54j_get_rfprotocol,
+	.prop_ops = nxp_nci_st54j_prop_ops,
+	.n_prop_ops = ARRAY_SIZE(nxp_nci_st54j_prop_ops),
+	.core_ops = nxp_nci_core_ops,
+	.n_core_ops = ARRAY_SIZE(nxp_nci_core_ops),
+};
+
 int nxp_nci_probe(void *phy_id, struct device *pdev,
 		  const struct nxp_nci_phy_ops *phy_ops,
-		  unsigned int max_payload,
+		  unsigned int max_payload, enum nxp_nci_variant variant,
 		  struct nci_dev **ndev)
 {
+	const struct nci_ops *ops = &nxp_nci_ops;
 	struct nxp_nci_info *info;
 	int r;
+
+	if (variant == NXP_NCI_ST54J)
+		ops = &nxp_nci_st54j_ops;
 
 	info = devm_kzalloc_obj(pdev, struct nxp_nci_info);
 	if (!info)
@@ -160,7 +254,7 @@ int nxp_nci_probe(void *phy_id, struct device *pdev,
 
 	info->mode = NXP_NCI_MODE_COLD;
 
-	info->ndev = nci_allocate_device(&nxp_nci_ops, NXP_NCI_NFC_PROTOCOLS,
+	info->ndev = nci_allocate_device(ops, NXP_NCI_NFC_PROTOCOLS,
 					 NXP_NCI_HDR_LEN, 0);
 	if (!info->ndev)
 		return -ENOMEM;
@@ -186,15 +280,22 @@ void nxp_nci_remove(struct nci_dev *ndev)
 		nxp_nci_fw_work_complete(info, -ESHUTDOWN);
 	cancel_work_sync(&info->fw_info.work);
 
+	/*
+	 * Not under info_lock: if the device is up, unregistering closes it,
+	 * which resets the controller (the IRQ thread takes info_lock to
+	 * deliver the response) and then calls nxp_nci_close(), which takes
+	 * info_lock itself.
+	 */
+	nci_unregister_device(ndev);
+
 	mutex_lock(&info->info_lock);
 
 	if (info->phy_ops->set_mode)
 		info->phy_ops->set_mode(info->phy_id, NXP_NCI_MODE_COLD);
 
-	nci_unregister_device(ndev);
-	nci_free_device(ndev);
-
 	mutex_unlock(&info->info_lock);
+
+	nci_free_device(ndev);
 }
 EXPORT_SYMBOL(nxp_nci_remove);
 

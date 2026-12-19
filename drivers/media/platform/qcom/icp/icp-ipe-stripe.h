@@ -1,0 +1,33 @@
+/* SPDX-License-Identifier: GPL-2.0-only */
+#ifndef QCOM_ICP_IPE_STRIPE_H
+#define QCOM_ICP_IPE_STRIPE_H
+
+#include <linux/bits.h>
+#include <linux/types.h>
+
+/* ASF modules that widen the stripe overlap; the stripes depend on nothing else of ASF. */
+#define ICP_IPE_STRIPE_ASF_LAYER1	BIT(0)
+#define ICP_IPE_STRIPE_ASF_LAYER2	BIT(1)
+#define ICP_IPE_STRIPE_ASF_CONTRAST	BIT(2)
+#define ICP_IPE_STRIPE_ASF_EDGE_ALIGN	BIT(3)
+#define ICP_IPE_STRIPE_ASF_MASK		GENMASK(3, 0)
+/* The ANR full pass adds 12 pixels of fetch margin on each side (measured with the original routine). */
+#define ICP_IPE_STRIPE_ANR		BIT(4)
+#define ICP_IPE_STRIPE_MASK		GENMASK(4, 0)
+
+/* First-frame, unscaled, linear NV12 with the optional IQ modules disabled except ASF. */
+struct icp_ipe_stripe_info {
+	size_t bytes;
+	u32 used_bytes;
+	u32 cdm_bytes;
+	u32 work_pixels;
+	u16 stripes;
+};
+
+/* NULL/short data returns -ENOSPC with info filled and no output writes. */
+int icp_ipe_stripe_generate(void *data, size_t capacity, u32 width, u32 height,
+			    u32 asf, struct icp_ipe_stripe_info *info);
+int icp_ipe_stripe_validate(const void *data, size_t bytes, u32 width, u32 height,
+			    u32 asf, struct icp_ipe_stripe_info *info);
+
+#endif

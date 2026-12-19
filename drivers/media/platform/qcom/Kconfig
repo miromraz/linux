@@ -3,5 +3,9 @@
 comment "Qualcomm media platform drivers"
 
 source "drivers/media/platform/qcom/camss/Kconfig"
+source "drivers/media/platform/qcom/fd/Kconfig"
+source "drivers/media/platform/qcom/icp/Kconfig"
 source "drivers/media/platform/qcom/iris/Kconfig"
+source "drivers/media/platform/qcom/jpeg/Kconfig"
+source "drivers/media/platform/qcom/sde-rot/Kconfig"
 source "drivers/media/platform/qcom/venus/Kconfig"

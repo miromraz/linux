@@ -7,6 +7,7 @@
 #include <linux/clk-provider.h>
 #include <linux/module.h>
 #include <linux/platform_device.h>
+#include <linux/pm_runtime.h>
 #include <linux/regmap.h>
 
 #include <dt-bindings/clock/qcom,sm7150-camcc.h>
@@ -1840,7 +1841,7 @@ static struct gdsc camcc_bps_gdsc = {
 	.pd = {
 		.name = "camcc_bps_gdsc",
 	},
-	.flags = HW_CTRL | POLL_CFG_GDSCR,
+	.flags = HW_CTRL_TRIGGER | POLL_CFG_GDSCR,
 	.parent = &camcc_titan_top_gdsc.pd,
 	.pwrsts = PWRSTS_OFF_ON,
 };
@@ -1870,7 +1871,7 @@ static struct gdsc camcc_ipe_0_gdsc = {
 	.pd = {
 		.name = "camcc_ipe_0_gdsc",
 	},
-	.flags = HW_CTRL | POLL_CFG_GDSCR,
+	.flags = HW_CTRL_TRIGGER | POLL_CFG_GDSCR,
 	.parent = &camcc_titan_top_gdsc.pd,
 	.pwrsts = PWRSTS_OFF_ON,
 };
@@ -1880,7 +1881,7 @@ static struct gdsc camcc_ipe_1_gdsc = {
 	.pd = {
 		.name = "camcc_ipe_1_gdsc",
 	},
-	.flags = HW_CTRL | POLL_CFG_GDSCR,
+	.flags = HW_CTRL_TRIGGER | POLL_CFG_GDSCR,
 	.parent = &camcc_titan_top_gdsc.pd,
 	.pwrsts = PWRSTS_OFF_ON,
 };
@@ -2037,10 +2038,29 @@ MODULE_DEVICE_TABLE(of, camcc_sm7150_match_table);
 static int camcc_sm7150_probe(struct platform_device *pdev)
 {
 	struct regmap *regmap;
+	int ret;
+
+	/*
+	 * camcc_pll2 is an Agera PLL registered with the Fabia register
+	 * offsets, so qcom_clk_alpha_pll_configure() (which selects the
+	 * configure routine from ->regs) would misconfigure it. Keep the
+	 * explicit configuration here rather than the desc->driver_data path,
+	 * and enable runtime PM by hand so the register writes below run with
+	 * the power domain resumed.
+	 */
+	ret = devm_pm_runtime_enable(&pdev->dev);
+	if (ret)
+		return ret;
+
+	ret = pm_runtime_resume_and_get(&pdev->dev);
+	if (ret)
+		return ret;
 
 	regmap = qcom_cc_map(pdev, &camcc_sm7150_desc);
-	if (IS_ERR(regmap))
+	if (IS_ERR(regmap)) {
+		pm_runtime_put(&pdev->dev);
 		return PTR_ERR(regmap);
+	}
 
 	clk_fabia_pll_configure(&camcc_pll0, regmap, &camcc_pll0_config);
 	clk_fabia_pll_configure(&camcc_pll1, regmap, &camcc_pll1_config);
@@ -2048,7 +2068,11 @@ static int camcc_sm7150_probe(struct platform_device *pdev)
 	clk_fabia_pll_configure(&camcc_pll3, regmap, &camcc_pll3_config);
 	clk_fabia_pll_configure(&camcc_pll4, regmap, &camcc_pll3_config);
 
-	return qcom_cc_really_probe(&pdev->dev, &camcc_sm7150_desc, regmap);
+	ret = qcom_cc_really_probe(&pdev->dev, &camcc_sm7150_desc, regmap);
+
+	pm_runtime_put(&pdev->dev);
+
+	return ret;
 }
 
 static struct platform_driver camcc_sm7150_driver = {

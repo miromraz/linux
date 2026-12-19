@@ -7,6 +7,7 @@
  * Copyright (c) 2011-2015, The Linux Foundation. All rights reserved.
  * Copyright (C) 2015-2018 Linaro Ltd.
  */
+#define DEBUG
 #include <linux/clk.h>
 #include <linux/completion.h>
 #include <linux/interrupt.h>
@@ -27,7 +28,7 @@
 #include "camss.h"
 
 /* offset of CSID registers in VFE region for VFE 480 */
-#define VFE_480_CSID_OFFSET 0x1200
+#define VFE_480_CSID_OFFSET 0x4000
 #define VFE_480_LITE_CSID_OFFSET 0x200
 
 #define CSID_HW_VERSION		0x0
@@ -591,6 +592,15 @@ static int csid_set_clock_rates(struct csid_device *csid)
 				return ret;
 			}
 		} else if (clock->nfreqs) {
+			/*
+			 * The VFE is powered first and sizes its shared core
+			 * clock for its lines; the PIX pipeline takes a pixel
+			 * per clock and must not be pulled back to freq[0].
+			 */
+			if (csid->res->has_ipp && camss_titan170_pix &&
+			    clk_get_rate(clock->clk) >= clock->freq[0])
+				continue;
+
 			clk_set_rate(clock->clk, clock->freq[0]);
 		}
 	}
@@ -737,6 +747,9 @@ static int csid_set_power(struct v4l2_subdev *sd, int on)
 
 		csid->res->hw_ops->hw_version(csid);
 	} else {
+		/* Restore a diagnostic left active by an incomplete stream unwind. */
+		if (csid->res->hw_ops->set_stream_irq_diag)
+			csid->res->hw_ops->set_stream_irq_diag(csid, false);
 		disable_irq(csid->irq);
 		camss_disable_clocks(csid->nclocks, csid->clock);
 		regulator_bulk_disable(csid->num_supplies,
@@ -777,10 +790,31 @@ static int csid_set_stream(struct v4l2_subdev *sd, int enable)
 			return -ENOLINK;
 	}
 
+	if (!enable && csid->res->hw_ops->trace_stream_state)
+		csid->res->hw_ops->trace_stream_state(csid, false);
+	if (!enable && csid->res->hw_ops->set_stream_irq_diag)
+		csid->res->hw_ops->set_stream_irq_diag(csid, false);
+
+	/*
+	 * A stop or start unwind must halt every enabled path, RDI and PIX,
+	 * so that no frame reaches the VFE after it stopped; configure again
+	 * on the next start.
+	 */
+	if (!enable) {
+		csid->res->hw_ops->configure_stream(csid, 0);
+		csid->phy.need_vc_update = true;
+		return 0;
+	}
+
 	if (csid->phy.need_vc_update) {
 		csid->res->hw_ops->configure_stream(csid, enable);
 		csid->phy.need_vc_update = false;
 	}
+
+	if (enable && csid->res->hw_ops->set_stream_irq_diag)
+		csid->res->hw_ops->set_stream_irq_diag(csid, true);
+	if (enable && csid->res->hw_ops->trace_stream_state)
+		csid->res->hw_ops->trace_stream_state(csid, true);
 
 	return 0;
 }
@@ -1052,8 +1086,9 @@ static int csid_set_test_pattern(struct csid_device *csid, s32 value)
 	struct csid_testgen_config *tg = &csid->testgen;
 
 	/* If CSID is linked to CSIPHY, do not allow to enable test generator */
-	if (value && media_pad_remote_pad_first(&csid->pads[MSM_CSID_PAD_SINK]))
+	if (value && media_pad_remote_pad_first(&csid->pads[MSM_CSID_PAD_SINK])) {
 		return -EBUSY;
+	}
 
 	tg->enabled = !!value;
 
@@ -1114,7 +1149,7 @@ int msm_csid_subdev_init(struct camss *camss, struct csid_device *csid,
 
 	/* Memory */
 
-	if (camss->res->version == CAMSS_8250) {
+	if (camss->res->version == CAMSS_8250 || camss->res->version == CAMSS_7150) {
 		/* for titan 480, CSID registers are inside the VFE region,
 		 * between the VFE "top" and "bus" registers. this requires
 		 * VFE to be initialized before CSID
@@ -1141,7 +1176,7 @@ int msm_csid_subdev_init(struct camss *camss, struct csid_device *csid,
 	snprintf(csid->irq_name, sizeof(csid->irq_name), "%s_%s%d",
 		 dev_name(dev), MSM_CSID_NAME, csid->id);
 	ret = devm_request_irq(dev, csid->irq, csid->res->hw_ops->isr,
-			       IRQF_TRIGGER_RISING | IRQF_NO_AUTOEN,
+			       IRQF_NO_AUTOEN,
 			       csid->irq_name, csid);
 	if (ret < 0) {
 		dev_err(dev, "request_irq failed: %d\n", ret);
@@ -1249,8 +1284,9 @@ static int csid_link_setup(struct media_entity *entity,
 			   const struct media_pad *remote, u32 flags)
 {
 	if (flags & MEDIA_LNK_FL_ENABLED)
-		if (media_pad_remote_pad_first(local))
+		if (media_pad_remote_pad_first(local)) {
 			return -EBUSY;
+		}
 
 	if ((local->flags & MEDIA_PAD_FL_SINK) &&
 	    (flags & MEDIA_LNK_FL_ENABLED)) {
@@ -1266,8 +1302,9 @@ static int csid_link_setup(struct media_entity *entity,
 		/* If test generator is enabled */
 		/* do not allow a link from CSIPHY to CSID */
 		if (csid->testgen.nmodes != CSID_PAYLOAD_MODE_DISABLED &&
-		    csid->testgen_mode->cur.val != 0)
+		    csid->testgen_mode->cur.val != 0) {
 			return -EBUSY;
+		}
 
 		sd = media_entity_to_v4l2_subdev(remote->entity);
 		if (sd->grp_id == TPG_GRP_ID) {
@@ -1298,6 +1335,23 @@ static int csid_link_setup(struct media_entity *entity,
 		struct v4l2_subdev *sd = media_entity_to_v4l2_subdev(entity);
 		struct csid_device *csid = v4l2_get_subdevdata(sd);
 		struct device *dev = csid->camss->dev;
+
+		/*
+		 * With the pixel path enabled, port 3 is the IPP feeding VFEn
+		 * PIX, and it is exclusive: configure_stream() starts every
+		 * linked port, and PIX must own its VFE alone.
+		 */
+		if ((flags & MEDIA_LNK_FL_ENABLED) && csid->res->has_ipp &&
+		    camss_titan170_pix) {
+			u32 port = BIT(local->index - 1);
+			u32 ipp = BIT(3);
+
+			if (port == ipp &&
+			    remote->entity != &csid->camss->vfe[csid->id].line[VFE_LINE_PIX].subdev.entity)
+				return -EINVAL;
+			if (csid->phy.en_vc & ~port & (port == ipp ? ~0u : ipp))
+				return -EBUSY;
+		}
 
 		if (flags & MEDIA_LNK_FL_ENABLED)
 			csid->phy.en_vc |= BIT(local->index - 1);
@@ -1442,3 +1496,10 @@ inline bool csid_is_lite(struct csid_device *csid)
 {
 	return csid->camss->res->csid_res[csid->id].csid.is_lite;
 }
+
+#if IS_ENABLED(CONFIG_VIDEO_QCOM_CAMSS_KUNIT_TEST)
+#include "camss-csid-test.c"
+#if IS_ENABLED(CONFIG_VIDEO_QCOM_CAMSS_SM7150_IRQ_DIAG)
+#include "camss-csid-irq-test.c"
+#endif
+#endif

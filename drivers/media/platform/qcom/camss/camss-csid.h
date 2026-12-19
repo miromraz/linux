@@ -12,6 +12,7 @@
 
 #include <linux/clk.h>
 #include <linux/interrupt.h>
+#include <linux/pm_qos.h>
 #include <media/media-entity.h>
 #include <media/v4l2-ctrls.h>
 #include <media/v4l2-device.h>
@@ -82,6 +83,16 @@ struct csid_hw_ops {
 	void (*configure_stream)(struct csid_device *csid, u8 enable);
 
 	/*
+	 * trace_stream_state - Optional read-only stream transition observation
+	 * @csid: CSID device
+	 * @enable: true after successful enable, false before any disable writes
+	 */
+	void (*trace_stream_state)(struct csid_device *csid, bool enable);
+
+	/* Optional diagnostic mask ownership, separate from read-only tracing. */
+	void (*set_stream_irq_diag)(struct csid_device *csid, bool enable);
+
+	/*
 	 * configure_testgen_pattern - Validates and configures output pattern mode
 	 * of test pattern generator
 	 * @csid: CSID device
@@ -141,6 +152,8 @@ struct csid_hw_ops {
 
 struct csid_subdev_resources {
 	bool is_lite;
+	/* Full CSID whose source port 3 is the IPP feeding the VFE PIX line */
+	bool has_ipp;
 	const struct csid_hw_ops *hw_ops;
 	const struct parent_dev_ops *parent_dev_ops;
 	const struct csid_formats *formats;
@@ -167,7 +180,32 @@ struct csid_device {
 	struct v4l2_ctrl_handler ctrls;
 	struct v4l2_ctrl *testgen_mode;
 	const struct csid_subdev_resources *res;
+	/* CSI-2 packet capture for the camss_csid_pkt tracepoint (gen2) */
+	struct {
+		bool armed;
+		u8 port;
+		u32 rx_mask;
+		u32 capture;
+		struct pm_qos_request qos;
+	} pkt_trace;
+#if IS_ENABLED(CONFIG_VIDEO_QCOM_CAMSS_SM7150_IRQ_DIAG)
+	/* Start/stop serialize with the ISR by disabling this device's IRQ. */
+	struct {
+		bool active;
+		bool armed;
+		bool exhausted;
+		u32 rx_mask;
+		u32 rdi_mask;
+		u32 generation;
+		u32 sof;
+		u32 irqs;
+	} irq_diag;
+#endif
 };
+
+#if IS_ENABLED(CONFIG_VIDEO_QCOM_CAMSS_SM7150_IRQ_DIAG)
+extern bool camss_sm7150_irq_diag;
+#endif
 
 struct camss_subdev_resources;
 

@@ -2019,6 +2019,17 @@ config SM_VIDEOCC_6350
 	  Say Y if you want to support video devices and functionality such as
 	  video encode and decode.
 
+config SM_NPUCC_7150
+	tristate "SM7150 NPU Clock Controller"
+	depends on ARM64 || COMPILE_TEST
+	select SM_GCC_7150
+	select QCOM_GDSC
+	help
+	  Support for the neural processing unit (NPU) clock controller on
+	  SM7150 devices. It provides the NPU PLLs, the CAL_DP and NPU core
+	  clocks, the NPU block resets and the NPU core power domain.
+	  Say Y or M if you want to use the NPU.
+
 config SM_VIDEOCC_7150
 	tristate "SM7150 Video Clock Controller"
 	depends on ARM64 || COMPILE_TEST

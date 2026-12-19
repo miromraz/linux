@@ -268,6 +268,26 @@ config VIDEO_IMX335
 	  To compile this driver as a module, choose M here: the
 	  module will be called imx335.
 
+config VIDEO_IMX363
+	tristate "Sony IMX363 sensor support"
+	select V4L2_CCI_I2C
+	help
+	  This is a Video4Linux2 sensor driver for the Sony
+	  IMX363 camera.
+
+	  To compile this driver as a module, choose M here: the
+	  module will be called imx363.
+
+config VIDEO_IMX363_KUNIT_TEST
+	bool "KUnit tests for IMX363 controls" if !KUNIT_ALL_TESTS
+	depends on KUNIT=y && VIDEO_IMX363=y && PM
+	default KUNIT_ALL_TESTS
+	help
+	  Test IMX363 exposure control transactions through the CCI and regmap
+	  helpers, including group hold ordering and transfer failures.
+	  Exercise V4L2 clustering, exposure ranges and runtime PM references.
+	  No sensor hardware is required.
+
 config VIDEO_IMX355
 	tristate "Sony IMX355 sensor support"
 	select V4L2_CCI_I2C
@@ -852,6 +872,16 @@ config VIDEO_S5K5BAF
 	  This is a V4L2 sensor driver for Samsung S5K5BAF 2M
 	  camera sensor with an embedded SoC image signal processor.
 
+config VIDEO_S5K3L6XX
+	tristate "Samsung S5K3L6XX sensor support"
+	depends on I2C && VIDEO_DEV
+	select MEDIA_CONTROLLER
+	select VIDEO_V4L2_SUBDEV_API
+	select V4L2_FWNODE
+	help
+	  This is a V4L2 sensor driver for Samsung S5K3L6XX 13M
+	  camera sensor with an embedded SoC image signal processor.
+
 config VIDEO_S5K6A3
 	tristate "Samsung S5K6A3 sensor support"
 	help
@@ -1001,6 +1031,28 @@ config VIDEO_DW9807_VCM
 	  DW9807 is a 10 bit DAC with 100mA output current sink
 	  capability. This is designed for linear control of
 	  voice coil motors, controlled via I2C serial interface.
+
+config VIDEO_LC898219XI
+	tristate "LC898219XI lens voice coil support"
+	select V4L2_CCI_I2C
+	help
+	  This is a driver for the LC898219XI camera lens voice coil.
+	  This is designed for linear control of voice coil motors,
+	  controlled via I2C serial interface.
+
+	  To compile this driver as a module, choose M here: the
+	  module will be called lc898219xi.
+
+config VIDEO_LC898123F40
+	tristate "LC898123F40 optical image stabilisation support"
+	select V4L2_CCI_I2C
+	help
+	  This is a driver for the onsemi LC898123F40 optical image
+	  stabilisation controller, which shifts the camera lens to
+	  cancel hand shake using its own gyro and firmware.
+
+	  To compile this driver as a module, choose M here: the
+	  module will be called lc898123f40.
 
 endif
 

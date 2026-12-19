@@ -48,6 +48,7 @@ static struct alpha_pll_config videocc_pll0_config = {
 
 static struct clk_alpha_pll videocc_pll0 = {
 	.offset = 0x42c,
+	.config = &videocc_pll0_config,
 	.vco_table = fabia_vco,
 	.num_vco = ARRAY_SIZE(fabia_vco),
 	.regs = clk_alpha_pll_regs[CLK_ALPHA_PLL_TYPE_FABIA],
@@ -86,6 +87,7 @@ static const struct clk_parent_data videocc_parent_data_1[] = {
 };
 
 static const struct freq_tbl ftbl_videocc_iris_clk_src[] = {
+	F(200000000, P_VIDEOCC_PLL0_OUT_MAIN, 2, 0, 0),
 	F(240000000, P_VIDEOCC_PLL0_OUT_MAIN, 2, 0, 0),
 	F(338000000, P_VIDEOCC_PLL0_OUT_MAIN, 2, 0, 0),
 	F(365000000, P_VIDEOCC_PLL0_OUT_MAIN, 2, 0, 0),
@@ -313,22 +315,29 @@ static const struct regmap_config videocc_sm7150_regmap_config = {
 	.fast_io	= true,
 };
 
+static struct clk_alpha_pll *videocc_sm7150_plls[] = {
+	&videocc_pll0,
+};
+
 static const u32 videocc_sm7150_critical_cbcrs[] = {
 	0x984, /* VIDEOCC_XO_CLK */
 };
 
 static const struct qcom_cc_driver_data videocc_sm7150_driver_data = {
+	.alpha_plls = videocc_sm7150_plls,
+	.num_alpha_plls = ARRAY_SIZE(videocc_sm7150_plls),
 	.clk_cbcrs = videocc_sm7150_critical_cbcrs,
 	.num_clk_cbcrs = ARRAY_SIZE(videocc_sm7150_critical_cbcrs),
 };
 
 static const struct qcom_cc_desc videocc_sm7150_desc = {
-	.driver_data = &videocc_sm7150_driver_data,
 	.config = &videocc_sm7150_regmap_config,
 	.clks = videocc_sm7150_clocks,
 	.num_clks = ARRAY_SIZE(videocc_sm7150_clocks),
 	.gdscs = videocc_sm7150_gdscs,
 	.num_gdscs = ARRAY_SIZE(videocc_sm7150_gdscs),
+	.use_rpm = true,
+	.driver_data = &videocc_sm7150_driver_data,
 };
 
 static const struct of_device_id videocc_sm7150_match_table[] = {
@@ -339,15 +348,7 @@ MODULE_DEVICE_TABLE(of, videocc_sm7150_match_table);
 
 static int videocc_sm7150_probe(struct platform_device *pdev)
 {
-	struct regmap *regmap;
-
-	regmap = qcom_cc_map(pdev, &videocc_sm7150_desc);
-	if (IS_ERR(regmap))
-		return PTR_ERR(regmap);
-
-	clk_fabia_pll_configure(&videocc_pll0, regmap, &videocc_pll0_config);
-
-	return qcom_cc_really_probe(&pdev->dev, &videocc_sm7150_desc, regmap);
+	return qcom_cc_probe(pdev, &videocc_sm7150_desc);
 }
 
 static struct platform_driver videocc_sm7150_driver = {

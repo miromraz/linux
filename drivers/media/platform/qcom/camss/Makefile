@@ -1,6 +1,11 @@
 # SPDX-License-Identifier: GPL-2.0-only
 # Makefile for Qualcomm CAMSS driver
 
+# Local trace event headers
+CFLAGS_camss-csid-gen2.o := -I$(src)
+CFLAGS_camss-csiphy-3ph-1-0.o := -I$(src)
+CFLAGS_camss-vfe-17x.o := -I$(src)
+
 qcom-camss-objs += \
 		camss.o \
 		camss-csid.o \
@@ -18,6 +23,8 @@ qcom-camss-objs += \
 		camss-tpg.o \
 		camss-tpg-gen1.o \
 		camss-vfe.o \
+		camss-vfe-stats.o \
+		camss-vfe-params.o \
 		camss-vfe-4-1.o \
 		camss-vfe-4-7.o \
 		camss-vfe-4-8.o \
