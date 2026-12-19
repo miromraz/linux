@@ -13,6 +13,7 @@
 #include <linux/firmware.h>
 #include <linux/interrupt.h>
 #include <linux/iommu.h>
+#include <linux/io.h>
 #include <linux/kernel.h>
 #include <linux/module.h>
 #include <linux/of.h>
@@ -903,6 +904,49 @@ static int qcom_pas_setup_tmd(struct qcom_pas *pas, const struct qcom_pas_data *
 	return 0;
 }
 
+/* Downstream sunfish board data, verified against stock Android SMEM 134.
+ * These are the handset's CDT values (0x050e2802), not socinfo's values.
+ * Keep this scoped to sunfish: other SM7150 boards need their own CDT data.
+ */
+static int qcom_pas_sunfish_modem_smem(struct device *dev)
+{
+	const __le32 record[16] = {
+		[2] = cpu_to_le32(14), /* major */
+		[3] = cpu_to_le32(40), /* minor */
+		[4] = cpu_to_le32(2),  /* subtype */
+		[5] = cpu_to_le32(5),  /* platform */
+	};
+	__le32 readback[16];
+	void *p;
+	size_t size;
+	int ret;
+
+	if (!of_machine_is_compatible("google,sunfish") ||
+	    !of_device_is_compatible(dev->of_node, "qcom,sm7150-mpss-pas"))
+		return 0;
+
+	if (!qcom_smem_is_available())
+		return -EPROBE_DEFER;
+
+	ret = qcom_smem_alloc(QCOM_SMEM_HOST_ANY, 134, sizeof(record));
+	if (ret && ret != -EEXIST)
+		return ret;
+	p = qcom_smem_get(QCOM_SMEM_HOST_ANY, 134, &size);
+	if (IS_ERR(p))
+		return PTR_ERR(p);
+	if (size != sizeof(record))
+		return -EINVAL;
+
+	/* Match the proven module's I/O accesses to uncached shared memory. */
+	memcpy_toio((void __iomem *)p, record, sizeof(record));
+	memcpy_fromio(readback, (void __iomem *)p, sizeof(readback));
+	if (memcmp(record, readback, sizeof(record)))
+		return -EIO;
+
+	dev_info(dev, "sunfish modem SMEM: major=14 minor=40 subtype=2 platform=5\n");
+	return 0;
+}
+
 static int qcom_pas_probe(struct platform_device *pdev)
 {
 	const struct qcom_pas_data *desc;
@@ -919,6 +963,10 @@ static int qcom_pas_probe(struct platform_device *pdev)
 
 	if (!qcom_pas_is_available())
 		return -EPROBE_DEFER;
+
+	ret = qcom_pas_sunfish_modem_smem(&pdev->dev);
+	if (ret)
+		return dev_err_probe(&pdev->dev, ret, "cannot publish modem board record\n");
 
 	fw_name = desc->firmware_name;
 	ret = of_property_read_string(pdev->dev.of_node, "firmware-name",
@@ -2051,6 +2099,9 @@ static const struct of_device_id qcom_pas_of_match[] = {
 	{ .compatible = "qcom,sm6375-adsp-pas", .data = &sm6350_adsp_resource },
 	{ .compatible = "qcom,sm6375-cdsp-pas", .data = &sm8150_cdsp_resource },
 	{ .compatible = "qcom,sm6375-mpss-pas", .data = &sm6375_mpss_resource },
+	{ .compatible = "qcom,sm7150-adsp-pas", .data = &sm8350_adsp_resource },
+	{ .compatible = "qcom,sm7150-cdsp-pas", .data = &sm6350_cdsp_resource },
+	{ .compatible = "qcom,sm7150-mpss-pas", .data = &mpss_resource_init },
 	{ .compatible = "qcom,sm8150-adsp-pas", .data = &sm8150_adsp_resource },
 	{ .compatible = "qcom,sm8150-cdsp-pas", .data = &sm8150_cdsp_resource },
 	{ .compatible = "qcom,sm8150-mpss-pas", .data = &mpss_resource_init },
