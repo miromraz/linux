@@ -1314,6 +1314,45 @@ error:
 	return ret;
 }
 
+/*
+ * The firmware rate control budgets bits by the deltas of the input
+ * timestamps, but OUTPUT timestamps are opaque to the driver: GStreamer
+ * queues frame numbers as seconds, which leaves the stream at the minimum QP
+ * whatever the bitrate. Number the frames on a constant-rate clock from the
+ * S_PARM frame interval instead, as the encoder API defines the frame rate,
+ * and give the client its own timestamps back on both queues. The clock runs
+ * for the life of the instance (buffers may reach buf_queue before both queues
+ * stream), and the ring of VIDEO_MAX_FRAME slots outlasts any frame the
+ * firmware holds.
+ */
+static void venc_ts_to_fw(struct venus_inst *inst, struct vb2_v4l2_buffer *vbuf)
+{
+	struct vb2_buffer *vb = &vbuf->vb2_buf;
+	struct venus_ts_metadata *ts;
+	u64 ts_us;
+
+	ts_us = div_u64(inst->enc_frames * inst->timeperframe.numerator *
+			USEC_PER_SEC, inst->timeperframe.denominator);
+	ts = &inst->tss[inst->enc_frames % ARRAY_SIZE(inst->tss)];
+	ts->used = true;
+	ts->ts_us = ts_us;
+	ts->ts_ns = vb->timestamp;
+	vb->timestamp = ts_us * NSEC_PER_USEC;
+	inst->enc_frames++;
+}
+
+static u64 venc_ts_from_fw(struct venus_inst *inst, u64 ts_us)
+{
+	unsigned int i;
+
+	for (i = 0; i < ARRAY_SIZE(inst->tss); i++) {
+		if (inst->tss[i].used && inst->tss[i].ts_us == ts_us)
+			return inst->tss[i].ts_ns;
+	}
+
+	return ts_us * NSEC_PER_USEC;
+}
+
 static void venc_vb2_buf_queue(struct vb2_buffer *vb)
 {
 	struct venus_inst *inst = vb2_get_drv_priv(vb->vb2_queue);
@@ -1331,6 +1370,9 @@ static void venc_vb2_buf_queue(struct vb2_buffer *vb)
 		mutex_unlock(&inst->lock);
 		return;
 	}
+
+	if (vb->type == V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE)
+		venc_ts_to_fw(inst, vbuf);
 
 	venus_helper_vb2_buf_queue(vb);
 	mutex_unlock(&inst->lock);
@@ -1371,13 +1413,16 @@ static void venc_buf_done(struct venus_inst *inst, unsigned int buf_type,
 		vb = &vbuf->vb2_buf;
 		vb2_set_plane_payload(vb, 0, bytesused + data_offset);
 		vb->planes[0].data_offset = data_offset;
-		vb->timestamp = timestamp_us * NSEC_PER_USEC;
+		vb->timestamp = venc_ts_from_fw(inst, timestamp_us);
 		vbuf->sequence = inst->sequence_cap++;
 		if ((vbuf->flags & V4L2_BUF_FLAG_LAST) &&
 		    inst->enc_state == VENUS_ENC_STATE_DRAIN) {
 			inst->enc_state = VENUS_ENC_STATE_STOPPED;
 		}
 	} else {
+		vb = &vbuf->vb2_buf;
+		vb->timestamp = venc_ts_from_fw(inst, div_u64(vb->timestamp,
+							      NSEC_PER_USEC));
 		vbuf->sequence = inst->sequence_out++;
 	}
 
