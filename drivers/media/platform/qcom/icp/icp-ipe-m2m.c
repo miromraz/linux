@@ -220,34 +220,13 @@ static struct dma_buf *icp_m2m_dmabuf(struct vb2_v4l2_buffer *vbuf)
 	return buf->exported;
 }
 
-static int icp_m2m_session_open(struct icp_m2m_ctx *ctx, bool tf_enable)
-{
-	const struct icp_ipe_config config = {
-		.width = ctx->fmt.width, .height = ctx->fmt.height,
-		.stride = ctx->fmt.bytesperline, .tf_enable = tf_enable,
-	};
-	struct icp_ipe_requirements requirements;
-	int ret;
-
-	ret = icp_ipe_session_create(ctx->m2m->provider, &ctx->session);
-	if (!ret)
-		ret = icp_ipe_session_configure(ctx->session, &config, &requirements);
-	if (ret) {
-		if (ctx->session)
-			icp_ipe_session_destroy(ctx->session);
-		ctx->session = NULL;
-	} else {
-		ctx->session_tf = tf_enable;
-	}
-	return ret;
-}
-
 static void icp_m2m_work(struct work_struct *work)
 {
 	struct icp_ipe_m2m *m2m = container_of(work, struct icp_ipe_m2m, work);
 	struct icp_m2m_ctx *ctx = v4l2_m2m_get_curr_priv(m2m->m2m_dev);
 	enum vb2_buffer_state state = VB2_BUF_STATE_ERROR;
 	struct icp_ipe_process_status status = {};
+	struct icp_ipe_requirements requirements;
 	struct vb2_v4l2_buffer *src, *dst;
 	int ret = 0;
 
@@ -269,8 +248,23 @@ static void icp_m2m_work(struct work_struct *work)
 			ctx->session = NULL;
 			ctx->session_tf = false;
 		}
-		if (!ctx->session && !ret)
-			ret = icp_m2m_session_open(ctx, ctx->job_iq.tf_enable);
+		if (!ctx->session && !ret) {
+			const struct icp_ipe_config config = {
+				.width = ctx->fmt.width, .height = ctx->fmt.height,
+				.stride = ctx->fmt.bytesperline, .tf_enable = ctx->job_iq.tf_enable,
+			};
+
+			ret = icp_ipe_session_create(m2m->provider, &ctx->session);
+			if (!ret)
+				ret = icp_ipe_session_configure(ctx->session, &config, &requirements);
+			if (ret) {
+				if (ctx->session)
+					icp_ipe_session_destroy(ctx->session);
+				ctx->session = NULL;
+			} else {
+				ctx->session_tf = config.tf_enable;
+			}
+		}
 		if (!ret && reset && ctx->session_tf)
 			ret = icp_ipe_session_reset_tf(ctx->session);
 	}
@@ -378,23 +372,9 @@ static void icp_m2m_buf_queue(struct vb2_buffer *vb)
 static int icp_m2m_start_streaming(struct vb2_queue *vq, unsigned int count)
 {
 	struct icp_m2m_ctx *ctx = vb2_get_drv_priv(vq);
-	bool tf_enable;
 
 	if (V4L2_TYPE_IS_OUTPUT(vq->type))
 		ctx->sequence = 0;
-	/*
-	 * Like stock CAM_ACQUIRE_DEV (cam_icp_mgr_acquire_hw), wake the ICP and
-	 * create and configure the firmware session before the first frame, so
-	 * that frame does not also wait for the firmware boot. No job runs
-	 * before both queues stream. A failure is left to the first job, which
-	 * retries and reports it.
-	 */
-	if (!ctx->session) {
-		mutex_lock(ctx->ctrls.lock);
-		tf_enable = ctx->iq.tf_enable;
-		mutex_unlock(ctx->ctrls.lock);
-		icp_m2m_session_open(ctx, tf_enable);
-	}
 	return 0;
 }
 
