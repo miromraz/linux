@@ -2924,6 +2924,41 @@ static void pix_test_stock_scaler_and_replay(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, readl(vfe->base + VFE_REG_UPDATE_CMD), BIT(0));
 }
 
+/*
+ * Replayed DMI64 LUTs are low word first (QCIP ABI; camss_iq_replay.py swaps
+ * the high-first CDM buffers). The A52 stock GTM entry, slope 0x03ffa700 and
+ * base 0x1b3e, must reach DATA_HI/DATA_LO as the native GTM path writes it
+ * (GTM RAM = LO[17:0] | HI[25:0] << 18, measured 2026-10-28).
+ */
+static void pix_test_iq_replay_dmi64_halves(struct kunit *test)
+{
+	struct pix_test *t = test->priv;
+	struct vfe_device *vfe = &t->vfe;
+	const struct vfe_iq_lut *gtm = &vfe_iq_luts[4];
+	struct vfe_iq_replay *iq = kunit_kzalloc(test, sizeof(*iq), GFP_KERNEL);
+	struct vfe_pix_params *config = kunit_kzalloc(test, sizeof(*config), GFP_KERNEL);
+
+	KUNIT_ASSERT_NOT_NULL(test, iq);
+	KUNIT_ASSERT_NOT_NULL(test, config);
+	KUNIT_ASSERT_EQ(test, gtm->sel, 24);
+	KUNIT_ASSERT_TRUE(test, gtm->dmi64);
+
+	iq->luts = BIT(4);
+	iq->lut[gtm->offset + gtm->words - 2] = 0x1b3e;
+	iq->lut[gtm->offset + gtm->words - 1] = 0x03ffa700;
+	vfe_pix_iq_upload(vfe, iq);
+	KUNIT_EXPECT_EQ(test, readl(vfe->base + VFE_DMI_DATA_LO), 0x1b3eu);
+	KUNIT_EXPECT_EQ(test, readl(vfe->base + VFE_DMI_DATA_HI), 0x03ffa700u);
+
+	writel(0, vfe->base + VFE_DMI_DATA_LO);
+	writel(0, vfe->base + VFE_DMI_DATA_HI);
+	config->gtm[ARRAY_SIZE(config->gtm) - 2] = 0x1b3e;
+	config->gtm[ARRAY_SIZE(config->gtm) - 1] = 0x03ffa700;
+	vfe_pix_gtm_lut(vfe, config, 0);
+	KUNIT_EXPECT_EQ(test, readl(vfe->base + VFE_DMI_DATA_LO), 0x1b3eu);
+	KUNIT_EXPECT_EQ(test, readl(vfe->base + VFE_DMI_DATA_HI), 0x03ffa700u);
+}
+
 /* Single-IFE DS4/DS16 at 1440x1080 reproduce the stock pyramid words. */
 static void pix_test_ds_stock_registers(struct kunit *test)
 {
@@ -3702,6 +3737,7 @@ static struct kunit_case pix_test_cases[] = {
 	KUNIT_CASE(pix_test_abf_registers_and_lut),
 	KUNIT_CASE(pix_test_lsc_registers),
 	KUNIT_CASE(pix_test_stock_scaler_and_replay),
+	KUNIT_CASE(pix_test_iq_replay_dmi64_halves),
 	KUNIT_CASE(pix_test_ds_stock_registers),
 	KUNIT_CASE(pix_test_bg_registers_and_lifetime),
 	KUNIT_CASE(pix_test_bg_mode_gate),
