@@ -233,10 +233,18 @@ struct icp_ipe_ltm {
  */
 #define ICP_IPE_TF_PARAMS		86
 #define ICP_IPE_TF_REFINEMENT		28
+/*
+ * ICA settings without the zoom windows: struct icp_ipe_ica_settings from
+ * y_interpolation through interpolation_coefficients. For the reference-path
+ * ICA2, zero leaves the reference fetch at constant zero samples, so TF then
+ * has no history to blend.
+ */
+#define ICP_IPE_ICA_WORDS		30
 struct icp_ipe_tf {
 	u32 params[ICP_IPE_TF_PARAMS];
 	u32 reg[ICP_IPE_TF_REGS];
 	u32 refinement[ICP_IPE_TF_REFINEMENT];
+	u32 ica[ICP_IPE_ICA_WORDS];
 };
 
 #define ICP_IPE_TF_REFERENCE_CURRENT	2
@@ -263,6 +271,14 @@ struct icp_ipe_iq {
 	struct icp_ipe_anr anr;
 	struct icp_ipe_ltm ltm;
 	struct icp_ipe_tf tf;
+	/*
+	 * Input ICA1 settings while any stage is on. Zero leaves 8-bit input
+	 * LSB-aligned in the 10-bit pipeline (CST, ANR and TF then see a
+	 * quarter of the stock range, the 8-bit TF reference keeps bits 9:2);
+	 * stock sets invalid pixel interpolation and eightBitOutputAlignment
+	 * (camxipenode.cpp FillIQSetting), the 10-bit domain of its tuning.
+	 */
+	u32 ica1[ICP_IPE_ICA_WORDS];
 };
 
 /*
@@ -506,6 +522,8 @@ static_assert(offsetof(struct icp_ipe_frame, user_arg) == 3808);
 static_assert(sizeof(struct icp_ipe_zoom_window) == 24);
 static_assert(sizeof(struct icp_ipe_ica_settings) == 192);
 static_assert(offsetof(struct icp_ipe_ica_settings, grid_enable) == 176);
+static_assert(offsetof(struct icp_ipe_ica_settings, shift_x_q16) ==
+	      offsetof(struct icp_ipe_ica_settings, y_interpolation) + 4 * ICP_IPE_ICA_WORDS);
 static_assert(sizeof(struct icp_ipe_iq_settings) == 2584);
 static_assert(offsetof(struct icp_ipe_iq_settings, color_correct_enable) == 2188);
 static_assert(sizeof(struct icp_ipe_ccm_program) == 44);
