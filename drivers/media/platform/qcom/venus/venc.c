@@ -734,6 +734,104 @@ static void venc_decide_work_route(struct venus_inst *inst)
 		inst->clk_data.work_route = 1;
 }
 
+/*
+ * Signal the OUTPUT format colorimetry in the VUI. Without it the stream
+ * carries no video_signal_type, so a player takes the camera's full-range
+ * BT.601 YUV for limited range. Downstream (and the stock camcorder, which
+ * passes the camera buffers' full-range BT.601 tags) sends this property.
+ */
+static int venc_set_signal_info(struct venus_inst *inst)
+{
+	u32 cs = inst->colorspace;
+	u32 xfer = inst->xfer_func, enc = inst->ycbcr_enc;
+	struct hfi_video_signal_info info = {
+		.enable = 1,
+		.video_format = 2,	/* as downstream (MSM_VIDC_NTSC) */
+		.color_description = 1,
+		.color_primaries = 2,	/* unspecified */
+		.transfer_characteristics = 2,
+		.matrix_coeffs = 2,
+	};
+
+	if (cs == V4L2_COLORSPACE_DEFAULT)
+		return 0;
+	if (xfer == V4L2_XFER_FUNC_DEFAULT)
+		xfer = V4L2_MAP_XFER_FUNC_DEFAULT(cs);
+	if (enc == V4L2_YCBCR_ENC_DEFAULT)
+		enc = V4L2_MAP_YCBCR_ENC_DEFAULT(cs);
+
+	switch (cs) {
+	case V4L2_COLORSPACE_REC709:
+	case V4L2_COLORSPACE_SRGB:
+	case V4L2_COLORSPACE_JPEG:
+		info.color_primaries = 1;
+		break;
+	case V4L2_COLORSPACE_470_SYSTEM_M:
+		info.color_primaries = 4;
+		break;
+	case V4L2_COLORSPACE_470_SYSTEM_BG:
+		info.color_primaries = 5;
+		break;
+	case V4L2_COLORSPACE_SMPTE170M:
+		info.color_primaries = 6;
+		break;
+	case V4L2_COLORSPACE_SMPTE240M:
+		info.color_primaries = 7;
+		break;
+	case V4L2_COLORSPACE_BT2020:
+		info.color_primaries = 9;
+		break;
+	case V4L2_COLORSPACE_DCI_P3:
+		info.color_primaries = 11;
+		break;
+	}
+
+	switch (xfer) {
+	case V4L2_XFER_FUNC_709:
+		info.transfer_characteristics = 1;
+		break;
+	case V4L2_XFER_FUNC_SMPTE240M:
+		info.transfer_characteristics = 7;
+		break;
+	case V4L2_XFER_FUNC_NONE:
+		info.transfer_characteristics = 8;
+		break;
+	case V4L2_XFER_FUNC_SRGB:
+		info.transfer_characteristics = 13;
+		break;
+	case V4L2_XFER_FUNC_SMPTE2084:
+		info.transfer_characteristics = 16;
+		break;
+	}
+
+	switch (enc) {
+	case V4L2_YCBCR_ENC_709:
+	case V4L2_YCBCR_ENC_XV709:
+		info.matrix_coeffs = 1;
+		break;
+	case V4L2_YCBCR_ENC_601:
+	case V4L2_YCBCR_ENC_XV601:
+		info.matrix_coeffs = 6;
+		break;
+	case V4L2_YCBCR_ENC_SMPTE240M:
+		info.matrix_coeffs = 7;
+		break;
+	case V4L2_YCBCR_ENC_BT2020:
+		info.matrix_coeffs = 9;
+		break;
+	case V4L2_YCBCR_ENC_BT2020_CONST_LUM:
+		info.matrix_coeffs = 10;
+		break;
+	}
+
+	info.video_full_range = inst->quantization == V4L2_QUANTIZATION_FULL_RANGE ||
+		(inst->quantization == V4L2_QUANTIZATION_DEFAULT &&
+		 V4L2_MAP_QUANTIZATION_DEFAULT(false, cs, enc) == V4L2_QUANTIZATION_FULL_RANGE);
+
+	return hfi_session_set_property(inst, HFI_PROPERTY_PARAM_VENC_VIDEO_SIGNAL_INFO,
+					&info);
+}
+
 static int venc_set_properties(struct venus_inst *inst)
 {
 	struct venc_controls *ctr = &inst->controls.enc;
@@ -771,6 +869,15 @@ static int venc_set_properties(struct venus_inst *inst)
 	ret = hfi_session_set_property(inst, ptype, &frate);
 	if (ret)
 		return ret;
+
+	/* only HFI 4xx (SM7150) was looked at; not yet run on hardware */
+	if (IS_V4(inst->core) && (inst->fmt_cap->pixfmt == V4L2_PIX_FMT_H264 ||
+				  inst->fmt_cap->pixfmt == V4L2_PIX_FMT_HEVC)) {
+		ret = venc_set_signal_info(inst);
+		if (ret)
+			dev_warn_once(inst->core->dev,
+				      "VUI signal info not taken: %d\n", ret);
+	}
 
 	if (inst->fmt_cap->pixfmt == V4L2_PIX_FMT_H264) {
 		struct hfi_h264_vui_timing_info info;
