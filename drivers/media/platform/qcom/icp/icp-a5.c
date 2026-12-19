@@ -34,6 +34,7 @@
 #include "icp-hfi.h"
 #include "icp-hw-test.h"
 #include "icp-ipe.h"
+#include "icp-ipe-stripe.h"
 #include "icp-ipe-hw.h"
 #include "icp-ipe-job.h"
 #include "icp-ipe-m2m.h"
@@ -136,6 +137,7 @@ struct icp_ipe_session {
 	unsigned int job_mapped;
 	u64 cookie;
 	u32 handle;
+	u32 work_pixels;
 	bool configured, closed, dead, firmware_mapped, pm_held, frame_submitted;
 };
 
@@ -148,6 +150,7 @@ struct icp_a5 {
 	struct clk_bulk_data clocks[ARRAY_SIZE(icp_clock_names)];
 	struct dev_pm_domain_list *domains;
 	struct icc_path *ahb, *memory;
+	unsigned long ipe_rate;
 	unsigned int powered;
 	int irq;
 	bool irq_requested, irq_enabled;
@@ -419,11 +422,57 @@ put_domain:
 	return ret;
 }
 
+/*
+ * IPE core clock levels (stock sdmmagpie-camera.dtsi cam_ipe0 clock-rates).
+ * Stock CamX needs a frame's striped pixels (stripe overlaps included) / 0.73
+ * cycles within the frame time (camxipenode.cpp UpdateClock,
+ * camxtitan17xdefs.h IPE17xClockEfficiency); cam_icp sums the active contexts
+ * (cam_icp_calc_total_clk) and votes the lowest level at or above the sum.
+ */
+#define ICP_IPE_RATE_LOW 340000000UL
+static const unsigned long icp_ipe_rates[] = {
+	ICP_IPE_RATE_LOW, 430000000, 520000000, 600000000,
+};
+
+/* ponytail: 30 fps assumed, the fastest sensor mode here; take the frame duration for faster modes */
+static unsigned long icp_ipe_rate(u64 pixels)
+{
+	u64 need = div_u64(pixels * 30 * 100, 73);
+	unsigned int i;
+
+	for (i = 0; i < ARRAY_SIZE(icp_ipe_rates) - 1 && icp_ipe_rates[i] < need; i++)
+		;
+	return icp_ipe_rates[i];
+}
+
+/* Called with session_lock held; changes the rate only between frames. */
+static int icp_ipe_set_rate(struct icp_a5 *icp)
+{
+	struct icp_ipe_session *session;
+	unsigned long rate;
+	u64 pixels = 0;
+	int ret;
+
+	list_for_each_entry(session, &icp->sessions, list)
+		if (!session->closed && !session->dead)
+			pixels += session->work_pixels;
+	rate = icp_ipe_rate(pixels);
+	if (rate == icp->ipe_rate)
+		return 0;
+	/* ipe0 and ipe1 (clocks 15 and 19) share camcc_ipe_0_clk_src. */
+	ret = clk_set_rate(icp->clocks[15].clk, rate);
+	if (!ret)
+		ret = clk_set_rate(icp->clocks[19].clk, rate);
+	if (!ret)
+		icp->ipe_rate = rate;
+	return ret;
+}
+
 static int icp_power_on(struct icp_a5 *icp)
 {
 	static const struct { unsigned int clock; unsigned long rate; } rates[] = {
 		{ 2, 80000000 }, { 5, 200000000 }, { 7, 400000000 },
-		{ 11, 200000000 }, { 15, 340000000 }, { 19, 340000000 },
+		{ 11, 200000000 }, { 15, ICP_IPE_RATE_LOW }, { 19, ICP_IPE_RATE_LOW },
 	};
 	struct device *cx = icp->domains->pd_devs[ARRAY_SIZE(icp_cores)];
 	unsigned int i;
@@ -463,6 +512,7 @@ static int icp_power_on(struct icp_a5 *icp)
 		if (ret)
 			goto unwind;
 	}
+	icp->ipe_rate = ICP_IPE_RATE_LOW;
 	for (i = 1; i < ARRAY_SIZE(icp_cores); i++) {
 		ret = icp_enable_core(icp, i);
 		if (ret)
@@ -1070,6 +1120,20 @@ int icp_ipe_session_process_iq(struct icp_ipe_session *session, struct dma_buf *
 		ret = -EINVAL;
 		goto unlock;
 	}
+	{
+		struct icp_ipe_stripe_params params;
+		struct icp_ipe_stripe_info info;
+
+		icp_ipe_iq_stripe_params(iq, &params);
+		/* A size query: -ENOSPC with info filled. */
+		if (icp_ipe_stripe_generate_params(NULL, 0, session->format.width,
+						   session->format.height, &params,
+						   &info) == -ENOSPC)
+			session->work_pixels = info.work_pixels;
+	}
+	ret = icp_ipe_set_rate(icp);
+	if (ret)
+		goto unlock;
 	ret = icp_session_tf_allocate(session);
 	if (ret)
 		goto unlock;
@@ -1207,6 +1271,9 @@ int icp_ipe_session_destroy(struct icp_ipe_session *session)
 		ret = -EIO;
 	}
 	session->closed = true;
+	/* Best effort: a failed lowering keeps the higher rate. */
+	if (!icp->removing && !icp->wedged)
+		icp_ipe_set_rate(icp);
 	put_pm = session->pm_held;
 	session->pm_held = false;
 	if (!session->dead)
