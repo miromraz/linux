@@ -289,6 +289,9 @@ static int lpi_config_set(struct pinctrl_dev *pctldev, unsigned int group,
 	u32 val;
 	int i, ret;
 
+	if (test_bit(group, pctrl->reserved))
+		return -EINVAL;
+
 	g = &pctrl->data->groups[group];
 	for (i = 0; i < nconfs; i++) {
 		param = pinconf_to_config_param(configs[i]);
