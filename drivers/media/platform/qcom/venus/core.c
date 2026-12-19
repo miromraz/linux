@@ -1137,6 +1137,12 @@ static const struct venus_resources sm7150_res = {
 	 * clocks are still required by the firmware at boot (fw_ctrl_pds).
 	 */
 	.vcodec_num = 1,
+	/*
+	 * Iris1 encodes on two VPP pipes: downstream sends work route 2 for
+	 * this VPU (msm_vidc_decide_work_route()) and the firmware logs
+	 * "HFI_PROPERTY_PARAM_WORK_ROUTE: Pipes: %d".
+	 */
+	.num_vpp_pipes = 2,
 	.fw_ctrl_pds = true,
 	.dsp_ifaceq = true,
 	/*
