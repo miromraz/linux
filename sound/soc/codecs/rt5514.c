@@ -53,6 +53,23 @@ static const struct reg_sequence rt5514_i2c_patch[] = {
 	{0xfafafafa, 0x00000000},
 };
 
+/* Low-level init sequence for the RT5514P variant */
+static const struct reg_sequence rt5514p_i2c_patch[] = {
+	{0xfafafafa, 0x00000001},
+	{0x18002000, 0x000010ec},
+	{0x18002004, 0x00808f81},
+	{0x18002008, 0x00770000},
+	{0x18002f08, 0x00000006},
+	{0x18002f10, 0x00000000},
+	{0x18002f10, 0x00000001},
+	{0xfafafafa, 0x00000000},
+	{0x18001104, 0x00000007},
+	{0x18001108, 0x00000000},
+	{0x1800110c, 0x00000000},
+	{0x18001100, 0x0000031f},
+	{0x18002000, 0x000010ec},
+};
+
 static const struct reg_sequence rt5514_patch[] = {
 	{RT5514_DIG_IO_CTRL,		0x00000040},
 	{RT5514_CLK_CTRL1,		0x38020041},
@@ -62,6 +79,15 @@ static const struct reg_sequence rt5514_patch[] = {
 	{RT5514_ASRC_IN_CTRL1,		0x00000003},
 	{RT5514_DOWNFILTER0_CTRL3,	0x10000342},
 	{RT5514_DOWNFILTER1_CTRL3,	0x10000342},
+};
+
+/*
+ * RT5514P register settings that differ from rt5514_patch: the ADC clock
+ * chain needs CLK_CTRL1 bit 7 and ANA_CTRL_LDO10 bit 8 set.
+ */
+static const struct reg_sequence rt5514p_patch[] = {
+	{RT5514_CLK_CTRL1,		0x380200c1},
+	{RT5514_ANA_CTRL_LDO10,		0x00028704},
 };
 
 static const struct reg_default rt5514_reg[] = {
@@ -196,6 +222,8 @@ static bool rt5514_readable_register(struct device *dev, unsigned int reg)
 	case RT5514_ANA_CTRL_INBUF:
 	case RT5514_ANA_CTRL_VREF:
 	case RT5514_ANA_CTRL_PLL3:
+	case RT5514_ANA_CTRL_PLL2_1:
+	case RT5514_ANA_CTRL_PLL2_2:
 	case RT5514_ANA_CTRL_PLL1_1:
 	case RT5514_ANA_CTRL_PLL1_2:
 	case RT5514_DMIC_LP_CTRL:
@@ -254,6 +282,8 @@ static bool rt5514_i2c_readable_register(struct device *dev,
 	case RT5514_DSP_MAPPING | RT5514_ANA_CTRL_INBUF:
 	case RT5514_DSP_MAPPING | RT5514_ANA_CTRL_VREF:
 	case RT5514_DSP_MAPPING | RT5514_ANA_CTRL_PLL3:
+	case RT5514_DSP_MAPPING | RT5514_ANA_CTRL_PLL2_1:
+	case RT5514_DSP_MAPPING | RT5514_ANA_CTRL_PLL2_2:
 	case RT5514_DSP_MAPPING | RT5514_ANA_CTRL_PLL1_1:
 	case RT5514_DSP_MAPPING | RT5514_ANA_CTRL_PLL1_2:
 	case RT5514_DSP_MAPPING | RT5514_DMIC_LP_CTRL:
@@ -319,6 +349,17 @@ static int rt5514_calibration(struct rt5514_priv *rt5514, bool on)
 	}
 
 	return 0;
+}
+
+static int rt5514_apply_i2c_patch(struct rt5514_priv *rt5514)
+{
+	if (rt5514->is_rt5514p)
+		return regmap_multi_reg_write(rt5514->i2c_regmap,
+					      rt5514p_i2c_patch,
+					      ARRAY_SIZE(rt5514p_i2c_patch));
+
+	return regmap_multi_reg_write(rt5514->i2c_regmap, rt5514_i2c_patch,
+				      ARRAY_SIZE(rt5514_i2c_patch));
 }
 
 static int rt5514_dsp_voice_wake_up_put(struct snd_kcontrol *kcontrol,
@@ -412,8 +453,7 @@ static int rt5514_dsp_voice_wake_up_put(struct snd_kcontrol *kcontrol,
 					0xe0220042);
 			}
 		} else {
-			regmap_multi_reg_write(rt5514->i2c_regmap,
-				rt5514_i2c_patch, ARRAY_SIZE(rt5514_i2c_patch));
+			rt5514_apply_i2c_patch(rt5514);
 			regcache_mark_dirty(rt5514->regmap);
 			regcache_sync(rt5514->regmap);
 		}
@@ -533,13 +573,25 @@ static int rt5514_set_dmic_clk(struct snd_soc_dapm_widget *w,
 	return idx;
 }
 
-static int rt5514_is_sys_clk_from_pll(struct snd_soc_dapm_widget *source,
-			 struct snd_soc_dapm_widget *sink)
+static int rt5514_is_sys_clk_from_pll1(struct snd_soc_dapm_widget *source,
+				       struct snd_soc_dapm_widget *sink)
 {
 	struct snd_soc_component *component = snd_soc_dapm_to_component(source->dapm);
 	struct rt5514_priv *rt5514 = snd_soc_component_get_drvdata(component);
 
-	if (rt5514->sysclk_src == RT5514_SCLK_S_PLL1)
+	if (rt5514->sysclk_src == RT5514_SCLK_S_PLL1 && !rt5514->is_rt5514p)
+		return 1;
+	else
+		return 0;
+}
+
+static int rt5514_is_sys_clk_from_pll2(struct snd_soc_dapm_widget *source,
+				       struct snd_soc_dapm_widget *sink)
+{
+	struct snd_soc_component *component = snd_soc_dapm_to_component(source->dapm);
+	struct rt5514_priv *rt5514 = snd_soc_component_get_drvdata(component);
+
+	if (rt5514->sysclk_src == RT5514_SCLK_S_PLL1 && rt5514->is_rt5514p)
 		return 1;
 	else
 		return 0;
@@ -624,6 +676,12 @@ static const struct snd_soc_dapm_widget rt5514_dapm_widgets[] = {
 		RT5514_POW_PLL1_LDO_BIT, 0, NULL, 0),
 	SND_SOC_DAPM_SUPPLY("PLL1", RT5514_PWR_ANA2, RT5514_POW_PLL1_BIT, 0,
 		NULL, 0),
+	SND_SOC_DAPM_SUPPLY("PLL2 LDO ENABLE", RT5514_ANA_CTRL_PLL2_2,
+			    RT5514_EN_LDO_PLL2_BIT, 0, NULL, 0),
+	SND_SOC_DAPM_SUPPLY("PLL2 LDO", RT5514_PWR_ANA2,
+			    RT5514_POW_PLL2_LDO_BIT, 0, NULL, 0),
+	SND_SOC_DAPM_SUPPLY("PLL2", RT5514_PWR_ANA2, RT5514_POW_PLL2_BIT, 0,
+			    NULL, 0),
 	SND_SOC_DAPM_SUPPLY_S("ASRC AD1", 1, RT5514_CLK_CTRL2,
 		RT5514_CLK_AD0_ASRC_EN_BIT, 0, NULL, 0),
 	SND_SOC_DAPM_SUPPLY_S("ASRC AD2", 1, RT5514_CLK_CTRL2,
@@ -718,13 +776,17 @@ static const struct snd_soc_dapm_route rt5514_dapm_routes[] = {
 	{ "PLL1 LDO", NULL, "PLL1 LDO ENABLE" },
 	{ "PLL1", NULL, "PLL1 LDO" },
 
+	{ "PLL2 LDO", NULL, "PLL2 LDO ENABLE" },
+	{ "PLL2", NULL, "PLL2 LDO" },
+
 	{ "Stereo1 ADC MIXL", NULL, "Sto1 ADC MIXL" },
 	{ "Stereo1 ADC MIXR", NULL, "Sto1 ADC MIXR" },
 
 	{ "Stereo1 ADC MIX", NULL, "Stereo1 ADC MIXL" },
 	{ "Stereo1 ADC MIX", NULL, "Stereo1 ADC MIXR" },
 	{ "Stereo1 ADC MIX", NULL, "adc stereo1 filter" },
-	{ "adc stereo1 filter", NULL, "PLL1", rt5514_is_sys_clk_from_pll },
+	{ "adc stereo1 filter", NULL, "PLL1", rt5514_is_sys_clk_from_pll1 },
+	{ "adc stereo1 filter", NULL, "PLL2", rt5514_is_sys_clk_from_pll2 },
 	{ "adc stereo1 filter", NULL, "ASRC AD1", rt5514_i2s_use_asrc },
 
 	{ "Stereo2 DMIC Mux", "DMIC1", "DMIC1" },
@@ -741,7 +803,8 @@ static const struct snd_soc_dapm_route rt5514_dapm_routes[] = {
 	{ "Stereo2 ADC MIX", NULL, "Stereo2 ADC MIXL" },
 	{ "Stereo2 ADC MIX", NULL, "Stereo2 ADC MIXR" },
 	{ "Stereo2 ADC MIX", NULL, "adc stereo2 filter" },
-	{ "adc stereo2 filter", NULL, "PLL1", rt5514_is_sys_clk_from_pll },
+	{ "adc stereo2 filter", NULL, "PLL1", rt5514_is_sys_clk_from_pll1 },
+	{ "adc stereo2 filter", NULL, "PLL2", rt5514_is_sys_clk_from_pll2 },
 	{ "adc stereo2 filter", NULL, "ASRC AD2", rt5514_i2s_use_asrc },
 
 	{ "AIF1TX", NULL, "Stereo1 ADC MIX"},
@@ -900,6 +963,7 @@ static int rt5514_set_dai_pll(struct snd_soc_dai *dai, int pll_id, int source,
 	struct snd_soc_component *component = dai->component;
 	struct rt5514_priv *rt5514 = snd_soc_component_get_drvdata(component);
 	struct rl6231_pll_code pll_code;
+	unsigned int pll_reg1, pll_reg2;
 	int ret;
 
 	if (!freq_in || !freq_out) {
@@ -920,13 +984,29 @@ static int rt5514_set_dai_pll(struct snd_soc_dai *dai, int pll_id, int source,
 
 	switch (source) {
 	case RT5514_PLL1_S_MCLK:
-		regmap_update_bits(rt5514->regmap, RT5514_PLL_SOURCE_CTRL,
-			RT5514_PLL_1_SEL_MASK, RT5514_PLL_1_SEL_MCLK);
+		if (rt5514->is_rt5514p)
+			regmap_update_bits(rt5514->regmap,
+					   RT5514_PLL_SOURCE_CTRL,
+					   RT5514_PLL_2_SEL_MASK,
+					   RT5514_PLL_2_SEL_MCLK);
+		else
+			regmap_update_bits(rt5514->regmap,
+					   RT5514_PLL_SOURCE_CTRL,
+					   RT5514_PLL_1_SEL_MASK,
+					   RT5514_PLL_1_SEL_MCLK);
 		break;
 
 	case RT5514_PLL1_S_BCLK:
-		regmap_update_bits(rt5514->regmap, RT5514_PLL_SOURCE_CTRL,
-			RT5514_PLL_1_SEL_MASK, RT5514_PLL_1_SEL_SCLK);
+		if (rt5514->is_rt5514p)
+			regmap_update_bits(rt5514->regmap,
+					   RT5514_PLL_SOURCE_CTRL,
+					   RT5514_PLL_2_SEL_MASK,
+					   RT5514_PLL_2_SEL_SCLK);
+		else
+			regmap_update_bits(rt5514->regmap,
+					   RT5514_PLL_SOURCE_CTRL,
+					   RT5514_PLL_1_SEL_MASK,
+					   RT5514_PLL_1_SEL_SCLK);
 		break;
 
 	default:
@@ -944,12 +1024,21 @@ static int rt5514_set_dai_pll(struct snd_soc_dai *dai, int pll_id, int source,
 		pll_code.m_bp, (pll_code.m_bp ? 0 : pll_code.m_code),
 		pll_code.n_code, pll_code.k_code);
 
-	regmap_write(rt5514->regmap, RT5514_ANA_CTRL_PLL1_1,
-		pll_code.k_code << RT5514_PLL_K_SFT |
-		pll_code.n_code << RT5514_PLL_N_SFT |
-		(pll_code.m_bp ? 0 : pll_code.m_code) << RT5514_PLL_M_SFT);
-	regmap_update_bits(rt5514->regmap, RT5514_ANA_CTRL_PLL1_2,
-		RT5514_PLL_M_BP, pll_code.m_bp << RT5514_PLL_M_BP_SFT);
+	/* The RT5514P clocks the ADCs from PLL2 instead of PLL1 */
+	if (rt5514->is_rt5514p) {
+		pll_reg1 = RT5514_ANA_CTRL_PLL2_1;
+		pll_reg2 = RT5514_ANA_CTRL_PLL2_2;
+	} else {
+		pll_reg1 = RT5514_ANA_CTRL_PLL1_1;
+		pll_reg2 = RT5514_ANA_CTRL_PLL1_2;
+	}
+
+	regmap_write(rt5514->regmap, pll_reg1,
+		     pll_code.k_code << RT5514_PLL_K_SFT |
+		     pll_code.n_code << RT5514_PLL_N_SFT |
+		     (pll_code.m_bp ? 0 : pll_code.m_code) << RT5514_PLL_M_SFT);
+	regmap_update_bits(rt5514->regmap, pll_reg2, RT5514_PLL_M_BP,
+			   pll_code.m_bp << RT5514_PLL_M_BP_SFT);
 
 	rt5514->pll_in = freq_in;
 	rt5514->pll_out = freq_out;
@@ -1073,9 +1162,7 @@ static int rt5514_set_bias_level(struct snd_soc_component *component,
 			 * settings to make sure recording properly.
 			 */
 			if (rt5514->dsp_enabled) {
-				ret = regmap_multi_reg_write(rt5514->i2c_regmap,
-							     rt5514_i2c_patch,
-							     ARRAY_SIZE(rt5514_i2c_patch));
+				ret = rt5514_apply_i2c_patch(rt5514);
 				if (ret)
 					return ret;
 
@@ -1314,8 +1401,16 @@ static int rt5514_i2c_probe(struct i2c_client *i2c)
 		return -ENODEV;
 	}
 
-	ret = regmap_multi_reg_write(rt5514->i2c_regmap, rt5514_i2c_patch,
-				    ARRAY_SIZE(rt5514_i2c_patch));
+	ret = regmap_read(rt5514->regmap, RT5514_VENDOR_ID1, &val);
+	if (ret) {
+		dev_err(&i2c->dev, "Failed to read vendor ID1: %d\n", ret);
+		return ret;
+	}
+	rt5514->is_rt5514p = (val == RT5514P_VENDOR_ID1);
+	dev_dbg(&i2c->dev, "Detected %s\n",
+		rt5514->is_rt5514p ? "RT5514P" : "RT5514");
+
+	ret = rt5514_apply_i2c_patch(rt5514);
 	if (ret != 0)
 		dev_warn(&i2c->dev, "Failed to apply i2c_regmap patch: %d\n",
 			ret);
@@ -1324,6 +1419,24 @@ static int rt5514_i2c_probe(struct i2c_client *i2c)
 				    ARRAY_SIZE(rt5514_patch));
 	if (ret != 0)
 		dev_warn(&i2c->dev, "Failed to apply regmap patch: %d\n", ret);
+
+	/*
+	 * Not a registered patch: regmap_register_patch() writes with the
+	 * cache bypassed, so the cache would keep the RT5514 defaults and the
+	 * first regmap_update_bits() on CLK_CTRL1 (the ADC filter DAPM
+	 * supplies live there) would write the cached value back and clear the
+	 * RT5514P-only bit again, silencing capture. A cached write keeps
+	 * cache and hardware in step, and regcache_sync() restores the values
+	 * because they differ from the defaults.
+	 */
+	if (rt5514->is_rt5514p) {
+		ret = regmap_multi_reg_write(rt5514->regmap, rt5514p_patch,
+					     ARRAY_SIZE(rt5514p_patch));
+		if (ret != 0)
+			dev_warn(&i2c->dev,
+				 "Failed to apply RT5514P register overrides: %d\n",
+				 ret);
+	}
 
 	return devm_snd_soc_register_component(&i2c->dev,
 			&soc_component_dev_rt5514,
