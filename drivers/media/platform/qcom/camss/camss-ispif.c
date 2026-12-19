@@ -1168,12 +1168,12 @@ int msm_ispif_subdev_init(struct camss *camss,
 	if (camss->res->version == CAMSS_8x16 ||
 	    camss->res->version == CAMSS_8x39)
 		ret = devm_request_irq(dev, ispif->irq, ispif_isr_8x16,
-			       IRQF_TRIGGER_RISING, ispif->irq_name, ispif);
+			       0, ispif->irq_name, ispif);
 	else if (camss->res->version == CAMSS_8x96 ||
 		 camss->res->version == CAMSS_8x53 ||
 		 camss->res->version == CAMSS_660)
 		ret = devm_request_irq(dev, ispif->irq, ispif_isr_8x96,
-			       IRQF_TRIGGER_RISING, ispif->irq_name, ispif);
+			       0, ispif->irq_name, ispif);
 	else
 		ret = -EINVAL;
 
@@ -1305,8 +1305,9 @@ static int ispif_link_setup(struct media_entity *entity,
 			    const struct media_pad *remote, u32 flags)
 {
 	if (flags & MEDIA_LNK_FL_ENABLED) {
-		if (media_pad_remote_pad_first(local))
+		if (media_pad_remote_pad_first(local)) {
 			return -EBUSY;
+		}
 
 		if (local->flags & MEDIA_PAD_FL_SINK) {
 			struct v4l2_subdev *sd;

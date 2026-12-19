@@ -7,13 +7,54 @@
  * Copyright (c) 2011-2015, The Linux Foundation. All rights reserved.
  * Copyright (C) 2016-2018 Linaro Ltd.
  */
+#define DEBUG
 
 #include "camss.h"
 #include "camss-csiphy.h"
 
+#include <linux/debugfs.h>
 #include <linux/delay.h>
 #include <linux/interrupt.h>
 #include <linux/io.h>
+#include <linux/moduleparam.h>
+#include <linux/seq_file.h>
+
+#if IS_ENABLED(CONFIG_VIDEO_QCOM_CAMSS_SM7150_PHY_DIAG)
+#define CREATE_TRACE_POINTS
+#include "camss-csiphy-sm7150-trace.h"
+#endif
+
+static bool sm7150_phy_stock_aux;
+
+#if IS_ENABLED(CONFIG_VIDEO_QCOM_CAMSS_SM7150_PHY_DIAG)
+module_param(sm7150_phy_stock_aux, bool, 0644);
+MODULE_PARM_DESC(sm7150_phy_stock_aux,
+		 "Use sunfish v1.2 auxiliary literals on the next SM7150 PHY start");
+
+static bool sm7150_phy_err_irq;
+module_param(sm7150_phy_err_irq, bool, 0644);
+MODULE_PARM_DESC(sm7150_phy_err_irq,
+		 "Unmask and count the PHY error interrupts on the next SM7150 PHY start");
+
+/*
+ * Stock sunfish csiphy-v1.2 IRQ masks for 0x82c..0x854
+ * (cam_csiphy_1_2_hwreg.h:47-59). The stock driver writes them on every
+ * configuration but never enables the interrupt line. No source documents
+ * the bit meanings; some bits fire on every received packet, so the masks
+ * can be narrowed here. Applied on the next start.
+ */
+static u8 sm7150_phy_err_mask[CSIPHY_ERR_STATUS_REGS] = {
+	0xff, 0xff, 0xfb, 0xff, 0x7f, 0xff, 0xff, 0xef, 0xff, 0xff, 0xff,
+};
+module_param_array(sm7150_phy_err_mask, byte, NULL, 0644);
+MODULE_PARM_DESC(sm7150_phy_err_mask,
+		 "PHY interrupt masks 0x82c..0x854 armed by sm7150_phy_err_irq (default: stock)");
+
+static int sm7150_phy_settle = -1;
+module_param(sm7150_phy_settle, int, 0644);
+MODULE_PARM_DESC(sm7150_phy_settle,
+		 "Fault injection: settle count 0-255 on the next SM7150 PHY start (-1: computed)");
+#endif
 
 #define CSIPHY_3PH_LNn_CFG1(n)			(0x000 + 0x100 * (n))
 #define CSIPHY_3PH_LNn_CFG1_SWI_REC_DLY_PRG	(BIT(7) | BIT(6))
@@ -292,6 +333,126 @@ csiphy_lane_regs lane_regs_sc8280xp[] = {
 	{0x0638, 0xFE, 0x00, CSIPHY_DEFAULT_PARAMS},
 	{0x0660, 0x00, 0x00, CSIPHY_DEFAULT_PARAMS},
 	{0x0664, 0x7F, 0x00, CSIPHY_DEFAULT_PARAMS},
+};
+
+/* GEN2 1.2 2PH */
+static const struct
+csiphy_lane_regs lane_regs_sm7150[] = {
+	{0x0030, 0x00, 0x00, CSIPHY_DEFAULT_PARAMS},
+	{0x0904, 0x00, 0x00, CSIPHY_DEFAULT_PARAMS},
+	{0x0910, 0x00, 0x00, CSIPHY_DEFAULT_PARAMS},
+	{0x0900, 0x0F, 0x00, CSIPHY_DEFAULT_PARAMS},
+	{0x0908, 0x06, 0x00, CSIPHY_DEFAULT_PARAMS},
+	{0x0904, 0x07, 0x00, CSIPHY_DEFAULT_PARAMS},
+	{0x002C, 0x01, 0x00, CSIPHY_DEFAULT_PARAMS},
+	{0x0034, 0x0F, 0x00, CSIPHY_DEFAULT_PARAMS},
+	{0x0010, 0x50, 0x00, CSIPHY_DEFAULT_PARAMS},
+	{0x001C, 0x0A, 0x00, CSIPHY_DEFAULT_PARAMS},
+	{0x0014, 0x60, 0x00, CSIPHY_DEFAULT_PARAMS},
+	{0x0028, 0x00, 0x00, CSIPHY_DEFAULT_PARAMS},
+	{0x003C, 0xB8, 0x00, CSIPHY_DEFAULT_PARAMS},
+	{0x0000, 0x91, 0x00, CSIPHY_DEFAULT_PARAMS},
+	{0x0004, 0x0C, 0x00, CSIPHY_DEFAULT_PARAMS},
+	{0x0020, 0x00, 0x00, CSIPHY_DEFAULT_PARAMS},
+	{0x0008, 0x10, 0x00, CSIPHY_SETTLE_CNT_LOWER_BYTE},
+	{0x0010, 0x52, 0x00, CSIPHY_DEFAULT_PARAMS},
+	{0x0038, 0xFE, 0x00, CSIPHY_DEFAULT_PARAMS},
+	{0x005C, 0xC0, 0x00, CSIPHY_DEFAULT_PARAMS},
+	{0x0060, 0x0D, 0x00, CSIPHY_DEFAULT_PARAMS},
+	{0x0800, 0x02, 0x00, CSIPHY_DEFAULT_PARAMS},
+	{0x0000, 0x00, 0x00, CSIPHY_DNP_PARAMS},
+	{0x0730, 0x00, 0x00, CSIPHY_DEFAULT_PARAMS},
+	{0x0C84, 0x00, 0x00, CSIPHY_DEFAULT_PARAMS},
+	{0x0C90, 0x00, 0x00, CSIPHY_DEFAULT_PARAMS},
+	{0x0C80, 0x0F, 0x00, CSIPHY_DEFAULT_PARAMS},
+	{0x0C88, 0x06, 0x00, CSIPHY_DEFAULT_PARAMS},
+	{0x0C84, 0x07, 0x00, CSIPHY_DEFAULT_PARAMS},
+	{0x072C, 0x01, 0x00, CSIPHY_DEFAULT_PARAMS},
+	{0x0734, 0x0F, 0x00, CSIPHY_DEFAULT_PARAMS},
+	{0x0710, 0x50, 0x00, CSIPHY_DEFAULT_PARAMS},
+	{0x071C, 0x0A, 0x00, CSIPHY_DEFAULT_PARAMS},
+	{0x0714, 0x60, 0x00, CSIPHY_DEFAULT_PARAMS},
+	{0x0728, 0x04, 0x00, CSIPHY_DEFAULT_PARAMS},
+	{0x073C, 0xB8, 0x00, CSIPHY_DEFAULT_PARAMS},
+	{0x0700, 0x80, 0x00, CSIPHY_DEFAULT_PARAMS},
+	{0x0704, 0x0C, 0x00, CSIPHY_DEFAULT_PARAMS},
+	{0x0720, 0x00, 0x00, CSIPHY_DEFAULT_PARAMS},
+	{0x0708, 0x04, 0x00, CSIPHY_SETTLE_CNT_LOWER_BYTE},
+	{0x070c, 0xFF, 0x00, CSIPHY_DEFAULT_PARAMS},
+	{0x0710, 0x52, 0x00, CSIPHY_DEFAULT_PARAMS},
+	{0x0738, 0x1F, 0x00, CSIPHY_DEFAULT_PARAMS},
+	{0x0800, 0x02, 0x00, CSIPHY_DEFAULT_PARAMS},
+	{0x0000, 0x00, 0x00, CSIPHY_DNP_PARAMS},
+	{0x0000, 0x00, 0x00, CSIPHY_DNP_PARAMS},
+	{0x0230, 0x00, 0x00, CSIPHY_DEFAULT_PARAMS},
+	{0x0A04, 0x00, 0x00, CSIPHY_DEFAULT_PARAMS},
+	{0x0A10, 0x00, 0x00, CSIPHY_DEFAULT_PARAMS},
+	{0x0A00, 0x0F, 0x00, CSIPHY_DEFAULT_PARAMS},
+	{0x0A08, 0x06, 0x00, CSIPHY_DEFAULT_PARAMS},
+	{0x0A04, 0x07, 0x00, CSIPHY_DEFAULT_PARAMS},
+	{0x022C, 0x01, 0x00, CSIPHY_DEFAULT_PARAMS},
+	{0x0234, 0x0F, 0x00, CSIPHY_DEFAULT_PARAMS},
+	{0x0210, 0x50, 0x00, CSIPHY_DEFAULT_PARAMS},
+	{0x021C, 0x0A, 0x00, CSIPHY_DEFAULT_PARAMS},
+	{0x0214, 0x60, 0x00, CSIPHY_DEFAULT_PARAMS},
+	{0x0228, 0x00, 0x00, CSIPHY_DEFAULT_PARAMS},
+	{0x023C, 0xB8, 0x00, CSIPHY_DEFAULT_PARAMS},
+	{0x0200, 0x91, 0x00, CSIPHY_DEFAULT_PARAMS},
+	{0x0204, 0x0C, 0x00, CSIPHY_DEFAULT_PARAMS},
+	{0x0220, 0x00, 0x00, CSIPHY_DEFAULT_PARAMS},
+	{0x0208, 0x04, 0x00, CSIPHY_SETTLE_CNT_LOWER_BYTE},
+	{0x0210, 0x52, 0x00, CSIPHY_DEFAULT_PARAMS},
+	{0x0238, 0xFE, 0x00, CSIPHY_DEFAULT_PARAMS},
+	{0x025C, 0xC0, 0x00, CSIPHY_DEFAULT_PARAMS},
+	{0x0260, 0x0D, 0x00, CSIPHY_DEFAULT_PARAMS},
+	{0x0800, 0x02, 0x00, CSIPHY_DEFAULT_PARAMS},
+	{0x0000, 0x00, 0x00, CSIPHY_DNP_PARAMS},
+	{0x0430, 0x00, 0x00, CSIPHY_DEFAULT_PARAMS},
+	{0x0B04, 0x00, 0x00, CSIPHY_DEFAULT_PARAMS},
+	{0x0B10, 0x00, 0x00, CSIPHY_DEFAULT_PARAMS},
+	{0x0B00, 0x0F, 0x00, CSIPHY_DEFAULT_PARAMS},
+	{0x0B08, 0x06, 0x00, CSIPHY_DEFAULT_PARAMS},
+	{0x0B04, 0x07, 0x00, CSIPHY_DEFAULT_PARAMS},
+	{0x042C, 0x01, 0x00, CSIPHY_DEFAULT_PARAMS},
+	{0x0434, 0x0F, 0x00, CSIPHY_DEFAULT_PARAMS},
+	{0x0410, 0x50, 0x00, CSIPHY_DEFAULT_PARAMS},
+	{0x041C, 0x0A, 0x00, CSIPHY_DEFAULT_PARAMS},
+	{0x0414, 0x60, 0x00, CSIPHY_DEFAULT_PARAMS},
+	{0x0428, 0x00, 0x00, CSIPHY_DEFAULT_PARAMS},
+	{0x043C, 0xB8, 0x00, CSIPHY_DEFAULT_PARAMS},
+	{0x0400, 0x91, 0x00, CSIPHY_DEFAULT_PARAMS},
+	{0x0404, 0x0C, 0x00, CSIPHY_DEFAULT_PARAMS},
+	{0x0420, 0x00, 0x00, CSIPHY_DEFAULT_PARAMS},
+	{0x0408, 0x04, 0x00, CSIPHY_SETTLE_CNT_LOWER_BYTE},
+	{0x0410, 0x52, 0x00, CSIPHY_DEFAULT_PARAMS},
+	{0x0438, 0xFE, 0x00, CSIPHY_DEFAULT_PARAMS},
+	{0x045C, 0xC0, 0x00, CSIPHY_DEFAULT_PARAMS},
+	{0x0460, 0x0D, 0x00, CSIPHY_DEFAULT_PARAMS},
+	{0x0800, 0x02, 0x00, CSIPHY_DEFAULT_PARAMS},
+	{0x0000, 0x00, 0x00, CSIPHY_DNP_PARAMS},
+	{0x0630, 0x00, 0x00, CSIPHY_DEFAULT_PARAMS},
+	{0x0C04, 0x00, 0x00, CSIPHY_DEFAULT_PARAMS},
+	{0x0C10, 0x00, 0x00, CSIPHY_DEFAULT_PARAMS},
+	{0x0C00, 0x0F, 0x00, CSIPHY_DEFAULT_PARAMS},
+	{0x0C08, 0x06, 0x00, CSIPHY_DEFAULT_PARAMS},
+	{0x0C04, 0x07, 0x00, CSIPHY_DEFAULT_PARAMS},
+	{0x062C, 0x01, 0x00, CSIPHY_DEFAULT_PARAMS},
+	{0x0634, 0x0F, 0x00, CSIPHY_DEFAULT_PARAMS},
+	{0x0610, 0x50, 0x00, CSIPHY_DEFAULT_PARAMS},
+	{0x061C, 0x0A, 0x00, CSIPHY_DEFAULT_PARAMS},
+	{0x0614, 0x60, 0x00, CSIPHY_DEFAULT_PARAMS},
+	{0x0628, 0x00, 0x00, CSIPHY_DEFAULT_PARAMS},
+	{0x063C, 0xB8, 0x00, CSIPHY_DEFAULT_PARAMS},
+	{0x0600, 0x91, 0x00, CSIPHY_DEFAULT_PARAMS},
+	{0x0604, 0x0C, 0x00, CSIPHY_DEFAULT_PARAMS},
+	{0x0620, 0x00, 0x00, CSIPHY_DEFAULT_PARAMS},
+	{0x0608, 0x04, 0x00, CSIPHY_SETTLE_CNT_LOWER_BYTE},
+	{0x0610, 0x52, 0x00, CSIPHY_DEFAULT_PARAMS},
+	{0x0638, 0xFE, 0x00, CSIPHY_DEFAULT_PARAMS},
+	{0x065C, 0xC0, 0x00, CSIPHY_DEFAULT_PARAMS},
+	{0x0660, 0x0D, 0x00, CSIPHY_DEFAULT_PARAMS},
+	{0x0800, 0x02, 0x00, CSIPHY_DEFAULT_PARAMS},
+	{0x0000, 0x00, 0x00, CSIPHY_DNP_PARAMS},
 };
 
 /* GEN2 1.2.1 2PH */
@@ -961,13 +1122,13 @@ static void csiphy_reset(struct csiphy_device *csiphy)
 		       CSIPHY_3PH_CMN_CSI_COMMON_CTRLn(regs->offset, 0));
 }
 
-static irqreturn_t csiphy_isr(int irq, void *dev)
+/* Read and clear the eleven latched interrupt status registers */
+static void csiphy_irq_read_clear(struct csiphy_device *csiphy, u8 *status)
 {
-	struct csiphy_device *csiphy = dev;
 	struct csiphy_device_regs *regs = csiphy->regs;
 	int i;
 
-	for (i = 0; i < 11; i++) {
+	for (i = 0; i < CSIPHY_ERR_STATUS_REGS; i++) {
 		int c = i + 22;
 		u8 val = readl_relaxed(csiphy->base +
 			CSIPHY_3PH_CMN_CSI_COMMON_STATUSn(regs->offset,
@@ -975,6 +1136,7 @@ static irqreturn_t csiphy_isr(int irq, void *dev)
 
 		writel_relaxed(val, csiphy->base +
 			       CSIPHY_3PH_CMN_CSI_COMMON_CTRLn(regs->offset, c));
+		status[i] = val;
 	}
 
 	writel_relaxed(0x1, csiphy->base +
@@ -986,6 +1148,145 @@ static irqreturn_t csiphy_isr(int irq, void *dev)
 		writel_relaxed(0x0, csiphy->base +
 			       CSIPHY_3PH_CMN_CSI_COMMON_CTRLn(regs->offset, i));
 	}
+}
+
+#if IS_ENABLED(CONFIG_VIDEO_QCOM_CAMSS_SM7150_PHY_DIAG)
+/* Interrupts per stream before the masks are dropped again (storm guard) */
+#define CSIPHY_ERR_IRQ_BUDGET	10000
+
+/* Every unmasked status bit is counted separately: their meanings are unknown. */
+static void csiphy_err_irq_mask(struct csiphy_device *csiphy, bool unmask)
+{
+	struct csiphy_device_regs *regs = csiphy->regs;
+	int i;
+
+	for (i = 0; i < CSIPHY_ERR_STATUS_REGS; i++)
+		writel_relaxed(unmask ? READ_ONCE(sm7150_phy_err_mask[i]) : 0,
+			       csiphy->base +
+			       CSIPHY_3PH_CMN_CSI_COMMON_CTRLn(regs->offset, 11 + i));
+}
+
+static void csiphy_err_count(struct csiphy_device *csiphy, const u8 *status)
+{
+	struct csiphy_err_stats *err = &csiphy->err;
+	int i, bit;
+
+	spin_lock(&err->lock);
+	if (!err->armed)
+		goto out;
+
+	err->irqs++;
+	for (i = 0; i < CSIPHY_ERR_STATUS_REGS; i++)
+		for (bit = 0; bit < 8; bit++)
+			if (status[i] & BIT(bit))
+				err->bits[i][bit]++;
+
+	if (++err->stream_irqs >= CSIPHY_ERR_IRQ_BUDGET && !err->exhausted) {
+		csiphy_err_irq_mask(csiphy, false);
+		err->exhausted = true;
+		dev_warn(csiphy->camss->dev,
+			 "csiphy%u: %u error interrupts, masked until the next start\n",
+			 csiphy->id, err->stream_irqs);
+	}
+out:
+	spin_unlock(&err->lock);
+}
+
+/*
+ * Arm (or disarm) the counters and masks for a stream that starts now.
+ * Status bits latch while masked, so when arming, drop what an earlier
+ * stream left behind before unmasking: only this stream is counted.
+ */
+static void csiphy_err_irq_start(struct csiphy_device *csiphy, bool arm)
+{
+	struct csiphy_err_stats *err = &csiphy->err;
+	u8 stale[CSIPHY_ERR_STATUS_REGS];
+	unsigned long flags;
+
+	spin_lock_irqsave(&err->lock, flags);
+	err->armed = arm;
+	err->exhausted = false;
+	err->stream_irqs = 0;
+	if (arm) {
+		err->streams++;
+		csiphy_irq_read_clear(csiphy, stale);
+	}
+	csiphy_err_irq_mask(csiphy, arm);
+	spin_unlock_irqrestore(&err->lock, flags);
+}
+
+/* Drop the masks before the lanes stop; late interrupts are still counted. */
+static void csiphy_err_irq_stop(struct csiphy_device *csiphy)
+{
+	struct csiphy_err_stats *err = &csiphy->err;
+	unsigned long flags;
+
+	spin_lock_irqsave(&err->lock, flags);
+	if (err->armed)
+		csiphy_err_irq_mask(csiphy, false);
+	spin_unlock_irqrestore(&err->lock, flags);
+}
+
+static int csiphy_err_show(struct seq_file *s, void *unused)
+{
+	struct csiphy_device *csiphy = s->private;
+	struct csiphy_err_stats *err = &csiphy->err;
+	u32 bits[CSIPHY_ERR_STATUS_REGS][8];
+	u32 streams, irqs, stream_irqs;
+	bool armed, exhausted;
+	unsigned long flags;
+	int i, bit;
+
+	spin_lock_irqsave(&err->lock, flags);
+	armed = err->armed;
+	exhausted = err->exhausted;
+	streams = err->streams;
+	irqs = err->irqs;
+	stream_irqs = err->stream_irqs;
+	memcpy(bits, err->bits, sizeof(bits));
+	spin_unlock_irqrestore(&err->lock, flags);
+
+	seq_printf(s, "armed %u\nexhausted %u\nstreams %u\nirqs %u\nstream_irqs %u\n",
+		   armed, exhausted, streams, irqs, stream_irqs);
+	for (i = 0; i < CSIPHY_ERR_STATUS_REGS; i++) {
+		seq_printf(s, "status%d", i);
+		for (bit = 0; bit < 8; bit++)
+			seq_printf(s, " %u", bits[i][bit]);
+		seq_putc(s, '\n');
+	}
+
+	return 0;
+}
+DEFINE_SHOW_ATTRIBUTE(csiphy_err);
+
+static void csiphy_err_debugfs_remove(void *dentry)
+{
+	debugfs_remove(dentry);
+}
+
+static int csiphy_err_debugfs_init(struct csiphy_device *csiphy)
+{
+	struct device *dev = csiphy->camss->dev;
+	struct dentry *dentry;
+	char name[32];
+
+	snprintf(name, sizeof(name), "qcom-camss-csiphy%u-errors", csiphy->id);
+	dentry = debugfs_create_file(name, 0444, NULL, csiphy, &csiphy_err_fops);
+
+	return devm_add_action_or_reset(dev, csiphy_err_debugfs_remove, dentry);
+}
+#endif
+
+static irqreturn_t csiphy_isr(int irq, void *dev)
+{
+	struct csiphy_device *csiphy = dev;
+	u8 status[CSIPHY_ERR_STATUS_REGS];
+
+	csiphy_irq_read_clear(csiphy, status);
+
+#if IS_ENABLED(CONFIG_VIDEO_QCOM_CAMSS_SM7150_PHY_DIAG)
+	csiphy_err_count(csiphy, status);
+#endif
 
 	return IRQ_HANDLED;
 }
@@ -1084,8 +1385,42 @@ static void csiphy_gen1_config_lanes(struct csiphy_device *csiphy,
 	writel_relaxed(val, csiphy->base + CSIPHY_3PH_LNn_MISC1(l));
 }
 
+/*
+ * Only the auxiliary default literals from Google's sunfish v1.2 table at
+ * c6d66c401d23a399a453b64824bb74945e4708d3. Other differences from that table,
+ * including DNP handling and additional writes, are deliberately unchanged.
+ */
+static u32 csiphy_sm7150_aux_value(u32 address, u32 value, bool stock_aux)
+{
+	if (!IS_ENABLED(CONFIG_VIDEO_QCOM_CAMSS_SM7150_PHY_DIAG) || !stock_aux)
+		return value;
+
+	switch (address) {
+	case 0x0900:
+		return 0x06;
+	case 0x0908:
+		return 0x07;
+	case 0x0c88:
+		return 0x14;
+	case 0x0a00:
+		return 0x0b;
+	case 0x0a08:
+		return 0x01;
+	case 0x0b00:
+		return 0x01;
+	case 0x0b08:
+		return 0x03;
+	case 0x0c00:
+		return 0x0e;
+	case 0x0c08:
+		return 0x1d;
+	default:
+		return value;
+	}
+}
+
 static void csiphy_gen2_config_lanes(struct csiphy_device *csiphy,
-				     u8 settle_cnt)
+				     u8 settle_cnt, bool stock_aux)
 {
 	const struct csiphy_lane_regs *r = csiphy->regs->lane_regs;
 	int i, array_size = csiphy->regs->lane_array_size;
@@ -1103,6 +1438,8 @@ static void csiphy_gen2_config_lanes(struct csiphy_device *csiphy,
 			continue;
 		default:
 			val = r->reg_data;
+			if (r->csiphy_param_type == CSIPHY_DEFAULT_PARAMS)
+				val = csiphy_sm7150_aux_value(r->reg_addr, val, stock_aux);
 			break;
 		}
 		writel_relaxed(val, csiphy->base + r->reg_addr);
@@ -1132,6 +1469,7 @@ static bool csiphy_is_gen2(u32 version)
 	case CAMSS_2290:
 	case CAMSS_6150:
 	case CAMSS_6350:
+	case CAMSS_7150:
 	case CAMSS_7280:
 	case CAMSS_8250:
 	case CAMSS_8280XP:
@@ -1148,17 +1486,69 @@ static bool csiphy_is_gen2(u32 version)
 	return ret;
 }
 
+#if IS_ENABLED(CONFIG_VIDEO_QCOM_CAMSS_SM7150_PHY_DIAG)
+static void csiphy_sm7150_trace_config(struct csiphy_device *csiphy,
+				       struct csiphy_config *cfg,
+				       s64 link_freq, u8 lane_mask,
+				       bool stock_aux)
+{
+	/* DL0, clock, DL1, DL2, DL3; auxiliary words and settle are distinct. */
+	static const u16 aux_offsets[] = {
+		0x0900, 0x0908, 0x0c80, 0x0c88, 0x0a00,
+		0x0a08, 0x0b00, 0x0b08, 0x0c00, 0x0c08,
+	};
+	static const u16 settle_offsets[] = { 0x0008, 0x0708, 0x0208, 0x0408, 0x0608 };
+	struct csiphy_sm7150_config_snapshot snapshot = {
+		.csiphy = csiphy->id,
+		.stock_aux = stock_aux,
+		.lane_mask = lane_mask,
+		.link_freq = link_freq,
+		.timer_hz = csiphy->timer_clk_rate,
+	};
+	unsigned int i;
+
+	if (csiphy->camss->res->version != CAMSS_7150 || cfg->combo_mode ||
+	    !trace_camss_csiphy_sm7150_config_enabled())
+		return;
+
+	/* Flush posted configuration writes before recording actual readback. */
+	for (i = 0; i < ARRAY_SIZE(aux_offsets); i++)
+		snapshot.aux[i] = readl(csiphy->base + aux_offsets[i]);
+	for (i = 0; i < ARRAY_SIZE(settle_offsets); i++)
+		snapshot.settle[i] = readl(csiphy->base + settle_offsets[i]);
+
+	trace_camss_csiphy_sm7150_config(&snapshot);
+}
+#endif
+
 static void csiphy_lanes_enable(struct csiphy_device *csiphy,
 				struct csiphy_config *cfg,
 				s64 link_freq, u8 lane_mask)
 {
 	struct csiphy_lanes_cfg *c = &cfg->csi2->lane_cfg;
 	struct csiphy_device_regs *regs = csiphy->regs;
+	/* One selection for the whole start; parameter writes never touch MMIO. */
+	bool stock_aux = IS_ENABLED(CONFIG_VIDEO_QCOM_CAMSS_SM7150_PHY_DIAG) &&
+		csiphy->camss->res->version == CAMSS_7150 && !cfg->combo_mode &&
+		READ_ONCE(sm7150_phy_stock_aux);
 	u8 settle_cnt;
 	u8 val;
 	int i;
 
 	settle_cnt = csiphy_settle_cnt_calc(link_freq, csiphy->timer_clk_rate);
+
+#if IS_ENABLED(CONFIG_VIDEO_QCOM_CAMSS_SM7150_PHY_DIAG)
+	if (csiphy->camss->res->version == CAMSS_7150 && !cfg->combo_mode) {
+		int settle = READ_ONCE(sm7150_phy_settle);
+
+		if (settle >= 0 && settle <= 0xff) {
+			dev_info(csiphy->camss->dev,
+				 "csiphy%u: settle count %d instead of %u (fault injection)\n",
+				 csiphy->id, settle, settle_cnt);
+			settle_cnt = settle;
+		}
+	}
+#endif
 
 	val = CSIPHY_3PH_CMN_CSI_COMMON_CTRL5_CLK_ENABLE;
 	for (i = 0; i < c->num_data; i++)
@@ -1180,7 +1570,7 @@ static void csiphy_lanes_enable(struct csiphy_device *csiphy,
 		       CSIPHY_3PH_CMN_CSI_COMMON_CTRLn(regs->offset, 0));
 
 	if (csiphy_is_gen2(csiphy->camss->res->version))
-		csiphy_gen2_config_lanes(csiphy, settle_cnt);
+		csiphy_gen2_config_lanes(csiphy, settle_cnt, stock_aux);
 	else
 		csiphy_gen1_config_lanes(csiphy, cfg, settle_cnt);
 
@@ -1189,12 +1579,23 @@ static void csiphy_lanes_enable(struct csiphy_device *csiphy,
 		writel_relaxed(0, csiphy->base +
 			       CSIPHY_3PH_CMN_CSI_COMMON_CTRLn(regs->offset, i));
 	}
+
+#if IS_ENABLED(CONFIG_VIDEO_QCOM_CAMSS_SM7150_PHY_DIAG)
+	/* Stock writes the masks last (cam_csiphy_core.c:554). */
+	if (csiphy->camss->res->version == CAMSS_7150 && !cfg->combo_mode)
+		csiphy_err_irq_start(csiphy, READ_ONCE(sm7150_phy_err_irq));
+	csiphy_sm7150_trace_config(csiphy, cfg, link_freq, lane_mask, stock_aux);
+#endif
 }
 
 static void csiphy_lanes_disable(struct csiphy_device *csiphy,
 				 struct csiphy_config *cfg)
 {
 	struct csiphy_device_regs *regs = csiphy->regs;
+
+#if IS_ENABLED(CONFIG_VIDEO_QCOM_CAMSS_SM7150_PHY_DIAG)
+	csiphy_err_irq_stop(csiphy);
+#endif
 
 	writel_relaxed(0, csiphy->base +
 			  CSIPHY_3PH_CMN_CSI_COMMON_CTRLn(regs->offset, 5));
@@ -1215,6 +1616,9 @@ static int csiphy_init(struct csiphy_device *csiphy)
 	csiphy->regs = regs;
 	regs->offset = 0x800;
 	regs->common_status_offset = 0xb0;
+#if IS_ENABLED(CONFIG_VIDEO_QCOM_CAMSS_SM7150_PHY_DIAG)
+	spin_lock_init(&csiphy->err.lock);
+#endif
 
 	switch (csiphy->camss->res->version) {
 	case CAMSS_845:
@@ -1229,6 +1633,10 @@ static int csiphy_init(struct csiphy_device *csiphy)
 	case CAMSS_6350:
 		regs->lane_regs = &lane_regs_sm6350[0];
 		regs->lane_array_size = ARRAY_SIZE(lane_regs_sm6350);
+		break;
+	case CAMSS_7150:
+		regs->lane_regs = &lane_regs_sm7150[0];
+		regs->lane_array_size = ARRAY_SIZE(lane_regs_sm7150);
 		break;
 	case CAMSS_7280:
 	case CAMSS_8250:
@@ -1263,6 +1671,11 @@ static int csiphy_init(struct csiphy_device *csiphy)
 		break;
 	}
 
+#if IS_ENABLED(CONFIG_VIDEO_QCOM_CAMSS_SM7150_PHY_DIAG)
+	if (csiphy->camss->res->version == CAMSS_7150)
+		return csiphy_err_debugfs_init(csiphy);
+#endif
+
 	return 0;
 }
 
@@ -1275,3 +1688,8 @@ const struct csiphy_hw_ops csiphy_ops_3ph_1_0 = {
 	.isr = csiphy_isr,
 	.init = csiphy_init,
 };
+
+#if IS_ENABLED(CONFIG_VIDEO_QCOM_CAMSS_KUNIT_TEST) && \
+	IS_ENABLED(CONFIG_VIDEO_QCOM_CAMSS_SM7150_PHY_DIAG)
+#include "camss-csiphy-sm7150-test.c"
+#endif

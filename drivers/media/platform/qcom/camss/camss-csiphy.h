@@ -13,6 +13,7 @@
 #include <linux/clk.h>
 #include <linux/interrupt.h>
 #include <linux/phy/phy.h>
+#include <linux/spinlock.h>
 #include <media/media-entity.h>
 #include <media/v4l2-device.h>
 #include <media/v4l2-mediabus.h>
@@ -97,6 +98,19 @@ struct csiphy_device_regs {
 	u32 common_status_offset;
 };
 
+#define CSIPHY_ERR_STATUS_REGS	11
+
+/* PHY error interrupt counters (SM7150 diagnostic), one per status bit */
+struct csiphy_err_stats {
+	spinlock_t lock;	/* ISR vs. stream start/stop and debugfs */
+	bool armed;
+	bool exhausted;
+	u32 streams;
+	u32 irqs;
+	u32 stream_irqs;
+	u32 bits[CSIPHY_ERR_STATUS_REGS][8];
+};
+
 struct csiphy_device {
 	struct camss *camss;
 	struct phy *phy;
@@ -118,6 +132,7 @@ struct csiphy_device {
 	struct v4l2_mbus_framefmt fmt[MSM_CSIPHY_PADS_NUM];
 	const struct csiphy_subdev_resources *res;
 	struct csiphy_device_regs *regs;
+	struct csiphy_err_stats err;
 };
 
 struct camss_subdev_resources;

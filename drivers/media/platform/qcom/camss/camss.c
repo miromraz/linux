@@ -1940,6 +1940,229 @@ static const struct resources_icc icc_res_sm6350[] = {
 	},
 };
 
+/*
+ * The vendor driver enables CSIPHY0's clock alongside every other PHY's own,
+ * and runs cphy_rx -- the parent of the csiphyN branches -- at 384 MHz or
+ * above. 300 MHz does not keep up with four lanes at 720 Mbps: the PHY sees
+ * the lanes but the CSID never receives a valid packet.
+ */
+static const struct camss_subdev_resources csiphy_res_7150[] = {
+	/* CSIPHY0 */
+	{
+		.regulators = {
+			{ .supply = "vdda-phy", .init_load_uA = 0 },
+			{ .supply = "vdda-pll", .init_load_uA = 0 }
+		},
+		.clock = { "csiphy0", "csiphy0_timer" },
+		.clock_rate = { { 384000000, 400000000 },
+				{ 300000000 } },
+		.reg = { "csiphy0" },
+		.interrupt = { "csiphy0" },
+		.csiphy = {
+			.id = 0,
+			.hw_ops = &csiphy_ops_3ph_1_0,
+			.formats = &csiphy_formats_sdm845
+		}
+	},
+	/* CSIPHY1 */
+	{
+		.regulators = {
+			{ .supply = "vdda-phy", .init_load_uA = 0 },
+			{ .supply = "vdda-pll", .init_load_uA = 0 }
+		},
+		.clock = { "csiphy0", "csiphy1", "csiphy1_timer" },
+		.clock_rate = { { 0 },
+				{ 384000000, 400000000 },
+				{ 300000000 } },
+		.reg = { "csiphy1" },
+		.interrupt = { "csiphy1" },
+		.csiphy = {
+			.id = 1,
+			.hw_ops = &csiphy_ops_3ph_1_0,
+			.formats = &csiphy_formats_sdm845
+		}
+	},
+	/* CSIPHY2 */
+	{
+		.regulators = {
+			{ .supply = "vdda-phy", .init_load_uA = 0 },
+			{ .supply = "vdda-pll", .init_load_uA = 0 }
+		},
+		.clock = { "csiphy0", "csiphy2", "csiphy2_timer" },
+		.clock_rate = { { 0 },
+				{ 384000000, 400000000 },
+				{ 300000000 } },
+		.reg = { "csiphy2" },
+		.interrupt = { "csiphy2" },
+		.csiphy = {
+			.id = 2,
+			.hw_ops = &csiphy_ops_3ph_1_0,
+			.formats = &csiphy_formats_sdm845
+		}
+	},
+	/* CSIPHY3 */
+	{
+		.regulators = {
+			{ .supply = "vdda-phy", .init_load_uA = 0 },
+			{ .supply = "vdda-pll", .init_load_uA = 0 }
+		},
+		.clock = { "csiphy0", "csiphy3", "csiphy3_timer" },
+		.clock_rate = { { 0 },
+				{ 384000000, 400000000 },
+				{ 300000000 } },
+		.reg = { "csiphy3" },
+		.interrupt = { "csiphy3" },
+		.csiphy = {
+			.id = 3,
+			.hw_ops = &csiphy_ops_3ph_1_0,
+			.formats = &csiphy_formats_sdm845
+		}
+	},
+};
+
+static const struct camss_subdev_resources csid_res_7150[] = {
+	/* CSID0 */
+	{
+		.regulators = {},
+		.clock = { "vfe0_csid", "vfe0_cphy_rx", "vfe0" },
+		.clock_rate = { { 300000000, 384000000, 400000000 },
+				{ 0 },
+				{ 380000000, 510000000, 637000000, 760000000 } },
+		.reg = { "csid0" },
+		.interrupt = { "csid0" },
+		.csid = {
+			.is_lite = false,
+			.has_ipp = true,
+			.hw_ops = &csid_ops_gen2,
+			.parent_dev_ops = &vfe_parent_dev_ops,
+			.formats = &csid_formats_gen2
+		},
+	},
+	/* CSID1 */
+	{
+		.regulators = {},
+		.clock = { "vfe1_csid", "vfe1_cphy_rx", "vfe1" },
+		.clock_rate = { { 300000000, 384000000, 400000000 },
+				{ 0 },
+				{ 380000000, 510000000, 637000000, 760000000 } },
+		.reg = { "csid1" },
+		.interrupt = { "csid1" },
+		.csid = {
+			.is_lite = false,
+			.has_ipp = true,
+			.hw_ops = &csid_ops_gen2,
+			.parent_dev_ops = &vfe_parent_dev_ops,
+			.formats = &csid_formats_gen2
+		}
+	},
+	/* CSID2 (lite) */
+	/* TODO */
+};
+
+static const struct camss_subdev_resources vfe_res_7150[] = {
+	/* VFE0 */
+	{
+		.regulators = {},
+		.clock = {
+			"cam_hf_axi",
+			"cam_sf_axi",
+			"slow_ahb_src",
+			"cpas_ahb",
+			"vfe0",
+			"vfe0_src",
+			"vfe0_axi",
+			"vfe0_cphy_rx",
+			"vfe0_csid_src",
+			"vfe0_csid",
+			"camnoc_axi_src",
+			"camnoc_axi",
+		},
+		.clock_rate = { { 0 },
+				{ 0 },
+				{ 19200000, 80000000 },
+				{ 0 },
+				{ /*19200000, 380000000,*/ 510000000, 637000000, 760000000 },
+				{ /*19200000, 380000000,*/ 510000000, 637000000, 760000000 },
+				{ 0 },
+				{ 19200000, 300000000, 38400000, 400000000 },
+				{ 19200000, 75000000, 300000000, 384000000, 400000000 },
+				{ 19200000, 75000000, 300000000, 384000000, 400000000 },
+				{ 19200000, 150000000, 240000000, 320000000, 400000000, 480000000 },
+				{ 19200000, 150000000, 240000000, 320000000, 400000000, 480000000 } },
+		.reg = { "vfe0" },
+		.interrupt = { "vfe0" },
+		.vfe = {
+			.line_num = 4,
+			.is_lite = false,
+			.has_pd = true,
+			.pd_name = "ife0",
+			.has_pix = true,
+			.hw_ops = &vfe_ops_170, /* 175 */
+			.formats_rdi = &vfe_formats_rdi_845,
+			.formats_pix = &vfe_formats_pix_845
+		}
+	},
+	/* VFE1 */
+	{
+		.regulators = {},
+		.clock = { "vfe1", "vfe1_src", "vfe1_axi"},
+		.clock_rate = { { 19200000, 380000000, 510000000, 637000000, 760000000 },	/* ftbl_cam_cc_ife_0_clk_src */
+				{ 19200000, 380000000, 510000000, 637000000, 760000000 },	/* ftbl_cam_cc_ife_0_clk_src */
+				{ 0 } },
+		.reg = { "vfe1" },
+		.interrupt = { "vfe1" },
+		.vfe = {
+			.line_num = 4,
+			.is_lite = false,
+			.has_pd = true,
+			.pd_name = "ife1",
+			.has_pix = true,
+			.hw_ops = &vfe_ops_170, /* 175 */
+			.formats_rdi = &vfe_formats_rdi_845,
+			.formats_pix = &vfe_formats_pix_845
+		}
+	},
+	/* VFE2 (lite) */
+	{
+		.regulators = {},
+		.clock = { "vfe_lite", "vfe_lite_src", },
+		.clock_rate = { { 19200000, 320000000, 400000000, 480000000, 600000000 },
+				{ 19200000, 320000000, 400000000, 480000000, 600000000 }, },
+		.reg = { "vfe_lite" },
+		.interrupt = { "vfe_lite" },
+		.vfe = {
+			.line_num = 4,
+			.is_lite = true,
+			.hw_ops = &vfe_ops_170, /* 175 */
+			.formats_rdi = &vfe_formats_rdi_845,
+			.formats_pix = &vfe_formats_pix_845
+		}
+	},
+};
+
+static const struct resources_icc icc_res_sm7150[] = {
+	{
+		.name = "cam_ahb",
+		.icc_bw_tbl.avg = 60000,
+		.icc_bw_tbl.peak = 120000,
+	},
+	{
+		.name = "cam_hf_0_mnoc",
+		.icc_bw_tbl.avg = 2097152,
+		.icc_bw_tbl.peak = 2097152,
+	},
+	{
+		.name = "cam_sf_0_mnoc",
+		.icc_bw_tbl.avg = 0,
+		.icc_bw_tbl.peak = 2097152,
+	},
+	{
+		.name = "cam_sf_icp_mnoc",
+		.icc_bw_tbl.avg = 2097152,
+		.icc_bw_tbl.peak = 2097152,
+	},
+};
+
 static const struct camss_subdev_resources csiphy_res_8250[] = {
 	/* CSIPHY0 */
 	{
@@ -5721,6 +5944,19 @@ static const struct camss_resources sm6350_resources = {
 	.vfe_num = ARRAY_SIZE(vfe_res_sm6350),
 };
 
+static const struct camss_resources sm7150_resources = {
+	.version = CAMSS_7150,
+	.pd_name = "top",
+	.csiphy_res = csiphy_res_7150,
+	.csid_res = csid_res_7150,
+	.vfe_res = vfe_res_7150,
+	.icc_res = icc_res_sm7150,
+	.icc_path_num = ARRAY_SIZE(icc_res_sm7150),
+	.csiphy_num = ARRAY_SIZE(csiphy_res_7150),
+	.csid_num = ARRAY_SIZE(csid_res_7150),
+	.vfe_num = ARRAY_SIZE(vfe_res_7150),
+};
+
 static const struct camss_resources sm8250_resources = {
 	.version = CAMSS_8250,
 	.pd_name = "top",
@@ -5820,6 +6056,7 @@ static const struct of_device_id camss_dt_match[] = {
 	{ .compatible = "qcom,sdm845-camss", .data = &sdm845_resources },
 	{ .compatible = "qcom,sm6150-camss", .data = &sm6150_resources },
 	{ .compatible = "qcom,sm6350-camss", .data = &sm6350_resources },
+	{ .compatible = "qcom,sm7150-camss", .data = &sm7150_resources },
 	{ .compatible = "qcom,sm8250-camss", .data = &sm8250_resources },
 	{ .compatible = "qcom,sm8550-camss", .data = &sm8550_resources },
 	{ .compatible = "qcom,sm8650-camss", .data = &sm8650_resources },
@@ -5829,6 +6066,11 @@ static const struct of_device_id camss_dt_match[] = {
 };
 
 MODULE_DEVICE_TABLE(of, camss_dt_match);
+
+bool camss_titan170_pix;
+module_param_named(titan170_pix, camss_titan170_pix, bool, 0444);
+MODULE_PARM_DESC(titan170_pix,
+		 "Experimental: route the full CSID IPP into the Titan 170 VFE pixel pipeline (SM7150)");
 
 static int __maybe_unused camss_runtime_suspend(struct device *dev)
 {
@@ -5889,7 +6131,24 @@ static struct platform_driver qcom_camss_driver = {
 	},
 };
 
-module_platform_driver(qcom_camss_driver);
+static int __init camss_init(void)
+{
+	/*
+	 * With the experimental pixel path an unacknowledged VFE reset leaves
+	 * DMA this driver must keep owning: no sysfs unbind (the module also
+	 * pins itself in that case, see vfe_pix_release_frames()).
+	 */
+	qcom_camss_driver.driver.suppress_bind_attrs = camss_titan170_pix;
+
+	return platform_driver_register(&qcom_camss_driver);
+}
+module_init(camss_init);
+
+static void __exit camss_exit(void)
+{
+	platform_driver_unregister(&qcom_camss_driver);
+}
+module_exit(camss_exit);
 
 MODULE_DESCRIPTION("Qualcomm Camera Subsystem driver");
 MODULE_AUTHOR("Todor Tomov <todor.tomov@linaro.org>");
