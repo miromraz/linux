@@ -1,0 +1,402 @@
+// SPDX-License-Identifier: GPL-2.0-only
+/* Owned DMA-API buffers for typed Pixel Titan170 IPE jobs. */
+
+#include <linux/align.h>
+#include <linux/array_size.h>
+#include <linux/device.h>
+#include <linux/dma-buf.h>
+#include <linux/dma-resv.h>
+#include <linux/err.h>
+#include <linux/jiffies.h>
+#include <linux/limits.h>
+#include <linux/minmax.h>
+#include <linux/mm.h>
+#include <linux/module.h>
+#include <linux/overflow.h>
+#include <linux/slab.h>
+
+#include "icp-hfi.h"
+#include "icp-ipe.h"
+#include "icp-ipe-job.h"
+#include "icp-ipe-stripe.h"
+
+enum icp_ipe_job_work {
+	ICP_IPE_JOB_PACKAGE,
+	ICP_IPE_JOB_IQ,
+	ICP_IPE_JOB_STRIPES,
+	ICP_IPE_JOB_SCRATCH,
+	ICP_IPE_JOB_CDM,
+	ICP_IPE_JOB_IQ_PROGRAM,
+	ICP_IPE_JOB_WORK_COUNT,
+};
+
+struct icp_ipe_job_sizes {
+	size_t work[ICP_IPE_JOB_WORK_COUNT];
+	size_t luma;
+	size_t chroma;
+	size_t image;
+};
+
+struct icp_ipe_job_import {
+	struct dma_buf *dmabuf;
+	struct dma_buf_attachment *attachment;
+	struct sg_table *sgt;
+	enum dma_data_direction direction;
+	u32 iova;
+	u32 size;
+};
+
+struct icp_ipe_job {
+	struct device *dma_dev;
+	struct icp_ipe_frame_buffers buffers;
+	struct icp_ipe_job_import image[2];
+	struct icp_ipe_job_region regions[ICP_IPE_JOB_MAX_REGIONS];
+	unsigned int num_regions;
+	struct icp_ipe_iq iq;
+	bool iq_enabled;
+};
+
+static struct icp_ipe_buffer *icp_ipe_job_work_buffer(struct icp_ipe_job *job,
+						   unsigned int index)
+{
+	switch (index) {
+	case ICP_IPE_JOB_PACKAGE:
+		return &job->buffers.package;
+	case ICP_IPE_JOB_IQ:
+		return &job->buffers.iq;
+	case ICP_IPE_JOB_STRIPES:
+		return &job->buffers.stripes;
+	case ICP_IPE_JOB_SCRATCH:
+		return &job->buffers.scratch;
+	case ICP_IPE_JOB_CDM:
+		return &job->buffers.cdm;
+	default:
+		return &job->buffers.iq_program;
+	}
+}
+
+static int icp_ipe_job_page_size(size_t size, size_t *aligned)
+{
+	size_t rounded;
+
+	if (check_add_overflow(size, (size_t)PAGE_SIZE - 1, &rounded))
+		return -EOVERFLOW;
+	*aligned = rounded & PAGE_MASK;
+	if (*aligned > U32_MAX)
+		return -ERANGE;
+	return 0;
+}
+
+static int icp_ipe_job_layout(const struct icp_ipe_config *config,
+			      const struct icp_ipe_requirements *requirements,
+			      const struct icp_ipe_iq *iq,
+			      struct icp_ipe_job_sizes *sizes)
+{
+	struct icp_ipe_config_io checked;
+	struct icp_ipe_stripe_info info;
+	size_t total = 0;
+	unsigned int i;
+	int ret;
+
+	if (!requirements)
+		return -EINVAL;
+	ret = icp_ipe_iq_validate(iq);
+	if (ret)
+		return ret;
+	ret = icp_ipe_config_build(&checked, config, 0);
+	if (ret)
+		return ret;
+	ret = icp_ipe_stripe_generate(NULL, 0, config->width, config->height,
+				      icp_ipe_iq_stripe_asf(iq), &info);
+	if (ret != -ENOSPC)
+		return ret ?: -EINVAL;
+
+	memset(sizes, 0, sizeof(*sizes));
+	sizes->work[ICP_IPE_JOB_PACKAGE] = sizeof(struct icp_ipe_frame_package);
+	sizes->work[ICP_IPE_JOB_IQ] = sizeof(struct icp_ipe_iq_settings);
+	sizes->work[ICP_IPE_JOB_STRIPES] = info.bytes;
+	sizes->work[ICP_IPE_JOB_SCRATCH] = requirements->scratch_bytes;
+	sizes->work[ICP_IPE_JOB_CDM] = max(requirements->cdm_bytes, info.cdm_bytes);
+	sizes->work[ICP_IPE_JOB_IQ_PROGRAM] = icp_ipe_iq_active(iq) ?
+					      sizeof(struct icp_ipe_iq_program) : 0;
+	for (i = 0; i < ARRAY_SIZE(sizes->work); i++) {
+		ret = icp_ipe_job_page_size(sizes->work[i], &sizes->work[i]);
+		if (ret)
+			return ret;
+		if (check_add_overflow(total, sizes->work[i], &total))
+			return -EOVERFLOW;
+		if (total > ICP_IPE_JOB_WORK_LIMIT)
+			return -E2BIG;
+	}
+	if (check_mul_overflow((size_t)config->stride, (size_t)config->height,
+			       &sizes->luma))
+		return -EOVERFLOW;
+	sizes->chroma = sizes->luma / 2;
+	if (check_add_overflow(sizes->luma, sizes->chroma, &sizes->image))
+		return -EOVERFLOW;
+	return 0;
+}
+
+static int icp_ipe_job_range(u64 iova, size_t size)
+{
+	u64 end;
+
+	if (!size || size > U32_MAX || !PAGE_ALIGNED(iova) || !PAGE_ALIGNED(size) ||
+	    iova < ICP_IPE_IMAGE_IOVA ||
+	    check_add_overflow(iova, (u64)size, &end) ||
+	    end > (u64)ICP_IPE_IMAGE_IOVA + ICP_IPE_IMAGE_SIZE)
+		return -ERANGE;
+	return 0;
+}
+
+static void icp_ipe_job_import_put(struct icp_ipe_job_import *image)
+{
+	if (image->sgt)
+		dma_buf_unmap_attachment_unlocked(image->attachment, image->sgt,
+						 image->direction);
+	if (image->attachment)
+		dma_buf_detach(image->dmabuf, image->attachment);
+	if (image->dmabuf)
+		dma_buf_put(image->dmabuf);
+	memset(image, 0, sizeof(*image));
+}
+
+static int icp_ipe_job_import_map(struct device *dev, struct dma_buf *dmabuf,
+				 enum dma_data_direction direction, size_t minimum,
+				 unsigned long deadline, struct icp_ipe_job_import *image)
+{
+	struct dma_buf_attachment *attachment;
+	struct sg_table *sgt;
+	size_t size;
+	unsigned long now;
+	long remaining;
+	int ret;
+
+	if (dmabuf->size < minimum)
+		return -ENOSPC;
+	ret = icp_ipe_job_page_size(dmabuf->size, &size);
+	if (ret)
+		return ret;
+	if (size > ICP_IPE_IMAGE_SIZE)
+		return -ERANGE;
+	get_dma_buf(dmabuf);
+	image->dmabuf = dmabuf;
+	image->direction = direction;
+	now = jiffies;
+	if (time_after_eq(now, deadline))
+		return -ETIMEDOUT;
+	remaining = dma_resv_wait_timeout(dmabuf->resv,
+			dma_resv_usage_rw(direction == DMA_FROM_DEVICE), true,
+			deadline - now);
+	if (remaining <= 0)
+		return remaining ?: -ETIMEDOUT;
+
+	attachment = dma_buf_attach(dmabuf, dev);
+	if (IS_ERR(attachment))
+		return PTR_ERR(attachment);
+	image->attachment = attachment;
+	sgt = dma_buf_map_attachment_unlocked(attachment, direction);
+	if (IS_ERR(sgt))
+		return PTR_ERR(sgt);
+	image->sgt = sgt;
+	/* DMABUF_DEBUG deliberately removes pages: consume only DMA entries. */
+	if (sgt->nents != 1 || !sgt->sgl || sg_dma_len(sgt->sgl) < size)
+		return -EINVAL;
+	ret = icp_ipe_job_range(sg_dma_address(sgt->sgl), sg_dma_len(sgt->sgl));
+	if (ret)
+		return ret;
+	image->iova = sg_dma_address(sgt->sgl);
+	image->size = size;
+	return 0;
+}
+
+static int icp_ipe_job_add_region(struct icp_ipe_job *job, u64 iova, size_t size)
+{
+	struct icp_ipe_job_region *region;
+	unsigned int i;
+	int ret;
+
+	ret = icp_ipe_job_range(iova, size);
+	if (ret)
+		return ret;
+	if (job->num_regions == ARRAY_SIZE(job->regions))
+		return -E2BIG;
+	for (i = 0; i < job->num_regions; i++) {
+		region = &job->regions[i];
+		if (iova < (u64)region->iova + region->size &&
+		    region->iova < iova + size)
+			return -EINVAL;
+	}
+	region = &job->regions[job->num_regions++];
+	region->iova = iova;
+	region->size = size;
+	return 0;
+}
+
+void icp_ipe_job_release(struct icp_ipe_job *job)
+{
+	struct icp_ipe_buffer *buffer;
+	unsigned int i;
+
+	if (!job)
+		return;
+	for (i = ICP_IPE_JOB_WORK_COUNT; i; i--) {
+		buffer = icp_ipe_job_work_buffer(job, i - 1);
+		if (buffer->vaddr)
+			dma_free_coherent(job->dma_dev, buffer->size, buffer->vaddr,
+					  buffer->iova);
+	}
+	for (i = ARRAY_SIZE(job->image); i; i--)
+		icp_ipe_job_import_put(&job->image[i - 1]);
+	put_device(job->dma_dev);
+	kfree(job);
+}
+
+int icp_ipe_job_prepare(struct device *dma_dev,
+			const struct icp_ipe_config *config,
+			const struct icp_ipe_requirements *requirements,
+			const struct icp_ipe_iq *iq,
+			struct dma_buf *input, struct dma_buf *output,
+			u32 request_id, u64 user_arg, struct icp_ipe_job **out)
+{
+	struct icp_ipe_job_sizes sizes;
+	struct icp_ipe_buffer *buffer;
+	struct icp_ipe_job *job;
+	unsigned long deadline;
+	dma_addr_t iova;
+	unsigned int i;
+	int ret;
+
+	if (!dma_dev || !out || IS_ERR_OR_NULL(input) || IS_ERR_OR_NULL(output) ||
+	    input == output)
+		return -EINVAL;
+	job = kzalloc(sizeof(*job), GFP_KERNEL);
+	if (!job)
+		return -ENOMEM;
+	/* Snapshot the caller's IQ before any import or wait. */
+	if (iq) {
+		job->iq = *iq;
+		job->iq_enabled = true;
+	}
+	ret = icp_ipe_job_layout(config, requirements, job->iq_enabled ? &job->iq : NULL,
+				 &sizes);
+	if (ret) {
+		kfree(job);
+		return ret;
+	}
+	job->dma_dev = get_device(dma_dev);
+	deadline = jiffies + msecs_to_jiffies(1000);
+	ret = icp_ipe_job_import_map(dma_dev, input, DMA_TO_DEVICE, sizes.image,
+				     deadline, &job->image[0]);
+	if (ret)
+		goto fail;
+	ret = icp_ipe_job_import_map(dma_dev, output, DMA_FROM_DEVICE, sizes.image,
+				     deadline, &job->image[1]);
+	if (ret)
+		goto fail;
+	for (i = 0; i < ARRAY_SIZE(sizes.work); i++) {
+		if (!sizes.work[i])
+			continue;
+		buffer = icp_ipe_job_work_buffer(job, i);
+		buffer->vaddr = dma_alloc_coherent(dma_dev, sizes.work[i], &iova, GFP_KERNEL);
+		if (!buffer->vaddr) {
+			ret = -ENOMEM;
+			goto fail;
+		}
+		buffer->iova = iova;
+		buffer->size = sizes.work[i];
+		memset(buffer->vaddr, 0, buffer->size);
+		ret = icp_ipe_job_add_region(job, iova, buffer->size);
+		if (ret)
+			goto fail;
+	}
+	for (i = 0; i < ARRAY_SIZE(job->image); i++) {
+		struct icp_ipe_buffer *planes = i ? job->buffers.output : job->buffers.input;
+
+		ret = icp_ipe_job_add_region(job, job->image[i].iova, job->image[i].size);
+		if (ret)
+			goto fail;
+		planes[0].iova = job->image[i].iova;
+		planes[0].size = sizes.luma;
+		planes[1].iova = planes[0].iova + sizes.luma;
+		planes[1].size = sizes.chroma;
+	}
+	ret = icp_ipe_frame_build(config, requirements, &job->buffers,
+				  job->iq_enabled ? &job->iq : NULL, request_id, user_arg);
+	if (ret)
+		goto fail;
+	ret = icp_ipe_frame_validate(config, requirements, &job->buffers,
+				     job->iq_enabled ? &job->iq : NULL);
+	if (ret)
+		goto fail;
+	*out = job;
+	return 0;
+fail:
+	/* No HFI command has been sent, so all partially prepared memory is safe. */
+	icp_ipe_job_release(job);
+	return ret;
+}
+
+u32 icp_ipe_job_frame_iova(const struct icp_ipe_job *job)
+{
+	return job->buffers.package.iova;
+}
+
+const struct icp_ipe_job_region *icp_ipe_job_regions(const struct icp_ipe_job *job,
+						 unsigned int *count)
+{
+	*count = job->num_regions;
+	return job->regions;
+}
+
+static bool icp_ipe_job_contains(const struct icp_ipe_buffer *buffer, u64 address, u64 size)
+{
+	u64 end;
+
+	return size && buffer->size && address >= buffer->iova &&
+	       !check_add_overflow(address, size, &end) && end <= buffer->iova + buffer->size;
+}
+
+int icp_ipe_job_result_validate(const struct icp_ipe_job *job,
+				const struct icp_hfi_frame_result *result)
+{
+	const struct icp_ipe_frame_buffers *buffers;
+	/* A host register program is input, not firmware-owned dump workspace. */
+	const struct icp_ipe_buffer *work[ICP_IPE_JOB_CDM + 1];
+	unsigned int i;
+
+	if (!job || !result)
+		return -EINVAL;
+	buffers = &job->buffers;
+	if (!result->scratch_address) {
+		if (result->pdi_offset || result->tfi_offset || result->tfr_offset)
+			return -ERANGE;
+	} else {
+		/* No zero-length one-past addresses: every returned offset stays inside. */
+		if (!icp_ipe_job_contains(&buffers->scratch, result->scratch_address, 1) ||
+		    !icp_ipe_job_contains(&buffers->scratch,
+			(u64)result->scratch_address + result->pdi_offset, 1) ||
+		    !icp_ipe_job_contains(&buffers->scratch,
+			(u64)result->scratch_address + result->tfi_offset, 1) ||
+		    !icp_ipe_job_contains(&buffers->scratch,
+			(u64)result->scratch_address + result->tfr_offset, 1))
+			return -ERANGE;
+	}
+	if (!result->hang_dump_address || !result->hang_dump_size)
+		return result->hang_dump_address || result->hang_dump_size ? -ERANGE : 0;
+	work[0] = &buffers->package;
+	work[1] = &buffers->iq;
+	work[2] = &buffers->stripes;
+	work[3] = &buffers->scratch;
+	work[4] = &buffers->cdm;
+	for (i = 0; i < ARRAY_SIZE(work); i++)
+		if (icp_ipe_job_contains(work[i], result->hang_dump_address, result->hang_dump_size))
+			return 0;
+	return -ERANGE;
+}
+
+MODULE_IMPORT_NS("DMA_BUF");
+
+#if IS_ENABLED(CONFIG_VIDEO_QCOM_ICP_KUNIT_TEST)
+#include "icp-ipe-job-test.c"
+#endif

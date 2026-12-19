@@ -1,0 +1,478 @@
+/* SPDX-License-Identifier: GPL-2.0-only */
+#ifndef QCOM_ICP_IPE_H
+#define QCOM_ICP_IPE_H
+
+#include <linux/build_bug.h>
+#include <linux/stddef.h>
+#include <linux/types.h>
+
+#define ICP_IPE_NUM_PORTS		14
+#define ICP_IPE_NUM_PLANES		2
+#define ICP_IPE_MAX_BATCH		16
+#define ICP_IPE_INPUT_FULL		0
+#define ICP_IPE_OUTPUT_DISPLAY		8
+#define ICP_IPE_FORMAT_LINEAR_NV12	20
+#define ICP_IPE_NUM_PROGRAM_ARRAYS	12
+#define ICP_IPE_MAX_PROGRAMS		3
+#define ICP_IPE_PROGRAM_GLUT_LUT	12
+#define ICP_IPE_PROGRAM_ASF_LUT		14
+#define ICP_IPE_PROGRAM_ANR		18
+#define ICP_IPE_PROGRAM_GENERIC		20
+#define ICP_IPE_PROGRAM_SKIP		255
+#define ICP_IPE_IMAGE_IOVA		0x10c00000U
+#define ICP_IPE_IMAGE_SIZE		0xa9c00000U
+
+/*
+ * Host configuration. The initial subset is unscaled, linear NV12; input and
+ * output share a 32-byte aligned stride from the width up to ALIGN(width, 64),
+ * which covers camss frames at stride = width.
+ */
+struct icp_ipe_config {
+	u32 width;
+	u32 height;
+	u32 stride;
+};
+
+/* Firmware returns these separately for each CONFIG_IO transaction. */
+struct icp_ipe_requirements {
+	u32 scratch_bytes;
+	u32 cdm_bytes;
+};
+
+/*
+ * Colour correction, out[i] = clamp(sum_j coefficient[i][j] * in[j] / 128
+ * + offset[i], 0, 1023) in source matrix order R, G, B (Cr, Y, Cb when the
+ * colour transform is disabled). Coefficients are signed 12-bit integers;
+ * offsets are signed 11-bit integers. The supported subset requires
+ * q_factor = 0, where 128 is unity.
+ *
+ * 8-bit NV12 enters the 10-bit pipeline unshifted (0..255) and the output is
+ * rounded down by 2 bits, so stock 10-bit parameters need the input side
+ * scaled by 1/4 and the matrix by 4 (512 = unity) to return to 10 bits.
+ * No floating-point conversion or tuning selection is performed by the driver.
+ */
+struct icp_ipe_ccm {
+	s16 coefficient[3][3];
+	s16 offset[3];
+	u8 q_factor;
+};
+
+/* One fixed continuous-register command, separate from firmware CDM workspace. */
+struct icp_ipe_ccm_program {
+	__le32 header;
+	__le32 register_offset;
+	__le32 value[9];
+};
+
+/*
+ * Colour transform (YUV to RGB, before LTM), in hardware channel order:
+ * channel 0, 1, 2 is Y, Cb, Cr at the input and G, B, R at the output.
+ * out[i] = clamp(round(sum_j coefficient[i][j] * (in[j] - input_offset[j]) /
+ * 1024) + output_offset[i], clamp_min[i], clamp_max[i]); chroma is upsampled
+ * by repetition. Coefficients are signed 13-bit, input offsets signed 11-bit,
+ * the rest 10-bit.
+ */
+struct icp_ipe_cst {
+	s16 coefficient[3][3];
+	s16 input_offset[3];
+	u16 output_offset[3];
+	u16 clamp_min[3];
+	u16 clamp_max[3];
+};
+
+/*
+ * Chroma enhancement (RGB to YUV, after the gamma LUT). luma[] weights R, G
+ * and B (signed 12-bit, 256 = 1.0) plus a signed 11-bit luma offset. a, b,
+ * c and d are the {positive, negative} chroma coefficient pairs (signed
+ * 12-bit, 256 = 1.0), kcb and kcr signed 13-bit chroma offsets:
+ *   t = (B - G) + b[R - G < 0] * (R - G) / 256, Cb = a[t < 0] * t / 256 + kcb
+ *   t = (R - G) + d[B - G < 0] * (B - G) / 256, Cr = c[t < 0] * t / 256 + kcr
+ * Chroma is then downsampled by 2x2 averaging.
+ */
+struct icp_ipe_cv {
+	s16 luma[3];
+	s16 luma_offset;
+	s16 a[2];
+	s16 b[2];
+	s16 c[2];
+	s16 d[2];
+	s16 kcb;
+	s16 kcr;
+};
+
+/*
+ * Gamma LUT, 257 knots per channel in hardware order G, B, R on 10-bit
+ * samples. Knots 0..255 are at most 1023 and the end knot at most 1024;
+ * neighbouring knots differ by -512..511.
+ */
+#define ICP_IPE_GLUT_KNOTS		257
+struct icp_ipe_glut {
+	u16 knot[3][ICP_IPE_GLUT_KNOTS];
+};
+
+/*
+ * Adaptive sharpening filter (stock asf30). The values are the integer
+ * results of the stock calculation, not tuning data; the driver only checks
+ * that they fit the hardware fields.
+ *
+ * params is the module configuration of the firmware (IpeIQSettings
+ * AsfParameters), in this order: EN, SP_EFF_EN, SP_EFF_ABS_EN, LAYER_1_EN,
+ * LAYER_2_EN, CONTRAST_EN, CHROMA_GRAD_EN, EDGE_ALIGN_EN, SKIN_EN,
+ * RNR_ENABLE, NEG_ABS_Y1, SP (smooth percentage, 0..16), FACE_EN. All but SP
+ * are 0 or 1 and EN must be 1 for an enabled stage. Layers 1 and 2, contrast
+ * and edge alignment also widen the stripe overlap.
+ *
+ * reg are the 65 ASF registers from 0x6a68 in register order, without the
+ * gaps at 0x6ad4, 0x6ae8 and 0x6b4c that the stock code does not write. Bits
+ * outside the hardware fields must be zero; signed fields are two's
+ * complement.
+ *
+ * lut are the nine DMI tables as 18 rows of 256 bytes that the driver packs
+ * into the table words of the hardware: layer 1 then layer 2 (rows 0..5 and
+ * 6..11) soft threshold, negative gain, positive gain, activity
+ * normalization, gain weight and soft threshold weight; then chroma gradient
+ * negative and positive (12, 13), contrast negative and positive (14, 15)
+ * and the skin gain and activity tables (16, 17: 17 entries, the rest zero).
+ */
+#define ICP_IPE_ASF_PARAMS		13
+#define ICP_IPE_ASF_REGS		65
+#define ICP_IPE_ASF_LUT_ROWS		18
+#define ICP_IPE_ASF_LUT_SIZE		256
+#define ICP_IPE_ASF_SKIN_ENTRIES	17
+struct icp_ipe_asf {
+	u32 params[ICP_IPE_ASF_PARAMS];
+	u32 reg[ICP_IPE_ASF_REGS];
+	u8 lut[ICP_IPE_ASF_LUT_ROWS][ICP_IPE_ASF_LUT_SIZE];
+};
+
+enum icp_ipe_asf_param {
+	ICP_IPE_ASF_EN,
+	ICP_IPE_ASF_SP_EFF_EN,
+	ICP_IPE_ASF_SP_EFF_ABS_EN,
+	ICP_IPE_ASF_LAYER_1_EN,
+	ICP_IPE_ASF_LAYER_2_EN,
+	ICP_IPE_ASF_CONTRAST_EN,
+	ICP_IPE_ASF_CHROMA_GRAD_EN,
+	ICP_IPE_ASF_EDGE_ALIGN_EN,
+	ICP_IPE_ASF_SKIN_EN,
+	ICP_IPE_ASF_RNR_EN,
+	ICP_IPE_ASF_NEG_ABS_Y1,
+	ICP_IPE_ASF_SP,
+	ICP_IPE_ASF_FACE_EN,
+};
+
+/*
+ * Advanced noise reduction, full pass only (stock anr10 with one pass). The
+ * values are the integer results of the stock calculation; the driver only
+ * checks that they fit the hardware fields.
+ *
+ * params is the pass 0 module configuration of the firmware (IpeIQSettings
+ * AnrParameters.parameters[0]): EN, the two RNF bypass words, the filter 2
+ * bypass, the CYLPF bypass and the lens noise reduction lnrXStart, lnrXRelInc,
+ * lnrYStart, lnrYExtStart, lnrYRelInc, lnrYExtRelInc, lnrRadiusRange,
+ * lnrRadialShape and ditheringSeedFrame. EN must be 1 for an enabled stage.
+ *
+ * reg are the 327 registers of IPEANRRegCmd (nine continuous runs from
+ * 0x1c70, 0x1c80, 0x1d00, 0x1d40, 0x1d70, 0x1dd0, 0x1e28, 0x1edc and 0x20f0
+ * of 1, 32, 1, 12, 22, 14, 45, 125 and 75 words), in register order. Bits
+ * outside the hardware fields must be zero. The stage widens the stripe
+ * overlap by 12 pixels.
+ */
+#define ICP_IPE_ANR_PARAMS		14
+#define ICP_IPE_ANR_REGS		327
+#define ICP_IPE_ANR_RUNS		9
+struct icp_ipe_anr {
+	u32 params[ICP_IPE_ANR_PARAMS];
+	u32 reg[ICP_IPE_ANR_REGS];
+};
+
+/* Optional per-frame IQ stages. A NULL icp_ipe_iq, or all disabled, is bypass. */
+struct icp_ipe_iq {
+	bool ccm_enable;
+	bool cst_enable;
+	bool glut_enable;
+	bool cv_enable;
+	bool asf_enable;
+	bool anr_enable;
+	struct icp_ipe_ccm ccm;
+	struct icp_ipe_cst cst;
+	struct icp_ipe_cv cv;
+	struct icp_ipe_glut glut;
+	struct icp_ipe_asf asf;
+	struct icp_ipe_anr anr;
+};
+
+/*
+ * Host CDM programs for the enabled stages, separate from firmware CDM
+ * workspace: the pre-LTM colour transform, the post-LTM colour correction,
+ * chroma enhancement and ASF registers, and the DMI commands of the gamma
+ * and ASF LUTs with their data. The LUT data is 64-byte aligned. The ASF
+ * LUT holds eight 256-word tables and the 17-word skin table. The ANR program
+ * is its nine register runs, each behind its continuous write header.
+ */
+#define ICP_IPE_ANR_PROGRAM_WORDS	(2 * ICP_IPE_ANR_RUNS + ICP_IPE_ANR_REGS)
+#define ICP_IPE_ASF_DMI_TABLES		9
+#define ICP_IPE_ASF_LUT_WORDS		(8 * 256 + ICP_IPE_ASF_SKIN_ENTRIES)
+struct icp_ipe_iq_program {
+	__le32 pre[14];
+	__le32 post[96];
+	__le32 glut_dmi[9];
+	__le32 asf_dmi[3 * ICP_IPE_ASF_DMI_TABLES];
+	__le32 padding[14];
+	__le32 glut_lut[3][256];
+	__le32 asf_lut[ICP_IPE_ASF_LUT_WORDS];
+	__le32 anr[ICP_IPE_ANR_PROGRAM_WORDS];
+};
+
+struct icp_ipe_image_info {
+	__le32 format;
+	__le32 width;
+	__le32 height;
+	__le32 bayer_order;
+	__le32 packing_alignment;
+	__le32 yuv422_order;
+	__le32 byte_swap;
+	__le32 ubwc_version;
+	__le32 ubwc_lossy;
+	__le32 ubwc_bw_limit;
+	__le32 ubwc_lossy_threshold[2];
+	__le32 argb_alpha;
+};
+
+struct icp_ipe_plane_layout {
+	__le32 stride;
+	__le32 height;
+};
+
+struct icp_ipe_image_descriptor {
+	struct icp_ipe_image_info info;
+	struct icp_ipe_plane_layout plane[ICP_IPE_NUM_PLANES];
+	struct icp_ipe_plane_layout metadata[ICP_IPE_NUM_PLANES];
+};
+
+struct icp_ipe_config_io_data {
+	struct icp_ipe_image_descriptor image[ICP_IPE_NUM_PORTS];
+	__le32 stabilization_margin[2];
+	__le32 secure;
+	__le32 max_upscale_q16;
+	__le32 max_batch;
+	__le32 mux_mode;
+	__le32 topology;
+};
+
+/* Explicit padding preserves the firmware's naturally aligned u64 field. */
+struct icp_ipe_config_io {
+	struct icp_ipe_config_io_data data;
+	__le32 padding;
+	__le64 user_arg;
+};
+
+struct icp_ipe_image_address {
+	__le32 plane[ICP_IPE_NUM_PLANES];
+	__le32 metadata[ICP_IPE_NUM_PLANES];
+};
+
+struct icp_ipe_frame_set {
+	struct icp_ipe_image_address image[ICP_IPE_NUM_PORTS];
+	__le32 ica1_program_array;
+	__le32 ica2_program_array;
+};
+
+struct icp_ipe_frame_data {
+	__le32 striping;
+	__le32 iq_settings;
+	__le32 scratch;
+	__le32 scratch_size;
+	__le32 ubwc_stats;
+	__le32 ubwc_stats_size;
+	__le32 cdm;
+	__le32 cdm_size;
+	__le32 max_cores;
+	__le32 target_completion_ns;
+	__le32 program_array_base;
+	__le32 pre_ltm_program_array;
+	__le32 post_ltm_program_array;
+	__le32 anr_program_array[4];
+	__le32 tf_program_array[4];
+	__le32 request_id;
+	__le32 batch_count;
+	struct icp_ipe_frame_set frame_set[ICP_IPE_MAX_BATCH];
+};
+
+struct icp_ipe_frame {
+	struct icp_ipe_frame_data data;
+	__le32 padding;
+	__le64 user_arg;
+};
+
+struct icp_ipe_zoom_window {
+	__le32 full_width;
+	__le32 full_height;
+	__le32 left;
+	__le32 top;
+	__le32 width;
+	__le32 height;
+};
+
+struct icp_ipe_ica_settings {
+	struct icp_ipe_zoom_window zoom;
+	struct icp_ipe_zoom_window ife_zoom;
+	__le32 y_interpolation;
+	__le32 invalid_pixel_interpolation;
+	__le32 invalid_pixel_y;
+	__le32 invalid_pixel_cb;
+	__le32 invalid_pixel_cr;
+	__le32 output_alignment;
+	__le32 interpolation_coefficients[3][8];
+	__le32 shift_x_q16;
+	__le32 shift_y_q16;
+	__le32 grid_enable;
+	__le32 perspective_enable;
+	__le32 perspective_m;
+	__le32 perspective_n;
+};
+
+struct icp_ipe_clamp_settings {
+	__le32 luma_min;
+	__le32 luma_max;
+	__le32 chroma_min;
+	__le32 chroma_max;
+};
+
+/*
+ * Exact IpeIQSettings layout. The optional colour stages and ASF have typed
+ * host programs. Other disabled module payloads are zero, never imported tuning or register
+ * streams; enabling those modules needs their own typed settings.
+ */
+struct icp_ipe_iq_settings {
+	struct icp_ipe_ica_settings ica[2];
+	__le32 anr[ICP_IPE_ANR_PARAMS];
+	__le32 disabled_anr_passes[3][ICP_IPE_ANR_PARAMS];
+	__le32 disabled_tf[4][86];
+	__le32 tf_rounding[2];
+	__le32 disabled_ds4[20];
+	__le32 disabled_cac[3];
+	__le32 chroma_upscaler[2];
+	__le32 color_transform_enable;
+	__le32 disabled_ltm[23];
+	__le32 color_correct_enable;
+	__le32 gamma_enable;
+	__le32 disabled_lut2d;
+	__le32 chroma_enhancement_enable;
+	__le32 disabled_chroma_suppression;
+	__le32 disabled_skin_enhancement;
+	__le32 asf[ICP_IPE_ASF_PARAMS];
+	__le32 disabled_upscaler[24];
+	__le32 disabled_upscaler_lite[5];
+	__le32 disabled_grain[7];
+	__le32 video_scaler[2];
+	__le32 display_scaler[2];
+	__le32 video_rounding[2];
+	__le32 display_rounding[2];
+	struct icp_ipe_clamp_settings video_clamp;
+	struct icp_ipe_clamp_settings display_clamp;
+	__le32 disabled_refinement[28];
+};
+
+struct icp_ipe_program {
+	__le64 base_length;
+	__le32 type;
+	__le32 uid;
+	__le32 single_register;
+	__le32 allocated_internally;
+};
+
+struct icp_ipe_program_array {
+	__le32 allocator;
+	__le32 count;
+	struct icp_ipe_program program[ICP_IPE_MAX_PROGRAMS];
+};
+
+/* Full descriptor extents; the stock overlapping block layout is not used. */
+struct icp_ipe_frame_package {
+	struct icp_ipe_frame frame;
+	struct icp_ipe_program_array array[ICP_IPE_NUM_PROGRAM_ARRAYS];
+};
+
+/*
+ * Borrowed mappings. The session keeps every mapping alive until completion
+ * or confirmed hardware quiescence. Size is the owned extent, not an IOVA
+ * inferred from another device's DMA mapping.
+ */
+struct icp_ipe_buffer {
+	void *vaddr;
+	u64 iova;
+	size_t size;
+};
+
+struct icp_ipe_frame_buffers {
+	struct icp_ipe_buffer package;
+	struct icp_ipe_buffer iq;
+	struct icp_ipe_buffer stripes;
+	struct icp_ipe_buffer scratch;
+	struct icp_ipe_buffer cdm;
+	struct icp_ipe_buffer iq_program;
+	struct icp_ipe_buffer input[ICP_IPE_NUM_PLANES];
+	struct icp_ipe_buffer output[ICP_IPE_NUM_PLANES];
+};
+
+static_assert(sizeof(struct icp_ipe_image_info) == 52);
+static_assert(sizeof(struct icp_ipe_plane_layout) == 8);
+static_assert(sizeof(struct icp_ipe_image_descriptor) == 84);
+static_assert(offsetof(struct icp_ipe_image_descriptor, plane) == 52);
+static_assert(offsetof(struct icp_ipe_image_descriptor, metadata) == 68);
+static_assert(sizeof(struct icp_ipe_config_io_data) == 1204);
+static_assert(offsetof(struct icp_ipe_config_io_data, max_batch) == 1192);
+static_assert(sizeof(struct icp_ipe_config_io) == 1216);
+static_assert(offsetof(struct icp_ipe_config_io, user_arg) == 1208);
+static_assert(sizeof(struct icp_ipe_frame_set) == 232);
+static_assert(offsetof(struct icp_ipe_frame_set, ica1_program_array) == 224);
+static_assert(sizeof(struct icp_ipe_frame_data) == 3804);
+static_assert(offsetof(struct icp_ipe_frame_data, program_array_base) == 40);
+static_assert(offsetof(struct icp_ipe_frame_data, request_id) == 84);
+static_assert(offsetof(struct icp_ipe_frame_data, frame_set) == 92);
+static_assert(sizeof(struct icp_ipe_frame) == 3816);
+static_assert(offsetof(struct icp_ipe_frame, user_arg) == 3808);
+static_assert(sizeof(struct icp_ipe_zoom_window) == 24);
+static_assert(sizeof(struct icp_ipe_ica_settings) == 192);
+static_assert(offsetof(struct icp_ipe_ica_settings, grid_enable) == 176);
+static_assert(sizeof(struct icp_ipe_iq_settings) == 2584);
+static_assert(offsetof(struct icp_ipe_iq_settings, color_correct_enable) == 2188);
+static_assert(sizeof(struct icp_ipe_ccm_program) == 44);
+static_assert(offsetof(struct icp_ipe_iq_settings, color_transform_enable) == 2092);
+static_assert(offsetof(struct icp_ipe_iq_settings, gamma_enable) == 2192);
+static_assert(offsetof(struct icp_ipe_iq_settings, chroma_enhancement_enable) == 2200);
+static_assert(offsetof(struct icp_ipe_iq_settings, asf) == 2212);
+static_assert(offsetof(struct icp_ipe_iq_program, glut_dmi) == 440);
+static_assert(offsetof(struct icp_ipe_iq_program, asf_dmi) == 476);
+static_assert(offsetof(struct icp_ipe_iq_program, glut_lut) == 640);
+static_assert(offsetof(struct icp_ipe_iq_program, asf_lut) == 3712);
+static_assert(offsetof(struct icp_ipe_iq_program, anr) == 11972);
+static_assert(sizeof(struct icp_ipe_iq_program) == 13352);
+static_assert(offsetof(struct icp_ipe_iq_settings, anr) == 384);
+static_assert(offsetof(struct icp_ipe_iq_settings, disabled_anr_passes) == 440);
+static_assert(offsetof(struct icp_ipe_iq_settings, disabled_tf) == 608);
+static_assert(offsetof(struct icp_ipe_iq_settings, video_clamp) == 2440);
+static_assert(offsetof(struct icp_ipe_iq_settings, display_clamp) == 2456);
+static_assert(sizeof(struct icp_ipe_program) == 24);
+static_assert(sizeof(struct icp_ipe_program_array) == 80);
+static_assert(offsetof(struct icp_ipe_program_array, program) == 8);
+static_assert(sizeof(struct icp_ipe_frame_package) == 4776);
+static_assert(offsetof(struct icp_ipe_frame_package, array) == 3816);
+
+int icp_ipe_config_build(struct icp_ipe_config_io *dst,
+			 const struct icp_ipe_config *config, u64 user_arg);
+int icp_ipe_iq_validate(const struct icp_ipe_iq *iq);
+bool icp_ipe_iq_active(const struct icp_ipe_iq *iq);
+u32 icp_ipe_iq_stripe_asf(const struct icp_ipe_iq *iq);
+int icp_ipe_frame_build(const struct icp_ipe_config *config,
+			const struct icp_ipe_requirements *requirements,
+			const struct icp_ipe_frame_buffers *buffers,
+			const struct icp_ipe_iq *iq,
+			u32 request_id, u64 user_arg);
+int icp_ipe_frame_validate(const struct icp_ipe_config *config,
+			   const struct icp_ipe_requirements *requirements,
+			   const struct icp_ipe_frame_buffers *buffers,
+			   const struct icp_ipe_iq *iq);
+
+#endif
