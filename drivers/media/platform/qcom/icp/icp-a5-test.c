@@ -1008,6 +1008,28 @@ static void icp_session_multiple_owners(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, ctx->responder_error, 0);
 }
 
+/* The IPE vote sums the open sessions and drops when one closes. */
+static void icp_session_ipe_rate_sum(struct kunit *test)
+{
+	struct icp_session_test_context *ctx = icp_session_test_init(test);
+	struct icp_ipe_session *first, *second;
+
+	KUNIT_ASSERT_NOT_NULL(test, ctx);
+	KUNIT_ASSERT_EQ(test, icp_ipe_session_create(ctx->icp.dev, &first), 0);
+	KUNIT_ASSERT_EQ(test, icp_ipe_session_create(ctx->icp.dev, &second), 0);
+	first->work_pixels = 4448 * 3024;
+	second->work_pixels = 2208 * 1512;
+	mutex_lock(&ctx->icp.session_lock);
+	KUNIT_EXPECT_EQ(test, icp_ipe_set_rate(&ctx->icp), 0);
+	mutex_unlock(&ctx->icp.session_lock);
+	KUNIT_EXPECT_EQ(test, ctx->icp.ipe_rate, 600000000UL);
+	KUNIT_EXPECT_EQ(test, icp_ipe_session_destroy(first), 0);
+	KUNIT_EXPECT_EQ(test, ctx->icp.ipe_rate, ICP_IPE_RATE_LOW);
+	KUNIT_EXPECT_EQ(test, icp_ipe_session_destroy(second), 0);
+	KUNIT_EXPECT_EQ(test, ctx->icp.ipe_rate, ICP_IPE_RATE_LOW);
+	KUNIT_EXPECT_EQ(test, ctx->responder_error, 0);
+}
+
 static void icp_session_resume_failure_has_no_command(struct kunit *test)
 {
 	struct icp_session_test_context *ctx = icp_session_test_init(test);
@@ -1908,6 +1930,7 @@ static struct kunit_case icp_dispatch_cases[] = {
 	KUNIT_CASE(icp_session_host_unmap_failure_retains_buffer),
 	KUNIT_CASE(icp_session_removed_provider_rejects_calls),
 	KUNIT_CASE(icp_session_multiple_owners),
+	KUNIT_CASE(icp_session_ipe_rate_sum),
 	KUNIT_CASE(icp_session_resume_failure_has_no_command),
 	KUNIT_CASE(icp_session_full_ring_retains_owner),
 	KUNIT_CASE(icp_session_cookie_exhaustion_is_terminal),
