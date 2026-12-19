@@ -319,6 +319,23 @@ static const u32 icp_ipe_tf_reg_mask[ICP_IPE_TF_REGS] = {
 	0xffffffff, 0x0000ffff,
 };
 
+/* ICA settings from y_interpolation, as ICP_IPE_ICA_WORDS. */
+static int icp_ipe_ica_validate(const u32 *ica)
+{
+	unsigned int i;
+
+	/* y_interpolation, invalid_pixel_interpolation, invalid Y/Cb/Cr, 8-bit alignment */
+	if (ica[0] > 1 || ica[1] > 1 || ica[2] > 0x3ff || ica[3] > 0x3ff ||
+	    ica[4] > 0x3ff || ica[5] > 1)
+		return -ERANGE;
+	/* Interpolation coefficients: two 14-bit signed values per word. */
+	for (i = 6; i < ICP_IPE_ICA_WORDS; i++)
+		if ((s16)ica[i] < -8192 || (s16)ica[i] > 8191 ||
+		    (s16)(ica[i] >> 16) < -8192 || (s16)(ica[i] >> 16) > 8191)
+			return -ERANGE;
+	return 0;
+}
+
 static int icp_ipe_tf_validate(const struct icp_ipe_tf *tf)
 {
 	static const u8 boolean[] = {
@@ -354,7 +371,7 @@ static int icp_ipe_tf_validate(const struct icp_ipe_tf *tf)
 	for (i = 0; i < ICP_IPE_TF_REGS; i++)
 		if (tf->reg[i] & ~icp_ipe_tf_reg_mask[i])
 			return -ERANGE;
-	return 0;
+	return icp_ipe_ica_validate(tf->ica);
 }
 
 static int icp_ipe_asf_validate(const struct icp_ipe_asf *asf)
@@ -448,6 +465,8 @@ int icp_ipe_iq_validate(const struct icp_ipe_iq *iq)
 		ret = icp_ipe_ltm_validate(&iq->ltm);
 	if (!ret && iq->tf_enable)
 		ret = icp_ipe_tf_validate(&iq->tf);
+	if (!ret)
+		ret = icp_ipe_ica_validate(iq->ica1);
 	return ret;
 }
 
@@ -910,6 +929,9 @@ static void icp_ipe_iq_init(struct icp_ipe_iq_settings *iq,
 	unsigned int i;
 
 	memset(iq, 0, sizeof(*iq));
+	if (active)
+		for (i = 0; i < ICP_IPE_ICA_WORDS; i++)
+			(&iq->ica[0].y_interpolation)[i] = cpu_to_le32(stages->ica1[i]);
 	zoom->full_width = cpu_to_le32(config->width);
 	zoom->full_height = cpu_to_le32(config->height);
 	zoom->width = cpu_to_le32(config->width);
@@ -931,10 +953,16 @@ static void icp_ipe_iq_init(struct icp_ipe_iq_settings *iq,
 		for (i = 0; i < ICP_IPE_LTM_PARAMS; i++)
 			iq->ltm[i] = cpu_to_le32(stages->ltm.params[i]);
 	if (active && stages->tf_enable) {
+		__le32 *ica = &iq->ica[1].y_interpolation;
+
 		for (i = 0; i < ICP_IPE_TF_PARAMS; i++)
 			iq->tf[0][i] = cpu_to_le32(stages->tf.params[i]);
 		for (i = 0; i < ICP_IPE_TF_REFINEMENT; i++)
 			iq->refinement[i] = cpu_to_le32(stages->tf.refinement[i]);
+		/* ICA2 fetches the reference: the previous unzoomed frame (CamX: previous crop). */
+		iq->ica[1].zoom = *zoom;
+		for (i = 0; i < ICP_IPE_ICA_WORDS; i++)
+			ica[i] = cpu_to_le32(stages->tf.ica[i]);
 	}
 }
 

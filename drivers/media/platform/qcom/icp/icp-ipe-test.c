@@ -1167,6 +1167,30 @@ static void ipe_tf_ranges(struct kunit *test)
 	iq->tf.params[43] = 0x200;
 	KUNIT_EXPECT_EQ(test, icp_ipe_iq_validate(iq), -ERANGE);
 	iq->tf.params[43] = 0;
+	iq->tf.ica[4] = 0x3ff;
+	iq->tf.ica[29] = 0xe0001fff;	/* 8191 low, -8192 high */
+	KUNIT_EXPECT_EQ(test, icp_ipe_iq_validate(iq), 0);
+	iq->tf.ica[4] = 0x400;
+	KUNIT_EXPECT_EQ(test, icp_ipe_iq_validate(iq), -ERANGE);
+	iq->tf.ica[4] = 0;
+	iq->tf.ica[29] = 0x2000;
+	KUNIT_EXPECT_EQ(test, icp_ipe_iq_validate(iq), -ERANGE);
+	iq->tf.ica[29] = 0xdfff0000;	/* -8193 in the high half */
+	KUNIT_EXPECT_EQ(test, icp_ipe_iq_validate(iq), -ERANGE);
+	iq->tf.ica[29] = 0;
+	/* The input ICA has the same ranges, checked whatever the stages. */
+	iq->ica1[1] = iq->ica1[5] = 1;
+	iq->ica1[29] = 0xe0001fff;
+	KUNIT_EXPECT_EQ(test, icp_ipe_iq_validate(iq), 0);
+	iq->ica1[5] = 2;
+	KUNIT_EXPECT_EQ(test, icp_ipe_iq_validate(iq), -ERANGE);
+	iq->tf_enable = false;
+	KUNIT_EXPECT_EQ(test, icp_ipe_iq_validate(iq), -ERANGE);
+	iq->tf_enable = true;
+	iq->ica1[5] = 1;
+	iq->ica1[29] = 0x2000;
+	KUNIT_EXPECT_EQ(test, icp_ipe_iq_validate(iq), -ERANGE);
+	memset(iq->ica1, 0, sizeof(iq->ica1));
 	iq->tf.params[0] = 0;
 	KUNIT_EXPECT_EQ(test, icp_ipe_iq_validate(iq), -ERANGE);
 	iq->tf_enable = false;
@@ -1312,6 +1336,10 @@ static void ipe_tf_frame_and_program(struct kunit *test)
 
 	KUNIT_ASSERT_NOT_NULL(test, iq);
 	KUNIT_ASSERT_NOT_NULL(test, frame);
+	for (i = 0; i < ICP_IPE_ICA_WORDS; i++) {
+		iq->tf.ica[i] = i < 6 ? i & 1 : 0x00010000 * i + i;
+		iq->ica1[i] = i < 6 ? !(i & 1) : 0x00020000 * i + i;
+	}
 	icp_ipe_iq_stripe_params(iq, &stripe);
 	KUNIT_EXPECT_EQ(test, stripe.flags, ICP_IPE_STRIPE_TF);
 	KUNIT_EXPECT_EQ(test, stripe.lnr_start[0], -123456);
@@ -1326,6 +1354,17 @@ static void ipe_tf_frame_and_program(struct kunit *test)
 	KUNIT_EXPECT_PTR_EQ(test, memchr_inv(bytes + 608 + 344, 0, 3 * 344), NULL);
 	for (i = 0; i < ICP_IPE_TF_REFINEMENT; i++)
 		KUNIT_EXPECT_EQ(test, get_unaligned_le32(bytes + 2472 + 4 * i), iq->tf.refinement[i]);
+	/* The second 192-byte ICA record (ICA2) gets the ICA1 zoom window and the reference settings. */
+	KUNIT_EXPECT_EQ(test, memcmp(bytes + 192, bytes, 24), 0);
+	KUNIT_EXPECT_EQ(test, get_unaligned_le32(bytes + 192), frame->config.width);
+	for (i = 0; i < ICP_IPE_ICA_WORDS; i++)
+		KUNIT_EXPECT_EQ(test, get_unaligned_le32(bytes + 192 + 48 + 4 * i), iq->tf.ica[i]);
+	KUNIT_EXPECT_PTR_EQ(test, memchr_inv(bytes + 192 + 168, 0, 24), NULL);
+	/* The first record (ICA1) keeps its zoom window and takes the input settings. */
+	KUNIT_EXPECT_EQ(test, get_unaligned_le32(bytes + 16), frame->config.width);
+	for (i = 0; i < ICP_IPE_ICA_WORDS; i++)
+		KUNIT_EXPECT_EQ(test, get_unaligned_le32(bytes + 48 + 4 * i), iq->ica1[i]);
+	KUNIT_EXPECT_PTR_EQ(test, memchr_inv(bytes + 168, 0, 24), NULL);
 	words = frame->buffers.iq_program.vaddr + offsetof(struct icp_ipe_iq_program, tf);
 	KUNIT_EXPECT_EQ(test, get_unaligned_le32(words), 0x0300005e);
 	KUNIT_EXPECT_EQ(test, get_unaligned_le32(words + 4), ICP_IPE_TF_REG_BASE);

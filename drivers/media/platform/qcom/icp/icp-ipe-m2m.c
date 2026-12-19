@@ -43,6 +43,8 @@
 #define ICP_M2M_CID_TF_REGS	(ICP_M2M_CID_BASE + 13)
 #define ICP_M2M_CID_TF_REFINEMENT	(ICP_M2M_CID_BASE + 14)
 #define ICP_M2M_CID_TF_RESET	(ICP_M2M_CID_BASE + 15)
+#define ICP_M2M_CID_TF_ICA	(ICP_M2M_CID_BASE + 16)
+#define ICP_M2M_CID_INPUT_ICA	(ICP_M2M_CID_BASE + 17)
 
 /* Stage bits of the STAGES control. */
 #define ICP_M2M_STAGE_CCM	BIT(0)
@@ -509,6 +511,12 @@ static void icp_m2m_ctrl_to_iq(struct icp_ipe_iq *iq, const struct v4l2_ctrl *ct
 	case ICP_M2M_CID_TF_REFINEMENT:
 		memcpy(iq->tf.refinement, p.p_u32, sizeof(iq->tf.refinement));
 		break;
+	case ICP_M2M_CID_TF_ICA:
+		memcpy(iq->tf.ica, p.p_u32, sizeof(iq->tf.ica));
+		break;
+	case ICP_M2M_CID_INPUT_ICA:
+		memcpy(iq->ica1, p.p_u32, sizeof(iq->ica1));
+		break;
 	}
 }
 
@@ -540,7 +548,8 @@ static int icp_m2m_try_ctrl(struct v4l2_ctrl *ctrl)
 		iq->ltm.params[0] = 1;
 		iq->ltm.params[ICP_IPE_LTM_DC_EN] = 1;
 	}
-	iq->tf_enable = ctrl->id >= ICP_M2M_CID_TF_PARAMS && ctrl->id <= ICP_M2M_CID_TF_REFINEMENT;
+	iq->tf_enable = (ctrl->id >= ICP_M2M_CID_TF_PARAMS && ctrl->id <= ICP_M2M_CID_TF_REFINEMENT) ||
+			ctrl->id == ICP_M2M_CID_TF_ICA;
 	if (iq->tf_enable) {
 		if (ctrl->id != ICP_M2M_CID_TF_PARAMS) {
 			iq->tf.params[0] = 1;
@@ -585,7 +594,10 @@ static const struct v4l2_ctrl_ops icp_m2m_ctrl_ops = {
  * stage (bit 5 of the stages) has to be loaded first, as ASF. The LTM controls
  * are struct icp_ipe_ltm, params[23] and lut[684] (both U32); stage bit 6, loaded
  * first as well. TF adds params[86], reg[94] and refinement[28] U32 controls,
- * stage bit 7 (off by default), and a button that resets only session history.
+ * stage bit 7 (off by default), a button that resets only session history, and
+ * the ICA2 reference-fetch settings ica[30] (U32, struct icp_ipe_tf; zero by default).
+ * The input ICA1 settings ica1[30] (U32, same layout) apply while any stage is
+ * on; zero by default, which keeps 8-bit input LSB-aligned.
  */
 static const struct v4l2_ctrl_config icp_m2m_ctrls[] = {
 	{
@@ -651,6 +663,14 @@ static const struct v4l2_ctrl_config icp_m2m_ctrls[] = {
 	}, {
 		.ops = &icp_m2m_ctrl_ops, .id = ICP_M2M_CID_TF_RESET,
 		.name = "Reset IPE Temporal Filter History", .type = V4L2_CTRL_TYPE_BUTTON,
+	}, {
+		.ops = &icp_m2m_ctrl_ops, .id = ICP_M2M_CID_TF_ICA,
+		.name = "IPE Temporal Filter Reference ICA", .type = V4L2_CTRL_TYPE_U32,
+		.max = U32_MAX, .step = 1, .dims = { ICP_IPE_ICA_WORDS },
+	}, {
+		.ops = &icp_m2m_ctrl_ops, .id = ICP_M2M_CID_INPUT_ICA,
+		.name = "IPE Input ICA", .type = V4L2_CTRL_TYPE_U32,
+		.max = U32_MAX, .step = 1, .dims = { ICP_IPE_ICA_WORDS },
 	},
 };
 

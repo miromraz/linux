@@ -196,6 +196,8 @@ static void ipe_m2m_tf_payloads(struct kunit *test)
 
 	KUNIT_EXPECT_EQ(test, ICP_M2M_CID_TF_PARAMS, V4L2_CID_USER_BASE + 0x130c);
 	KUNIT_EXPECT_EQ(test, ICP_M2M_CID_TF_RESET, V4L2_CID_USER_BASE + 0x130f);
+	KUNIT_EXPECT_EQ(test, ICP_M2M_CID_TF_ICA, V4L2_CID_USER_BASE + 0x1310);
+	KUNIT_EXPECT_EQ(test, ICP_M2M_CID_INPUT_ICA, V4L2_CID_USER_BASE + 0x1311);
 	KUNIT_EXPECT_FALSE(test, ctx->iq.tf_enable);
 	KUNIT_EXPECT_EQ(test, ctx->iq.tf.params[0], 1);
 	KUNIT_EXPECT_EQ(test, ctx->iq.tf.params[43], 256);
