@@ -5,6 +5,7 @@
  */
 #include <linux/clk.h>
 #include <linux/module.h>
+#include <linux/of.h>
 #include <linux/platform_device.h>
 #include <linux/pm_runtime.h>
 #include <linux/slab.h>
@@ -686,6 +687,24 @@ static int venc_set_properties(struct venus_inst *inst)
 	ret = hfi_session_set_property(inst, ptype, &frate);
 	if (ret)
 		return ret;
+
+	/*
+	 * The SM7150 firmware rate control budgets bits by the deltas of the
+	 * input timestamps by default. The encoder API leaves those to the
+	 * client (GStreamer queues frame numbers as seconds, which gave 104 Mb/s
+	 * for 17 Mb/s), and gives the frame rate by S_PARM, sent above. Make
+	 * the rate control use that frame rate, as downstream can
+	 * (V4L2_CID_MPEG_VIDC_VIDEO_DISABLE_RC_TIMESTAMP). Other firmware
+	 * versions are untested with this property.
+	 */
+	if (of_device_is_compatible(inst->core->dev->of_node,
+				    "qcom,sm7150-venus")) {
+		ptype = HFI_PROPERTY_PARAM_VENC_DISABLE_RC_TIMESTAMP;
+		en.enable = 1;
+		ret = hfi_session_set_property(inst, ptype, &en);
+		if (ret)
+			return ret;
+	}
 
 	if (inst->fmt_cap->pixfmt == V4L2_PIX_FMT_H264) {
 		struct hfi_h264_vui_timing_info info;
