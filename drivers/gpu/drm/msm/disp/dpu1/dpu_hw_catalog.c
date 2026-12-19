@@ -226,8 +226,6 @@ static const u32 wb2_formats_rgb_yuv[] = {
  * SSPP sub blocks config
  *************************************************************/
 
-#define SSPP_SCALER_VER(maj, min) (((maj) << 16) | (min))
-
 /* SSPP common configuration */
 #define _VIG_SBLK(scaler_ver) \
 	{ \
