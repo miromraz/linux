@@ -3462,7 +3462,7 @@ static void pix_test_baf_parse_and_program(struct kunit *test)
 	KUNIT_ASSERT_EQ(test, sizeof(struct camss_stats_baf), (size_t)80);
 	KUNIT_ASSERT_EQ(test, vfe_baf_parse(&config, &input), 0);
 	KUNIT_EXPECT_EQ(test, vfe_baf_check(&config, 4032, 3024), 0);
-	KUNIT_EXPECT_EQ(test, config.reg[0], 0x221au);
+	KUNIT_EXPECT_EQ(test, config.reg[0], 0x220au);
 	KUNIT_EXPECT_EQ(test, config.reg[1], 1465u << 16 | 435);
 	KUNIT_EXPECT_EQ(test, config.reg[2], 148u);
 	KUNIT_EXPECT_EQ(test, config.reg[7], 0x00020001u);
@@ -3490,7 +3490,7 @@ static void pix_test_baf_parse_and_program(struct kunit *test)
 
 	writel(0x10, t->vfe.base + VFE_MODULE_STATS_EN);
 	vfe_baf_program(&t->vfe, &config, 4032, 3024);
-	KUNIT_EXPECT_EQ(test, pix_reg(t, 0x0ae4), 0x221au);
+	KUNIT_EXPECT_EQ(test, pix_reg(t, 0x0ae4), 0x220au);
 	KUNIT_EXPECT_EQ(test, pix_reg(t, 0x0ae8), 1465u << 16 | 435);
 	KUNIT_EXPECT_EQ(test, pix_reg(t, 0x0aec), 148u);
 	KUNIT_EXPECT_EQ(test, pix_reg(t, 0x0b00), 0x00020001u);

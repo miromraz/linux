@@ -18,7 +18,6 @@ MODULE_PARM_DESC(titan170_baf,
 #define VFE_BAF_V_IIR_EN		BIT(13)
 #define VFE_BAF_GAMMA_LUT_EN		BIT(1)
 #define VFE_BAF_CH_SEL			BIT(3)
-#define VFE_BAF_SCALE_EN		BIT(4)
 
 #define VFE_DMI_CFG			0xc24
 #define VFE_DMI_ADDR			0xc28
@@ -124,8 +123,14 @@ int vfe_baf_parse(struct vfe_baf_config *config,
 	config->width = input->width;
 	config->height = input->height;
 	config->gamma_enabled = input->gamma_en;
-	config->reg[0] = VFE_BAF_H1_IIR_EN | VFE_BAF_V_IIR_EN |
-			 VFE_BAF_SCALE_EN | input->g_sel |
+	/*
+	 * SCALE_EN (bit 4) stays off, as IFEBFStats23 (the BF module of Titan
+	 * 17x CamX) leaves it in single-IFE mode unless AF asks for scaling:
+	 * with it on, the ROI is taken in the 2:1 scaled line, so a CAMIF ROI
+	 * reaching past column ~1000 of a 2016 wide frame never ends the BF
+	 * frame and the bus reports a BF violation (WM14) at the next SOF.
+	 */
+	config->reg[0] = VFE_BAF_H1_IIR_EN | VFE_BAF_V_IIR_EN | input->g_sel |
 			 (input->gamma_en ? VFE_BAF_GAMMA_LUT_EN : 0) |
 			 (input->ch_y ? VFE_BAF_CH_SEL : 0);
 	config->reg[1] = input->y_q11[0] | (u32)input->y_q11[1] << 16;
@@ -196,6 +201,7 @@ void vfe_baf_program(struct vfe_device *vfe, const struct vfe_baf_config *config
 	reg[113] = (width - VFE_BAF_ACTIVE_X_MARGIN) |
 		  (height - VFE_BAF_ACTIVE_Y_MARGIN) << 16;
 	/*
+	 * Still programmed with SCALE_EN off, as verified on hardware.
 	 * DownscalerConfig, centered crop: H_IN = width / 2 - 1 and
 	 * H_OUT = width / 4 - 1, SCALE_Y_IN_WIDTH = H_IN, skip count, MN and
 	 * phase init 0. A52 stock, CAMIF width 4624: 0x04830907.
