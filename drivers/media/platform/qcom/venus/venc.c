@@ -1402,6 +1402,8 @@ static void venc_ts_to_fw(struct venus_inst *inst, struct vb2_buffer *vb)
 	us_per_frame = clamp_t(u64, us_per_frame, USEC_PER_SEC / VENUS_MAX_FPS,
 			       USEC_PER_SEC);
 
+	/* the clock starts at one interval: the EOS input carries 0 */
+	inst->enc_ts_us += us_per_frame;
 	ts = &inst->tss[inst->enc_frames++ % ARRAY_SIZE(inst->tss)];
 	ts->used = true;
 	ts->ts_us = inst->enc_ts_us;
@@ -1409,7 +1411,6 @@ static void venc_ts_to_fw(struct venus_inst *inst, struct vb2_buffer *vb)
 	inst->enc_out_ts[vb->index] = vb->timestamp;
 	set_bit(vb->index, inst->enc_out_fw);
 	vb->timestamp = inst->enc_ts_us * NSEC_PER_USEC;
-	inst->enc_ts_us += us_per_frame;
 }
 
 static u64 venc_ts_from_fw(struct venus_inst *inst, u64 ts_us)
@@ -1421,8 +1422,8 @@ static u64 venc_ts_from_fw(struct venus_inst *inst, u64 ts_us)
 			return inst->tss[i].ts_ns;
 	}
 
-	dev_warn_once(inst->core->dev, "no client timestamp for %llu us\n",
-		      ts_us);
+	dev_warn_ratelimited(inst->core->dev, "no client timestamp for %llu us\n",
+			     ts_us);
 	return ts_us * NSEC_PER_USEC;
 }
 
@@ -1550,6 +1551,8 @@ static int m2m_queue_init(void *priv, struct vb2_queue *src_vq,
 	src_vq->buf_struct_size = sizeof(struct venus_buffer);
 	src_vq->allow_zero_bytesused = 1;
 	src_vq->min_queued_buffers = 1;
+	/* enc_out_ts[] and enc_out_fw are indexed by the OUTPUT buffer index */
+	src_vq->max_num_buffers = ARRAY_SIZE(inst->enc_out_ts);
 	src_vq->dev = inst->core->dev;
 	src_vq->lock = &inst->ctx_q_lock;
 	if (inst->core->res->hfi_version == HFI_VERSION_1XX)
