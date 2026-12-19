@@ -728,6 +728,43 @@ static u32 venc_h264_level(struct venus_inst *inst)
 	return max_t(u32, ctr->level.h264, venc_h264_limits[i].level);
 }
 
+/* HEVC Tables A.8/A.9: MaxLumaSr, MaxLumaPs (samples), MaxBR (kbit/s, Main tier, Main/Main 10) */
+static const struct {
+	u32 level, sr, ps, br;
+} venc_hevc_limits[] = {
+	{ V4L2_MPEG_VIDEO_HEVC_LEVEL_1, 552960, 36864, 128 },
+	{ V4L2_MPEG_VIDEO_HEVC_LEVEL_2, 3686400, 122880, 1500 },
+	{ V4L2_MPEG_VIDEO_HEVC_LEVEL_2_1, 7372800, 245760, 3000 },
+	{ V4L2_MPEG_VIDEO_HEVC_LEVEL_3, 16588800, 552960, 6000 },
+	{ V4L2_MPEG_VIDEO_HEVC_LEVEL_3_1, 33177600, 983040, 10000 },
+	{ V4L2_MPEG_VIDEO_HEVC_LEVEL_4, 66846720, 2228224, 12000 },
+	{ V4L2_MPEG_VIDEO_HEVC_LEVEL_4_1, 133693440, 2228224, 20000 },
+	{ V4L2_MPEG_VIDEO_HEVC_LEVEL_5, 267386880, 8912896, 25000 },
+	{ V4L2_MPEG_VIDEO_HEVC_LEVEL_5_1, 534773760, 8912896, 40000 },
+	{ V4L2_MPEG_VIDEO_HEVC_LEVEL_5_2, 1069547520, 8912896, 60000 },
+	{ V4L2_MPEG_VIDEO_HEVC_LEVEL_6, 1069547520, 35651584, 60000 },
+	{ V4L2_MPEG_VIDEO_HEVC_LEVEL_6_1, 2139095040, 35651584, 120000 },
+	{ V4L2_MPEG_VIDEO_HEVC_LEVEL_6_2, 4278190080U, 35651584, 240000 },
+};
+
+/* As venc_h264_level(): the HEVC level control defaults to 1 as well. */
+static u32 venc_hevc_level(struct venus_inst *inst)
+{
+	struct venc_controls *ctr = &inst->controls.enc;
+	u32 ps = ALIGN(inst->width, 8) * ALIGN(inst->height, 8);
+	u64 sr = (u64)ps * inst->fps;
+	u32 br = venc_level_kbps(inst);
+	unsigned int i;
+
+	for (i = 0; i < ARRAY_SIZE(venc_hevc_limits) - 1; i++)
+		if (ps <= venc_hevc_limits[i].ps &&
+		    sr <= venc_hevc_limits[i].sr &&
+		    br <= venc_hevc_limits[i].br)
+			break;
+
+	return max_t(u32, ctr->level.hevc, venc_hevc_limits[i].level);
+}
+
 #define VENC_CBR_MB_LIMIT	(((1280 + 15) / 16) * ((720 + 15) / 16) * 30)
 
 /*
@@ -1183,7 +1220,7 @@ static int venc_set_properties(struct venus_inst *inst)
 		break;
 	case HFI_VIDEO_CODEC_HEVC:
 		profile = ctr->profile.hevc;
-		level = ctr->level.hevc;
+		level = venc_hevc_level(inst);
 		break;
 	case HFI_VIDEO_CODEC_MPEG2:
 	default:
