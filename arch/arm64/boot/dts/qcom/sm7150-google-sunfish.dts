@@ -354,7 +354,7 @@
 		audio-routing = "IN1_HPHL", "HPHL_OUT",
 				"IN2_HPHR", "HPHR_OUT",
 				"AMIC2", "MIC BIAS2",
-				"TX SWR_ADC1", "ADC2_OUTPUT",
+				"TX SWR_ADC2", "ADC2_OUTPUT",
 				"DMIC1L", "vdd-mic1",
 				"DMIC2L", "vdd-mic2";
 
@@ -1655,12 +1655,12 @@
 		reg = <0 3>;
 
 		/*
-		 * WCD9375 TX Port 1 (ADC1)               <=> SWR2 Port 2
-		 * WCD9375 TX Port 2 (ADC2, 3)            <=> SWR2 Port 2
-		 * WCD9375 TX Port 3 (DMIC0,1,2,3 & MBHC) <=> SWR2 Port 3
-		 * WCD9375 TX Port 4 (DMIC4,5,6,7)        <=> SWR2 Port 4
+		 * WCD9375 TX Port 1 (ADC1)               <=> SWR2 Port 2 (TX1)
+		 * WCD9375 TX Port 2 (ADC2, 3)            <=> SWR2 Port 3 (TX2)
+		 * WCD9375 TX Port 3 (DMIC0,1,2,3 & MBHC) <=> SWR2 Port 4 (TX3)
+		 * WCD9375 TX Port 4 (DMIC4,5,6,7)        <=> SWR2 Port 5 (TX4)
 		 */
-		qcom,tx-port-mapping = <1 1 2 3>;
+		qcom,tx-port-mapping = <2 3 4 5>;
 	};
 };
 
