@@ -2265,8 +2265,8 @@ static void pix_test_bg_source_qualification(struct kunit *test)
 		MEDIA_BUS_FMT_SBGGR10_1X10, MEDIA_BUS_FMT_SGBRG10_1X10,
 	};
 	static const u32 sizes[][2] = {
-		{ 2016, 1512 }, { 4032, 3024 }, { 2000, 1128 }, { 3280, 2464 },
-		{ 3264, 2448 }, { 3268, 2448 },
+		{ 2016, 1512 }, { 2016, 1136 }, { 4032, 3024 }, { 2000, 1128 },
+		{ 3280, 2464 }, { 3264, 2448 }, { 3268, 2448 },
 	};
 	struct pix_test *t = test->priv;
 	struct vfe_stats *stats = &pix_line(t)->stats;
