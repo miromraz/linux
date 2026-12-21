@@ -564,6 +564,9 @@ static int seninf_set_fmt(struct v4l2_subdev *sd,
 				 SENINF_MAX_HEIGHT);
 	format->field = V4L2_FIELD_NONE;
 	format->colorspace = V4L2_COLORSPACE_RAW;
+	format->ycbcr_enc = V4L2_YCBCR_ENC_DEFAULT;
+	format->quantization = V4L2_QUANTIZATION_DEFAULT;
+	format->xfer_func = V4L2_XFER_FUNC_DEFAULT;
 
 	*v4l2_subdev_state_get_format(state, SENINF_PAD_SINK) = *format;
 	*v4l2_subdev_state_get_format(state, SENINF_PAD_SOURCE) = *format;
