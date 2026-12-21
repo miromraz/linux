@@ -103,6 +103,15 @@ properties:
           documentation names them RTC_NEW_SPARE0 to RTC_NEW_SPARE3 and gives
           the first to a fuel gauge.
 
+      mediatek,bootcount:
+        type: boolean
+        description:
+          The boot loader counts boots in the RTC_SPAR1 register, which keeps
+          its value across resets, and expects the operating system to clear
+          it once it is up. The 16-bit register is a battery-backed nvmem
+          provider of its own then. Without this property RTC_SPAR1 only
+          holds part of the power-on alarm time.
+
     patternProperties:
       # The boot loader reads the mode from spare bits in the RTC PDN1
       # register, so each magic must fit the recovery and fast-boot bits.
@@ -461,7 +470,7 @@ allOf:
         vs2-ldo2-supply:
           description: Supply for LDOs va09, va12, vcn13, vrf12
 
-  # Only MT6351 has a dedicated accessory detector and fuel gauge.
+  # MT6351 has a dedicated accessory detector and fuel gauge, and RTC_SPAR1.
   - if:
       not:
         properties:
@@ -472,6 +481,9 @@ allOf:
       properties:
         accdet: false
         fuel-gauge: false
+        rtc:
+          properties:
+            mediatek,bootcount: false
 
 examples:
   - |
