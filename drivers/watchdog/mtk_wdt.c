@@ -93,7 +93,6 @@ struct mtk_wdt_data {
 	const int toprgu_sw_rst_num;
 	const bool has_swsysrst_en;
 	const bool use_auto_restart;
-	const bool no_pretimeout;
 	const unsigned int restart_priority;
 };
 
@@ -116,7 +115,6 @@ static const struct mtk_wdt_data mt6795_data = {
 static const struct mtk_wdt_data mt6797_data = {
 	.toprgu_sw_rst_num = MT6797_TOPRGU_SW_RST_NUM,
 	.use_auto_restart = true,
-	.no_pretimeout = true,
 	.restart_priority = 255,
 };
 
@@ -527,16 +525,7 @@ static int mtk_wdt_probe(struct platform_device *pdev)
 	if (IS_ERR(mtk_wdt->wdt_base))
 		return PTR_ERR(mtk_wdt->wdt_base);
 
-	wdt_data = of_device_get_match_data(dev);
-	if (wdt_data)
-		mtk_wdt->use_auto_restart = wdt_data->use_auto_restart;
-
-	/* On MT6797 secure firmware takes the bark as an FIQ and halts CPUs. */
-	if (wdt_data && wdt_data->no_pretimeout)
-		irq = -ENXIO;
-	else
-		irq = platform_get_irq_optional(pdev, 0);
-
+	irq = platform_get_irq_optional(pdev, 0);
 	if (irq > 0) {
 		err = devm_request_irq(&pdev->dev, irq, mtk_wdt_isr, IRQF_NO_AUTOEN,
 				       "wdt_bark", &mtk_wdt->wdt_dev);
@@ -560,9 +549,7 @@ static int mtk_wdt_probe(struct platform_device *pdev)
 
 	watchdog_init_timeout(&mtk_wdt->wdt_dev, timeout, dev);
 	watchdog_set_nowayout(&mtk_wdt->wdt_dev, nowayout);
-	watchdog_set_restart_priority(&mtk_wdt->wdt_dev,
-				      wdt_data && wdt_data->restart_priority ?
-				      wdt_data->restart_priority : 128);
+	watchdog_set_restart_priority(&mtk_wdt->wdt_dev, 128);
 
 	watchdog_set_drvdata(&mtk_wdt->wdt_dev, mtk_wdt);
 
@@ -572,7 +559,13 @@ static int mtk_wdt_probe(struct platform_device *pdev)
 	mtk_wdt->reset_by_toprgu =
 		of_property_read_bool(dev->of_node, "mediatek,reset-by-toprgu");
 
+	wdt_data = of_device_get_match_data(dev);
 	if (wdt_data) {
+		mtk_wdt->use_auto_restart = wdt_data->use_auto_restart;
+		if (wdt_data->restart_priority)
+			watchdog_set_restart_priority(&mtk_wdt->wdt_dev,
+						      wdt_data->restart_priority);
+
 		mtk_wdt->toprgu_sw_rst_num = wdt_data->toprgu_sw_rst_num;
 		mtk_wdt->toprgu_sw_rst_tb = wdt_data->toprgu_sw_rst_tb;
 		mtk_wdt->has_swsysrst_en = wdt_data->has_swsysrst_en;
