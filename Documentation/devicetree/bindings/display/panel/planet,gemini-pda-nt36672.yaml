@@ -9,6 +9,10 @@ title: Planet Gemini PDA NT36672 DSI Panel
 maintainers:
   - Julien Etienne <julien.etienne@gmail.com>
 
+description:
+  5.99" 1080x2160 video mode DSI panel of the Planet Computers Gemini PDA,
+  built around the Novatek NT36672 display controller.
+
 allOf:
   - $ref: panel-common.yaml#
 
