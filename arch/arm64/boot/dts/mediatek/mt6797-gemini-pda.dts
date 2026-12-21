@@ -1518,6 +1518,9 @@
 	 * support is compiled out), verified on hardware.
 	 */
 	mode-recovery = <0x10>;
+
+	/* U-Boot falls back to another boot entry when this is not cleared. */
+	mediatek,bootcount;
 };
 
 &seninf {
