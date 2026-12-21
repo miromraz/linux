@@ -438,7 +438,8 @@ static int camsv_buf_prepare(struct vb2_buffer *vb)
 	if (vb2_plane_size(vb, 0) < cam->fmt.sizeimage)
 		return -EINVAL;
 	/* The DMA address registers are 32 bits wide. */
-	if (upper_32_bits(vb2_dma_contig_plane_dma_addr(vb, 0)))
+	if (upper_32_bits(vb2_dma_contig_plane_dma_addr(vb, 0) +
+			  cam->fmt.sizeimage))
 		return -EINVAL;
 	return 0;
 }
@@ -1008,6 +1009,7 @@ static int camsv_probe(struct platform_device *pdev)
 	ret = dma_set_mask_and_coherent(dev, DMA_BIT_MASK(32));
 	if (ret)
 		return ret;
+	vb2_dma_contig_set_max_seg_size(dev, DMA_BIT_MASK(32));
 
 	ret = devm_pm_runtime_enable(dev);
 	if (ret)
