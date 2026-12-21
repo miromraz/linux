@@ -1295,6 +1295,7 @@
 		clock-names = "spi", "wrap";
 		resets = <&infrasys MT6797_INFRA_PMIC_WRAP_RST>;
 		reset-names = "pwrap";
+		status = "disabled";
 	};
 
 	/*
