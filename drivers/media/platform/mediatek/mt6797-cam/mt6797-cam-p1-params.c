@@ -83,6 +83,7 @@ struct cam_params {
 	bool *running;
 	u32 *sequence;
 
+	unsigned int prepared;		/* buffers; under the queue's lock */
 	struct list_head queued;
 	struct cam_param_buf *armed;
 	struct cam_param_buf *active;
@@ -467,7 +468,23 @@ static int cam_params_buf_prepare(struct vb2_buffer *vb)
 	params->next_blocks = blocks;
 	params->next_bpci = have_bpci;
 	spin_unlock_irqrestore(params->buf_lock, flags);
+	params->prepared++;
 	return 0;
+}
+
+/* Called once for each prepared buffer, when it goes back to userspace. */
+static void cam_params_buf_finish(struct vb2_buffer *vb)
+{
+	struct cam_params *params = vb2_get_drv_priv(vb->vb2_queue);
+	unsigned long flags;
+
+	if (--params->prepared)
+		return;
+
+	/* None is left that the next one could follow. */
+	spin_lock_irqsave(params->buf_lock, flags);
+	cam_params_rechain(params);
+	spin_unlock_irqrestore(params->buf_lock, flags);
 }
 
 static int cam_params_queue_setup(struct vb2_queue *q, unsigned int *num_buffers,
@@ -658,7 +675,7 @@ static int cam_params_start_streaming(struct vb2_queue *q, unsigned int count)
 			list_del(&buf->list);
 			vb2_buffer_done(&buf->vb.vb2_buf, VB2_BUF_STATE_QUEUED);
 		}
-		cam_params_rechain(params);
+		/* They stay queued, so the next buffer still follows them. */
 		spin_unlock_irqrestore(params->buf_lock, flags);
 		return ret;
 	}
@@ -725,6 +742,7 @@ static const struct vb2_ops cam_params_vb2_ops = {
 	.buf_init = cam_params_buf_init,
 	.buf_cleanup = cam_params_buf_cleanup,
 	.buf_prepare = cam_params_buf_prepare,
+	.buf_finish = cam_params_buf_finish,
 	.buf_queue = cam_params_buf_queue,
 	.start_streaming = cam_params_start_streaming,
 	.stop_streaming = cam_params_stop_streaming,
