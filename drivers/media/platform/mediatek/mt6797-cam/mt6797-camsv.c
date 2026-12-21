@@ -105,8 +105,8 @@
 
 /* Buffers the DMA holds at once (stock camera library: up to 0x7f). */
 #define CAMSV_HW_BUFS			4
-/* A bad line length raises one error per line: stop well before a flood. */
-#define CAMSV_MAX_IMGO_ERRORS		8
+/* A bad line length raises errors per line: stop well before a flood. */
+#define CAMSV_MAX_ERRORS		8
 /* Longer than a frame at the sensor's default rate. */
 #define CAMSV_STOP_MS			40
 
@@ -163,7 +163,7 @@ struct mt6797_camsv {
 	u32 wcnt;
 	u32 sequence;
 	u32 dropped;
-	unsigned int imgo_errors;
+	unsigned int errors;
 	bool errors_on;
 };
 
@@ -280,7 +280,7 @@ static void camsv_hw_start(struct mt6797_camsv *cam)
 			      readl(cam->base + CAMSV_FBC_IMGO_CTL2));
 	cam->sequence = 0;
 	cam->dropped = 0;
-	cam->imgo_errors = 0;
+	cam->errors = 0;
 	cam->errors_on = false;
 	camsv_fill(cam);
 	first = list_first_entry_or_null(&cam->hw, struct camsv_buffer, list);
@@ -365,14 +365,14 @@ static void camsv_error(struct mt6797_camsv *cam, u32 status)
 	dev_err_ratelimited(cam->dev, "status %08x, dma error %08x\n", status,
 			    readl(cam->base + CAMSV_IMGO_ERR_STAT));
 
-	if (!(status & CAMSV_INT_IMGO_ERR) ||
-	    ++cam->imgo_errors < CAMSV_MAX_IMGO_ERRORS)
+	if (++cam->errors < CAMSV_MAX_ERRORS)
 		return;
 
 	writel(0, cam->base + CAMSV_INT_EN);
 	camsv_update(cam, CAMSV_MODULE_EN, CAMSV_MODULE_EN_IMGO, 0);
 	camsv_update(cam, CAMSV_TG_VF_CON, CAMSV_TG_VF_CON_EN, 0);
-	dev_err(cam->dev, "%u DMA errors, capture stopped\n", cam->imgo_errors);
+	dev_err(cam->dev, "%u errors in a frame, capture stopped\n",
+		cam->errors);
 	vb2_queue_error(&cam->queue);
 }
 
@@ -388,9 +388,9 @@ static irqreturn_t camsv_irq(int irq, void *data)
 	if (status & CAMSV_INT_ERRORS)
 		camsv_error(cam, status);
 	if ((status & CAMSV_INT_HW_PASS1_DON) &&
-	    cam->imgo_errors < CAMSV_MAX_IMGO_ERRORS) {
+	    cam->errors < CAMSV_MAX_ERRORS) {
 		/* The limit is for errors in one frame, not over a stream. */
-		cam->imgo_errors = 0;
+		cam->errors = 0;
 		camsv_frame_done(cam);
 	}
 	spin_unlock(&cam->buf_lock);
@@ -568,8 +568,8 @@ static void camsv_stop_streaming(struct vb2_queue *q)
 	video_device_pipeline_stop(cam->vdev);
 	camsv_return_buffers(cam, VB2_BUF_STATE_ERROR);
 
-	dev_dbg(cam->dev, "stopped at frame %u, %u dropped, %u DMA errors\n",
-		cam->sequence, cam->dropped, cam->imgo_errors);
+	dev_dbg(cam->dev, "stopped at frame %u, %u dropped, %u errors\n",
+		cam->sequence, cam->dropped, cam->errors);
 }
 
 static const struct vb2_ops camsv_vb2_ops = {
