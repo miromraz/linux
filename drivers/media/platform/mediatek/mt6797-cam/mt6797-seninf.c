@@ -541,6 +541,15 @@ static int seninf_enum_mbus_code(struct v4l2_subdev *sd,
 				 struct v4l2_subdev_state *state,
 				 struct v4l2_subdev_mbus_code_enum *code)
 {
+	/* The source follows the sink. */
+	if (code->pad == SENINF_PAD_SOURCE) {
+		if (code->index)
+			return -EINVAL;
+		code->code = v4l2_subdev_state_get_format(state,
+							  SENINF_PAD_SINK)->code;
+		return 0;
+	}
+
 	if (code->index >= ARRAY_SIZE(seninf_mbus_codes))
 		return -EINVAL;
 
@@ -552,7 +561,23 @@ static int seninf_enum_frame_size(struct v4l2_subdev *sd,
 				  struct v4l2_subdev_state *state,
 				  struct v4l2_subdev_frame_size_enum *fse)
 {
-	if (fse->index || !seninf_has_code(fse->code))
+	const struct v4l2_mbus_framefmt *sink;
+
+	if (fse->index)
+		return -EINVAL;
+
+	if (fse->pad == SENINF_PAD_SOURCE) {
+		sink = v4l2_subdev_state_get_format(state, SENINF_PAD_SINK);
+		if (fse->code != sink->code)
+			return -EINVAL;
+		fse->min_width = sink->width;
+		fse->max_width = sink->width;
+		fse->min_height = sink->height;
+		fse->max_height = sink->height;
+		return 0;
+	}
+
+	if (!seninf_has_code(fse->code))
 		return -EINVAL;
 
 	fse->min_width = 4;
@@ -572,6 +597,10 @@ static int seninf_set_fmt(struct v4l2_subdev *sd,
 	/* The source follows the sink. */
 	if (fmt->pad == SENINF_PAD_SOURCE)
 		return v4l2_subdev_get_fmt(sd, state, fmt);
+
+	if (fmt->which == V4L2_SUBDEV_FORMAT_ACTIVE &&
+	    media_entity_is_streaming(&sd->entity))
+		return -EBUSY;
 
 	if (!seninf_has_code(format->code))
 		format->code = seninf_mbus_codes[0];
