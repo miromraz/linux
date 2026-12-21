@@ -54,12 +54,12 @@
 #define FUSB301_TYPE_SOURCE	BIT(3)
 
 /*
- * Poll period used when the controller's interrupt line is not routed. A
- * sink only needs to notice a charger within human reaction time, and VBUS
- * itself is handled by the charger independently of the Type-C class, so a
- * relaxed period keeps the wakeup rate low.
+ * Poll period used when the controller's interrupt line is not routed. The
+ * controller handles CC on its own, and a charger draws its default current
+ * without us, so polling only delays the report of a new partner and of the
+ * current it offers. The timer is deferrable: an idle system is not woken up.
  */
-#define FUSB301_POLL_INTERVAL_MS	500
+#define FUSB301_POLL_INTERVAL_MS	2000
 
 struct fusb301 {
 	struct device *dev;
@@ -526,7 +526,7 @@ static int fusb301_probe(struct i2c_client *client)
 	} else {
 		dev_info(dev, "no interrupt, polling every %u ms\n",
 			 FUSB301_POLL_INTERVAL_MS);
-		INIT_DELAYED_WORK(&fusb->poll_work, fusb301_poll_work);
+		INIT_DEFERRABLE_WORK(&fusb->poll_work, fusb301_poll_work);
 		queue_delayed_work(system_freezable_power_efficient_wq,
 				   &fusb->poll_work,
 				   msecs_to_jiffies(FUSB301_POLL_INTERVAL_MS));
