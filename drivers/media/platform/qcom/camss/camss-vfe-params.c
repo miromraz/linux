@@ -842,22 +842,32 @@ void vfe_params_irq(struct vfe_line *line, u64 generation, u32 sequence,
 			goto bad_ack;
 		p->phase = VFE_PARAMS_IDLE;
 		completed = true;
-	} else if (p->phase == VFE_PARAMS_RUP && p->late &&
+	} else if (p->phase == VFE_PARAMS_RUP &&
 		   (events & (VFE_PARAMS_IRQ_SOF | VFE_PARAMS_IRQ_RUP)) == VFE_PARAMS_IRQ_SOF &&
 		   sequence == p->expected_sequence) {
-		/* A late commit missed this SOF; its RUP must come with the next. */
-		p->late = false;
+		/*
+		 * RUP is its own status bit: it can be raised after this IRQ
+		 * read the SOF (0.19 ms later on SM7150), or a late commit
+		 * missed this SOF. The timeout bounds the wait.
+		 */
+		p->sof_passed = true;
 		p->expected_sequence++;
 	} else if (p->phase == VFE_PARAMS_RUP &&
 		   (events & (VFE_PARAMS_IRQ_SOF | VFE_PARAMS_IRQ_RUP))) {
-		/* The fixed-mode contract requires the next SOF and RUP in the
-		 * same snapshot. A separate/late/missing acknowledgement cannot
-		 * be labelled as an effective frame without more evidence.
+		/*
+		 * A RUP alone takes effect on the last SOF. One before any SOF
+		 * of this commit labels no frame.
 		 */
-		if ((events & (VFE_PARAMS_IRQ_SOF | VFE_PARAMS_IRQ_RUP)) !=
-		    (VFE_PARAMS_IRQ_SOF | VFE_PARAMS_IRQ_RUP) ||
-		    sequence != p->expected_sequence)
+		if (!(events & VFE_PARAMS_IRQ_RUP))
 			goto bad_ack;
+		if (events & VFE_PARAMS_IRQ_SOF) {
+			if (sequence != p->expected_sequence)
+				goto bad_ack;
+		} else {
+			if (!p->sof_passed)
+				goto bad_ack;
+			sequence = p->expected_sequence - 1;
+		}
 		p->active = p->staged;
 		p->active_bank = p->staged_bank;
 		p->phase = VFE_PARAMS_IDLE;
@@ -875,12 +885,12 @@ void vfe_params_irq(struct vfe_line *line, u64 generation, u32 sequence,
 
 		if (ret < 0)
 			goto bad_ack;
-		p->late = ret;
+		p->sof_passed = false;
 		p->expected_sequence = line->output.pix.sof_sequence;
 		p->phase = VFE_PARAMS_RUP;
 		p->deadline = jiffies + PARAMS_TIMEOUT;
 		params_arm_timeout(line, PARAMS_TIMEOUT);
-		params_trace(line, 3, p->late);	/* result 1: late commit */
+		params_trace(line, 3, ret);	/* result 1: late commit */
 	}
 	goto unlock;
 
