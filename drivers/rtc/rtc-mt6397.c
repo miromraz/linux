@@ -23,9 +23,6 @@
 #include <linux/unaligned.h>
 #include <linux/mfd/mt6397/rtc.h>
 
-/* Gemini U-Boot stores the failure count in RTC_SPAR1. */
-#define MTK_RTC_SPARE_BOOTCOUNT		0x32
-
 static int mtk_rtc_write_trigger(struct mt6397_rtc *rtc)
 {
 	int ret;
@@ -445,6 +442,10 @@ static int mtk_rtc_reboot_mode_register(struct mt6397_rtc *rtc,
 }
 #endif
 
+/*
+ * RTC_SPAR1 as a two-byte nvmem device, for boards whose boot loader counts
+ * the boots there that did not reach the operating system.
+ */
 static int mtk_rtc_bootcount_read(void *priv, unsigned int offset,
 			      void *val, size_t bytes)
 {
@@ -456,8 +457,7 @@ static int mtk_rtc_bootcount_read(void *priv, unsigned int offset,
 		return -EINVAL;
 
 	mutex_lock(&rtc->lock);
-	ret = regmap_read(rtc->regmap,
-			  rtc->addr_base + MTK_RTC_SPARE_BOOTCOUNT, &v);
+	ret = regmap_read(rtc->regmap, rtc->addr_base + RTC_SPAR1, &v);
 	mutex_unlock(&rtc->lock);
 	if (ret)
 		return ret;
@@ -477,8 +477,7 @@ static int mtk_rtc_bootcount_write(void *priv, unsigned int offset,
 
 	/* Share the RTC lock with time/alarm commits touching the same block. */
 	mutex_lock(&rtc->lock);
-	ret = regmap_write(rtc->regmap,
-			   rtc->addr_base + MTK_RTC_SPARE_BOOTCOUNT,
+	ret = regmap_write(rtc->regmap, rtc->addr_base + RTC_SPAR1,
 			   get_unaligned_le16(val));
 	/*
 	 * A bare regmap_write only stages the value; like the time and alarm
@@ -583,8 +582,7 @@ static int mtk_rtc_probe(struct platform_device *pdev)
 	if (ret)
 		dev_warn(&pdev->dev, "failed to register reboot mode: %d\n", ret);
 
-	if (of_machine_is_compatible("planet,gemini-pda") &&
-	    of_device_is_compatible(pdev->dev.of_node, "mediatek,mt6351-rtc")) {
+	if (of_property_read_bool(pdev->dev.of_node, "mediatek,bootcount")) {
 		ret = mtk_rtc_bootcount_register(rtc);
 		if (ret)
 			dev_warn(&pdev->dev, "failed to register bootcount: %d\n", ret);
