@@ -34,8 +34,15 @@
 #define IMX363_VTS_MIN_BINNED		1568
 #define IMX363_VTS_MAX			65525
 
-/* HBLANK control - read only */
+/* Line length in pixel clocks (0x0342) */
 #define IMX363_PPL_DEFAULT		8832
+/* Stock sensor mode 2 (2016x1136, 120 fps) */
+#define IMX363_PPL_HFR			3144
+#define IMX363_VTS_HFR_MIN		1228
+/* 30 fps at 464 MHz and 3144 clocks per line */
+#define IMX363_VTS_HFR_30FPS		4920
+/* 30.00 fps at 840 MHz and 8832 clocks per line */
+#define IMX363_VTS_4K_30FPS		3170
 
 /* Exposure control */
 #define IMX363_REG_EXPOSURE		CCI_REG16(0x0202)
@@ -141,8 +148,6 @@ struct imx363_reg_list {
 
 /* Link frequency config */
 struct imx363_link_freq_config {
-	u32 pixels_per_line;
-
 	/* Four-lane configuration for this link frequency. */
 	struct imx363_reg_list reg_list;
 };
@@ -156,6 +161,9 @@ struct imx363_mode {
 
 	/* Pixel-array VT clock, independent of the CSI-2 serializer clock. */
 	u64 pixel_rate;
+
+	/* Line length in pixel clocks, as written to 0x0342 by reg_list */
+	u32 ppl;
 
 	/* V-timing */
 	u32 vts_def;
@@ -382,14 +390,12 @@ static const struct cci_reg_sequence mode_2016x1512_regs[] = {
 };
 
 /*
- * 16:9 2x2 binned readout, 2016x1136. The stock sensor module's 16:9 binned
- * modes (2016x1136, with and without the PD stream) differ from its 4:3 binned
- * mode (2016x1512) only in the vertical window and the timing: Y_ADD_STA 376
- * (0x0178), Y_ADD_END 2647 (0x0a57), i.e. the centred 2272 rows, and an output
- * and digital crop height of 1136 (0x0470). Those geometry values are taken
- * from the stock modes; everything else is the 2016x1512 list above, so the
- * PLL, link frequency and line length match the other modes and the default
- * frame length gives the same 30fps.
+ * 16:9 2x2 binned readout, 2016x1136, the centred 2272 rows. Stock sensor mode 2
+ * of com.qti.sensormodule.metric_imx363.bin (120 fps): every value below is that
+ * mode's, except the output PLL multiplier 0x030e/0x030f, which stays at 223
+ * (669 MHz link, the only one the board lists) where stock runs 187 (561 MHz).
+ * VT clock 24 MHz / 4 * 116 * 4 / (2 * 3) = 464 MHz, 3144 clocks per line, so
+ * VBLANK selects any rate up to 120 fps.
  */
 static const struct cci_reg_sequence mode_2016x1136_regs[] = {
 	{CCI_REG8(0x0112), 0x0A},
@@ -397,10 +403,10 @@ static const struct cci_reg_sequence mode_2016x1136_regs[] = {
 	{CCI_REG8(0x0114), 0x03},
 	{CCI_REG8(0x0220), 0x00},
 	{CCI_REG8(0x0221), 0x11},
-	{CCI_REG8(0x0340), 0x0C},
-	{CCI_REG8(0x0341), 0x40},
-	{CCI_REG8(0x0342), 0x22},
-	{CCI_REG8(0x0343), 0x80},
+	{CCI_REG8(0x0340), 0x04},
+	{CCI_REG8(0x0341), 0xCC},
+	{CCI_REG8(0x0342), 0x0C},
+	{CCI_REG8(0x0343), 0x48},
 	{CCI_REG8(0x0381), 0x01},
 	{CCI_REG8(0x0383), 0x01},
 	{CCI_REG8(0x0385), 0x01},
@@ -408,13 +414,13 @@ static const struct cci_reg_sequence mode_2016x1136_regs[] = {
 	{CCI_REG8(0x0900), 0x01},
 	{CCI_REG8(0x0901), 0x22},
 	{CCI_REG8(0x30F4), 0x02},
-	{CCI_REG8(0x30F5), 0x80},
+	{CCI_REG8(0x30F5), 0x58},
 	{CCI_REG8(0x30F6), 0x00},
-	{CCI_REG8(0x30F7), 0xc8},
+	{CCI_REG8(0x30F7), 0x14},
 	{CCI_REG8(0x31A0), 0x00},
 	{CCI_REG8(0x31A5), 0x00},
 	{CCI_REG8(0x31A6), 0x00},
-	{CCI_REG8(0x560F), 0xbe},
+	{CCI_REG8(0x560F), 0xff},
 	{CCI_REG8(0x5856), 0x08},
 	{CCI_REG8(0x58D0), 0x10},
 	{CCI_REG8(0x734A), 0x01},
@@ -449,6 +455,91 @@ static const struct cci_reg_sequence mode_2016x1136_regs[] = {
 	{CCI_REG8(0x0303), 0x02},
 	{CCI_REG8(0x0305), 0x04},
 	{CCI_REG8(0x0306), 0x00},
+	{CCI_REG8(0x0307), 0x74},
+	{CCI_REG8(0x0309), 0x0A},
+	{CCI_REG8(0x030B), 0x01},
+	{CCI_REG8(0x030D), 0x04},
+	{CCI_REG8(0x030E), 0x00},
+	{CCI_REG8(0x030F), 0xdf},
+	{CCI_REG8(0x0310), 0x01},
+	{CCI_REG8(0x0202), 0x04},
+	{CCI_REG8(0x0203), 0xBC},
+	{CCI_REG8(0x0224), 0x01},
+	{CCI_REG8(0x0225), 0xF4},
+	{CCI_REG8(0x0204), 0x00},
+	{CCI_REG8(0x0205), 0x00},
+	{CCI_REG8(0x0216), 0x00},
+	{CCI_REG8(0x0217), 0x00},
+	{CCI_REG8(0x020E), 0x01},
+	{CCI_REG8(0x020F), 0x00},
+	{CCI_REG8(0x0226), 0x01},
+	{CCI_REG8(0x0227), 0x00},
+};
+
+/*
+ * 16:9 full-width readout, 4032x2272, for 4K recording: the window of the stock
+ * 4032x2272 sensor modes (Y_ADD_STA 376, Y_ADD_END 2647) with the PLL and line
+ * length of the full-resolution list above. Stock's 30 fps mode (4) reads the
+ * window faster, over a 993 MHz link the board does not list.
+ */
+static const struct cci_reg_sequence mode_4032x2272_regs[] = {
+	{CCI_REG8(0x0112), 0x0A},
+	{CCI_REG8(0x0113), 0x0A},
+	{CCI_REG8(0x0114), 0x03},
+	{CCI_REG8(0x0220), 0x00},
+	{CCI_REG8(0x0221), 0x11},
+	{CCI_REG8(0x0340), 0x0C},
+	{CCI_REG8(0x0341), 0x62},
+	{CCI_REG8(0x0342), 0x22},
+	{CCI_REG8(0x0343), 0x80},
+	{CCI_REG8(0x0381), 0x01},
+	{CCI_REG8(0x0383), 0x01},
+	{CCI_REG8(0x0385), 0x01},
+	{CCI_REG8(0x0387), 0x01},
+	{CCI_REG8(0x0900), 0x00},
+	{CCI_REG8(0x0901), 0x11},
+	{CCI_REG8(0x30F4), 0x02},
+	{CCI_REG8(0x30F5), 0x80},
+	{CCI_REG8(0x30F6), 0x00},
+	{CCI_REG8(0x30F7), 0xc8},
+	{CCI_REG8(0x31A0), 0x00},
+	{CCI_REG8(0x31A5), 0x00},
+	{CCI_REG8(0x31A6), 0x00},
+	{CCI_REG8(0x560F), 0xbe},
+	{CCI_REG8(0x5856), 0x08},
+	{CCI_REG8(0x58D0), 0x10},
+	{CCI_REG8(0x734A), 0x01},
+	{CCI_REG8(0x734F), 0x2b},
+	{CCI_REG8(0x7441), 0x55},
+	{CCI_REG8(0x7914), 0x03},
+	{CCI_REG8(0x7928), 0x04},
+	{CCI_REG8(0x7929), 0x04},
+	{CCI_REG8(0x793F), 0x03},
+	{CCI_REG8(0xBC7B), 0x18},
+	{CCI_REG8(0x0344), 0x00},
+	{CCI_REG8(0x0345), 0x00},
+	{CCI_REG8(0x0346), 0x01},
+	{CCI_REG8(0x0347), 0x78},
+	{CCI_REG8(0x0348), 0x0F},
+	{CCI_REG8(0x0349), 0xBF},
+	{CCI_REG8(0x034A), 0x0A},
+	{CCI_REG8(0x034B), 0x57},
+	{CCI_REG8(0x034C), 0x0F},
+	{CCI_REG8(0x034D), 0xC0},
+	{CCI_REG8(0x034E), 0x08},
+	{CCI_REG8(0x034F), 0xE0},
+	{CCI_REG8(0x0408), 0x00},
+	{CCI_REG8(0x0409), 0x00},
+	{CCI_REG8(0x040A), 0x00},
+	{CCI_REG8(0x040B), 0x00},
+	{CCI_REG8(0x040C), 0x0F},
+	{CCI_REG8(0x040D), 0xC0},
+	{CCI_REG8(0x040E), 0x08},
+	{CCI_REG8(0x040F), 0xE0},
+	{CCI_REG8(0x0301), 0x03},
+	{CCI_REG8(0x0303), 0x02},
+	{CCI_REG8(0x0305), 0x04},
+	{CCI_REG8(0x0306), 0x00},
 	{CCI_REG8(0x0307), 0xd2},
 	{CCI_REG8(0x0309), 0x0A},
 	{CCI_REG8(0x030B), 0x01},
@@ -456,10 +547,10 @@ static const struct cci_reg_sequence mode_2016x1136_regs[] = {
 	{CCI_REG8(0x030E), 0x00},
 	{CCI_REG8(0x030F), 0xdf},
 	{CCI_REG8(0x0310), 0x01},
-	{CCI_REG8(0x0202), 0x06},
-	{CCI_REG8(0x0203), 0x00},
-	{CCI_REG8(0x0224), 0x03},
-	{CCI_REG8(0x0225), 0x00},
+	{CCI_REG8(0x0202), 0x0C},
+	{CCI_REG8(0x0203), 0x52},
+	{CCI_REG8(0x0224), 0x06},
+	{CCI_REG8(0x0225), 0x29},
 	{CCI_REG8(0x0204), 0x00},
 	{CCI_REG8(0x0205), 0x00},
 	{CCI_REG8(0x0216), 0x00},
@@ -525,7 +616,6 @@ static const s64 link_freq_menu_items_24[] = {
 
 static const struct imx363_link_freq_config link_freq_configs_24[] = {
 	[IMX363_LINK_FREQ_669MHZ] = {
-		.pixels_per_line = IMX363_PPL_DEFAULT,
 		.reg_list = REGS(mode_4lane_24mhz_init_regs),
 	},
 };
@@ -536,6 +626,7 @@ static const struct imx363_mode supported_modes[] = {
 		.width = 4032,
 		.height = 3024,
 		.pixel_rate = 840000000,
+		.ppl = IMX363_PPL_DEFAULT,
 		.vts_def = IMX363_VTS_30FPS,
 		.vts_min = IMX363_VTS_30FPS,
 		.reg_list = {
@@ -554,6 +645,7 @@ static const struct imx363_mode supported_modes[] = {
 		.width = 2016,
 		.height = 1512,
 		.pixel_rate = 840000000,
+		.ppl = IMX363_PPL_DEFAULT,
 		/*
 		 * Default to the same frame length as full resolution, so a
 		 * quarter of the pixels arrive at the same 30fps rather than
@@ -577,13 +669,30 @@ static const struct imx363_mode supported_modes[] = {
 	{
 		.width = 2016,
 		.height = 1136,
-		.pixel_rate = 840000000,
-		.vts_def = IMX363_VTS_30FPS,
-		.vts_min = IMX363_VTS_MIN_BINNED,
+		.pixel_rate = 464000000,
+		.ppl = IMX363_PPL_HFR,
+		.vts_def = IMX363_VTS_HFR_30FPS,
+		.vts_min = IMX363_VTS_HFR_MIN,
 		.reg_list = {
 			.num_of_regs = ARRAY_SIZE(mode_2016x1136_regs),
 			.regs = mode_2016x1136_regs,
 		},
+		.link_freq_index = IMX363_LINK_FREQ_669MHZ,
+		.crop = {
+			.left = IMX363_PIXEL_ARRAY_LEFT,
+			.top = IMX363_PIXEL_ARRAY_TOP + 376,
+			.width = IMX363_PIXEL_ARRAY_WIDTH,
+			.height = 2272,
+		},
+	},
+	{
+		.width = 4032,
+		.height = 2272,
+		.pixel_rate = 840000000,
+		.ppl = IMX363_PPL_DEFAULT,
+		.vts_def = IMX363_VTS_4K_30FPS,
+		.vts_min = IMX363_VTS_4K_30FPS,
+		.reg_list = REGS(mode_4032x2272_regs),
 		.link_freq_index = IMX363_LINK_FREQ_669MHZ,
 		.crop = {
 			.left = IMX363_PIXEL_ARRAY_LEFT,
@@ -939,9 +1048,7 @@ static int imx363_set_pad_format(struct v4l2_subdev *sd,
 		ret = imx363_adjust_exposure_range(imx363);
 		if (ret)
 			goto out_unlock;
-		h_blank =
-			imx363->link_freq_configs[mode->link_freq_index].pixels_per_line
-			 - imx363->cur_mode->width;
+		h_blank = mode->ppl - mode->width;
 		ret = __v4l2_ctrl_modify_range(imx363->hblank, h_blank,
 					      h_blank, 1, h_blank);
 	}
@@ -1332,10 +1439,10 @@ static int imx363_init_controls(struct imx363 *imx363)
 
 	imx363->hblank = v4l2_ctrl_new_std(
 				ctrl_hdlr, NULL, V4L2_CID_HBLANK,
-				IMX363_PPL_DEFAULT - imx363->cur_mode->width,
-				IMX363_PPL_DEFAULT - imx363->cur_mode->width,
+				imx363->cur_mode->ppl - imx363->cur_mode->width,
+				imx363->cur_mode->ppl - imx363->cur_mode->width,
 				1,
-				IMX363_PPL_DEFAULT - imx363->cur_mode->width);
+				imx363->cur_mode->ppl - imx363->cur_mode->width);
 
 	if (imx363->hblank)
 		imx363->hblank->flags |= V4L2_CTRL_FLAG_READ_ONLY;
