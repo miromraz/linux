@@ -1010,111 +1010,6 @@
 		};
 	};
 
-	u3phy: t-phy@11290000 {
-		compatible = "mediatek,mt6797-tphy", "mediatek,generic-tphy-v1";
-		reg = <0 0x11290000 0 0x800>;
-		#address-cells = <2>;
-		#size-cells = <2>;
-		ranges;
-		status = "disabled";
-
-		u2port0: usb-phy@11290800 {
-			reg = <0 0x11290800 0 0x100>;
-			clocks = <&infrasys CLK_INFRA_SSUSB_REF>,
-				 <&apmixedsys CLK_APMIXED_SSUSB_REF>;
-			clock-names = "ref", "da_ref";
-			#phy-cells = <1>;
-			status = "disabled";
-		};
-
-		u3port0: usb-phy@11290900 {
-			reg = <0 0x11290900 0 0x700>;
-			clocks = <&infrasys CLK_INFRA_SSUSB_REF>;
-			clock-names = "ref";
-			#phy-cells = <1>;
-			status = "disabled";
-		};
-	};
-
-	usb11_tphy: t-phy@11210000 {
-		compatible = "mediatek,mt6797-tphy", "mediatek,generic-tphy-v1";
-		reg = <0 0x11210000 0 0x800>;
-		#address-cells = <2>;
-		#size-cells = <2>;
-		ranges;
-		status = "disabled";
-
-		usb11_u2: usb-phy@11210800 {
-			reg = <0 0x11210800 0 0x100>;
-			clocks = <&infrasys CLK_INFRA_SSUSB_REF>;
-			clock-names = "ref";
-			mediatek,eye-src = <4>;
-			#phy-cells = <1>;
-			status = "disabled";
-		};
-	};
-
-	usb11: usb@11200000 {
-		compatible = "mediatek,mt6797-usb11";
-		reg = <0 0x11200000 0 0x1000>;
-		interrupts = <GIC_SPI 73 IRQ_TYPE_LEVEL_LOW>;
-		interrupt-names = "mc";
-		clocks = <&infrasys CLK_INFRA_ICUSB>,
-				 <&infrasys CLK_INFRA_SSUSB_REF>;
-		clock-names = "infra_icusb", "ssusb_ref_clk";
-		phys = <&usb11_u2 PHY_TYPE_USB2>;
-		dr_mode = "host";
-		status = "disabled";
-	};
-
-	ssusb: usb@11271000 {
-		compatible = "mediatek,mt6797-mtu3", "mediatek,mtu3";
-		reg = <0 0x11271000 0 0x3000>,
-		      <0 0x11280700 0 0x0100>;
-		reg-names = "mac", "ippc";
-		interrupts = <GIC_SPI 127 IRQ_TYPE_LEVEL_LOW>;
-		interrupt-names = "device";
-		phys = <&u2port0 PHY_TYPE_USB2>,
-		       <&u3port0 PHY_TYPE_USB3>;
-		clocks = <&infrasys CLK_INFRA_SSUSB_SYS>,
-			 <&infrasys CLK_INFRA_SSUSB_REF>,
-			 <&infrasys CLK_INFRA_SSUSB_BUS>;
-		clock-names = "sys_ck", "ref_ck", "mcu_ck";
-		#address-cells = <2>;
-		#size-cells = <2>;
-		ranges;
-		status = "disabled";
-
-		xhci: usb@11270000 {
-			compatible = "mediatek,mt6797-xhci", "mediatek,mtk-xhci";
-			reg = <0 0x11270000 0 0x1000>;
-			reg-names = "mac";
-			interrupts = <GIC_SPI 126 IRQ_TYPE_LEVEL_LOW>;
-			interrupt-names = "host";
-			phys = <&u2port0 PHY_TYPE_USB2>,
-			       <&u3port0 PHY_TYPE_USB3>;
-			clocks = <&infrasys CLK_INFRA_SSUSB_SYS>,
-				 <&infrasys CLK_INFRA_SSUSB_REF>,
-				 <&infrasys CLK_INFRA_SSUSB_BUS>;
-			clock-names = "sys_ck", "ref_ck", "mcu_ck";
-			status = "disabled";
-		};
-	};
-	pmu {
-		compatible = "arm,armv8-pmuv3";
-		interrupt-parent = <&gic>;
-		interrupts = <GIC_PPI 7 IRQ_TYPE_LEVEL_LOW>;
-	};
-
-	timer {
-		compatible = "arm,armv8-timer";
-		interrupt-parent = <&gic>;
-		interrupts = <GIC_PPI 13 IRQ_TYPE_LEVEL_LOW>,
-			     <GIC_PPI 14 IRQ_TYPE_LEVEL_LOW>,
-			     <GIC_PPI 11 IRQ_TYPE_LEVEL_LOW>,
-			     <GIC_PPI 10 IRQ_TYPE_LEVEL_LOW>;
-	};
-
 	topckgen: topckgen@10000000 {
 		compatible = "mediatek,mt6797-topckgen";
 		reg = <0 0x10000000 0 0x1000>;
@@ -1363,6 +1258,44 @@
 			mediatek,infracfg = <&infrasys>;
 		};
 	};
+	pmu {
+		compatible = "arm,armv8-pmuv3";
+		interrupt-parent = <&gic>;
+		interrupts = <GIC_PPI 7 IRQ_TYPE_LEVEL_LOW>;
+	};
+
+	timer {
+		compatible = "arm,armv8-timer";
+		interrupt-parent = <&gic>;
+		interrupts = <GIC_PPI 13 IRQ_TYPE_LEVEL_LOW>,
+			     <GIC_PPI 14 IRQ_TYPE_LEVEL_LOW>,
+			     <GIC_PPI 11 IRQ_TYPE_LEVEL_LOW>,
+			     <GIC_PPI 10 IRQ_TYPE_LEVEL_LOW>;
+	};
+
+	watchdog: watchdog@10007000 {
+		compatible = "mediatek,mt6797-wdt", "mediatek,mt6589-wdt";
+		reg = <0 0x10007000 0 0x100>;
+		#reset-cells = <1>;
+	};
+
+	apmixedsys: apmixed@1000c000 {
+		compatible = "mediatek,mt6797-apmixedsys";
+		reg = <0 0x1000c000 0 0x1000>;
+		#clock-cells = <1>;
+	};
+
+	pwrap: pwrap@1000d000 {
+		compatible = "mediatek,mt6797-pwrap";
+		reg = <0 0x1000d000 0 0x1000>;
+		reg-names = "pwrap";
+		interrupts = <GIC_SPI 178 IRQ_TYPE_LEVEL_HIGH>;
+		clocks = <&topckgen CLK_TOP_MUX_PMICSPI>,
+			 <&infrasys CLK_INFRA_PMIC_AP>;
+		clock-names = "spi", "wrap";
+		resets = <&infrasys MT6797_INFRA_PMIC_WRAP_RST>;
+		reset-names = "pwrap";
+	};
 
 	/*
 	 * Disabled MD1 foundation. Register windows, interrupts and ten infracfg
@@ -1407,129 +1340,6 @@
 		status = "disabled";
 	};
 
-	mfgsys: syscon@13000000 {
-		compatible = "mediatek,mt6797-mfgsys", "syscon";
-		reg = <0 0x13000000 0 0x1000>;
-		#clock-cells = <1>;
-		power-domains = <&scpsys MT6797_POWER_DOMAIN_MFG>;
-		status = "disabled";
-	};
-
-	gpu: gpu@13040000 {
-		compatible = "mediatek,mt6797-mali", "arm,mali-t880";
-		reg = <0 0x13040000 0 0x4000>;
-		interrupts = <GIC_SPI 264 IRQ_TYPE_LEVEL_LOW>,
-			     <GIC_SPI 263 IRQ_TYPE_LEVEL_LOW>,
-			     <GIC_SPI 262 IRQ_TYPE_LEVEL_LOW>;
-		interrupt-names = "job", "mmu", "gpu";
-		clocks = <&mfgsys CLK_MFG_BG3D>;
-		clock-names = "core";
-		assigned-clocks = <&topckgen CLK_TOP_MUX_MFG>;
-		assigned-clock-parents = <&topckgen CLK_TOP_MFGPLL_CK>;
-		power-domains = <&scpsys MT6797_POWER_DOMAIN_MFG_CORE0>,
-				 <&scpsys MT6797_POWER_DOMAIN_MFG_CORE1>,
-				 <&scpsys MT6797_POWER_DOMAIN_MFG_CORE2>,
-				 <&scpsys MT6797_POWER_DOMAIN_MFG_CORE3>;
-		power-domain-names = "core0", "core1", "core2", "core3";
-		mediatek,infracfg = <&infrasys>;
-		/*
-		 * The GPU has no dedicated speed-bin efuse field. The vendor
-		 * 3.18 mt_gpufreq driver selects the GPU OPP table from
-		 * FUNC_CODE_1 (efuse word 22[3:0],
-		 * mt_gpufreq_get_dvfs_table_type()), the same raw index the CPU
-		 * speed bin uses, so reuse that cell. panfrost converts the
-		 * index to a BIT() mask (the speedbin_is_index compatible flag).
-		 */
-		nvmem-cells = <&cpu_speed_bin>;
-		nvmem-cell-names = "speed-bin";
-		#cooling-cells = <2>;
-		/*
-		 * Active dynamic-power coefficient (uW/MHz/V^2) for the IPA
-		 * (power_allocator) governor's Energy Model, which panfrost
-		 * registers for the GPU via devfreq_cooling_em_register().
-		 * Back-calculated from the vendor 3.18 mt_gpufreq active-power
-		 * model (mt_gpufreq_power_calculation(), GPU_ACT_REF_POWER
-		 * 1169 mW at GPU_ACT_REF_FREQ 800 MHz / GPU_ACT_REF_VOLT 1.0 V):
-		 * C = 1169000 uW / (800 MHz * 1.0^2 V^2) = 1461.
-		 */
-		dynamic-power-coefficient = <1461>;
-		status = "disabled";
-	};
-
-	watchdog: watchdog@10007000 {
-		compatible = "mediatek,mt6797-wdt", "mediatek,mt6589-wdt";
-		reg = <0 0x10007000 0 0x100>;
-		#reset-cells = <1>;
-	};
-
-	/*
-	 * Connectivity (Wi-Fi/BT combo, CONSYS). The CONSYS MCU control
-	 * block, the BTIF STP transport (serial@1100c000) and its AP-DMA
-	 * channels, and the Wi-Fi AHB HIF are described here; boards that fit
-	 * the combo add the supplies, the firmware carveout and status = "okay".
-	 */
-	consys: consys@18070000 {
-		compatible = "mediatek,mt6797-consys";
-		reg = <0 0x18070000 0 0x200>;
-		reg-names = "conn-mcu";
-		interrupts = <GIC_SPI 284 IRQ_TYPE_LEVEL_LOW>,
-			     <GIC_SPI 285 IRQ_TYPE_LEVEL_LOW>;
-		interrupt-names = "bgf", "wdt";
-		resets = <&watchdog MT6797_TOPRGU_CONMCU_SW_RST>;
-		reset-names = "con-mcu";
-		status = "disabled";
-	};
-
-	btif: serial@1100c000 {
-		compatible = "mediatek,mt6797-btif", "mediatek,mtk-btif";
-		reg = <0 0x1100c000 0 0x1000>;
-		interrupts = <GIC_SPI 130 IRQ_TYPE_LEVEL_LOW>;
-		clocks = <&infrasys CLK_INFRA_BTIF>;
-		clock-names = "main";
-		reg-shift = <2>;
-		reg-io-width = <4>;
-		status = "disabled";
-	};
-
-	btif_dma: dma-controller@11000a00 {
-		compatible = "mediatek,mt6797-uart-dma", "mediatek,mt6577-uart-dma";
-		reg = <0 0x11000a00 0 0x80>,
-		      <0 0x11000a80 0 0x80>;
-		interrupts = <GIC_SPI 116 IRQ_TYPE_LEVEL_LOW>,
-			     <GIC_SPI 117 IRQ_TYPE_LEVEL_LOW>;
-		clocks = <&infrasys CLK_INFRA_AP_DMA>;
-		clock-names = "apdma";
-		#dma-cells = <1>;
-		status = "disabled";
-	};
-
-	wifi: wifi@180f0000 {
-		compatible = "mediatek,mt6797-wlan";
-		reg = <0 0x180f0000 0 0x1100>;
-		interrupts = <GIC_SPI 283 IRQ_TYPE_LEVEL_LOW>;
-		clocks = <&infrasys CLK_INFRA_AP_DMA>;
-		clock-names = "wifi-dma";
-		status = "disabled";
-	};
-
-	apmixedsys: apmixed@1000c000 {
-		compatible = "mediatek,mt6797-apmixedsys";
-		reg = <0 0x1000c000 0 0x1000>;
-		#clock-cells = <1>;
-	};
-
-	pwrap: pwrap@1000d000 {
-		compatible = "mediatek,mt6797-pwrap";
-		reg = <0 0x1000d000 0 0x1000>;
-		reg-names = "pwrap";
-		interrupts = <GIC_SPI 178 IRQ_TYPE_LEVEL_HIGH>;
-		clocks = <&topckgen CLK_TOP_MUX_PMICSPI>,
-			 <&infrasys CLK_INFRA_PMIC_AP>;
-		clock-names = "spi", "wrap";
-		resets = <&infrasys MT6797_INFRA_PMIC_WRAP_RST>;
-		reset-names = "pwrap";
-	};
-
 	mcumixed: clock-controller@1001a000 {
 		compatible = "mediatek,mt6797-mcumixed";
 		reg = <0 0x1001a000 0 0x1000>;
@@ -1538,27 +1348,15 @@
 		#clock-cells = <1>;
 	};
 
-	afe: audio-controller@11220000 {
-		compatible = "mediatek,mt6797-audio";
-		reg = <0 0x11220000 0 0x1000>;
-		interrupts = <GIC_SPI 151 IRQ_TYPE_LEVEL_LOW>;
-		power-domains = <&scpsys MT6797_POWER_DOMAIN_AUDIO>;
-		clocks = <&infrasys CLK_INFRA_AUDIO>,
-			 <&infrasys CLK_INFRA_AUDIO_26M>,
-			 <&infrasys CLK_INFRA_AUDIO_26M_PAD_TOP>,
-			 <&topckgen CLK_TOP_MUX_AUDIO>,
-			 <&topckgen CLK_TOP_MUX_AUD_INTBUS>,
-			 <&topckgen CLK_TOP_SYSPLL3_D4>,
-			 <&topckgen CLK_TOP_SYSPLL1_D4>,
-			 <&clk26m>;
-		clock-names = "infra_sys_audio_clk",
-			      "infra_sys_audio_26m",
-			      "mtkaif_26m_clk",
-			      "top_mux_audio",
-			      "top_mux_aud_intbus",
-			      "top_sys_pll3_d4",
-			      "top_sys_pll1_d4",
-			      "top_clk26m_clk";
+	scp: scp@10020000 {
+		compatible = "mediatek,mt6797-scp", "mediatek,scp";
+		reg = <0 0x10020000 0 0x80000>,
+		      <0 0x100a0000 0 0x1000>,
+		      <0 0x100a4000 0 0x1000>;
+		reg-names = "sram", "cfg", "clkctrl";
+		interrupts = <GIC_SPI 199 IRQ_TYPE_LEVEL_HIGH>;
+		memory-region = <&scp_firmware>, <&scp_share>;
+		firmware-name = "mediatek/mt6797/scp.img";
 		status = "disabled";
 	};
 
@@ -1611,18 +1409,6 @@
 		clock-names = "rng";
 	};
 
-	scp: scp@10020000 {
-		compatible = "mediatek,mt6797-scp", "mediatek,scp";
-		reg = <0 0x10020000 0 0x80000>,
-		      <0 0x100a0000 0 0x1000>,
-		      <0 0x100a4000 0 0x1000>;
-		reg-names = "sram", "cfg", "clkctrl";
-		interrupts = <GIC_SPI 199 IRQ_TYPE_LEVEL_HIGH>;
-		memory-region = <&scp_firmware>, <&scp_share>;
-		firmware-name = "mediatek/mt6797/scp.img";
-		status = "disabled";
-	};
-
 	gce: mailbox@10212000 {
 		compatible = "mediatek,mt6797-gce",
 			     "mediatek,mt8173-gce";
@@ -1641,6 +1427,27 @@
 		#clock-cells = <0>;
 		#phy-cells = <0>;
 
+		status = "disabled";
+	};
+
+	btif_dma: dma-controller@11000a00 {
+		compatible = "mediatek,mt6797-uart-dma", "mediatek,mt6577-uart-dma";
+		reg = <0 0x11000a00 0 0x80>,
+		      <0 0x11000a80 0 0x80>;
+		interrupts = <GIC_SPI 116 IRQ_TYPE_LEVEL_LOW>,
+			     <GIC_SPI 117 IRQ_TYPE_LEVEL_LOW>;
+		clocks = <&infrasys CLK_INFRA_AP_DMA>;
+		clock-names = "apdma";
+		#dma-cells = <1>;
+		status = "disabled";
+	};
+
+	auxadc: adc@11001000 {
+		compatible = "mediatek,mt6797-auxadc";
+		reg = <0 0x11001000 0 0x1000>;
+		clocks = <&infrasys CLK_INFRA_AUXADC>;
+		clock-names = "main";
+		#io-channel-cells = <1>;
 		status = "disabled";
 	};
 
@@ -1688,6 +1495,52 @@
 		status = "disabled";
 	};
 
+	i2c0: i2c@11007000 {
+		compatible = "mediatek,mt6797-i2c",
+			     "mediatek,mt6577-i2c";
+		reg = <0 0x11007000 0 0x1000>,
+		      <0 0x11000100 0 0x80>;
+		interrupts = <GIC_SPI 84 IRQ_TYPE_LEVEL_LOW>;
+		clocks = <&infrasys CLK_INFRA_I2C0>,
+			 <&infrasys CLK_INFRA_AP_DMA>;
+		clock-names = "main", "dma";
+		clock-div = <10>;
+		#address-cells = <1>;
+		#size-cells = <0>;
+		status = "disabled";
+	};
+
+	i2c1: i2c@11008000 {
+		compatible = "mediatek,mt6797-i2c",
+			     "mediatek,mt6577-i2c";
+		reg = <0 0x11008000 0 0x1000>,
+		      <0 0x11000180 0 0x80>;
+		interrupts = <GIC_SPI 85 IRQ_TYPE_LEVEL_LOW>;
+		clocks = <&infrasys CLK_INFRA_I2C1>,
+			 <&infrasys CLK_INFRA_AP_DMA>;
+		clock-names = "main", "dma";
+		clock-div = <10>;
+		#address-cells = <1>;
+		#size-cells = <0>;
+		status = "disabled";
+	};
+
+	i2c8: i2c@11009000 {
+		compatible = "mediatek,mt6797-i2c",
+			     "mediatek,mt6577-i2c";
+		reg = <0 0x11009000 0 0x1000>,
+		      <0 0x11000200 0 0x80>;
+		interrupts = <GIC_SPI 86 IRQ_TYPE_LEVEL_LOW>;
+		clocks = <&infrasys CLK_INFRA_I2C2>,
+			 <&infrasys CLK_INFRA_AP_DMA>,
+			 <&infrasys CLK_INFRA_I2C2_ARB>;
+		clock-names = "main", "dma", "arb";
+		clock-div = <10>;
+		#address-cells = <1>;
+		#size-cells = <0>;
+		status = "disabled";
+	};
+
 	spi0: spi@1100a000 {
 		compatible = "mediatek,mt6797-spi", "mediatek,mt8183-spi";
 		reg = <0 0x1100a000 0 0x1000>;
@@ -1702,6 +1555,101 @@
 		status = "disabled";
 	};
 
+	thermal: thermal@1100b000 {
+		compatible = "mediatek,mt6797-thermal";
+		reg = <0 0x1100b000 0 0x1000>;
+		interrupts = <GIC_SPI 78 IRQ_TYPE_LEVEL_LOW>;
+		clocks = <&infrasys CLK_INFRA_THERM>,
+			 <&infrasys CLK_INFRA_AUXADC>;
+		clock-names = "therm", "auxadc";
+		mediatek,auxadc = <&auxadc>;
+		mediatek,apmixedsys = <&apmixedsys>;
+		#thermal-sensor-cells = <0>;
+		nvmem-cells = <&thermal_calibration>;
+		nvmem-cell-names = "calibration-data";
+	};
+
+	btif: serial@1100c000 {
+		compatible = "mediatek,mt6797-btif", "mediatek,mtk-btif";
+		reg = <0 0x1100c000 0 0x1000>;
+		interrupts = <GIC_SPI 130 IRQ_TYPE_LEVEL_LOW>;
+		clocks = <&infrasys CLK_INFRA_BTIF>;
+		clock-names = "main";
+		reg-shift = <2>;
+		reg-io-width = <4>;
+		status = "disabled";
+	};
+
+	i2c9: i2c@1100d000 {
+		compatible = "mediatek,mt6797-i2c",
+			     "mediatek,mt6577-i2c";
+		reg = <0 0x1100d000 0 0x1000>,
+		      <0 0x11000280 0 0x80>;
+		interrupts = <GIC_SPI 87 IRQ_TYPE_LEVEL_LOW>;
+		clocks = <&infrasys CLK_INFRA_I2C3>,
+			 <&infrasys CLK_INFRA_AP_DMA>,
+			 <&infrasys CLK_INFRA_I2C3_ARB>;
+		clock-names = "main", "dma", "arb";
+		clock-div = <10>;
+		#address-cells = <1>;
+		#size-cells = <0>;
+		status = "disabled";
+	};
+
+	i2c6: i2c@1100e000 {
+		compatible = "mediatek,mt6797-i2c-appm";
+		reg = <0 0x1100e000 0 0x1000>,
+		      <0 0x11000500 0 0x80>;
+		interrupts = <GIC_SPI 88 IRQ_TYPE_LEVEL_LOW>;
+		clocks = <&infrasys CLK_INFRA_I2C_APPM>,
+			 <&infrasys CLK_INFRA_AP_DMA>;
+		clock-names = "main", "dma";
+		clock-div = <10>;
+		#address-cells = <1>;
+		#size-cells = <0>;
+		status = "disabled";
+	};
+
+	disp_pwm: pwm@1100f000 {
+		compatible = "mediatek,mt6797-disp-pwm";
+		reg = <0 0x1100f000 0 0x1000>;
+		#pwm-cells = <2>;
+		clocks = <&infrasys CLK_INFRA_DISP_PWM>;
+		clock-names = "main";
+		power-domains = <&scpsys MT6797_POWER_DOMAIN_MM>;
+		status = "disabled";
+	};
+
+	i2c7: i2c@11010000 {
+		compatible = "mediatek,mt6797-i2c",
+			     "mediatek,mt6577-i2c";
+		reg = <0 0x11010000 0 0x1000>,
+		      <0 0x11000580 0 0x80>;
+		interrupts = <GIC_SPI 89 IRQ_TYPE_LEVEL_LOW>;
+		clocks = <&infrasys CLK_INFRA_I2C_GPUPM>,
+			 <&infrasys CLK_INFRA_AP_DMA>;
+		clock-names = "main", "dma";
+		clock-div = <10>;
+		#address-cells = <1>;
+		#size-cells = <0>;
+		status = "disabled";
+	};
+
+	i2c4: i2c@11011000 {
+		compatible = "mediatek,mt6797-i2c",
+			     "mediatek,mt6577-i2c";
+		reg = <0 0x11011000 0 0x1000>,
+		      <0 0x11000300 0 0x80>;
+		interrupts = <GIC_SPI 90 IRQ_TYPE_LEVEL_LOW>;
+		clocks = <&infrasys CLK_INFRA_I2C4>,
+			 <&infrasys CLK_INFRA_AP_DMA>;
+		clock-names = "main", "dma";
+		clock-div = <10>;
+		#address-cells = <1>;
+		#size-cells = <0>;
+		status = "disabled";
+	};
+
 	spi1: spi@11012000 {
 		compatible = "mediatek,mt6797-spi", "mediatek,mt8183-spi";
 		reg = <0 0x11012000 0 0x1000>;
@@ -1711,6 +1659,38 @@
 			 <&infrasys CLK_INFRA_SPI1>;
 		clock-names = "parent-clk", "sel-clk", "spi-clk";
 		mediatek,pad-select = <1>;
+		#address-cells = <1>;
+		#size-cells = <0>;
+		status = "disabled";
+	};
+
+	i2c2: i2c@11013000 {
+		compatible = "mediatek,mt6797-i2c",
+			     "mediatek,mt6577-i2c";
+		reg = <0 0x11013000 0 0x1000>,
+		      <0 0x11000400 0 0x80>;
+		interrupts = <GIC_SPI 95 IRQ_TYPE_LEVEL_LOW>;
+		clocks = <&infrasys CLK_INFRA_I2C2_IMM>,
+			 <&infrasys CLK_INFRA_AP_DMA>,
+			 <&infrasys CLK_INFRA_I2C2_ARB>;
+		clock-names = "main", "dma", "arb";
+		clock-div = <10>;
+		#address-cells = <1>;
+		#size-cells = <0>;
+		status = "disabled";
+	};
+
+	i2c3: i2c@11014000 {
+		compatible = "mediatek,mt6797-i2c",
+			     "mediatek,mt6577-i2c";
+		reg = <0 0x11014000 0 0x1000>,
+		      <0 0x11000480 0 0x80>;
+		interrupts = <GIC_SPI 96 IRQ_TYPE_LEVEL_LOW>;
+		clocks = <&infrasys CLK_INFRA_I2C3_IMM>,
+			 <&infrasys CLK_INFRA_AP_DMA>,
+			 <&infrasys CLK_INFRA_I2C3_ARB>;
+		clock-names = "main", "dma", "arb";
+		clock-div = <10>;
 		#address-cells = <1>;
 		#size-cells = <0>;
 		status = "disabled";
@@ -1772,167 +1752,6 @@
 		status = "disabled";
 	};
 
-	i2c0: i2c@11007000 {
-		compatible = "mediatek,mt6797-i2c",
-			     "mediatek,mt6577-i2c";
-		reg = <0 0x11007000 0 0x1000>,
-		      <0 0x11000100 0 0x80>;
-		interrupts = <GIC_SPI 84 IRQ_TYPE_LEVEL_LOW>;
-		clocks = <&infrasys CLK_INFRA_I2C0>,
-			 <&infrasys CLK_INFRA_AP_DMA>;
-		clock-names = "main", "dma";
-		clock-div = <10>;
-		#address-cells = <1>;
-		#size-cells = <0>;
-		status = "disabled";
-	};
-
-	i2c1: i2c@11008000 {
-		compatible = "mediatek,mt6797-i2c",
-			     "mediatek,mt6577-i2c";
-		reg = <0 0x11008000 0 0x1000>,
-		      <0 0x11000180 0 0x80>;
-		interrupts = <GIC_SPI 85 IRQ_TYPE_LEVEL_LOW>;
-		clocks = <&infrasys CLK_INFRA_I2C1>,
-			 <&infrasys CLK_INFRA_AP_DMA>;
-		clock-names = "main", "dma";
-		clock-div = <10>;
-		#address-cells = <1>;
-		#size-cells = <0>;
-		status = "disabled";
-	};
-
-	i2c8: i2c@11009000 {
-		compatible = "mediatek,mt6797-i2c",
-			     "mediatek,mt6577-i2c";
-		reg = <0 0x11009000 0 0x1000>,
-		      <0 0x11000200 0 0x80>;
-		interrupts = <GIC_SPI 86 IRQ_TYPE_LEVEL_LOW>;
-		clocks = <&infrasys CLK_INFRA_I2C2>,
-			 <&infrasys CLK_INFRA_AP_DMA>,
-			 <&infrasys CLK_INFRA_I2C2_ARB>;
-		clock-names = "main", "dma", "arb";
-		clock-div = <10>;
-		#address-cells = <1>;
-		#size-cells = <0>;
-		status = "disabled";
-	};
-
-	i2c9: i2c@1100d000 {
-		compatible = "mediatek,mt6797-i2c",
-			     "mediatek,mt6577-i2c";
-		reg = <0 0x1100d000 0 0x1000>,
-		      <0 0x11000280 0 0x80>;
-		interrupts = <GIC_SPI 87 IRQ_TYPE_LEVEL_LOW>;
-		clocks = <&infrasys CLK_INFRA_I2C3>,
-			 <&infrasys CLK_INFRA_AP_DMA>,
-			 <&infrasys CLK_INFRA_I2C3_ARB>;
-		clock-names = "main", "dma", "arb";
-		clock-div = <10>;
-		#address-cells = <1>;
-		#size-cells = <0>;
-		status = "disabled";
-	};
-
-	i2c6: i2c@1100e000 {
-		compatible = "mediatek,mt6797-i2c-appm";
-		reg = <0 0x1100e000 0 0x1000>,
-		      <0 0x11000500 0 0x80>;
-		interrupts = <GIC_SPI 88 IRQ_TYPE_LEVEL_LOW>;
-		clocks = <&infrasys CLK_INFRA_I2C_APPM>,
-			 <&infrasys CLK_INFRA_AP_DMA>;
-		clock-names = "main", "dma";
-		clock-div = <10>;
-		#address-cells = <1>;
-		#size-cells = <0>;
-		status = "disabled";
-	};
-
-	i2c7: i2c@11010000 {
-		compatible = "mediatek,mt6797-i2c",
-			     "mediatek,mt6577-i2c";
-		reg = <0 0x11010000 0 0x1000>,
-		      <0 0x11000580 0 0x80>;
-		interrupts = <GIC_SPI 89 IRQ_TYPE_LEVEL_LOW>;
-		clocks = <&infrasys CLK_INFRA_I2C_GPUPM>,
-			 <&infrasys CLK_INFRA_AP_DMA>;
-		clock-names = "main", "dma";
-		clock-div = <10>;
-		#address-cells = <1>;
-		#size-cells = <0>;
-		status = "disabled";
-	};
-
-	i2c4: i2c@11011000 {
-		compatible = "mediatek,mt6797-i2c",
-			     "mediatek,mt6577-i2c";
-		reg = <0 0x11011000 0 0x1000>,
-		      <0 0x11000300 0 0x80>;
-		interrupts = <GIC_SPI 90 IRQ_TYPE_LEVEL_LOW>;
-		clocks = <&infrasys CLK_INFRA_I2C4>,
-			 <&infrasys CLK_INFRA_AP_DMA>;
-		clock-names = "main", "dma";
-		clock-div = <10>;
-		#address-cells = <1>;
-		#size-cells = <0>;
-		status = "disabled";
-	};
-
-	i2c2: i2c@11013000 {
-		compatible = "mediatek,mt6797-i2c",
-			     "mediatek,mt6577-i2c";
-		reg = <0 0x11013000 0 0x1000>,
-		      <0 0x11000400 0 0x80>;
-		interrupts = <GIC_SPI 95 IRQ_TYPE_LEVEL_LOW>;
-		clocks = <&infrasys CLK_INFRA_I2C2_IMM>,
-			 <&infrasys CLK_INFRA_AP_DMA>,
-			 <&infrasys CLK_INFRA_I2C2_ARB>;
-		clock-names = "main", "dma", "arb";
-		clock-div = <10>;
-		#address-cells = <1>;
-		#size-cells = <0>;
-		status = "disabled";
-	};
-
-	i2c3: i2c@11014000 {
-		compatible = "mediatek,mt6797-i2c",
-			     "mediatek,mt6577-i2c";
-		reg = <0 0x11014000 0 0x1000>,
-		      <0 0x11000480 0 0x80>;
-		interrupts = <GIC_SPI 96 IRQ_TYPE_LEVEL_LOW>;
-		clocks = <&infrasys CLK_INFRA_I2C3_IMM>,
-			 <&infrasys CLK_INFRA_AP_DMA>,
-			 <&infrasys CLK_INFRA_I2C3_ARB>;
-		clock-names = "main", "dma", "arb";
-		clock-div = <10>;
-		#address-cells = <1>;
-		#size-cells = <0>;
-		status = "disabled";
-	};
-
-	auxadc: adc@11001000 {
-		compatible = "mediatek,mt6797-auxadc";
-		reg = <0 0x11001000 0 0x1000>;
-		clocks = <&infrasys CLK_INFRA_AUXADC>;
-		clock-names = "main";
-		#io-channel-cells = <1>;
-		status = "disabled";
-	};
-
-	thermal: thermal@1100b000 {
-		compatible = "mediatek,mt6797-thermal";
-		reg = <0 0x1100b000 0 0x1000>;
-		interrupts = <GIC_SPI 78 IRQ_TYPE_LEVEL_LOW>;
-		clocks = <&infrasys CLK_INFRA_THERM>,
-			 <&infrasys CLK_INFRA_AUXADC>;
-		clock-names = "therm", "auxadc";
-		mediatek,auxadc = <&auxadc>;
-		mediatek,apmixedsys = <&apmixedsys>;
-		#thermal-sensor-cells = <0>;
-		nvmem-cells = <&thermal_calibration>;
-		nvmem-cell-names = "calibration-data";
-	};
-
 	i2c5: i2c@1101c000 {
 		compatible = "mediatek,mt6797-i2c",
 			     "mediatek,mt6577-i2c";
@@ -1945,6 +1764,61 @@
 		clock-div = <10>;
 		#address-cells = <1>;
 		#size-cells = <0>;
+		status = "disabled";
+	};
+
+	usb11: usb@11200000 {
+		compatible = "mediatek,mt6797-usb11";
+		reg = <0 0x11200000 0 0x1000>;
+		interrupts = <GIC_SPI 73 IRQ_TYPE_LEVEL_LOW>;
+		interrupt-names = "mc";
+		clocks = <&infrasys CLK_INFRA_ICUSB>,
+				 <&infrasys CLK_INFRA_SSUSB_REF>;
+		clock-names = "infra_icusb", "ssusb_ref_clk";
+		phys = <&usb11_u2 PHY_TYPE_USB2>;
+		dr_mode = "host";
+		status = "disabled";
+	};
+
+	usb11_tphy: t-phy@11210000 {
+		compatible = "mediatek,mt6797-tphy", "mediatek,generic-tphy-v1";
+		reg = <0 0x11210000 0 0x800>;
+		#address-cells = <2>;
+		#size-cells = <2>;
+		ranges;
+		status = "disabled";
+
+		usb11_u2: usb-phy@11210800 {
+			reg = <0 0x11210800 0 0x100>;
+			clocks = <&infrasys CLK_INFRA_SSUSB_REF>;
+			clock-names = "ref";
+			mediatek,eye-src = <4>;
+			#phy-cells = <1>;
+			status = "disabled";
+		};
+	};
+
+	afe: audio-controller@11220000 {
+		compatible = "mediatek,mt6797-audio";
+		reg = <0 0x11220000 0 0x1000>;
+		interrupts = <GIC_SPI 151 IRQ_TYPE_LEVEL_LOW>;
+		power-domains = <&scpsys MT6797_POWER_DOMAIN_AUDIO>;
+		clocks = <&infrasys CLK_INFRA_AUDIO>,
+			 <&infrasys CLK_INFRA_AUDIO_26M>,
+			 <&infrasys CLK_INFRA_AUDIO_26M_PAD_TOP>,
+			 <&topckgen CLK_TOP_MUX_AUDIO>,
+			 <&topckgen CLK_TOP_MUX_AUD_INTBUS>,
+			 <&topckgen CLK_TOP_SYSPLL3_D4>,
+			 <&topckgen CLK_TOP_SYSPLL1_D4>,
+			 <&clk26m>;
+		clock-names = "infra_sys_audio_clk",
+			      "infra_sys_audio_26m",
+			      "mtkaif_26m_clk",
+			      "top_mux_audio",
+			      "top_mux_aud_intbus",
+			      "top_sys_pll3_d4",
+			      "top_sys_pll1_d4",
+			      "top_clk26m_clk";
 		status = "disabled";
 	};
 
@@ -1970,22 +1844,71 @@
 		status = "disabled";
 	};
 
+	ssusb: usb@11271000 {
+		compatible = "mediatek,mt6797-mtu3", "mediatek,mtu3";
+		reg = <0 0x11271000 0 0x3000>,
+		      <0 0x11280700 0 0x0100>;
+		reg-names = "mac", "ippc";
+		interrupts = <GIC_SPI 127 IRQ_TYPE_LEVEL_LOW>;
+		interrupt-names = "device";
+		phys = <&u2port0 PHY_TYPE_USB2>,
+		       <&u3port0 PHY_TYPE_USB3>;
+		clocks = <&infrasys CLK_INFRA_SSUSB_SYS>,
+			 <&infrasys CLK_INFRA_SSUSB_REF>,
+			 <&infrasys CLK_INFRA_SSUSB_BUS>;
+		clock-names = "sys_ck", "ref_ck", "mcu_ck";
+		#address-cells = <2>;
+		#size-cells = <2>;
+		ranges;
+		status = "disabled";
+
+		xhci: usb@11270000 {
+			compatible = "mediatek,mt6797-xhci", "mediatek,mtk-xhci";
+			reg = <0 0x11270000 0 0x1000>;
+			reg-names = "mac";
+			interrupts = <GIC_SPI 126 IRQ_TYPE_LEVEL_LOW>;
+			interrupt-names = "host";
+			phys = <&u2port0 PHY_TYPE_USB2>,
+			       <&u3port0 PHY_TYPE_USB3>;
+			clocks = <&infrasys CLK_INFRA_SSUSB_SYS>,
+				 <&infrasys CLK_INFRA_SSUSB_REF>,
+				 <&infrasys CLK_INFRA_SSUSB_BUS>;
+			clock-names = "sys_ck", "ref_ck", "mcu_ck";
+			status = "disabled";
+		};
+	};
+
+	u3phy: t-phy@11290000 {
+		compatible = "mediatek,mt6797-tphy", "mediatek,generic-tphy-v1";
+		reg = <0 0x11290000 0 0x800>;
+		#address-cells = <2>;
+		#size-cells = <2>;
+		ranges;
+		status = "disabled";
+
+		u2port0: usb-phy@11290800 {
+			reg = <0 0x11290800 0 0x100>;
+			clocks = <&infrasys CLK_INFRA_SSUSB_REF>,
+				 <&apmixedsys CLK_APMIXED_SSUSB_REF>;
+			clock-names = "ref", "da_ref";
+			#phy-cells = <1>;
+			status = "disabled";
+		};
+
+		u3port0: usb-phy@11290900 {
+			reg = <0 0x11290900 0 0x700>;
+			clocks = <&infrasys CLK_INFRA_SSUSB_REF>;
+			clock-names = "ref";
+			#phy-cells = <1>;
+			status = "disabled";
+		};
+	};
+
 	mjcsys: syscon@12000000 {
 		compatible = "mediatek,mt6797-mjcsys", "syscon";
 		reg = <0 0x12000000 0 0x1000>;
 		#clock-cells = <1>;
 		power-domains = <&scpsys MT6797_POWER_DOMAIN_MJC>;
-	};
-
-	larb4: larb@12002000 {
-		compatible = "mediatek,mt6797-smi-larb";
-		reg = <0 0x12002000 0 0x1000>;
-		mediatek,smi = <&smi_common>;
-		power-domains = <&scpsys MT6797_POWER_DOMAIN_MJC>;
-		clocks = <&mjcsys CLK_MJC_LARB4_ASIF>,
-			 <&mjcsys CLK_MJC_SMI_LARB>;
-		clock-names = "apb", "smi";
-		status = "disabled";
 	};
 
 	mjc: video-motion@12001000 {
@@ -2013,6 +1936,66 @@
 			      "larb4-asif", "mux-mjc";
 		assigned-clocks = <&topckgen CLK_TOP_MUX_MJC>;
 		assigned-clock-parents = <&topckgen CLK_TOP_UNIVPLL_D5>;
+		status = "disabled";
+	};
+
+	larb4: larb@12002000 {
+		compatible = "mediatek,mt6797-smi-larb";
+		reg = <0 0x12002000 0 0x1000>;
+		mediatek,smi = <&smi_common>;
+		power-domains = <&scpsys MT6797_POWER_DOMAIN_MJC>;
+		clocks = <&mjcsys CLK_MJC_LARB4_ASIF>,
+			 <&mjcsys CLK_MJC_SMI_LARB>;
+		clock-names = "apb", "smi";
+		status = "disabled";
+	};
+
+	mfgsys: syscon@13000000 {
+		compatible = "mediatek,mt6797-mfgsys", "syscon";
+		reg = <0 0x13000000 0 0x1000>;
+		#clock-cells = <1>;
+		power-domains = <&scpsys MT6797_POWER_DOMAIN_MFG>;
+		status = "disabled";
+	};
+
+	gpu: gpu@13040000 {
+		compatible = "mediatek,mt6797-mali", "arm,mali-t880";
+		reg = <0 0x13040000 0 0x4000>;
+		interrupts = <GIC_SPI 264 IRQ_TYPE_LEVEL_LOW>,
+			     <GIC_SPI 263 IRQ_TYPE_LEVEL_LOW>,
+			     <GIC_SPI 262 IRQ_TYPE_LEVEL_LOW>;
+		interrupt-names = "job", "mmu", "gpu";
+		clocks = <&mfgsys CLK_MFG_BG3D>;
+		clock-names = "core";
+		assigned-clocks = <&topckgen CLK_TOP_MUX_MFG>;
+		assigned-clock-parents = <&topckgen CLK_TOP_MFGPLL_CK>;
+		power-domains = <&scpsys MT6797_POWER_DOMAIN_MFG_CORE0>,
+				 <&scpsys MT6797_POWER_DOMAIN_MFG_CORE1>,
+				 <&scpsys MT6797_POWER_DOMAIN_MFG_CORE2>,
+				 <&scpsys MT6797_POWER_DOMAIN_MFG_CORE3>;
+		power-domain-names = "core0", "core1", "core2", "core3";
+		mediatek,infracfg = <&infrasys>;
+		/*
+		 * The GPU has no dedicated speed-bin efuse field. The vendor
+		 * 3.18 mt_gpufreq driver selects the GPU OPP table from
+		 * FUNC_CODE_1 (efuse word 22[3:0],
+		 * mt_gpufreq_get_dvfs_table_type()), the same raw index the CPU
+		 * speed bin uses, so reuse that cell. panfrost converts the
+		 * index to a BIT() mask (the speedbin_is_index compatible flag).
+		 */
+		nvmem-cells = <&cpu_speed_bin>;
+		nvmem-cell-names = "speed-bin";
+		#cooling-cells = <2>;
+		/*
+		 * Active dynamic-power coefficient (uW/MHz/V^2) for the IPA
+		 * (power_allocator) governor's Energy Model, which panfrost
+		 * registers for the GPU via devfreq_cooling_em_register().
+		 * Back-calculated from the vendor 3.18 mt_gpufreq active-power
+		 * model (mt_gpufreq_power_calculation(), GPU_ACT_REF_POWER
+		 * 1169 mW at GPU_ACT_REF_FREQ 800 MHz / GPU_ACT_REF_VOLT 1.0 V):
+		 * C = 1169000 uW / (800 MHz * 1.0^2 V^2) = 1461.
+		 */
+		dynamic-power-coefficient = <1461>;
 		status = "disabled";
 	};
 
@@ -2080,16 +2063,6 @@
 		clocks = <&mmsys CLK_MM_MDP_WROT0>;
 		iommus = <&m4u M4U_PORT_MDP_WROT0>;
 		#dma-cells = <1>;
-	};
-
-	disp_pwm: pwm@1100f000 {
-		compatible = "mediatek,mt6797-disp-pwm";
-		reg = <0 0x1100f000 0 0x1000>;
-		#pwm-cells = <2>;
-		clocks = <&infrasys CLK_INFRA_DISP_PWM>;
-		clock-names = "main";
-		power-domains = <&scpsys MT6797_POWER_DOMAIN_MM>;
-		status = "disabled";
 	};
 
 	ovl0: ovl@1400b000 {
@@ -2447,6 +2420,33 @@
 		power-domains = <&scpsys MT6797_POWER_DOMAIN_VENC>;
 		iommus = <&m4u M4U_PORT_JPGDEC_WDMA>,
 			 <&m4u M4U_PORT_JPGDEC_BSDMA>;
+		status = "disabled";
+	};
+
+	/*
+	 * Connectivity (Wi-Fi/BT combo, CONSYS). The CONSYS MCU control
+	 * block, the BTIF STP transport (serial@1100c000) and its AP-DMA
+	 * channels, and the Wi-Fi AHB HIF are described here; boards that fit
+	 * the combo add the supplies, the firmware carveout and status = "okay".
+	 */
+	consys: consys@18070000 {
+		compatible = "mediatek,mt6797-consys";
+		reg = <0 0x18070000 0 0x200>;
+		reg-names = "conn-mcu";
+		interrupts = <GIC_SPI 284 IRQ_TYPE_LEVEL_LOW>,
+			     <GIC_SPI 285 IRQ_TYPE_LEVEL_LOW>;
+		interrupt-names = "bgf", "wdt";
+		resets = <&watchdog MT6797_TOPRGU_CONMCU_SW_RST>;
+		reset-names = "con-mcu";
+		status = "disabled";
+	};
+
+	wifi: wifi@180f0000 {
+		compatible = "mediatek,mt6797-wlan";
+		reg = <0 0x180f0000 0 0x1100>;
+		interrupts = <GIC_SPI 283 IRQ_TYPE_LEVEL_LOW>;
+		clocks = <&infrasys CLK_INFRA_AP_DMA>;
+		clock-names = "wifi-dma";
 		status = "disabled";
 	};
 
