@@ -1213,7 +1213,7 @@ static int cam_enum_framesizes(struct file *file, void *fh,
 static int cam_enum_fmt_meta(struct file *file, void *fh,
 			     struct v4l2_fmtdesc *f)
 {
-	if (f->index)
+	if (f->index || (f->mbus_code && f->mbus_code != MEDIA_BUS_FMT_METADATA_FIXED))
 		return -EINVAL;
 	f->pixelformat = V4L2_META_FMT_MT6797_ISP_STATS;
 	return 0;
