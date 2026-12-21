@@ -1130,6 +1130,22 @@ static int hi556_set_stream(struct v4l2_subdev *sd, int enable)
 	return ret;
 }
 
+static int hi556_pre_streamon(struct v4l2_subdev *sd, u32 flags)
+{
+	/* There is no manual control of the lanes' LP-11 state. */
+	if (flags & V4L2_SUBDEV_PRE_STREAMON_FL_MANUAL_LP)
+		return -EACCES;
+
+	return pm_runtime_resume_and_get(to_hi556(sd)->dev);
+}
+
+static int hi556_post_streamoff(struct v4l2_subdev *sd)
+{
+	pm_runtime_put(to_hi556(sd)->dev);
+
+	return 0;
+}
+
 static int hi556_set_format(struct v4l2_subdev *sd,
 			    const struct v4l2_subdev_client_info *ci,
 			    struct v4l2_subdev_state *sd_state,
@@ -1259,6 +1275,8 @@ static const struct v4l2_subdev_core_ops hi556_core_ops = {
 
 static const struct v4l2_subdev_video_ops hi556_video_ops = {
 	.s_stream = hi556_set_stream,
+	.pre_streamon = hi556_pre_streamon,
+	.post_streamoff = hi556_post_streamoff,
 };
 
 static const struct v4l2_subdev_pad_ops hi556_pad_ops = {
