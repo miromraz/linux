@@ -26,6 +26,7 @@
 #include <linux/platform_device.h>
 #include <linux/pm_runtime.h>
 #include <linux/property.h>
+#include <linux/slab.h>
 #include <linux/spinlock.h>
 
 #include <media/media-device.h>
@@ -170,6 +171,10 @@ struct seninf_mclk {
 	unsigned int tg;
 };
 
+/*
+ * Freed with the last reference to v4l2_dev: the bound driver and every open
+ * device node, the capture drivers' included, hold one.
+ */
 struct mt6797_seninf {
 	struct device *dev;
 	void __iomem *base;
@@ -741,15 +746,6 @@ static int seninf_rx_init(struct mt6797_seninf *seninf)
 	if (IS_ERR(seninf->mipi_rx))
 		return PTR_ERR(seninf->mipi_rx);
 
-	seninf->mdev.dev = dev;
-	strscpy(seninf->mdev.model, "MT6797 sensor interface",
-		sizeof(seninf->mdev.model));
-	media_device_init(&seninf->mdev);
-	seninf->v4l2_dev.mdev = &seninf->mdev;
-	ret = v4l2_device_register(dev, &seninf->v4l2_dev);
-	if (ret)
-		goto err_mdev;
-
 	v4l2_subdev_init(&seninf->sd, &seninf_subdev_ops);
 	seninf->sd.dev = dev;
 	seninf->sd.owner = THIS_MODULE;
@@ -765,13 +761,13 @@ static int seninf_rx_init(struct mt6797_seninf *seninf)
 	ret = media_entity_pads_init(&seninf->sd.entity, SENINF_NUM_PADS,
 				     seninf->pads);
 	if (ret)
-		goto err_v4l2;
+		return ret;
 	ret = v4l2_subdev_init_finalize(&seninf->sd);
 	if (ret)
-		goto err_entity;
+		return ret;
 	ret = v4l2_device_register_subdev(&seninf->v4l2_dev, &seninf->sd);
 	if (ret)
-		goto err_state;
+		return ret;
 
 	v4l2_async_nf_init(&seninf->notifier, &seninf->v4l2_dev);
 	seninf->notifier.ops = &seninf_notifier_ops;
@@ -803,16 +799,6 @@ static int seninf_rx_init(struct mt6797_seninf *seninf)
 
 err_nf:
 	v4l2_async_nf_cleanup(&seninf->notifier);
-	v4l2_device_unregister_subdev(&seninf->sd);
-err_state:
-	v4l2_subdev_cleanup(&seninf->sd);
-err_entity:
-	media_entity_cleanup(&seninf->sd.entity);
-err_v4l2:
-	v4l2_device_unregister(&seninf->v4l2_dev);
-err_mdev:
-	media_device_cleanup(&seninf->mdev);
-	seninf->mipi_rx = NULL;
 	return ret;
 }
 
@@ -824,11 +810,7 @@ static void seninf_rx_exit(struct mt6797_seninf *seninf)
 	v4l2_async_nf_unregister(&seninf->notifier);
 	v4l2_async_nf_cleanup(&seninf->notifier);
 	media_device_unregister(&seninf->mdev);
-	v4l2_device_unregister_subdev(&seninf->sd);
-	v4l2_subdev_cleanup(&seninf->sd);
-	media_entity_cleanup(&seninf->sd.entity);
 	v4l2_device_unregister(&seninf->v4l2_dev);
-	media_device_cleanup(&seninf->mdev);
 }
 
 /* -----------------------------------------------------------------------------
@@ -854,6 +836,25 @@ static const struct dev_pm_ops seninf_pm_ops = {
 	RUNTIME_PM_OPS(seninf_runtime_suspend, seninf_runtime_resume, NULL)
 };
 
+static void seninf_release(struct v4l2_device *v4l2_dev)
+{
+	struct mt6797_seninf *seninf =
+		container_of(v4l2_dev, struct mt6797_seninf, v4l2_dev);
+
+	v4l2_subdev_cleanup(&seninf->sd);
+	media_entity_cleanup(&seninf->sd.entity);
+	media_device_cleanup(&seninf->mdev);
+	kfree(seninf);
+}
+
+static void seninf_put(void *data)
+{
+	struct mt6797_seninf *seninf = data;
+
+	v4l2_device_unregister(&seninf->v4l2_dev);
+	v4l2_device_put(&seninf->v4l2_dev);
+}
+
 static int seninf_probe(struct platform_device *pdev)
 {
 	struct device *dev = &pdev->dev;
@@ -861,13 +862,30 @@ static int seninf_probe(struct platform_device *pdev)
 	unsigned int i;
 	int ret;
 
-	seninf = devm_kzalloc(dev, sizeof(*seninf), GFP_KERNEL);
+	/* Not devm: a device node can stay open after the driver is unbound. */
+	seninf = kzalloc_obj(*seninf);
 	if (!seninf)
 		return -ENOMEM;
 
 	seninf->dev = dev;
 	spin_lock_init(&seninf->lock);
 	platform_set_drvdata(pdev, seninf);
+
+	seninf->mdev.dev = dev;
+	strscpy(seninf->mdev.model, "MT6797 sensor interface",
+		sizeof(seninf->mdev.model));
+	media_device_init(&seninf->mdev);
+	seninf->v4l2_dev.mdev = &seninf->mdev;
+	seninf->v4l2_dev.release = seninf_release;
+	ret = v4l2_device_register(dev, &seninf->v4l2_dev);
+	if (ret) {
+		media_device_cleanup(&seninf->mdev);
+		kfree(seninf);
+		return ret;
+	}
+	ret = devm_add_action_or_reset(dev, seninf_put, seninf);
+	if (ret)
+		return ret;
 
 	seninf->base = devm_platform_ioremap_resource_byname(pdev, "seninf");
 	if (IS_ERR(seninf->base))
