@@ -1100,6 +1100,15 @@ static int dip_start_streaming(struct vb2_queue *q, unsigned int count)
 		dip_return_buffers(node, VB2_BUF_STATE_QUEUED);
 		return -EBUSY;
 	}
+	/*
+	 * A new stream of input frames starts with all blocks off, not with
+	 * what the last one, maybe another process, left behind. No job runs
+	 * before the input node streams.
+	 */
+	if (node->id == DIP_NODE_IMGI) {
+		dip->sequence = 0;
+		dip->blk_en = 0;
+	}
 	node->streaming = true;
 	spin_unlock_irq(&dip->lock);
 
