@@ -923,7 +923,6 @@ static const struct panfrost_compatible mediatek_mt6797_data = {
 	.num_pm_domains = ARRAY_SIZE(mediatek_mt6797_pm_domains),
 	.pm_domain_names = mediatek_mt6797_pm_domains,
 	.vendor_quirk = panfrost_gpu_mt6797_quirk,
-	.speedbin_is_index = true,
 	.pm_features = BIT(GPU_PM_RT) | BIT(GPU_PM_VREG_OFF),
 };
 
