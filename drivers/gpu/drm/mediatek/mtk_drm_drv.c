@@ -48,7 +48,7 @@
  * and the old framebuffers are cleaned up while the hardware may still fetch
  * them.
  */
-static void mtk_drm_atomic_commit_tail(struct drm_atomic_state *state)
+static void mtk_drm_atomic_commit_tail(struct drm_atomic_commit *state)
 {
 	struct drm_device *dev = state->dev;
 
