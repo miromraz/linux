@@ -5,6 +5,8 @@
  */
 
 &pwrap {
+	status = "okay";
+
 	pmic: pmic {
 		compatible = "mediatek,mt6351";
 		interrupt-controller;
