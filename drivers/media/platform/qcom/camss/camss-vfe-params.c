@@ -16,7 +16,11 @@ bool vfe170_params_live = true;
 module_param_named(titan170_params_live, vfe170_params_live, bool, 0444);
 MODULE_PARM_DESC(titan170_params_live, "Apply Titan170 QCIP transactions while streaming (default: 1)");
 
-#define PARAMS_TIMEOUT msecs_to_jiffies(250)
+/*
+ * Liveness only: a lost acknowledgement. It comes with the next start of frame,
+ * up to 836 ms later (IMX355 65535 lines), two frames after a late commit.
+ */
+#define PARAMS_TIMEOUT msecs_to_jiffies(2000)
 
 static void params_cancel(struct vfe_line *line, bool error);
 

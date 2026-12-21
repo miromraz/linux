@@ -2926,8 +2926,8 @@ static int vfe_pix_disable(struct vfe_line *line)
 	return ret;
 }
 
-/* A frame period of the slowest mode, with margin */
-#define VFE_RDI_STOP_TIMEOUT_MS	500
+/* A frame period with margin: VBLANK stretches a frame to 836 ms */
+#define VFE_RDI_STOP_TIMEOUT_MS	1000
 
 /*
  * vfe_rdi_disable_shared - Stop an RDI line while another line streams
