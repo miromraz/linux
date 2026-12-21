@@ -520,6 +520,16 @@ static int seninf_init_state(struct v4l2_subdev *sd,
 	return 0;
 }
 
+static bool seninf_has_code(u32 code)
+{
+	unsigned int i;
+
+	for (i = 0; i < ARRAY_SIZE(seninf_mbus_codes); i++)
+		if (code == seninf_mbus_codes[i])
+			return true;
+	return false;
+}
+
 static int seninf_enum_mbus_code(struct v4l2_subdev *sd,
 				 struct v4l2_subdev_state *state,
 				 struct v4l2_subdev_mbus_code_enum *code)
@@ -535,7 +545,7 @@ static int seninf_enum_frame_size(struct v4l2_subdev *sd,
 				  struct v4l2_subdev_state *state,
 				  struct v4l2_subdev_frame_size_enum *fse)
 {
-	if (fse->index)
+	if (fse->index || !seninf_has_code(fse->code))
 		return -EINVAL;
 
 	fse->min_width = 4;
@@ -551,16 +561,12 @@ static int seninf_set_fmt(struct v4l2_subdev *sd,
 			  struct v4l2_subdev_format *fmt)
 {
 	struct v4l2_mbus_framefmt *format = &fmt->format;
-	unsigned int i;
 
 	/* The source follows the sink. */
 	if (fmt->pad == SENINF_PAD_SOURCE)
 		return v4l2_subdev_get_fmt(sd, state, fmt);
 
-	for (i = 0; i < ARRAY_SIZE(seninf_mbus_codes); i++)
-		if (format->code == seninf_mbus_codes[i])
-			break;
-	if (i == ARRAY_SIZE(seninf_mbus_codes))
+	if (!seninf_has_code(format->code))
 		format->code = seninf_mbus_codes[0];
 	format->width = clamp_t(u32, ALIGN_DOWN(format->width, 4), 4,
 				SENINF_MAX_WIDTH);
