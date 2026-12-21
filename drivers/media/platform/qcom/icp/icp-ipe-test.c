@@ -909,7 +909,8 @@ static struct icp_ipe_iq *ipe_test_anr(struct kunit *test)
 		return NULL;
 	iq->anr_enable = true;
 	iq->anr.params[0] = 1;
-	for (i = 1; i < ICP_IPE_ANR_PARAMS; i++)
+	/* Words 1-4 are the module bypasses: zero, the still configuration. */
+	for (i = 5; i < ICP_IPE_ANR_PARAMS; i++)
 		iq->anr.params[i] = 0x11111111 * i;
 	for (i = 0; i < ICP_IPE_ANR_REGS; i++)
 		iq->anr.reg[i] = icp_ipe_anr_reg_mask[i] & 0x55555555;
@@ -936,6 +937,18 @@ static void ipe_anr_ranges(struct kunit *test)
 		KUNIT_EXPECT_EQ(test, icp_ipe_iq_validate(iq), 0);
 		iq->anr.reg[i] = saved;
 	}
+	/* Preview bypasses RNF and filter 2 together, with narrower stripes. */
+	KUNIT_EXPECT_EQ(test, icp_ipe_iq_stripe_asf(iq), ICP_IPE_STRIPE_ANR);
+	iq->anr.params[1] = 1;
+	iq->anr.params[2] = 1;
+	KUNIT_EXPECT_EQ(test, icp_ipe_iq_validate(iq), -ERANGE);
+	iq->anr.params[3] = 1;
+	KUNIT_EXPECT_EQ(test, icp_ipe_iq_validate(iq), 0);
+	KUNIT_EXPECT_EQ(test, icp_ipe_iq_stripe_asf(iq),
+			ICP_IPE_STRIPE_ANR | ICP_IPE_STRIPE_ANR_BYPASS);
+	iq->anr.params[4] = 1;
+	KUNIT_EXPECT_EQ(test, icp_ipe_iq_validate(iq), -ERANGE);
+	iq->anr.params[4] = 0;
 	iq->anr.params[0] = 0;
 	KUNIT_EXPECT_EQ(test, icp_ipe_iq_validate(iq), -ERANGE);
 	/* A disabled stage is not looked at. */
