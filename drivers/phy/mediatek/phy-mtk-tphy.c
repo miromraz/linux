@@ -141,17 +141,16 @@
 #define U3P_U3_CHIP_GPIO_CTLE		0x10
 #define P3C_RG_SWRST_U3_PHYD		BIT(25)
 #define P3C_RG_SWRST_U3_PHYD_FORCE_EN	BIT(24)
+/* set by the MT6797 vendor PHY driver, meaning not known */
+#define P3C_MT6797_CTLE_INIT		GENMASK(3, 0)
+
 /*
- * MT6797 E60802: LK's USB save-current path powers the T-PHY down, so the
- * generic power-on sequence is not enough. The registers below re-apply the
- * vendor mt_usb_phy_recover() writes (3.18 mu3phy/mt6797/mtk-phy-asic.c). On
- * this SoC the shared U3 CHIP bank (sif_base + 0x300) also carries the SSUSB
- * IPPC USBMAC-mode control; the offsets match U-Boot phy-mtk-tphy.c relative to
- * sif_base (0x300 mode, 0x30c = GPIO_CTLD IP reset, 0x310 = GPIO_CTLE port en).
+ * On MT6797 this selects what the PHY is connected to: the USB MAC, or with
+ * 0x62910008 the debug interface (SIB) of the modem. The upper bits are a
+ * signature that has to be written too.
  */
-#define U3P_U3_CHIP_MT6797_MODE		0x00
-#define MT6797_USBMAC_DEV_MODE		0x62910002	/* device mode (host: 0x62910008) */
-#define MT6797_U3_PORT_CTRL_EN		GENMASK(3, 0)	/* in U3P_U3_CHIP_GPIO_CTLE */
+#define U3P_U3_CHIP_GPIO_CTLA		0x00
+#define P3C_MT6797_CTLA_USB_MAC		0x62910002
 
 #define U3P_U3_PHYA_REG0	0x000
 #define P3A_RG_IEXT_INTR		GENMASK(15, 10)
@@ -830,20 +829,21 @@ static void u3_phy_instance_init(struct mtk_tphy *tphy,
 
 	if (tphy->pdata->recover_phy) {
 		/*
-		 * vendor mt_usb_phy_recover(): assert RG_SSUSB_VUSB10_ON once the
-		 * VUSB10 rail is up, then route the SSUSB IP into USBMAC device
-		 * mode, release its software reset and enable the U3 port. These
-		 * sit in the U3 PHYA / shared CHIP banks, so they ride on the U3
-		 * phy power-on even though only USB2 is wired up on this board.
+		 * The boot firmware can leave the PHY powered down and held in
+		 * reset by P3C_FORCE_IP_SW_RST. Undo that like
+		 * usb_phy_recover() in the vendor PHY driver does. All of this
+		 * is in the banks of the PHY; the IPPC registers of the
+		 * controller are left to the controller driver. The USB2 PHY
+		 * depends on it too.
 		 */
 		mtk_phy_set_bits(phya + U3P_U3_PHYA_REG1,
 				 P3A_MT6797_RG_SSUSB_VUSB10_ON);
 
-		writel(MT6797_USBMAC_DEV_MODE,
-		       u3_banks->chip + U3P_U3_CHIP_MT6797_MODE);
+		writel(P3C_MT6797_CTLA_USB_MAC,
+		       u3_banks->chip + U3P_U3_CHIP_GPIO_CTLA);
 		writel(0, u3_banks->chip + U3P_U3_CHIP_GPIO_CTLD);
 		mtk_phy_set_bits(u3_banks->chip + U3P_U3_CHIP_GPIO_CTLE,
-				 MT6797_U3_PORT_CTRL_EN);
+				 P3C_MT6797_CTLE_INIT);
 	}
 
 	dev_dbg(tphy->dev, "%s(%d)\n", __func__, instance->index);
