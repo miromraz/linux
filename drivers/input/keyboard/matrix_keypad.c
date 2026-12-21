@@ -31,6 +31,7 @@ struct matrix_keypad {
 	unsigned int debounce_ms;
 	unsigned int poll_interval_ms;
 	bool drive_inactive_cols;
+	bool confirm_scan;
 
 	struct gpio_desc *row_gpios[MATRIX_MAX_ROWS];
 	unsigned int num_row_gpios;
@@ -192,31 +193,38 @@ static void matrix_keypad_poll(struct input_dev *input_dev)
 	matrix_keypad_scan_matrix(keypad);
 }
 
+/*
+ * The interrupt path scans once per edge, so a key that a scan of a bouncing
+ * matrix reports by mistake stays reported until the next edge. Where that
+ * happens, only trust a scan that a second one confirms.
+ */
+static bool matrix_keypad_settled(struct matrix_keypad *keypad,
+				  const u32 *state)
+{
+	u32 confirm[MATRIX_MAX_COLS];
+
+	if (!keypad->confirm_scan)
+		return true;
+
+	matrix_keypad_read_state(keypad, confirm);
+
+	return !memcmp(state, confirm, sizeof(confirm));
+}
+
 /* Interrupt-mode scan, run from the debounce work after a row IRQ. */
 static void matrix_keypad_scan(struct work_struct *work)
 {
 	struct matrix_keypad *keypad =
 		container_of(work, struct matrix_keypad, work.work);
-	u32 state[MATRIX_MAX_COLS], confirm[MATRIX_MAX_COLS];
+	u32 state[MATRIX_MAX_COLS];
 	u32 init_row_state, new_row_state;
 
 	/* read initial row state to detect changes between scan */
 	init_row_state = read_row_state(keypad);
 
-	/*
-	 * The matrix has no per-key scan diodes, so a row input can read
-	 * asserted for a single scan while a key is still bouncing - observed
-	 * on the Gemini PDA AW9523 matrix as a phantom key in the first
-	 * scanned column. Unlike the polling path, the interrupt path scans
-	 * only once per edge, so such a transient would be latched for the
-	 * whole key press. Require two identical back-to-back scans before
-	 * reporting; if they disagree the matrix has not settled, so rescan
-	 * after the debounce interval without reporting or re-enabling the
-	 * row IRQs.
-	 */
 	matrix_keypad_read_state(keypad, state);
-	matrix_keypad_read_state(keypad, confirm);
-	if (memcmp(state, confirm, sizeof(state))) {
+	if (!matrix_keypad_settled(keypad, state)) {
+		/* Rescan later, without reporting or enabling the row IRQs. */
 		activate_all_cols(keypad, true);
 		scoped_guard(mutex, &keypad->lock) {
 			if (likely(!keypad->stopped)) {
@@ -545,6 +553,8 @@ static int matrix_keypad_probe(struct platform_device *pdev)
 
 	keypad->drive_inactive_cols =
 		device_property_read_bool(&pdev->dev, "drive-inactive-cols");
+	keypad->confirm_scan =
+		device_property_read_bool(&pdev->dev, "confirm-scan");
 	device_property_read_u32(&pdev->dev, "debounce-delay-ms",
 				 &keypad->debounce_ms);
 	device_property_read_u32(&pdev->dev, "col-scan-delay-us",
