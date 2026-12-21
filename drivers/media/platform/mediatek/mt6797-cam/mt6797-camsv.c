@@ -41,7 +41,6 @@
 #define CAMSV_MODULE_EN			0x010
 #define CAMSV_MODULE_EN_TG		BIT(0)
 #define CAMSV_MODULE_EN_PAK_EN		BIT(2)
-#define CAMSV_MODULE_EN_PAK_SEL		BIT(3)
 #define CAMSV_MODULE_EN_IMGO		BIT(4)
 #define CAMSV_MODULE_EN_DB		BIT(30)
 #define CAMSV_FMT_SEL			0x014
@@ -66,6 +65,8 @@
 #define CAMSV_CLK_EN_VAL		(BIT(0) | BIT(2) | BIT(15))
 #define CAMSV_PAK			0x04c
 #define CAMSV_PAK_MASK			GENMASK(5, 0)
+/* MediaTek packing, 4 pixels in 5 bytes (vendor library, RAW10). */
+#define CAMSV_PAK_RAW10			1
 #define CAMSV_FBC_IMGO_CTL1		0x110
 #define CAMSV_FBC_IMGO_CTL1_EN		BIT(15)
 #define CAMSV_FBC_IMGO_CTL1_MODE_QUEUE	BIT(16)
@@ -112,65 +113,16 @@
 #define CAMSV_PAD_SOURCE		1
 #define CAMSV_NUM_PADS			2
 
-/*
- * How the packer writes 10-bit data. Only the first is known to work; the
- * others are there to find out on hardware which, if any, writes one pixel
- * per 16-bit word, and where in the word.
- */
-struct camsv_pak_mode {
-	u32 module_en;
-	u32 pak;
-	u32 stride;
-	bool unpacked;
-};
-
-static const struct camsv_pak_mode camsv_pak_modes[] = {
-	/* MediaTek packing, 4 pixels in 5 bytes (vendor library, RAW10). */
-	{
-		.module_en = CAMSV_MODULE_EN_PAK_EN,
-		.pak = 1,
-		.stride = CAMSV_IMGO_STRIDE_BUS_SIZE_EN |
-			  FIELD_PREP_CONST(CAMSV_IMGO_STRIDE_BUS_SIZE, 1),
-	},
-	/* Packer bypassed, as the vendor library does for RAW14 and YUV. */
-	{
-		.module_en = CAMSV_MODULE_EN_PAK_SEL,
-		.pak = 0,
-		.stride = CAMSV_IMGO_STRIDE_BUS_SIZE_EN |
-			  FIELD_PREP_CONST(CAMSV_IMGO_STRIDE_BUS_SIZE, 1),
-		.unpacked = true,
-	},
-	/* Packer mode 5, as an MT6797 driver for another phone writes it. */
-	{
-		.module_en = CAMSV_MODULE_EN_PAK_EN,
-		.pak = 5,
-		.stride = BIT(23) | FIELD_PREP_CONST(CAMSV_IMGO_STRIDE_BUS_SIZE, 3),
-		.unpacked = true,
-	},
-};
-
-static unsigned int pak_mode;
-module_param(pak_mode, uint, 0444);
-MODULE_PARM_DESC(pak_mode,
-		 "TEST ONLY: 0 MediaTek packed RAW10 (default), 1 packer bypassed, 2 packer mode 5; 1 and 2 report 16-bit Bayer");
-
 struct camsv_format {
 	u32 code;
 	u32 fourcc;
 };
 
 /* The sensor's mirror changes the Bayer order; the hardware does not mind. */
-static const struct camsv_format camsv_formats_packed[] = {
+static const struct camsv_format camsv_formats[] = {
 	{ MEDIA_BUS_FMT_SGRBG10_1X10, V4L2_PIX_FMT_MTISP_SGRBG10 },
 	{ MEDIA_BUS_FMT_SRGGB10_1X10, V4L2_PIX_FMT_MTISP_SRGGB10 },
 };
-
-static const struct camsv_format camsv_formats_unpacked[] = {
-	{ MEDIA_BUS_FMT_SGRBG10_1X10, V4L2_PIX_FMT_SGRBG16 },
-	{ MEDIA_BUS_FMT_SRGGB10_1X10, V4L2_PIX_FMT_SRGGB16 },
-};
-
-#define CAMSV_NUM_FORMATS		ARRAY_SIZE(camsv_formats_packed)
 
 static const char * const camsv_clk_names[] = { "camsys", "camsv" };
 
@@ -184,8 +136,6 @@ struct mt6797_camsv {
 	void __iomem *base;
 	struct clk_bulk_data clks[ARRAY_SIZE(camsv_clk_names)];
 	int irq;
-	const struct camsv_pak_mode *pak;
-	const struct camsv_format *formats;
 
 	struct v4l2_subdev sd;
 	struct media_pad pads[CAMSV_NUM_PADS];
@@ -220,9 +170,9 @@ static void camsv_update(struct mt6797_camsv *cam, u32 reg, u32 mask, u32 val)
 	writel((readl(cam->base + reg) & ~mask) | val, cam->base + reg);
 }
 
-static u32 camsv_bytesperline(struct mt6797_camsv *cam, u32 width)
+static u32 camsv_bytesperline(u32 width)
 {
-	return cam->pak->unpacked ? width * 2 : width * 10 / 8;
+	return width * 10 / 8;
 }
 
 /* -----------------------------------------------------------------------------
@@ -271,7 +221,6 @@ static void camsv_fill(struct mt6797_camsv *cam)
 
 static void camsv_hw_start(struct mt6797_camsv *cam)
 {
-	const struct camsv_pak_mode *pak = cam->pak;
 	u32 bpl = cam->fmt.bytesperline;
 	struct camsv_buffer *first;
 
@@ -281,7 +230,7 @@ static void camsv_hw_start(struct mt6797_camsv *cam)
 	writel(cam->fmt.width << 16, cam->base + CAMSV_TG_SEN_GRAB_PXL);
 	writel(cam->fmt.height << 16, cam->base + CAMSV_TG_SEN_GRAB_LIN);
 	writel(CAMSV_FMT_SEL_RAW10, cam->base + CAMSV_FMT_SEL);
-	camsv_update(cam, CAMSV_PAK, CAMSV_PAK_MASK, pak->pak);
+	camsv_update(cam, CAMSV_PAK, CAMSV_PAK_MASK, CAMSV_PAK_RAW10);
 	writel(0, cam->base + CAMSV_DMA_FRAME_HEADER_EN);
 	camsv_update(cam, CAMSV_DMA_RSV1, BIT(31), 0);
 	writel(0xffffffff, cam->base + CAMSV_DMA_RSV6);
@@ -290,7 +239,9 @@ static void camsv_hw_start(struct mt6797_camsv *cam)
 	writel(0, cam->base + CAMSV_IMGO_OFST_ADDR);
 	writel(bpl - 1, cam->base + CAMSV_IMGO_XSIZE);
 	writel(cam->fmt.height - 1, cam->base + CAMSV_IMGO_YSIZE);
-	writel(bpl | pak->stride, cam->base + CAMSV_IMGO_STRIDE);
+	writel(bpl | CAMSV_IMGO_STRIDE_BUS_SIZE_EN |
+	       FIELD_PREP(CAMSV_IMGO_STRIDE_BUS_SIZE, 1),
+	       cam->base + CAMSV_IMGO_STRIDE);
 	writel(0, cam->base + CAMSV_IMGO_CROP);
 
 	/* Queue mode, no sub-sampling: only an enqueued buffer is written. */
@@ -314,7 +265,7 @@ static void camsv_hw_start(struct mt6797_camsv *cam)
 		       cam->base + CAMSV_IMGO_BASE_ADDR);
 	spin_unlock_irq(&cam->buf_lock);
 
-	writel(CAMSV_MODULE_EN_TG | pak->module_en | CAMSV_MODULE_EN_IMGO |
+	writel(CAMSV_MODULE_EN_TG | CAMSV_MODULE_EN_PAK_EN | CAMSV_MODULE_EN_IMGO |
 	       CAMSV_MODULE_EN_DB, cam->base + CAMSV_MODULE_EN);
 	/* Error interrupts wait for the first frame. */
 	writel(CAMSV_INT_HW_PASS1_DON, cam->base + CAMSV_INT_EN);
@@ -484,25 +435,23 @@ static void camsv_buf_queue(struct vb2_buffer *vb)
 	spin_unlock_irqrestore(&cam->buf_lock, flags);
 }
 
-static const struct camsv_format *camsv_find_code(struct mt6797_camsv *cam,
-						  u32 code)
+static const struct camsv_format *camsv_find_code(u32 code)
 {
 	unsigned int i;
 
-	for (i = 0; i < CAMSV_NUM_FORMATS; i++)
-		if (cam->formats[i].code == code)
-			return &cam->formats[i];
+	for (i = 0; i < ARRAY_SIZE(camsv_formats); i++)
+		if (camsv_formats[i].code == code)
+			return &camsv_formats[i];
 	return NULL;
 }
 
-static const struct camsv_format *camsv_find_fourcc(struct mt6797_camsv *cam,
-						    u32 fourcc)
+static const struct camsv_format *camsv_find_fourcc(u32 fourcc)
 {
 	unsigned int i;
 
-	for (i = 0; i < CAMSV_NUM_FORMATS; i++)
-		if (cam->formats[i].fourcc == fourcc)
-			return &cam->formats[i];
+	for (i = 0; i < ARRAY_SIZE(camsv_formats); i++)
+		if (camsv_formats[i].fourcc == fourcc)
+			return &camsv_formats[i];
 	return NULL;
 }
 
@@ -516,7 +465,7 @@ static int camsv_check_format(struct mt6797_camsv *cam)
 
 	state = v4l2_subdev_lock_and_get_active_state(&cam->sd);
 	fmt = v4l2_subdev_state_get_format(state, CAMSV_PAD_SOURCE);
-	f = camsv_find_code(cam, fmt->code);
+	f = camsv_find_code(fmt->code);
 	if (fmt->width != cam->fmt.width || fmt->height != cam->fmt.height ||
 	    !f || f->fourcc != cam->fmt.pixelformat)
 		ret = -EPIPE;
@@ -624,24 +573,24 @@ static int camsv_enum_fmt(struct file *file, void *fh, struct v4l2_fmtdesc *f)
 	const struct camsv_format *fmt;
 
 	if (f->mbus_code) {
-		fmt = camsv_find_code(cam, f->mbus_code);
+		fmt = camsv_find_code(f->mbus_code);
 		if (f->index || !fmt)
 			return -EINVAL;
 		f->pixelformat = fmt->fourcc;
 		return 0;
 	}
 
-	if (f->index >= CAMSV_NUM_FORMATS)
+	if (f->index >= ARRAY_SIZE(camsv_formats))
 		return -EINVAL;
-	f->pixelformat = cam->formats[f->index].fourcc;
+	f->pixelformat = camsv_formats[f->index].fourcc;
 	return 0;
 }
 
 static void camsv_fill_fmt(struct mt6797_camsv *cam,
 			   struct v4l2_pix_format *fmt)
 {
-	if (!camsv_find_fourcc(cam, fmt->pixelformat))
-		fmt->pixelformat = cam->formats[0].fourcc;
+	if (!camsv_find_fourcc(fmt->pixelformat))
+		fmt->pixelformat = camsv_formats[0].fourcc;
 	fmt->width = clamp_t(u32, ALIGN_DOWN(fmt->width, 4), 4,
 			     CAMSV_MAX_WIDTH);
 	fmt->height = clamp_t(u32, ALIGN_DOWN(fmt->height, 2), 2,
@@ -651,7 +600,7 @@ static void camsv_fill_fmt(struct mt6797_camsv *cam,
 	fmt->ycbcr_enc = V4L2_YCBCR_ENC_DEFAULT;
 	fmt->quantization = V4L2_QUANTIZATION_DEFAULT;
 	fmt->xfer_func = V4L2_XFER_FUNC_DEFAULT;
-	fmt->bytesperline = camsv_bytesperline(cam, fmt->width);
+	fmt->bytesperline = camsv_bytesperline(fmt->width);
 	fmt->sizeimage = fmt->bytesperline * fmt->height;
 }
 
@@ -686,7 +635,7 @@ static int camsv_enum_framesizes(struct file *file, void *fh,
 {
 	struct mt6797_camsv *cam = video_drvdata(file);
 
-	if (fs->index || !camsv_find_fourcc(cam, fs->pixel_format))
+	if (fs->index || !camsv_find_fourcc(fs->pixel_format))
 		return -EINVAL;
 
 	fs->type = V4L2_FRMSIZE_TYPE_STEPWISE;
@@ -736,7 +685,7 @@ static int camsv_registered(struct v4l2_subdev *sd)
 
 	cam->fmt.width = CAMSV_MAX_WIDTH;
 	cam->fmt.height = CAMSV_MAX_HEIGHT;
-	cam->fmt.pixelformat = cam->formats[0].fourcc;
+	cam->fmt.pixelformat = camsv_formats[0].fourcc;
 	camsv_fill_fmt(cam, &cam->fmt);
 
 	q->type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
@@ -836,10 +785,10 @@ static int camsv_enum_mbus_code(struct v4l2_subdev *sd,
 {
 	struct mt6797_camsv *cam = sd_to_camsv(sd);
 
-	if (code->index >= CAMSV_NUM_FORMATS)
+	if (code->index >= ARRAY_SIZE(camsv_formats))
 		return -EINVAL;
 
-	code->code = cam->formats[code->index].code;
+	code->code = camsv_formats[code->index].code;
 	return 0;
 }
 
@@ -847,7 +796,7 @@ static int camsv_enum_frame_size(struct v4l2_subdev *sd,
 				 struct v4l2_subdev_state *state,
 				 struct v4l2_subdev_frame_size_enum *fse)
 {
-	if (fse->index || !camsv_find_code(sd_to_camsv(sd), fse->code))
+	if (fse->index || !camsv_find_code(fse->code))
 		return -EINVAL;
 
 	fse->min_width = 4;
@@ -868,7 +817,7 @@ static int camsv_set_fmt(struct v4l2_subdev *sd,
 	if (fmt->pad == CAMSV_PAD_SOURCE)
 		return v4l2_subdev_get_fmt(sd, state, fmt);
 
-	if (!camsv_find_code(sd_to_camsv(sd), format->code))
+	if (!camsv_find_code(format->code))
 		format->code = camsv_default_fmt.code;
 	format->width = clamp_t(u32, ALIGN_DOWN(format->width, 4), 4,
 				CAMSV_MAX_WIDTH);
@@ -954,10 +903,6 @@ static int camsv_probe(struct platform_device *pdev)
 	unsigned int i;
 	int ret;
 
-	if (pak_mode >= ARRAY_SIZE(camsv_pak_modes))
-		return dev_err_probe(dev, -EINVAL, "no pak_mode %u\n",
-				     pak_mode);
-
 	/* Without the M4U, the DMA would write to IOVAs as physical addresses. */
 	if (!device_iommu_mapped(dev))
 		return dev_err_probe(dev, -EPROBE_DEFER,
@@ -968,9 +913,6 @@ static int camsv_probe(struct platform_device *pdev)
 		return -ENOMEM;
 
 	cam->dev = dev;
-	cam->pak = &camsv_pak_modes[pak_mode];
-	cam->formats = cam->pak->unpacked ? camsv_formats_unpacked :
-					    camsv_formats_packed;
 	spin_lock_init(&cam->buf_lock);
 	INIT_LIST_HEAD(&cam->pending);
 	INIT_LIST_HEAD(&cam->hw);
