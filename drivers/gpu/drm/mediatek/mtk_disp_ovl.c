@@ -838,6 +838,7 @@ static const struct mtk_disp_ovl_data mt6797_ovl_driver_data = {
 	.fmt_rgb565_is_0 = true,
 	.smi_id_en = true,
 	.golden_setting = true,
+	.blend_modes = BIT(DRM_MODE_BLEND_COVERAGE),
 	.formats = mt8173_formats,
 	.num_formats = ARRAY_SIZE(mt8173_formats),
 };
@@ -849,6 +850,7 @@ static const struct mtk_disp_ovl_data mt6797_ovl_2l_driver_data = {
 	.fmt_rgb565_is_0 = true,
 	.smi_id_en = true,
 	.golden_setting = true,
+	.blend_modes = BIT(DRM_MODE_BLEND_COVERAGE),
 	.formats = mt8173_formats,
 	.num_formats = ARRAY_SIZE(mt8173_formats),
 };
