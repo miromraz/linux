@@ -51,8 +51,10 @@ config MTK_MT6797_CPU_HOTPLUG
 	depends on ARM64 && HOTPLUG_CPU
 	help
 	  The secure firmware of the MediaTek MT6797 hangs the SoC when a
-	  Cortex-A72 CPU is taken offline. This makes the kernel refuse to do
-	  so. Say Y if the kernel has to run on this SoC.
+	  Cortex-A72 CPU is taken offline, or brought up when the boot left it
+	  off. This makes the kernel refuse both.
+
+	  Say Y if the kernel has to run on this SoC.
 
 config MTK_MT6797_SPM
 	tristate "MediaTek MT6797 System Power Manager"
