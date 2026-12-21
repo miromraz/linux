@@ -1059,7 +1059,7 @@ static void dip_buf_queue(struct vb2_buffer *vb)
 	list_add_tail(&buf->list, &node->pending);
 	spin_unlock_irq(&dip->lock);
 
-	queue_work(system_unbound_wq, &dip->work);
+	queue_work(system_dfl_wq, &dip->work);
 }
 
 static void dip_return_buffers(struct dip_node *node,
@@ -1112,7 +1112,7 @@ static int dip_start_streaming(struct vb2_queue *q, unsigned int count)
 	node->streaming = true;
 	spin_unlock_irq(&dip->lock);
 
-	queue_work(system_unbound_wq, &dip->work);
+	queue_work(system_dfl_wq, &dip->work);
 	return 0;
 }
 
