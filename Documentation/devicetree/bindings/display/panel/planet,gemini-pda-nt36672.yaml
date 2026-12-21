@@ -56,7 +56,7 @@ examples:
         panel@0 {
             compatible = "planet,gemini-pda-nt36672";
             reg = <0>;
-            reset-gpios = <&pio 180 GPIO_ACTIVE_HIGH>;
+            reset-gpios = <&pio 180 GPIO_ACTIVE_LOW>;
             avdd-supply = <&reg_lcd_bias_outp>;
             avee-supply = <&reg_lcd_bias_outn>;
             backlight = <&backlight>;
