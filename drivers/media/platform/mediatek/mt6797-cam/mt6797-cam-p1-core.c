@@ -175,7 +175,7 @@ struct mt6797_cam {
 
 	/* Starts and stops the hardware for the nodes. */
 	struct mutex stream_lock;
-	bool running;
+	bool running;			/* written with buf_lock held too */
 	struct v4l2_subdev *source;
 	u32 source_pad;
 	struct cam_geometry geo;
@@ -593,6 +593,8 @@ static void cam_hw_start(struct mt6797_cam *cam)
 	cam->errors = 0;
 	cam->errors_on = false;
 	cam->halted = false;
+	/* Before the parameters arm a buffer: their node must stop us then. */
+	cam->running = true;
 	for (p = 0; p < CAM_NUM_PORTS; p++) {
 		void __iomem *fbc = cam_port_base(cam, p) + cam_ports[p].fbc;
 
@@ -960,7 +962,6 @@ static int cam_stream_on(struct mt6797_cam *cam)
 		goto err_stream;
 	}
 	cam_hw_start(cam);
-	cam->running = true;
 	return 0;
 
 err_stream:
@@ -977,10 +978,10 @@ static void cam_stream_off(struct mt6797_cam *cam)
 	cam_hw_stop(cam);
 	v4l2_subdev_disable_streams(cam->source, cam->source_pad, BIT_ULL(0));
 	pm_runtime_put(cam->dev);
-	cam->running = false;
 
 	/* Buffers the DMA held go back to the front of their queues. */
 	spin_lock_irq(&cam->buf_lock);
+	cam->running = false;
 	for (n = 0; n < CAM_NUM_NODES; n++) {
 		list_splice_init(&cam->nodes[n].hw, &cam->nodes[n].pending);
 		cam->nodes[n].hw_count = 0;
