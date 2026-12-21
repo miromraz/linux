@@ -485,17 +485,21 @@ static int seninf_disable_streams(struct v4l2_subdev *sd,
 	struct mt6797_seninf *seninf = sd_to_seninf(sd);
 	struct v4l2_subdev *sensor;
 	u32 sensor_pad;
-	int ret;
 
+	/* The sensor is gone if it was unbound while streaming. */
 	sensor = seninf_sensor(seninf, &sensor_pad);
-	if (IS_ERR(sensor))
-		return PTR_ERR(sensor);
-
-	ret = v4l2_subdev_disable_streams(sensor, sensor_pad, BIT_ULL(0));
+	if (!IS_ERR(sensor) &&
+	    v4l2_subdev_disable_streams(sensor, sensor_pad, BIT_ULL(0)))
+		dev_warn(seninf->dev, "the sensor did not stop\n");
 	seninf_rx_stop(seninf);
-	pm_runtime_put(sensor->dev);
+	if (!IS_ERR(sensor))
+		pm_runtime_put(sensor->dev);
 	pm_runtime_put(seninf->dev);
-	return ret;
+	/*
+	 * The receiver is off either way, and the core would keep the stream
+	 * marked as enabled on an error.
+	 */
+	return 0;
 }
 
 static const struct v4l2_mbus_framefmt seninf_default_fmt = {
