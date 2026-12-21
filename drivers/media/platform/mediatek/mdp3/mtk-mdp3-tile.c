@@ -118,8 +118,9 @@ static u64 f32_round(u64 m, int *k)
 
 /*
  * The hardware coefficients expect steps rounded as float32:
- * floor(f32(f32(n / d) + a / 2^as)). Reproduce that exactly in integers; for d <= 8191 the quotient is never close enough
- * to a rounding boundary for double rounding to matter.
+ * floor(f32(f32(n / d) + a / 2^as)). Reproduce that exactly in integers;
+ * for d <= 8191 the quotient is never close enough to a rounding boundary
+ * for double rounding to matter.
  */
 static s64 f32_step(u64 n, u64 d, u64 a, int as)
 {
