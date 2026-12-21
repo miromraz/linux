@@ -4,25 +4,51 @@
 $id: http://devicetree.org/schemas/media/mediatek,mt6797-mjc.yaml#
 $schema: http://devicetree.org/meta-schemas/core.yaml#
 title: MediaTek MT6797 Motion Judder Compensation engine
+
 maintainers:
   - Miroslav Mraz <miroslav.mraz@techmania.cz>
+
+description:
+  The Motion Judder Compensation (MJC) engine of the MT6797 interpolates
+  video frames. It is programmed through the Global Command Engine (GCE) and
+  accesses memory through the IOMMU.
+
 properties:
   compatible:
     const: mediatek,mt6797-mjc
+
   reg:
     maxItems: 1
+
   interrupts:
     maxItems: 1
+
   mboxes:
     maxItems: 1
+    description: GCE thread used to program the engine.
+
   iommus:
-    minItems: 4
-    maxItems: 4
+    items:
+      - description: Motion vector read port
+      - description: Motion vector write port
+      - description: DMA read port
+      - description: DMA write port
+
   power-domains:
     maxItems: 1
+
   clocks:
-    minItems: 9
-    maxItems: 9
+    items:
+      - description: SMI common clock
+      - description: Larb 4 asynchronous AXI bridge clock, MMSYS side
+      - description: Larb 4 asynchronous AXI bridge clock, MJC side
+      - description: MJC SMI larb clock
+      - description: MJC top clock 0
+      - description: MJC top clock 1
+      - description: MJC top clock 2
+      - description: Larb 4 asynchronous bridge clock in MJCSYS
+      - description: MJC source clock mux
+
   clock-names:
     items:
       - const: smi-common
@@ -34,11 +60,13 @@ properties:
       - const: top-clk-2
       - const: larb4-asif
       - const: mux-mjc
+
   assigned-clocks:
     maxItems: 1
+
   assigned-clock-parents:
     maxItems: 1
-  status: true
+
 required:
   - compatible
   - reg
@@ -48,4 +76,41 @@ required:
   - power-domains
   - clocks
   - clock-names
+
 additionalProperties: false
+
+examples:
+  - |
+    #include <dt-bindings/clock/mt6797-clk.h>
+    #include <dt-bindings/gce/mediatek,mt6797-gce.h>
+    #include <dt-bindings/interrupt-controller/arm-gic.h>
+    #include <dt-bindings/interrupt-controller/irq.h>
+    #include <dt-bindings/memory/mediatek,mt6797-memory-port.h>
+    #include <dt-bindings/power/mt6797-power.h>
+
+    video-motion@12001000 {
+        compatible = "mediatek,mt6797-mjc";
+        reg = <0x12001000 0x1000>;
+        interrupts = <GIC_SPI 243 IRQ_TYPE_LEVEL_LOW>;
+        mboxes = <&gce 0 CMDQ_THR_PRIO_HIGHEST>;
+        iommus = <&m4u M4U_PORT_MJC_MV_RD>,
+                 <&m4u M4U_PORT_MJC_MV_WR>,
+                 <&m4u M4U_PORT_MJC_DMA_RD>,
+                 <&m4u M4U_PORT_MJC_DMA_WR>;
+        power-domains = <&scpsys MT6797_POWER_DOMAIN_MJC>;
+        clocks = <&mmsys CLK_MM_SMI_COMMON>,
+                 <&mmsys CLK_MM_LARB4_AXI_ASIF_MM_CLOCK>,
+                 <&mmsys CLK_MM_LARB4_AXI_ASIF_MJC_CLOCK>,
+                 <&mjcsys CLK_MJC_SMI_LARB>,
+                 <&mjcsys CLK_MJC_TOP_CLK_0>,
+                 <&mjcsys CLK_MJC_TOP_CLK_1>,
+                 <&mjcsys CLK_MJC_TOP_CLK_2>,
+                 <&mjcsys CLK_MJC_LARB4_ASIF>,
+                 <&topckgen CLK_TOP_MUX_MJC>;
+        clock-names = "smi-common", "larb4-axi-asif-mm",
+                      "larb4-axi-asif-mjc", "mjc-smi-larb",
+                      "top-clk-0", "top-clk-1", "top-clk-2",
+                      "larb4-asif", "mux-mjc";
+        assigned-clocks = <&topckgen CLK_TOP_MUX_MJC>;
+        assigned-clock-parents = <&topckgen CLK_TOP_UNIVPLL_D5>;
+    };
