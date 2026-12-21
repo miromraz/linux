@@ -205,6 +205,27 @@ enum {
 	DIP_NUM_NODES,
 };
 
+/* Register words of each block */
+enum {
+	DIP_OBC2_WORDS = 8,
+	DIP_DBS2_WORDS = 7,
+	DIP_BNR2_WORDS = 32,
+	DIP_RMG2_WORDS = 2,
+	DIP_RMM2_WORDS = 9,
+	DIP_PGN_WORDS = 6,
+	DIP_SL2_WORDS = 10,
+	DIP_UDM_WORDS = 19,
+	DIP_G2G_WORDS = 8,
+	DIP_GGM_WORDS = 289,
+	DIP_G2C_WORDS = 13,
+	DIP_NBC_WORDS = 292,
+	DIP_ANR2_WORDS = 30,
+	DIP_CCR_WORDS = 9,
+	DIP_BOK_WORDS = 3,
+	DIP_PCA_WORDS = 391,
+	DIP_SEEE_WORDS = 27,
+};
+
 struct dip_block {
 	u16 offset;
 	u16 words;
@@ -214,29 +235,30 @@ struct dip_block {
 	u64 tdr_en;		/* in DIP_TDR_EN2:DIP_TDR_EN */
 };
 
-#define DIP_BLOCK(t, o, w, s, y, e, tdr) \
-	[MT6797_DIP_BLK_ ## t] = { .offset = o, .words = w, .slot = s, \
-				   .yuv = y, .en = e, .tdr_en = tdr }
+#define DIP_BLOCK(t, o, s, y, e, tdr) \
+	[MT6797_DIP_BLK_ ## t] = { .offset = o, .words = DIP_ ## t ## _WORDS, \
+				   .slot = s, .yuv = y, .en = e, \
+				   .tdr_en = tdr }
 
 /* ANR2, CCR and BOK share the NBC2 enable. */
 static const struct dip_block dip_blocks[MT6797_DIP_BLK_NUM] = {
-	DIP_BLOCK(OBC2, 0x1e40, 8, 176, 0, DIP_RGB_OBC2, 0),
-	DIP_BLOCK(DBS2, 0x1e20, 7, 173, 0, DIP_RGB_DBS2, BIT_ULL(47)),
-	DIP_BLOCK(BNR2, 0x1e70, 32, 179, 0, DIP_RGB_BNR2, BIT_ULL(49)),
-	DIP_BLOCK(RMG2, 0x1ef0, 2, 182, 0, DIP_RGB_RMG2, BIT_ULL(48)),
-	DIP_BLOCK(RMM2, 0x1f10, 9, 185, 0, DIP_RGB_RMM2, BIT_ULL(50)),
-	DIP_BLOCK(PGN, 0x720, 6, 73, 0, DIP_RGB_PGN, 0),
-	DIP_BLOCK(SL2, 0x740, 10, 76, 0, DIP_RGB_SL2, BIT_ULL(22)),
-	DIP_BLOCK(UDM, 0x780, 19, 79, 0, DIP_RGB_UDM, BIT_ULL(20)),
-	DIP_BLOCK(G2G, 0x7f0, 8, 82, 0, DIP_RGB_G2G, 0),
-	DIP_BLOCK(GGM, 0x1000, 289, 167, 0, DIP_RGB_GGM, 0),
-	DIP_BLOCK(G2C, 0x840, 13, 88, 1, DIP_YUV_G2C, BIT_ULL(27)),
-	DIP_BLOCK(NBC, 0x4000, 292, 194, 1, DIP_YUV_NBC, BIT_ULL(45)),
-	DIP_BLOCK(ANR2, 0xd30, 30, 137, 1, DIP_YUV_NBC2, BIT_ULL(46)),
-	DIP_BLOCK(CCR, 0xdb0, 9, 140, 1, DIP_YUV_NBC2, BIT_ULL(46)),
-	DIP_BLOCK(BOK, 0xde0, 3, 143, 1, DIP_YUV_NBC2, BIT_ULL(46)),
-	DIP_BLOCK(PCA, 0x1800, 391, 170, 1, DIP_YUV_PCA, BIT_ULL(43)),
-	DIP_BLOCK(SEEE, 0x990, 27, 98, 1, DIP_YUV_SEEE, BIT_ULL(44)),
+	DIP_BLOCK(OBC2, 0x1e40, 176, 0, DIP_RGB_OBC2, 0),
+	DIP_BLOCK(DBS2, 0x1e20, 173, 0, DIP_RGB_DBS2, BIT_ULL(47)),
+	DIP_BLOCK(BNR2, 0x1e70, 179, 0, DIP_RGB_BNR2, BIT_ULL(49)),
+	DIP_BLOCK(RMG2, 0x1ef0, 182, 0, DIP_RGB_RMG2, BIT_ULL(48)),
+	DIP_BLOCK(RMM2, 0x1f10, 185, 0, DIP_RGB_RMM2, BIT_ULL(50)),
+	DIP_BLOCK(PGN, 0x720, 73, 0, DIP_RGB_PGN, 0),
+	DIP_BLOCK(SL2, 0x740, 76, 0, DIP_RGB_SL2, BIT_ULL(22)),
+	DIP_BLOCK(UDM, 0x780, 79, 0, DIP_RGB_UDM, BIT_ULL(20)),
+	DIP_BLOCK(G2G, 0x7f0, 82, 0, DIP_RGB_G2G, 0),
+	DIP_BLOCK(GGM, 0x1000, 167, 0, DIP_RGB_GGM, 0),
+	DIP_BLOCK(G2C, 0x840, 88, 1, DIP_YUV_G2C, BIT_ULL(27)),
+	DIP_BLOCK(NBC, 0x4000, 194, 1, DIP_YUV_NBC, BIT_ULL(45)),
+	DIP_BLOCK(ANR2, 0xd30, 137, 1, DIP_YUV_NBC2, BIT_ULL(46)),
+	DIP_BLOCK(CCR, 0xdb0, 140, 1, DIP_YUV_NBC2, BIT_ULL(46)),
+	DIP_BLOCK(BOK, 0xde0, 143, 1, DIP_YUV_NBC2, BIT_ULL(46)),
+	DIP_BLOCK(PCA, 0x1800, 170, 1, DIP_YUV_PCA, BIT_ULL(43)),
+	DIP_BLOCK(SEEE, 0x990, 98, 1, DIP_YUV_SEEE, BIT_ULL(44)),
 };
 
 /* The blocks that are always on. */
@@ -250,8 +272,30 @@ static const struct dip_block dip_blocks[MT6797_DIP_BLK_NUM] = {
 				 BIT(MT6797_DIP_BLK_CCR) | \
 				 BIT(MT6797_DIP_BLK_BOK))
 
-/* The block sizes, from dip_blocks[], for the parameters validation. */
-static struct v4l2_isp_params_block_type_info dip_block_info[MT6797_DIP_BLK_NUM];
+#define DIP_BLOCK_INFO(t) \
+	[MT6797_DIP_BLK_ ## t] = { .size = MT6797_DIP_BLK_SIZE(DIP_ ## t ## _WORDS) }
+
+/* The block sizes, for the parameters validation. */
+static const struct v4l2_isp_params_block_type_info
+dip_block_info[MT6797_DIP_BLK_NUM] = {
+	DIP_BLOCK_INFO(OBC2),
+	DIP_BLOCK_INFO(DBS2),
+	DIP_BLOCK_INFO(BNR2),
+	DIP_BLOCK_INFO(RMG2),
+	DIP_BLOCK_INFO(RMM2),
+	DIP_BLOCK_INFO(PGN),
+	DIP_BLOCK_INFO(SL2),
+	DIP_BLOCK_INFO(UDM),
+	DIP_BLOCK_INFO(G2G),
+	DIP_BLOCK_INFO(GGM),
+	DIP_BLOCK_INFO(G2C),
+	DIP_BLOCK_INFO(NBC),
+	DIP_BLOCK_INFO(ANR2),
+	DIP_BLOCK_INFO(CCR),
+	DIP_BLOCK_INFO(BOK),
+	DIP_BLOCK_INFO(PCA),
+	DIP_BLOCK_INFO(SEEE),
+};
 
 /*
  * Registers the stock library sets once when it opens the DIP: CQ thread
@@ -1515,9 +1559,6 @@ static int dip_probe(struct platform_device *pdev)
 	ret = devm_add_action_or_reset(dev, dip_put, dip);
 	if (ret)
 		return ret;
-
-	for (n = 0; n < MT6797_DIP_BLK_NUM; n++)
-		dip_block_info[n].size = MT6797_DIP_BLK_SIZE(dip_blocks[n].words);
 
 	dip->base = devm_platform_ioremap_resource(pdev, 0);
 	if (IS_ERR(dip->base))
