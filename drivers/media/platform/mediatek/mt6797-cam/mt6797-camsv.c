@@ -413,8 +413,11 @@ static irqreturn_t camsv_irq(int irq, void *data)
 	if (status & CAMSV_INT_ERRORS)
 		camsv_error(cam, status);
 	if ((status & CAMSV_INT_HW_PASS1_DON) &&
-	    cam->imgo_errors < CAMSV_MAX_IMGO_ERRORS)
+	    cam->imgo_errors < CAMSV_MAX_IMGO_ERRORS) {
+		/* The limit is for errors in one frame, not over a stream. */
+		cam->imgo_errors = 0;
 		camsv_frame_done(cam);
+	}
 	spin_unlock(&cam->buf_lock);
 
 	return IRQ_HANDLED;
