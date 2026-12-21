@@ -349,6 +349,24 @@ config COMMON_CLK_MT6797
 	help
 	  This driver supports MediaTek MT6797 basic clocks.
 
+config COMMON_CLK_MT6797_CAMSYS
+	tristate "Clock driver for MediaTek MT6797 camsys"
+	depends on COMMON_CLK_MT6797
+	help
+	  This driver supports the gate clocks in the camera subsystem on
+	  MediaTek MT6797. These clocks feed the camera engines and the
+	  camera SMI local arbiter used for DMA traffic through the
+	  multimedia IOMMU.
+
+config COMMON_CLK_MT6797_MFGSYS
+	tristate "Clock driver for MediaTek MT6797 MFGSYS"
+	depends on COMMON_CLK_MT6797
+	help
+	  This driver supports the MFG gate clock on MediaTek MT6797.  The
+	  clock gates the multimedia graphics (MFG) subsystem that hosts the
+	  Mali GPU, and must be enabled before the GPU power domain and the
+	  Panfrost driver can access the Mali registers.
+
 config COMMON_CLK_MT6797_MMSYS
 	tristate "Clock driver for MediaTek MT6797 mmsys"
 	depends on COMMON_CLK_MT6797
@@ -361,6 +379,15 @@ config COMMON_CLK_MT6797_IMGSYS
 	help
 	  This driver supports MediaTek MT6797 imgsys clocks.
 
+config COMMON_CLK_MT6797_MJCSYS
+	tristate "Clock driver for MediaTek MT6797 mjcsys"
+	depends on COMMON_CLK_MT6797
+	help
+	  This driver supports the gate clocks in the motion judder
+	  compensation subsystem on MediaTek MT6797. These clocks feed the
+	  MJC engines and SMI local arbiter used for DMA traffic through the
+	  multimedia IOMMU.
+
 config COMMON_CLK_MT6797_VDECSYS
 	tristate "Clock driver for MediaTek MT6797 vdecsys"
 	depends on COMMON_CLK_MT6797
@@ -372,6 +399,17 @@ config COMMON_CLK_MT6797_VENCSYS
 	depends on COMMON_CLK_MT6797
 	help
 	  This driver supports MediaTek MT6797 vencsys clocks.
+
+config COMMON_CLK_MT6797_MCU
+	tristate "Clock driver for MediaTek MT6797 MCUMIXED"
+	depends on COMMON_CLK_MT6797
+	default COMMON_CLK_MT6797
+	help
+	  This driver supports the MediaTek MT6797 MCUMIXED block, which
+	  contains the per-cluster CPU PLLs (the ARMPLLs for the little and
+	  big Cortex-A53 clusters and the CCI PLL) and the muxes that select
+	  each cluster's clock source. These clocks are required for CPU
+	  frequency scaling of the Cortex-A53 clusters.
 
 config COMMON_CLK_MT7622
 	tristate "Clock driver for MediaTek MT7622"

@@ -6,16 +6,24 @@
 
 #include <linux/array_size.h>
 #include <linux/bitfield.h>
+#include <linux/container_of.h>
 #include <linux/err.h>
 #include <linux/interrupt.h>
 #include <linux/mfd/mt6397/core.h>
 #include <linux/module.h>
 #include <linux/mutex.h>
+#include <linux/nvmem-provider.h>
 #include <linux/of.h>
 #include <linux/platform_device.h>
+#include <linux/reboot-mode.h>
 #include <linux/regmap.h>
 #include <linux/rtc.h>
+#include <linux/string.h>
+#include <linux/unaligned.h>
 #include <linux/mfd/mt6397/rtc.h>
+
+/* Gemini U-Boot stores the failure count in RTC_SPAR1. */
+#define MTK_RTC_SPARE_BOOTCOUNT		0x32
 
 static int mtk_rtc_write_trigger(struct mt6397_rtc *rtc)
 {
@@ -317,6 +325,130 @@ out:
 	return ret;
 }
 
+#if IS_REACHABLE(CONFIG_REBOOT_MODE)
+static int mtk_rtc_reboot_mode_write(struct reboot_mode_driver *reboot,
+				     unsigned int magic)
+{
+	struct mt6397_rtc *rtc =
+		container_of(reboot, struct mt6397_rtc, reboot_mode);
+	int ret;
+
+	/* Share the RTC lock so WRTGR cannot race a time/alarm commit. */
+	mutex_lock(&rtc->lock);
+	ret = regmap_update_bits(rtc->regmap, rtc->addr_base + RTC_PDN1,
+				 RTC_PDN1_RECOVERY_MASK | RTC_PDN1_FASTBOOT,
+				 magic);
+	if (!ret)
+		ret = mtk_rtc_write_trigger(rtc);
+	mutex_unlock(&rtc->lock);
+
+	return ret;
+}
+
+static int mtk_rtc_reboot_mode_register(struct mt6397_rtc *rtc,
+					struct device *dev)
+{
+	struct property *prop;
+
+	/* Some PMICs bind this driver by name with no RTC node. */
+	if (!dev->of_node)
+		return 0;
+
+	/*
+	 * Only hook into reboot mode when the boot loader's modes are
+	 * described in DT; otherwise leave the reboot path untouched.
+	 */
+	for_each_property_of_node(dev->of_node, prop) {
+		if (!str_has_prefix(prop->name, "mode-"))
+			continue;
+
+		rtc->reboot_mode.dev = dev;
+		rtc->reboot_mode.write = mtk_rtc_reboot_mode_write;
+
+		return devm_reboot_mode_register(dev, &rtc->reboot_mode);
+	}
+
+	return 0;
+}
+#else
+static int mtk_rtc_reboot_mode_register(struct mt6397_rtc *rtc,
+					struct device *dev)
+{
+	return 0;
+}
+#endif
+
+static int mtk_rtc_bootcount_read(void *priv, unsigned int offset,
+			      void *val, size_t bytes)
+{
+	struct mt6397_rtc *rtc = priv;
+	u32 v;
+	int ret;
+
+	if (offset || bytes != sizeof(u16))
+		return -EINVAL;
+
+	mutex_lock(&rtc->lock);
+	ret = regmap_read(rtc->regmap,
+			  rtc->addr_base + MTK_RTC_SPARE_BOOTCOUNT, &v);
+	mutex_unlock(&rtc->lock);
+	if (ret)
+		return ret;
+
+	put_unaligned_le16(v, val);
+	return 0;
+}
+
+static int mtk_rtc_bootcount_write(void *priv, unsigned int offset,
+			       void *val, size_t bytes)
+{
+	struct mt6397_rtc *rtc = priv;
+	int ret;
+
+	if (offset || bytes != sizeof(u16))
+		return -EINVAL;
+
+	/* Share the RTC lock with time/alarm commits touching the same block. */
+	mutex_lock(&rtc->lock);
+	ret = regmap_write(rtc->regmap,
+			   rtc->addr_base + MTK_RTC_SPARE_BOOTCOUNT,
+			   get_unaligned_le16(val));
+	/*
+	 * A bare regmap_write only stages the value; like the time and alarm
+	 * setters it must be latched into the always-on RTC with a write
+	 * trigger, otherwise the register keeps its previous contents and the
+	 * bootcount clear silently no-ops (U-Boot then never sees the reset).
+	 */
+	if (!ret)
+		ret = mtk_rtc_write_trigger(rtc);
+	mutex_unlock(&rtc->lock);
+
+	return ret;
+}
+
+static int mtk_rtc_bootcount_register(struct mt6397_rtc *rtc)
+{
+	struct nvmem_device *nvmem;
+	struct nvmem_config cfg = {
+		.dev		= &rtc->rtc_dev->dev,
+		.owner		= THIS_MODULE,
+		.name		= "mt6397-rtc-bootcount",
+		.id		= NVMEM_DEVID_NONE,
+		.type		= NVMEM_TYPE_BATTERY_BACKED,
+		.size		= 2,
+		.word_size	= 2,
+		.stride		= 2,
+		.root_only	= true,
+		.reg_read	= mtk_rtc_bootcount_read,
+		.reg_write	= mtk_rtc_bootcount_write,
+		.priv		= rtc,
+	};
+
+	/* Keep the RTC firmware node reserved for the alarm spare bytes. */
+	nvmem = devm_nvmem_register(rtc->rtc_dev->dev.parent, &cfg);
+	return PTR_ERR_OR_ZERO(nvmem);
+}
+
 static int mtk_rtc_probe(struct platform_device *pdev)
 {
 	struct resource *res;
@@ -380,6 +512,17 @@ static int mtk_rtc_probe(struct platform_device *pdev)
 	if (ret)
 		return ret;
 
+	ret = mtk_rtc_reboot_mode_register(rtc, &pdev->dev);
+	if (ret)
+		dev_warn(&pdev->dev, "failed to register reboot mode: %d\n", ret);
+
+	if (of_machine_is_compatible("planet,gemini-pda") &&
+	    of_device_is_compatible(pdev->dev.of_node, "mediatek,mt6351-rtc")) {
+		ret = mtk_rtc_bootcount_register(rtc);
+		if (ret)
+			dev_warn(&pdev->dev, "failed to register bootcount: %d\n", ret);
+	}
+
 	nvmem_cfg.priv = rtc;
 
 	return devm_rtc_nvmem_register(rtc->rtc_dev, &nvmem_cfg);
@@ -420,6 +563,7 @@ static const struct mtk_rtc_data mt6397_rtc_data = {
 
 static const struct of_device_id mt6397_rtc_of_match[] = {
 	{ .compatible = "mediatek,mt6323-rtc", .data = &mt6397_rtc_data },
+	{ .compatible = "mediatek,mt6351-rtc", .data = &mt6397_rtc_data },
 	{ .compatible = "mediatek,mt6357-rtc", .data = &mt6358_rtc_data },
 	{ .compatible = "mediatek,mt6358-rtc", .data = &mt6358_rtc_data },
 	{ .compatible = "mediatek,mt6397-rtc", .data = &mt6397_rtc_data },

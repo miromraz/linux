@@ -62,15 +62,18 @@ static irqreturn_t mtk_vcodec_dec_irq_handler(int irq, void *priv)
 	ctx = mtk_vcodec_get_curr_ctx(dev, MTK_VDEC_CORE);
 
 	if (!mtk_vcodec_is_hw_active(dev)) {
-		mtk_v4l2_vdec_err(ctx, "DEC ISR, VDEC active is not 0x0");
+		dev_err_ratelimited(&dev->plat_dev->dev, "DEC ISR, VDEC active is not 0x0");
 		return IRQ_HANDLED;
 	}
 
 	dec_done_status = readl(vdec_misc_addr);
-	ctx->irq_status = dec_done_status;
 	if ((dec_done_status & MTK_VDEC_IRQ_STATUS_DEC_SUCCESS) !=
-		MTK_VDEC_IRQ_STATUS_DEC_SUCCESS)
+		MTK_VDEC_IRQ_STATUS_DEC_SUCCESS) {
+		if (!ctx)
+			return IRQ_NONE;
+		ctx->irq_status = dec_done_status;
 		return IRQ_HANDLED;
+	}
 
 	/* clear interrupt */
 	writel((readl(vdec_misc_addr) | VDEC_IRQ_CFG),
@@ -78,6 +81,15 @@ static irqreturn_t mtk_vcodec_dec_irq_handler(int irq, void *priv)
 	writel((readl(vdec_misc_addr) & ~VDEC_IRQ_CLR),
 		dev->reg_base[VDEC_MISC] + VDEC_IRQ_CFG_REG);
 
+	/* A decode that timed out or was never started has nobody to wake. */
+	if (!ctx) {
+		dev_warn_ratelimited(&dev->plat_dev->dev,
+				     "decode-done IRQ without a context, status 0x%x\n",
+				     dec_done_status);
+		return IRQ_HANDLED;
+	}
+
+	ctx->irq_status = dec_done_status;
 	wake_up_dec_ctx(ctx, MTK_INST_IRQ_RECEIVED, 0);
 
 	mtk_v4l2_vdec_dbg(3, ctx, "wake up ctx %d, dec_done_status=%x", ctx->id, dec_done_status);
@@ -246,7 +258,7 @@ static int fops_vcodec_open(struct file *file)
 	ctx->empty_flush_buf.vb.vb2_buf.vb2_queue = src_vq;
 	mtk_vcodec_dec_set_default_params(ctx);
 
-	if (v4l2_fh_is_singular(&ctx->fh)) {
+	if (v4l2_fh_is_singular(&ctx->fh) && dev->fw_handler) {
 		/*
 		 * Does nothing if firmware was already loaded.
 		 */
@@ -335,7 +347,9 @@ static void mtk_vcodec_dec_get_chip_name(struct mtk_vcodec_dec_dev *vdec_dev)
 {
 	struct device *dev = &vdec_dev->plat_dev->dev;
 
-	if (of_device_is_compatible(dev->of_node, "mediatek,mt8173-vcodec-dec"))
+	if (of_device_is_compatible(dev->of_node, "mediatek,mt6797-vcodec-dec"))
+		vdec_dev->chip_name = MTK_VDEC_MT6797;
+	else if (of_device_is_compatible(dev->of_node, "mediatek,mt8173-vcodec-dec"))
 		vdec_dev->chip_name = MTK_VDEC_MT8173;
 	else if (of_device_is_compatible(dev->of_node, "mediatek,mt8183-vcodec-dec"))
 		vdec_dev->chip_name = MTK_VDEC_MT8183;
@@ -379,15 +393,17 @@ static int mtk_vcodec_probe(struct platform_device *pdev)
 	} else if (!of_property_read_u32(pdev->dev.of_node, "mediatek,scp",
 					 &rproc_phandle)) {
 		fw_type = SCP;
-	} else {
+	} else if (!dev->vdec_pdata->no_firmware) {
 		dev_dbg(&pdev->dev, "Could not get vdec IPI device");
 		return -ENODEV;
 	}
 	dma_set_max_seg_size(&pdev->dev, UINT_MAX);
 
-	dev->fw_handler = mtk_vcodec_fw_select(dev, fw_type, DECODER);
-	if (IS_ERR(dev->fw_handler))
-		return PTR_ERR(dev->fw_handler);
+	if (!dev->vdec_pdata->no_firmware) {
+		dev->fw_handler = mtk_vcodec_fw_select(dev, fw_type, DECODER);
+		if (IS_ERR(dev->fw_handler))
+			return PTR_ERR(dev->fw_handler);
+	}
 
 	ret = mtk_vcodec_init_dec_resources(dev);
 	if (ret) {
@@ -531,11 +547,16 @@ err_res:
 	if (!dev->vdec_pdata->is_subdev_supported)
 		pm_runtime_disable(dev->pm.dev);
 err_dec_pm:
-	mtk_vcodec_fw_release(dev->fw_handler);
+	if (dev->fw_handler)
+		mtk_vcodec_fw_release(dev->fw_handler);
 	return ret;
 }
 
 static const struct of_device_id mtk_vcodec_match[] = {
+	{
+		.compatible = "mediatek,mt6797-vcodec-dec",
+		.data = &mtk_vdec_6797_pdata,
+	},
 	{
 		.compatible = "mediatek,mt8173-vcodec-dec",
 		.data = &mtk_vdec_8173_pdata,
@@ -589,7 +610,8 @@ static void mtk_vcodec_dec_remove(struct platform_device *pdev)
 	v4l2_device_unregister(&dev->v4l2_dev);
 	if (!dev->vdec_pdata->is_subdev_supported)
 		pm_runtime_disable(dev->pm.dev);
-	mtk_vcodec_fw_release(dev->fw_handler);
+	if (dev->fw_handler)
+		mtk_vcodec_fw_release(dev->fw_handler);
 }
 
 static struct platform_driver mtk_vcodec_dec_driver = {

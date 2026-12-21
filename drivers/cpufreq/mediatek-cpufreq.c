@@ -10,11 +10,13 @@
 #include <linux/cpumask.h>
 #include <linux/minmax.h>
 #include <linux/module.h>
+#include <linux/nvmem-consumer.h>
 #include <linux/of.h>
 #include <linux/of_platform.h>
 #include <linux/platform_device.h>
 #include <linux/pm_opp.h>
 #include <linux/regulator/consumer.h>
+#include <linux/units.h>
 
 struct mtk_cpufreq_platform_data {
 	int min_volt_shift;
@@ -23,6 +25,21 @@ struct mtk_cpufreq_platform_data {
 	int sram_min_volt;
 	int sram_max_volt;
 	bool ccifreq_supported;
+	/*
+	 * The cluster ARMPLL is driven by firmware (an SMC/SiP call) rather than
+	 * by register writes, so clk_set_rate() cannot report a rate the firmware
+	 * silently refused. Only such a platform needs the post-set rate readback
+	 * in .set_target() and the initial-OPP sync in .init below; register-PLL
+	 * SoCs are left untouched.
+	 */
+	bool firmware_pll;
+	/*
+	 * The SoC .dtsi may describe a cluster that a given board does not
+	 * power (e.g. the MT6797 Cortex-A72). On such a platform a cluster
+	 * whose board wired no cpu-supply is skipped at probe instead of
+	 * failing the whole driver; elsewhere a missing supply stays an error.
+	 */
+	bool clusters_may_lack_supply;
 };
 
 /*
@@ -57,6 +74,7 @@ struct mtk_cpu_dvfs_info {
 	const struct mtk_cpufreq_platform_data *soc_data;
 	int vtrack_max;
 	bool ccifreq_bound;
+	int opp_token;
 };
 
 static struct platform_device *cpufreq_pdev;
@@ -290,6 +308,33 @@ static int mtk_cpufreq_set_target(struct cpufreq_policy *policy,
 	}
 
 	/*
+	 * A firmware-backed ARMPLL (see mtk_cpufreq_platform_data.firmware_pll)
+	 * can silently refuse a rate change: the clk core discards .set_rate()'s
+	 * return value, so clk_set_rate() above returned 0 even if the SMC failed
+	 * and the PLL stayed at its old, higher rate. Read the rate back before
+	 * scaling Vproc down -- the clock reports its last good rate, so a large
+	 * mismatch means the PLL is still fast and lowering Vproc now would
+	 * undervolt the cluster.
+	 *
+	 * No clock recovery is needed: the firmware set_rate was the no-op, so the
+	 * PLL is already at that last-good rate and cpu_clk is still parented to
+	 * it. Just restore Vproc and bail; the policy-init OPP sync (the only
+	 * caller that can hit this) drops the policy on the error.
+	 *
+	 * A whole-OPP mismatch (tens to hundreds of MHz) is a genuinely unapplied
+	 * rate; the firmware PLL caches the exact programmed MHz, so a success
+	 * matches within the sub-MHz window.
+	 */
+	if (info->soc_data->firmware_pll &&
+	    abs((long)clk_get_rate(cpu_clk) - freq_hz) >= HZ_PER_MHZ) {
+		dev_err(cpu_dev, "cpu%d: cpu clock rate was not applied!\n",
+			policy->cpu);
+		mtk_cpufreq_set_voltage(info, pre_vproc);
+		ret = -EIO;
+		goto out;
+	}
+
+	/*
 	 * If the new voltage is lower than the intermediate voltage or the
 	 * original voltage, scale down to the new voltage.
 	 */
@@ -381,6 +426,40 @@ static struct device *of_get_cci(struct device *cpu_dev)
 	return &pdev->dev;
 }
 
+/*
+ * Some SoCs ship several speed bins that share one OPP table but need
+ * different voltages. When the CPU node carries a "speed-bin" nvmem cell,
+ * use it as the opp-supported-hw version so the OPP core keeps only the
+ * entries that match this part. The cell value is used directly as a bit
+ * index, so the DT encodes the per-bin grouping in opp-supported-hw.
+ */
+static int mtk_cpu_opp_set_supported_hw(struct mtk_cpu_dvfs_info *info)
+{
+	struct device *cpu_dev = info->cpu_dev;
+	struct dev_pm_opp_config config = {};
+	unsigned int supported_hw;
+	u8 bin;
+	int ret;
+
+	ret = nvmem_cell_read_u8(cpu_dev, "speed_grade", &bin);
+	if (ret == -ENOENT || ret == -EOPNOTSUPP)
+		return 0;	/* No speed binning (or nvmem) on this SoC. */
+	if (ret)
+		return ret;
+
+	supported_hw = BIT(bin);
+	config.supported_hw = &supported_hw;
+	config.supported_hw_count = 1;
+
+	ret = dev_pm_opp_set_config(cpu_dev, &config);
+	if (ret < 0)
+		return ret;
+
+	info->opp_token = ret;
+
+	return 0;
+}
+
 static int mtk_cpu_dvfs_info_init(struct mtk_cpu_dvfs_info *info, int cpu)
 {
 	struct device *cpu_dev;
@@ -417,7 +496,10 @@ static int mtk_cpu_dvfs_info_init(struct mtk_cpu_dvfs_info *info, int cpu)
 		goto out_free_mux_clock;
 	}
 
-	info->proc_reg = regulator_get_optional(cpu_dev, "proc");
+	/* "cpu"/"mem" are the current supply names; "proc"/"sram" the old ones. */
+	info->proc_reg = regulator_get_optional(cpu_dev, "cpu");
+	if (PTR_ERR(info->proc_reg) == -ENODEV)
+		info->proc_reg = regulator_get_optional(cpu_dev, "proc");
 	if (IS_ERR(info->proc_reg)) {
 		ret = PTR_ERR(info->proc_reg);
 		dev_err_probe(cpu_dev, ret,
@@ -432,7 +514,9 @@ static int mtk_cpu_dvfs_info_init(struct mtk_cpu_dvfs_info *info, int cpu)
 	}
 
 	/* Both presence and absence of sram regulator are valid cases. */
-	info->sram_reg = regulator_get_optional(cpu_dev, "sram");
+	info->sram_reg = regulator_get_optional(cpu_dev, "mem");
+	if (PTR_ERR(info->sram_reg) == -ENODEV)
+		info->sram_reg = regulator_get_optional(cpu_dev, "sram");
 	if (IS_ERR(info->sram_reg)) {
 		ret = PTR_ERR(info->sram_reg);
 		if (ret == -EPROBE_DEFER) {
@@ -458,10 +542,17 @@ static int mtk_cpu_dvfs_info_init(struct mtk_cpu_dvfs_info *info, int cpu)
 		goto out_disable_sram_reg;
 	}
 
+	ret = mtk_cpu_opp_set_supported_hw(info);
+	if (ret) {
+		dev_err_probe(cpu_dev, ret,
+			      "cpu%d: failed to set supported hw\n", cpu);
+		goto out_disable_sram_reg;
+	}
+
 	ret = dev_pm_opp_of_cpumask_add_table(&info->cpus);
 	if (ret) {
 		dev_err_probe(cpu_dev, ret, "cpu%d: no OPP table\n", cpu);
-		goto out_disable_sram_reg;
+		goto out_clear_opp_hw;
 	}
 
 	ret = clk_prepare_enable(info->cpu_clk);
@@ -533,6 +624,9 @@ out_disable_mux_clock:
 out_free_opp_table:
 	dev_pm_opp_of_cpumask_remove_table(&info->cpus);
 
+out_clear_opp_hw:
+	dev_pm_opp_clear_config(info->opp_token);
+
 out_disable_sram_reg:
 	if (info->sram_reg)
 		regulator_disable(info->sram_reg);
@@ -573,19 +667,40 @@ static void mtk_cpu_dvfs_info_release(struct mtk_cpu_dvfs_info *info)
 	clk_disable_unprepare(info->inter_clk);
 	clk_put(info->inter_clk);
 	dev_pm_opp_of_cpumask_remove_table(&info->cpus);
+	dev_pm_opp_clear_config(info->opp_token);
 	dev_pm_opp_unregister_notifier(info->cpu_dev, &info->opp_nb);
 	if (info->soc_data->ccifreq_supported)
 		put_device(info->cci_dev);
 }
 
+/*
+ * CPUs whose cluster was deliberately skipped at probe (no cpu-supply on a
+ * clusters_may_lack_supply platform). .init has no dvfs info for them and
+ * tests this to tell a skipped (unpowered) cluster apart from a genuine init
+ * failure. See mtk_cpufreq_init() and mtk_cpufreq_probe().
+ */
+static cpumask_t mtk_cpufreq_skipped_cpus;
+
 static int mtk_cpufreq_init(struct cpufreq_policy *policy)
 {
 	struct mtk_cpu_dvfs_info *info;
 	struct cpufreq_frequency_table *freq_table;
-	int ret;
+	struct clk *parent;
+	unsigned int cur_khz;
+	int ret, idx, i;
 
 	info = mtk_cpu_dvfs_info_lookup(policy->cpu);
 	if (!info) {
+		/*
+		 * A cluster deliberately skipped at probe -- its board wired no
+		 * cpu-supply (clusters_may_lack_supply, see mtk_cpufreq_probe) --
+		 * has no dvfs info and was recorded in mtk_cpufreq_skipped_cpus.
+		 * Report it as simply unmanaged (-ENODEV) rather than as a failure,
+		 * so an unpowered cluster does not log an error for every CPU in it.
+		 */
+		if (cpumask_test_cpu(policy->cpu, &mtk_cpufreq_skipped_cpus))
+			return -ENODEV;
+
 		pr_err("dvfs info for cpu%d is not initialized.\n",
 			policy->cpu);
 		return -EINVAL;
@@ -605,7 +720,60 @@ static int mtk_cpufreq_init(struct cpufreq_policy *policy)
 	policy->clk = info->cpu_clk;
 	policy->suspend_freq = dev_pm_opp_get_suspend_opp_freq(info->cpu_dev) / 1000;
 
+	if (info->soc_data->firmware_pll) {
+		/*
+		 * .set_target() takes clk_get_parent(cpu_clk) as the cluster
+		 * ARMPLL and calls clk_set_rate() on it, so the CPU clock must
+		 * boot parented to the ARMPLL. Refuse a mux left on an
+		 * undescribed source (reads back as no parent) or on the
+		 * intermediate clock (clk26m, whose rate requests can propagate
+		 * into a system PLL) -- either would retune the wrong clock.
+		 */
+		parent = clk_get_parent(policy->clk);
+		if (!parent || clk_is_match(parent, info->inter_clk)) {
+			dev_err(info->cpu_dev,
+				"cpu%d: CPU clock not parented to the cluster PLL\n",
+				policy->cpu);
+			ret = -ENODEV;
+			goto free_table;
+		}
+
+		/*
+		 * cpufreq_online() uses CPUFREQ_NEED_INITIAL_FREQ_CHECK to force
+		 * the CPU onto a listed OPP when it boots at an unlisted rate,
+		 * but it BUG_ON()s if that forced transition fails. A
+		 * firmware-backed ARMPLL can fail its first setpoint, so do the
+		 * sync here, where a failure drops the policy cleanly. Program
+		 * the lowest OPP at or above the boot rate (as
+		 * CPUFREQ_RELATION_L would). The firmware PLL reads back as 0
+		 * until its first .set_rate() (see clk-mt6797-mcu), so at init
+		 * cur_khz is 0 and this always selects the lowest listed OPP.
+		 */
+		cur_khz = clk_get_rate(policy->clk) / 1000;
+		idx = -1;
+		for (i = 0; freq_table[i].frequency != CPUFREQ_TABLE_END; i++) {
+			if (freq_table[i].frequency == CPUFREQ_ENTRY_INVALID)
+				continue;
+			idx = i;
+			if (freq_table[i].frequency >= cur_khz)
+				break;
+		}
+		if (idx >= 0) {
+			ret = mtk_cpufreq_set_target(policy, idx);
+			if (ret) {
+				dev_err(info->cpu_dev,
+					"cpu%d: failed to apply an initial OPP: %d\n",
+					policy->cpu, ret);
+				goto free_table;
+			}
+		}
+	}
+
 	return 0;
+
+free_table:
+	dev_pm_opp_free_cpufreq_table(info->cpu_dev, &policy->freq_table);
+	return ret;
 }
 
 static void mtk_cpufreq_exit(struct cpufreq_policy *policy)
@@ -641,9 +809,39 @@ static int mtk_cpufreq_probe(struct platform_device *pdev)
 				     "failed to get mtk cpufreq platform data\n");
 
 	for_each_present_cpu(cpu) {
+		struct device *cpu_dev;
+
 		info = mtk_cpu_dvfs_info_lookup(cpu);
 		if (info)
 			continue;
+
+		/*
+		 * Skip a CPU whose node has no "operating-points-v2": its
+		 * cluster is not wired for DVFS (pre-existing behaviour).
+		 */
+		cpu_dev = get_cpu_device(cpu);
+		if (cpu_dev &&
+		    !of_property_present(cpu_dev->of_node, "operating-points-v2"))
+			continue;
+
+		/*
+		 * On a platform whose .dtsi may describe a cluster a given board
+		 * does not power (clusters_may_lack_supply, e.g. the MT6797
+		 * Cortex-A72), skip a cluster for which the board wired no
+		 * cpu-supply, so one unpowered cluster never fails the whole
+		 * probe and drops DVFS for the clusters that do work. Other
+		 * platforms keep the old behaviour, where a missing supply later
+		 * fails probe.
+		 */
+		if (cpu_dev && data->clusters_may_lack_supply &&
+		    !of_property_present(cpu_dev->of_node, "cpu-supply") &&
+		    !of_property_present(cpu_dev->of_node, "proc-supply")) {
+			dev_info(&pdev->dev,
+				 "cpu%d: no cpu-supply, leaving its cluster unmanaged\n",
+				 cpu);
+			cpumask_set_cpu(cpu, &mtk_cpufreq_skipped_cpus);
+			continue;
+		}
 
 		info = devm_kzalloc_obj(&pdev->dev, *info);
 		if (!info) {
@@ -691,6 +889,17 @@ static const struct mtk_cpufreq_platform_data mt2701_platform_data = {
 	.sram_min_volt = 0,
 	.sram_max_volt = 1150000,
 	.ccifreq_supported = false,
+};
+
+static const struct mtk_cpufreq_platform_data mt6797_platform_data = {
+	.min_volt_shift = 100000,
+	.max_volt_shift = 300000,
+	.proc_max_volt = 1200000,
+	.sram_min_volt = 1000000,
+	.sram_max_volt = 1200000,
+	.ccifreq_supported = false,
+	.firmware_pll = true,
+	.clusters_may_lack_supply = true,
 };
 
 static const struct mtk_cpufreq_platform_data mt7622_platform_data = {
@@ -749,6 +958,7 @@ static const struct mtk_cpufreq_platform_data mt8516_platform_data = {
 static const struct of_device_id mtk_cpufreq_machines[] __initconst __maybe_unused = {
 	{ .compatible = "mediatek,mt2701", .data = &mt2701_platform_data },
 	{ .compatible = "mediatek,mt2712", .data = &mt2701_platform_data },
+	{ .compatible = "mediatek,mt6797", .data = &mt6797_platform_data },
 	{ .compatible = "mediatek,mt7622", .data = &mt7622_platform_data },
 	{ .compatible = "mediatek,mt7623", .data = &mt7623_platform_data },
 	{ .compatible = "mediatek,mt7988a", .data = &mt7988_platform_data },

@@ -20,6 +20,7 @@
 
 #include "mt6735-pm-domains.h"
 #include "mt6795-pm-domains.h"
+#include "mt6797-pm-domains.h"
 #include "mt6858-pm-domains.h"
 #include "mt6893-pm-domains.h"
 #include "mt8167-pm-domains.h"
@@ -142,20 +143,22 @@ static int scpsys_sec_infra_power_on(bool on)
 static int scpsys_sram_enable(struct scpsys_domain *pd)
 {
 	u32 expected_ack, pdn_ack = pd->data->sram_pdn_ack_bits;
+	int pdn_offs = pd->data->sram_pdn_offs ? pd->data->sram_pdn_offs : pd->data->ctl_offs;
+	int ack_offs = pd->data->sram_ack_offs ? pd->data->sram_ack_offs : pd->data->ctl_offs;
 	struct scpsys *scpsys = pd->scpsys;
 	unsigned int tmp;
 	int ret;
 
 	if (MTK_SCPD_CAPS(pd, MTK_SCPD_SRAM_PDN_INVERTED)) {
-		regmap_set_bits(scpsys->base, pd->data->ctl_offs, pd->data->sram_pdn_bits);
+		regmap_set_bits(scpsys->base, pdn_offs, pd->data->sram_pdn_bits);
 		expected_ack = pdn_ack;
 	} else {
-		regmap_clear_bits(scpsys->base, pd->data->ctl_offs, pd->data->sram_pdn_bits);
+		regmap_clear_bits(scpsys->base, pdn_offs, pd->data->sram_pdn_bits);
 		expected_ack = 0;
 	}
 
 	/* Either wait until SRAM_PDN_ACK all 1 or 0 */
-	ret = regmap_read_poll_timeout(scpsys->base, pd->data->ctl_offs, tmp,
+	ret = regmap_read_poll_timeout(scpsys->base, ack_offs, tmp,
 				       (tmp & pdn_ack) == expected_ack,
 				       MTK_POLL_DELAY_US, MTK_POLL_TIMEOUT);
 	if (ret < 0)
@@ -173,6 +176,8 @@ static int scpsys_sram_enable(struct scpsys_domain *pd)
 static int scpsys_sram_disable(struct scpsys_domain *pd)
 {
 	u32 expected_ack, pdn_ack = pd->data->sram_pdn_ack_bits;
+	int pdn_offs = pd->data->sram_pdn_offs ? pd->data->sram_pdn_offs : pd->data->ctl_offs;
+	int ack_offs = pd->data->sram_ack_offs ? pd->data->sram_ack_offs : pd->data->ctl_offs;
 	struct scpsys *scpsys = pd->scpsys;
 	unsigned int tmp;
 
@@ -183,15 +188,15 @@ static int scpsys_sram_disable(struct scpsys_domain *pd)
 	}
 
 	if (MTK_SCPD_CAPS(pd, MTK_SCPD_SRAM_PDN_INVERTED)) {
-		regmap_clear_bits(scpsys->base, pd->data->ctl_offs, pd->data->sram_pdn_bits);
+		regmap_clear_bits(scpsys->base, pdn_offs, pd->data->sram_pdn_bits);
 		expected_ack = 0;
 	} else {
-		regmap_set_bits(scpsys->base, pd->data->ctl_offs, pd->data->sram_pdn_bits);
+		regmap_set_bits(scpsys->base, pdn_offs, pd->data->sram_pdn_bits);
 		expected_ack = pdn_ack;
 	}
 
 	/* Either wait until SRAM_PDN_ACK all 1 or 0 */
-	return regmap_read_poll_timeout(scpsys->base, pd->data->ctl_offs, tmp,
+	return regmap_read_poll_timeout(scpsys->base, ack_offs, tmp,
 					(tmp & pdn_ack) == expected_ack,
 					MTK_POLL_DELAY_US, MTK_POLL_TIMEOUT);
 }
@@ -992,7 +997,7 @@ generic_pm_domain *scpsys_add_one_domain(struct scpsys *scpsys, struct device_no
 		else
 			domain_is_on = scpsys_domain_is_on(pd);
 
-		if (domain_is_on)
+		if (domain_is_on && !MTK_SCPD_CAPS(pd, MTK_SCPD_OFF_AT_BOOT))
 			dev_warn(scpsys->dev,
 				 "%pOF: A default off power domain has been ON\n", node);
 	} else if (MTK_SCPD_CAPS(pd, MTK_SCPD_ALWAYS_ON)) {
@@ -1290,6 +1295,10 @@ static const struct of_device_id scpsys_of_match[] = {
 		.data = &mt6795_scpsys_data,
 	},
 	{
+		.compatible = "mediatek,mt6797-power-controller",
+		.data = &mt6797_scpsys_data,
+	},
+	{
 		.compatible = "mediatek,mt6858-power-controller",
 		.data = &mt6858_scpsys_data,
 	},
@@ -1435,6 +1444,35 @@ static int scpsys_probe(struct platform_device *pdev)
 	if (ret) {
 		dev_dbg(dev, "no power domains present\n");
 		return ret;
+	}
+
+	/*
+	 * A warm reset can leave MT6797 CONN running when its rails are
+	 * about to be disabled. Wait until all dependencies are available,
+	 * but stop it before taking any power-on references.
+	 */
+	for (unsigned int i = 0; i < num_added_pds; i++) {
+		struct scpsys_domain *pd;
+
+		pd = to_scpsys_domain(scpsys->domains[added_pds_idx[i]]);
+		if (!MTK_SCPD_CAPS(pd, MTK_SCPD_OFF_AT_BOOT))
+			continue;
+
+		/* No clock or regulator references were taken for these domains. */
+		if (!pd->data || !MTK_SCPD_CAPS(pd, MTK_SCPD_KEEP_DEFAULT_OFF) ||
+		    pd->num_clks || pd->num_subsys_clks || pd->supply) {
+			ret = -EINVAL;
+			goto err_cleanup_domains;
+		}
+
+		if (scpsys_domain_is_on(pd)) {
+			ret = scpsys_power_off_internal(pd);
+			if (ret) {
+				dev_err(dev, "%s: failed to power off at boot: %d\n",
+					pd->genpd.name, ret);
+				goto err_cleanup_domains;
+			}
+		}
 	}
 
 	/*

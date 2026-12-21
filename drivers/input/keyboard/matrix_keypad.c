@@ -28,6 +28,7 @@ struct matrix_keypad {
 	unsigned int all_cols_on_delay_us;
 	/* key debounce interval in milli-second */
 	unsigned int debounce_ms;
+	unsigned int poll_interval_ms;
 	bool drive_inactive_cols;
 
 	struct gpio_desc *row_gpios[MATRIX_MAX_ROWS];
@@ -113,39 +114,38 @@ static uint32_t read_row_state(struct matrix_keypad *keypad)
 	return row_state;
 }
 
-/*
- * This gets the keys from keyboard and reports it to input subsystem
- */
-static void matrix_keypad_scan(struct work_struct *work)
+/* Read the whole matrix into state[] (one word per column) without reporting. */
+static void matrix_keypad_read_state(struct matrix_keypad *keypad,
+				     u32 *state)
 {
-	struct matrix_keypad *keypad =
-		container_of(work, struct matrix_keypad, work.work);
-	struct input_dev *input_dev = keypad->input_dev;
-	const unsigned short *keycodes = input_dev->keycode;
-	uint32_t new_state[MATRIX_MAX_COLS];
-	int row, col, code;
-	u32 init_row_state, new_row_state;
-
-	/* read initial row state to detect changes between scan */
-	init_row_state = read_row_state(keypad);
+	int col;
 
 	/* de-activate all columns for scanning */
 	activate_all_cols(keypad, false);
 
-	memset(new_state, 0, sizeof(new_state));
+	memset(state, 0, sizeof(u32) * MATRIX_MAX_COLS);
 
 	/* assert each column and read the row status out */
 	for (col = 0; col < keypad->num_col_gpios; col++) {
 
 		activate_col(keypad, col, true);
 
-		new_state[col] = read_row_state(keypad);
+		state[col] = read_row_state(keypad);
 
 		activate_col(keypad, col, false);
 	}
+}
+
+/* Report the difference between new_state[] and the last reported state. */
+static void matrix_keypad_report_state(struct matrix_keypad *keypad,
+				       const u32 *new_state)
+{
+	struct input_dev *input_dev = keypad->input_dev;
+	const unsigned short *keycodes = input_dev->keycode;
+	int row, col, code;
 
 	for (col = 0; col < keypad->num_col_gpios; col++) {
-		uint32_t bits_changed;
+		u32 bits_changed;
 
 		bits_changed = keypad->last_key_state[col] ^ new_state[col];
 		if (bits_changed == 0)
@@ -164,8 +164,65 @@ static void matrix_keypad_scan(struct work_struct *work)
 	}
 	input_sync(input_dev);
 
-	memcpy(keypad->last_key_state, new_state, sizeof(new_state));
+	memcpy(keypad->last_key_state, new_state,
+	       sizeof(u32) * MATRIX_MAX_COLS);
+}
 
+/*
+ * This gets the keys from keyboard and reports it to input subsystem
+ */
+static void matrix_keypad_scan_matrix(struct matrix_keypad *keypad)
+{
+	u32 new_state[MATRIX_MAX_COLS];
+
+	matrix_keypad_read_state(keypad, new_state);
+	matrix_keypad_report_state(keypad, new_state);
+
+	activate_all_cols(keypad, true);
+}
+
+/* Polling-mode scan, driven by the input core's polling timer. */
+static void matrix_keypad_poll(struct input_dev *input_dev)
+{
+	struct matrix_keypad *keypad = input_get_drvdata(input_dev);
+
+	matrix_keypad_scan_matrix(keypad);
+}
+
+/* Interrupt-mode scan, run from the debounce work after a row IRQ. */
+static void matrix_keypad_scan(struct work_struct *work)
+{
+	struct matrix_keypad *keypad =
+		container_of(work, struct matrix_keypad, work.work);
+	u32 state[MATRIX_MAX_COLS], confirm[MATRIX_MAX_COLS];
+	u32 init_row_state, new_row_state;
+
+	/* read initial row state to detect changes between scan */
+	init_row_state = read_row_state(keypad);
+
+	/*
+	 * The matrix has no per-key scan diodes, so a row input can read
+	 * asserted for a single scan while a key is still bouncing - observed
+	 * on the Gemini PDA AW9523 matrix as a phantom key in the first
+	 * scanned column. Unlike the polling path, the interrupt path scans
+	 * only once per edge, so such a transient would be latched for the
+	 * whole key press. Require two identical back-to-back scans before
+	 * reporting; if they disagree the matrix has not settled, so rescan
+	 * after the debounce interval without reporting or re-enabling the
+	 * row IRQs.
+	 */
+	matrix_keypad_read_state(keypad, state);
+	matrix_keypad_read_state(keypad, confirm);
+	if (memcmp(state, confirm, sizeof(state))) {
+		activate_all_cols(keypad, true);
+		guard(spinlock_irq)(&keypad->lock);
+		if (likely(!keypad->stopped))
+			schedule_delayed_work(&keypad->work,
+					      msecs_to_jiffies(keypad->debounce_ms));
+		return;
+	}
+
+	matrix_keypad_report_state(keypad, state);
 	activate_all_cols(keypad, true);
 
 	/* Enable IRQs again */
@@ -242,6 +299,16 @@ static void matrix_keypad_stop(struct input_dev *dev)
 	disable_row_irqs(keypad);
 }
 
+static void matrix_keypad_cancel_work(void *data)
+{
+	struct matrix_keypad *keypad = data;
+
+	scoped_guard(spinlock_irq, &keypad->lock) {
+		keypad->stopped = true;
+	}
+	cancel_delayed_work_sync(&keypad->work);
+}
+
 static void matrix_keypad_enable_wakeup(struct matrix_keypad *keypad)
 {
 	int i;
@@ -268,6 +335,10 @@ static int matrix_keypad_suspend(struct device *dev)
 	struct platform_device *pdev = to_platform_device(dev);
 	struct matrix_keypad *keypad = platform_get_drvdata(pdev);
 
+	/* Polling mode is driven by the freezable input-core timer. */
+	if (keypad->poll_interval_ms)
+		return 0;
+
 	guard(mutex)(&keypad->input_dev->mutex);
 
 	if (input_device_enabled(keypad->input_dev))
@@ -283,6 +354,10 @@ static int matrix_keypad_resume(struct device *dev)
 {
 	struct platform_device *pdev = to_platform_device(dev);
 	struct matrix_keypad *keypad = platform_get_drvdata(pdev);
+
+	/* Polling mode is driven by the freezable input-core timer. */
+	if (keypad->poll_interval_ms)
+		return 0;
 
 	guard(mutex)(&keypad->input_dev->mutex);
 
@@ -424,6 +499,8 @@ static int matrix_keypad_probe(struct platform_device *pdev)
 				 &keypad->col_scan_delay_us);
 	device_property_read_u32(&pdev->dev, "all-cols-on-delay-us",
 				 &keypad->all_cols_on_delay_us);
+	device_property_read_u32(&pdev->dev, "poll-interval",
+				 &keypad->poll_interval_ms);
 
 	err = matrix_keypad_init_gpio(pdev, keypad);
 	if (err)
@@ -431,14 +508,22 @@ static int matrix_keypad_probe(struct platform_device *pdev)
 
 	keypad->row_shift = get_count_order(keypad->num_col_gpios);
 
-	err = matrix_keypad_setup_interrupts(pdev, keypad);
-	if (err)
-		return err;
-
 	input_dev->name		= pdev->name;
 	input_dev->id.bustype	= BUS_HOST;
-	input_dev->open		= matrix_keypad_start;
-	input_dev->close	= matrix_keypad_stop;
+
+	if (keypad->poll_interval_ms) {
+		err = input_setup_polling(input_dev, matrix_keypad_poll);
+		if (err)
+			return err;
+		input_set_poll_interval(input_dev, keypad->poll_interval_ms);
+	} else {
+		input_dev->open	 = matrix_keypad_start;
+		input_dev->close = matrix_keypad_stop;
+
+		err = matrix_keypad_setup_interrupts(pdev, keypad);
+		if (err)
+			return err;
+	}
 
 	err = matrix_keypad_build_keymap(NULL, NULL,
 					 keypad->num_row_gpios,
@@ -455,6 +540,11 @@ static int matrix_keypad_probe(struct platform_device *pdev)
 	input_set_capability(input_dev, EV_MSC, MSC_SCAN);
 	input_set_drvdata(input_dev, keypad);
 
+	err = devm_add_action_or_reset(&pdev->dev, matrix_keypad_cancel_work,
+				       keypad);
+	if (err)
+		return err;
+
 	err = input_register_device(keypad->input_dev);
 	if (err)
 		return err;
@@ -462,9 +552,17 @@ static int matrix_keypad_probe(struct platform_device *pdev)
 	wakeup = device_property_read_bool(&pdev->dev, "wakeup-source") ||
 		 /* legacy */
 		 device_property_read_bool(&pdev->dev, "linux,wakeup");
+	if (wakeup && keypad->poll_interval_ms) {
+		dev_warn(&pdev->dev, "polling mode cannot wake the system\n");
+		wakeup = false;
+	}
 	device_init_wakeup(&pdev->dev, wakeup);
 
 	platform_set_drvdata(pdev, keypad);
+
+	if (keypad->poll_interval_ms)
+		dev_info(&pdev->dev, "polling mode, interval %u ms\n",
+			 keypad->poll_interval_ms);
 
 	return 0;
 }

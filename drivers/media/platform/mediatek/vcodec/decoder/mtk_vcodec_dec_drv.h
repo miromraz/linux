@@ -23,6 +23,7 @@
 
 enum mtk_vcodec_dec_chip_name {
 	MTK_VDEC_INVAL = 0,
+	MTK_VDEC_MT6797 = 6797,
 	MTK_VDEC_MT8173 = 8173,
 	MTK_VDEC_MT8183 = 8183,
 	MTK_VDEC_MT8186 = 8186,
@@ -107,6 +108,7 @@ struct vdec_pic_info {
  *
  * @is_subdev_supported: whether support parent-node architecture(subdev)
  * @uses_stateless_api: whether the decoder uses the stateless API with requests
+ * @no_firmware: the CPU programs the hardware, there is no VPU or SCP firmware
  */
 struct mtk_vcodec_dec_pdata {
 	void (*init_vdec_params)(struct mtk_vcodec_dec_ctx *ctx);
@@ -128,6 +130,7 @@ struct mtk_vcodec_dec_pdata {
 
 	bool is_subdev_supported;
 	bool uses_stateless_api;
+	bool no_firmware;
 };
 
 /**

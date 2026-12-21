@@ -115,7 +115,8 @@
 #define CLK_APMIXED_VDECPLL			8
 #define CLK_APMIXED_APLL1			9
 #define CLK_APMIXED_APLL2			10
-#define CLK_APMIXED_NR				11
+#define CLK_APMIXED_SSUSB_REF			11
+#define CLK_APMIXED_NR				12
 
 /* INFRA_SYS */
 #define	CLK_INFRA_PMIC_TMR			1
@@ -211,6 +212,16 @@
 #define	CLK_IMG_LARB6				4
 #define	CLK_IMG_NR				5
 
+/* CAM_SYS */
+#define CLK_CAM_CAMSV2				1
+#define CLK_CAM_CAMSV1				2
+#define CLK_CAM_CAMSV0				3
+#define CLK_CAM_SENINF				4
+#define CLK_CAM_CAMTG				5
+#define CLK_CAM_CAMSYS				6
+#define CLK_CAM_LARB2				7
+#define CLK_CAM_NR				8
+
 /* MM_SYS */
 #define	CLK_MM_SMI_COMMON			1
 #define	CLK_MM_SMI_LARB0			2
@@ -256,6 +267,19 @@
 #define	CLK_MM_DSI1_INTERFACE_CLOCK		42
 #define	CLK_MM_NR				43
 
+/* MJC_SYS */
+#define CLK_MJC_SMI_LARB			1
+#define CLK_MJC_TOP_CLK_0			2
+#define CLK_MJC_TOP_CLK_1			3
+#define CLK_MJC_TOP_CLK_2			4
+#define CLK_MJC_FAKE_ENGINE			5
+#define CLK_MJC_LARB4_ASIF			6
+#define CLK_MJC_NR				7
+
+/* MFG_SYS */
+#define CLK_MFG_BG3D				1
+#define CLK_MFG_NR				2
+
 /* VDEC_SYS */
 #define	CLK_VDEC_CKEN_ENG			1
 #define	CLK_VDEC_ACTIVE				2
@@ -269,5 +293,15 @@
 #define	CLK_VENC_2				3
 #define	CLK_VENC_3				4
 #define	CLK_VENC_NR				5
+
+/* MCU_SYS (MCUMIXED: per-cluster ARMPLLs and their clock muxes) */
+#define CLK_MCU_ARMPLL_LL			1
+#define CLK_MCU_ARMPLL_L			2
+#define CLK_MCU_CCIPLL				3
+#define CLK_MCU_ARMPLLDIV_LL			4
+#define CLK_MCU_ARMPLLDIV_L			5
+#define CLK_MCU_ARMPLLDIV_CCI			6
+#define CLK_MCU_ARMPLL_B			7
+#define CLK_MCU_ARMPLLDIV_B			8
 
 #endif /* _DT_BINDINGS_CLK_MT6797_H */
