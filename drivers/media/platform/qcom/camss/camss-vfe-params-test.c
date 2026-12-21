@@ -463,14 +463,38 @@ static void params_test_late_commit(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, t->last_sequence, 9u);
 	KUNIT_EXPECT_EQ(test, t->faults, 0);
 
-	/* Only one SOF may pass without the RUP. */
+	/* Missed by one SOF, then the next is read before its RUP. */
 	list_add_tail(&t->buf.list, &line->params.pending);
 	params_upload_work(&line->params.upload_work);
 	line->output.pix.sof_sequence = 10;
 	vfe_params_irq(line, 0, 0, 600, VFE_PARAMS_IRQ_END);
 	vfe_params_irq(line, 0, 10, 700, VFE_PARAMS_IRQ_SOF);
 	vfe_params_irq(line, 0, 11, 800, VFE_PARAMS_IRQ_SOF);
-	KUNIT_EXPECT_EQ(test, t->faults, 1);
+	KUNIT_EXPECT_EQ(test, line->params.phase, VFE_PARAMS_RUP);
+	vfe_params_irq(line, 0, 0, 810, VFE_PARAMS_IRQ_RUP);
+	KUNIT_EXPECT_EQ(test, line->params.phase, VFE_PARAMS_IDLE);
+	KUNIT_EXPECT_EQ(test, t->last_sequence, 11u);
+	KUNIT_EXPECT_EQ(test, t->faults, 0);
+}
+
+/* The RUP raised after the SOF was read arrives in an IRQ of its own. */
+static void params_test_split_ack(struct kunit *test)
+{
+	struct params_test *t = test->priv;
+	struct vfe_line *line = params_test_line(t);
+
+	params_test_live_begin(test);
+	vfe_params_irq(line, 0, 0, 100, VFE_PARAMS_IRQ_END);
+	vfe_params_irq(line, 0, 7, 200, VFE_PARAMS_IRQ_SOF);
+	KUNIT_EXPECT_EQ(test, t->returned, 0);
+	KUNIT_EXPECT_EQ(test, line->params.active_bank, 0);
+	vfe_params_irq(line, 0, 0, 390, VFE_PARAMS_IRQ_RUP);
+	KUNIT_EXPECT_EQ(test, line->params.phase, VFE_PARAMS_IDLE);
+	KUNIT_EXPECT_EQ(test, line->params.active_bank, 1);
+	KUNIT_EXPECT_EQ(test, t->returned, 1);
+	KUNIT_EXPECT_EQ(test, t->last_sequence, 7u);
+	KUNIT_EXPECT_EQ(test, t->state, VB2_BUF_STATE_DONE);
+	KUNIT_EXPECT_EQ(test, t->faults, 0);
 }
 
 static void params_test_wrong_ack_sequence(struct kunit *test)
@@ -550,6 +574,11 @@ static void params_test_missing_ack(struct kunit *test)
 	params_test_live_begin(test);
 	vfe_params_irq(line, 0, 0, 100, VFE_PARAMS_IRQ_END);
 	vfe_params_irq(line, 0, 7, 200, VFE_PARAMS_IRQ_SOF);
+	vfe_params_irq(line, 0, 8, 300, VFE_PARAMS_IRQ_SOF);
+	KUNIT_EXPECT_EQ(test, t->faults, 0);
+	/* A RUP that never comes ends the capture at the timeout. */
+	line->params.deadline = jiffies - 1;
+	params_timeout_work(&line->params.timeout_work.work);
 	KUNIT_EXPECT_EQ(test, t->faults, 1);
 	KUNIT_EXPECT_EQ(test, t->state, VB2_BUF_STATE_ERROR);
 	KUNIT_EXPECT_EQ(test, t->returned, 1);
@@ -1524,6 +1553,7 @@ static struct kunit_case params_tests[] = {
 	KUNIT_CASE(params_test_cancel_ready),
 	KUNIT_CASE(params_test_cancel_committed_bank),
 	KUNIT_CASE(params_test_missing_ack),
+	KUNIT_CASE(params_test_split_ack),
 	KUNIT_CASE(params_test_separate_ack),
 	KUNIT_CASE(params_test_boundary_race),
 	KUNIT_CASE(params_test_timeout),
