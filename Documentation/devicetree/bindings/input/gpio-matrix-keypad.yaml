@@ -67,6 +67,13 @@ properties:
       Drive inactive columns during scan,
       default is to turn inactive columns into inputs.
 
+  confirm-scan:
+    type: boolean
+    description:
+      The rows can read a key that is not pressed while the contacts of
+      another one settle, for longer than a fixed debounce delay covers.
+      A scan is only valid when a second one right after it reads the same.
+
   wakeup-source: true
 
 required:
