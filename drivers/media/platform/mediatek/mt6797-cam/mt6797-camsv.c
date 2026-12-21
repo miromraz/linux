@@ -645,6 +645,9 @@ static void camsv_fill_fmt(struct mt6797_camsv *cam,
 			      CAMSV_MAX_HEIGHT);
 	fmt->field = V4L2_FIELD_NONE;
 	fmt->colorspace = V4L2_COLORSPACE_RAW;
+	fmt->ycbcr_enc = V4L2_YCBCR_ENC_DEFAULT;
+	fmt->quantization = V4L2_QUANTIZATION_DEFAULT;
+	fmt->xfer_func = V4L2_XFER_FUNC_DEFAULT;
 	fmt->bytesperline = camsv_bytesperline(cam, fmt->width);
 	fmt->sizeimage = fmt->bytesperline * fmt->height;
 }
@@ -870,6 +873,9 @@ static int camsv_set_fmt(struct v4l2_subdev *sd,
 				 CAMSV_MAX_HEIGHT);
 	format->field = V4L2_FIELD_NONE;
 	format->colorspace = V4L2_COLORSPACE_RAW;
+	format->ycbcr_enc = V4L2_YCBCR_ENC_DEFAULT;
+	format->quantization = V4L2_QUANTIZATION_DEFAULT;
+	format->xfer_func = V4L2_XFER_FUNC_DEFAULT;
 
 	*v4l2_subdev_state_get_format(state, CAMSV_PAD_SINK) = *format;
 	*v4l2_subdev_state_get_format(state, CAMSV_PAD_SOURCE) = *format;
