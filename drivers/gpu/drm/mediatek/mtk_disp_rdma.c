@@ -77,7 +77,7 @@ static const u32 mt8173_formats[] = {
 
 struct mtk_disp_rdma_data {
 	unsigned int fifo_size;
-	bool golden_setting;
+	bool ultra_from_mode;
 	const u32 *formats;
 	size_t num_formats;
 };
@@ -202,34 +202,32 @@ void mtk_rdma_stop(struct device *dev)
 }
 
 /*
- * Vendor "golden" ultra/pre-ultra thresholds for a direct-link (OVL -> RDMA)
- * real-time path, as computed by the MT6797 BSP: thresholds are in 16-byte
- * FIFO entries and are derived from the rate at which the display drains the
- * FIFO. The fill rate assumes the 450 MHz mmsys clock.
+ * Compute the FIFO levels at which the RDMA raises the priority of its memory
+ * requests (pre-ultra and ultra) when it is fed directly by the OVL. A level is
+ * the number of 16-byte entries that the display drains in a given time.
+ *
+ * The formulas and times are those of rdma_set_ultra_l() in the MT6797 vendor
+ * kernel, there is no other documentation.
  */
-static void mtk_rdma_golden_setting(struct mtk_disp_rdma *rdma,
-				    unsigned int width, unsigned int height,
-				    unsigned int vrefresh, unsigned int bpp,
-				    unsigned int fifo_size,
-				    struct cmdq_pkt *cmdq_pkt)
+static void mtk_rdma_set_ultra(struct mtk_disp_rdma *rdma,
+			       unsigned int width, unsigned int height,
+			       unsigned int vrefresh, unsigned int bpp,
+			       unsigned int fifo_size,
+			       struct cmdq_pkt *cmdq_pkt)
 {
+	/* The vendor formula for the 450 MHz mmsys clock */
 	const int fill_rate = 960 * 450 * 3 / 16;
 	unsigned int fifo = fifo_size / 16;
 	unsigned int consume, pre_low, pre_high, ultra_low, sodi_high;
 	unsigned int issue, valid;
 	int left;
 
-	/*
-	 * Floor the frame rate used for the thresholds, as the vendor BSP
-	 * does (ddp_rdma_ex.c): any mode below 75 Hz is computed as 60 Hz.
-	 * The Gemini panel mode is ~57 Hz; using its real refresh gives
-	 * ultra/pre-ultra thresholds below the vendor values (less margin).
-	 */
-	if (vrefresh < 75)
-		vrefresh = 60;
+	/* Slower modes keep the margin of a 60 Hz mode. */
+	vrefresh = max(vrefresh, 60);
 
 	/* FIFO entries drained per ms, with 20% blanking overhead */
 	consume = width * height / 8000 * vrefresh * bpp * 3 / 40;
+	/* Entries drained in 6, 7 and 4 us */
 	pre_low = DIV_ROUND_UP(6 * consume, 1000);
 	pre_high = DIV_ROUND_UP(7 * consume, 1000);
 	ultra_low = DIV_ROUND_UP(4 * consume, 1000);
@@ -284,10 +282,10 @@ void mtk_rdma_config(struct device *dev, unsigned int width,
 	      RDMA_OUTPUT_VALID_FIFO_THRESHOLD(threshold);
 	mtk_ddp_write(cmdq_pkt, reg, &rdma->cmdq_reg, rdma->regs, DISP_REG_RDMA_FIFO_CON);
 
-	if (rdma->data->golden_setting)
-		mtk_rdma_golden_setting(rdma, width, height, vrefresh,
-					bpc ? bpc * 3 : 24, rdma_fifo_size,
-					cmdq_pkt);
+	if (rdma->data->ultra_from_mode)
+		mtk_rdma_set_ultra(rdma, width, height, vrefresh,
+				   bpc ? bpc * 3 : 24, rdma_fifo_size,
+				   cmdq_pkt);
 }
 
 static unsigned int rdma_fmt_convert(struct mtk_disp_rdma *rdma,
@@ -493,7 +491,7 @@ static const struct mtk_disp_rdma_data mt2701_rdma_driver_data = {
 
 static const struct mtk_disp_rdma_data mt6797_rdma_driver_data = {
 	.fifo_size = SZ_8K,
-	.golden_setting = true,
+	.ultra_from_mode = true,
 	.formats = mt8173_formats,
 	.num_formats = ARRAY_SIZE(mt8173_formats),
 };
