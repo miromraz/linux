@@ -92,7 +92,14 @@ struct mtk_wdt_data {
 	const u8 *toprgu_sw_rst_tb;
 	const int toprgu_sw_rst_num;
 	const bool has_swsysrst_en;
+	/*
+	 * Set MODE bit 4 while the watchdog runs and on restart. MediaTek's
+	 * boot loader calls the bit reserved in the hardware and uses it as a
+	 * flag: when it is clear after a watchdog reset, the boot loader wants
+	 * the power key held before it boots.
+	 */
 	const bool use_auto_restart;
+	/* 0 for the default */
 	const unsigned int restart_priority;
 };
 
@@ -115,6 +122,11 @@ static const struct mtk_wdt_data mt6795_data = {
 static const struct mtk_wdt_data mt6797_data = {
 	.toprgu_sw_rst_num = MT6797_TOPRGU_SW_RST_NUM,
 	.use_auto_restart = true,
+	/*
+	 * The PSCI restart handler has priority 129, but SYSTEM_RESET does not
+	 * reset the MT6797: MediaTek's kernel leaves the call out on this SoC
+	 * and restarts through the watchdog. Always go first.
+	 */
 	.restart_priority = 255,
 };
 
