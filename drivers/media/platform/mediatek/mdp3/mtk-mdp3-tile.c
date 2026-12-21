@@ -7,13 +7,11 @@
  * them in the kernel for the path RDMA0 -> RSZ0 -> WROT0: one row of
  * full-height vertical stripes, no crop.
  *
- * The tile rules follow the stock MT6797 libdpframework behaviour as
- * transcribed in the reference model tilemodel.py (tile caps, PRZ flags,
- * corner-aligned sampling, WROT rotation/flip addressing). The scaler
- * back/forward functions are those of MediaTek's GPL-2.0 MML
+ * The tile rules (tile width limits, scaler flags, corner-aligned sampling,
+ * WROT rotation/flip addressing) follow the vendor MT6797 libdpframework.
+ * The scaler back/forward functions are those of MediaTek's GPL-2.0 MML
  * DpTileScaler.c with the MT6797 flags YUV422 = 0, YUV422_VER_2 = 0,
- * 6N_TAP_CUB_ACC = 1. Every value below must stay equal to tilemodel.py;
- * the offline check compares them.
+ * 6N_TAP_CUB_ACC = 1.
  *
  * Scaler back/forward functions: Copyright (c) 2021 MediaTek Inc.
  */
@@ -28,7 +26,7 @@
 #define TILE_MAXDIM		0x1fff
 #define TILE_MAX_SUBFRMS	IMG_MAX_SUBFRAMES_8183
 
-/* MMSYS_CONFIG routing for RDMA0 -> PRZ0 -> WROT0 (stock DpPathConnection) */
+/* MMSYS_CONFIG routing for RDMA0 -> PRZ0 -> WROT0 */
 #define MMSYS_RDMA0_MOUT_EN	0x020
 #define MMSYS_PRZ0_MOUT_EN	0x024
 #define MMSYS_PRZ0_SEL_IN	0x04c
@@ -48,7 +46,7 @@ struct tile_scl {
 	u32 tbl;
 };
 
-/* One tile along one axis; names follow tilemodel.py axis() */
+/* One tile along one axis */
 struct tile_win {
 	s32 r_is, r_ie;		/* RDMA input */
 	s32 r_os, r_oe;		/* RDMA output = RSZ input */
@@ -119,8 +117,8 @@ static u64 f32_round(u64 m, int *k)
 }
 
 /*
- * Stock computes the steps in float32: floor(f32(f32(n / d) + a / 2^as)).
- * Reproduce that exactly; for d <= 8191 the quotient is never close enough
+ * The hardware coefficients expect steps rounded as float32:
+ * floor(f32(f32(n / d) + a / 2^as)). Reproduce that exactly in integers; for d <= 8191 the quotient is never close enough
  * to a rounding boundary for double rounding to matter.
  */
 static s64 f32_step(u64 n, u64 d, u64 a, int as)
@@ -332,8 +330,8 @@ static s32 align_down_end(s32 xe, s32 c)
 }
 
 /*
- * One tile along one axis (tilemodel.py axis()): backward from the WROT
- * output window to the RDMA input window, then forward again.
+ * One tile along one axis: backward from the WROT output window to the RDMA
+ * input window, then forward again.
  * A cap of 0 means no cap.
  */
 static void tile_axis(const struct tile_frame *fr, const struct tile_scl *a,
@@ -404,7 +402,7 @@ static void tile_axis(const struct tile_frame *fr, const struct tile_scl *a,
 	w->w_oe = w->w_ie > w->w_oe ? w->w_oe : align_down_end(w->w_ie, wc);
 }
 
-/* WROT VIDO_CTRL: format, swap, rotation, flip, UV_XSEL/YSEL (stock table) */
+/* WROT VIDO_CTRL: format, swap, rotation, flip, UV_XSEL/YSEL */
 static u32 tile_vido_ctrl(const struct tile_fmt *df, u32 rot, bool flip)
 {
 	u32 v = df->hw | df->swap << 8 | 0x1000 | 0x4000 | (rot / 90) << 20 |
@@ -463,7 +461,7 @@ int mdp_tile_gen_config(const struct img_ipi_frameparam *param,
 			const struct mdp_tile_ids *ids,
 			struct img_config *config, struct mdp_tile_info *info)
 {
-	/* stock tables: RDMA RGB->YUV and WROT YUV->RGB matrix selects */
+	/* RDMA RGB->YUV and WROT YUV->RGB matrix selects, by profile */
 	static const u32 rdma_sel[3] = { 2, 3, 0 };
 	static const u32 wrot_sel[3] = { 6, 7, 4 };
 	/* WROT YUV->YUV select by [out profile][in profile] */
@@ -497,7 +495,7 @@ int mdp_tile_gen_config(const struct img_ipi_frameparam *param,
 	    src_w > TILE_MAXDIM || src_h > TILE_MAXDIM ||
 	    dst_w > TILE_MAXDIM || dst_h > TILE_MAXDIM)
 		return -EINVAL;
-	/* ponytail: no crop yet (G13); crop splits between RDMA and RSZ */
+	/* no crop yet: it would have to be split between RDMA and RSZ */
 	if (out->crop.left || out->crop.top || out->crop.width != src_w ||
 	    out->crop.height != src_h || out->crop.left_subpix ||
 	    out->crop.top_subpix || out->crop.width_subpix ||
@@ -645,7 +643,7 @@ int mdp_tile_gen_config(const struct img_ipi_frameparam *param,
 		ws->src = tile_wh(xa.w_is, xa.w_ie, ya.w_is, ya.w_ie);
 		ws->clip = tile_wh(xa.w_os, xa.w_oe, ya.w_os, ya.w_oe);
 		ws->clip_ofst = xa.wbias | ya.wbias << 16;
-		/* stock leaves the line count 0 (lane G Q3) */
+		/* the line count stays 0 */
 		ws->main_buf = (u32)(xa.w_oe - xa.w_os + 1) << 16;
 		switch (rot) {
 		case 0:
