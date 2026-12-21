@@ -16,19 +16,8 @@ struct mdp_tile_ids {
 	u8 mmsys_subsys;
 };
 
-/* Frame-level results, for logs and the offline check */
-struct mdp_tile_info {
-	u32 pw, ph;	/* RSZ output = WROT input, pre-rotation */
-	bool bypass;
-	u8 hmode, vmode;
-	u32 hstep, vstep;
-	u32 ctrl1;
-	u32 rdma_cap, prz_out_cap, wrot_cap;
-	u32 num;
-};
-
 int mdp_tile_gen_config(const struct img_ipi_frameparam *param,
 			const struct mdp_tile_ids *ids,
-			struct img_config *config, struct mdp_tile_info *info);
+			struct img_config *config);
 
 #endif  /* __MTK_MDP3_TILE_H__ */

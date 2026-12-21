@@ -35,9 +35,7 @@
 struct tile_fmt {
 	u32 hw, swap;
 	u32 bpp;	/* bytes per pixel, plane 0 */
-	u32 buv;	/* bytes per chroma sample, plane 1 (0: one plane) */
-	u32 hs, vs;	/* chroma subsampling shifts */
-	bool rgb;
+	bool rgb;	/* one RGB plane, otherwise NV12 or NV21 */
 };
 
 struct tile_scl {
@@ -52,7 +50,7 @@ struct tile_win {
 	s32 r_os, r_oe;		/* RDMA output = RSZ input */
 	s32 rbias;
 	s32 p_os, p_oe;		/* RSZ output */
-	s32 off, sp, coff, csp;	/* RSZ luma/chroma integer/subpixel offset */
+	s32 off, sp;		/* RSZ integer/subpixel offset, luma and chroma */
 	s32 w_is, w_ie;		/* WROT input */
 	s32 w_os, w_oe;		/* WROT output */
 	s32 wbias;
@@ -66,30 +64,17 @@ struct tile_frame {
 
 static int tile_get_fmt(u32 c, struct tile_fmt *f)
 {
-	u32 planes = MDP_COLOR_GET_PLANE_COUNT(c);
-
-	if (MDP_COLOR_IS_COMPRESS(c) || MDP_COLOR_IS_10BIT_PACKED(c) ||
-	    MDP_COLOR_IS_UFP(c) || MDP_COLOR_IS_BLOCK_MODE(c) ||
-	    MDP_COLOR_IS_INTERLACED(c))
-		return -EINVAL;
-
 	f->hw = MDP_COLOR_GET_HW_FORMAT(c);
 	f->swap = MDP_COLOR_IS_SWAPPED(c);
 	f->bpp = MDP_COLOR_BITS_PER_PIXEL(c) / 8;
-	f->hs = MDP_COLOR_GET_H_SUBSAMPLE(c);
-	f->vs = MDP_COLOR_GET_V_SUBSAMPLE(c);
 	f->rgb = MDP_COLOR_IS_RGB(c);
 
-	/* ponytail: RGB and NV12/NV21 only; I420/YUYV/422 need their caps */
-	if (f->rgb && planes == 1) {
-		f->buv = 0;
-		return 0;
-	}
-	if (MDP_COLOR_IS_YUV(c) && planes == 2 && f->hs == 1 && f->vs == 1) {
-		f->buv = 2;
-		return 0;
-	}
-	return -EINVAL;
+	/* RGB and NV12/NV21 only: the tile limits below are for these */
+	if (!f->rgb && (MDP_COLOR_GET_PLANE_COUNT(c) != 2 ||
+			MDP_COLOR_GET_H_SUBSAMPLE(c) != 1 ||
+			MDP_COLOR_GET_V_SUBSAMPLE(c) != 1))
+		return -EINVAL;
+	return 0;
 }
 
 static s64 tdiv(s64 a, s64 b)
@@ -162,166 +147,100 @@ static void tile_rsz_axis(u32 n_in, u32 n_out, struct tile_scl *s)
 	}
 }
 
-static s64 norm_sub(s64 sub, s64 mul)
+/*
+ * The scaler's back functions give the input window that an output window
+ * needs, the forward functions the last output column an input window gives
+ * and the offset of the first one. There is no crop, so both start at 0.
+ */
+static void back_6tap(const struct tile_scl *a, s64 os, s64 oe, s64 in_max,
+		      s64 *i_s, s64 *i_e)
 {
-	if (sub < 0)
-		sub = -0xfffff;
-	return (sub * mul) >> 20;
+	s64 t = os * a->step;
+
+	*i_s = t < 3 * a->prec ? 0 : tdiv(t, a->prec) - 3;
+	t = oe * a->step + 3 * a->prec;
+	*i_e = t > in_max * a->prec ? in_max : tdiv(t, a->prec);
 }
 
-static void back_6tap(s64 os, s64 oe, s64 step, s64 prec, s64 crop, s64 sub,
-		      s64 in_max, int align, s64 *i_s, s64 *i_e)
+static s64 fwd_6tap(const struct tile_scl *a, s64 i_s, s64 i_e, s64 in_max,
+		    s64 out_max, s64 bos, struct tile_win *w)
 {
-	s64 s = norm_sub(sub, prec);
-	s64 t = os * step + crop * prec + s;
+	s64 t, o_e = out_max;
 
-	if (t < 3 * prec) {
-		*i_s = 0;
-	} else {
-		*i_s = tdiv(t, prec) - 3;
-		if ((*i_s & 1) && align != 1)
-			(*i_s)--;
+	if (i_e != in_max) {
+		t = (i_e - 2) * a->prec;
+		o_e = tdiv(t, a->step);
+		if (o_e * a->step == t)
+			o_e--;
 	}
-	t = oe * step + crop * prec + s + 3 * prec;
-	if (t > in_max * prec) {
+	t = bos * a->step - i_s * a->prec;
+	w->off = tdiv(t, a->prec);
+	w->sp = t - w->off * a->prec;
+	if (w->sp < 0) {
+		w->off--;
+		w->sp += a->prec;
+	}
+	return min(o_e, out_max);
+}
+
+static void back_src_acc(const struct tile_scl *a, s64 os, s64 oe, s64 in_max,
+			 s64 *i_s, s64 *i_e)
+{
+	s64 t = os * a->prec * 2 + a->step;
+
+	*i_s = t <= a->prec ? 0 : tdiv(t - a->prec, 2 * a->step);
+	t = oe * a->prec * 2 + a->step + a->prec;
+	if (t >= 2 * a->step * in_max) {
 		*i_e = in_max;
 	} else {
-		*i_e = tdiv(t, prec);
-		if (!(*i_e & 1) && align != 1)
-			(*i_e)++;
-	}
-}
-
-static void fwd_6tap(s64 i_s, s64 i_e, s64 in_max, s64 step, s64 prec,
-		     s64 crop, s64 sub, s64 out_max, int align, s64 bos,
-		     struct tile_win *w, s64 *o_e)
-{
-	s64 s = norm_sub(sub, prec);
-	s64 t, off, sp;
-
-	if (i_e == in_max) {
-		*o_e = out_max;
-	} else {
-		t = (i_e - 2 - crop) * prec - s;
-		*o_e = tdiv(t, step);
-		if (*o_e * step == t)
-			(*o_e)--;
-		if (!(*o_e & 1) && align != 1)
-			(*o_e)--;
-	}
-	t = bos * step + crop * prec + s - i_s * prec;
-	off = tdiv(t, prec);
-	sp = t - off * prec;
-	if (sp < 0) {
-		off--;
-		sp += prec;
-	}
-	w->off = off;
-	w->sp = sp;
-	w->coff = align == 1 ? off : off >> 1;
-	w->csp = (align == 1 || !(off & 1)) ? sp : sp + prec;
-	*o_e = min(*o_e, out_max);
-}
-
-static void back_src_acc(s64 os, s64 oe, s64 step, s64 prec, s64 crop,
-			 s64 sub, s64 in_max, int align, s64 *i_s, s64 *i_e)
-{
-	s64 s = norm_sub(sub, step);
-	s64 t = os * prec + crop * step + s;
-	s64 n;
-
-	if (t * 2 + step <= prec) {
-		*i_s = 0;
-	} else {
-		*i_s = tdiv(t * 2 + step - prec, 2 * step);
-		if ((*i_s & 1) && align != 1)
-			(*i_s)--;
-	}
-	t = oe * prec + crop * step + s;
-	if (t * 2 + step + prec >= 2 * step * in_max) {
-		*i_e = in_max;
-	} else {
-		n = t * 2 + step + prec;
-		*i_e = tdiv(n, 2 * step);
-		if (*i_e * 2 * step == n)
+		*i_e = tdiv(t, 2 * a->step);
+		if (*i_e * 2 * a->step == t)
 			(*i_e)--;
-		if (!(*i_e & 1) && align != 1)
-			(*i_e)++;
 	}
 }
 
-static void fwd_src_acc(s64 i_s, s64 i_e, s64 in_max, s64 step, s64 prec,
-			s64 crop, s64 sub, s64 out_max, int align, s64 bos,
-			struct tile_win *w, s64 *o_e)
+static s64 fwd_src_acc(const struct tile_scl *a, s64 i_s, s64 i_e, s64 in_max,
+		       s64 out_max, s64 bos, struct tile_win *w)
 {
-	s64 s = norm_sub(sub, step);
-	s64 t, off;
+	s64 t, o_e = out_max;
 
-	if (i_e >= in_max) {
-		*o_e = out_max;
-	} else {
-		t = i_e * step + (step >> 1) - crop * step - s;
-		*o_e = tdiv(t * 2 - prec, 2 * prec);
-		if (!(*o_e & 1) && align != 1)
-			(*o_e)--;
+	if (i_e < in_max) {
+		t = i_e * a->step + (a->step >> 1);
+		o_e = tdiv(t * 2 - a->prec, 2 * a->prec);
 	}
-	t = bos * prec + crop * step + s - i_s * step;
-	off = tdiv(t, prec);
-	w->off = off;
-	w->coff = off;
-	w->sp = t - off * prec;
-	w->csp = w->sp;
-	*o_e = min(*o_e, out_max);
+	t = bos * a->prec - i_s * a->step;
+	w->off = tdiv(t, a->prec);
+	w->sp = t - w->off * a->prec;
+	return min(o_e, out_max);
 }
 
-static void back_cub_acc(s64 os, s64 oe, s64 step, s64 prec, s64 crop,
-			 s64 sub, s64 in_max, int align, s64 *i_s, s64 *i_e)
+static void back_cub_acc(const struct tile_scl *a, s64 os, s64 oe, s64 in_max,
+			 s64 *i_s, s64 *i_e)
 {
-	s64 s = norm_sub(sub, step);
-	s64 t = os * prec + crop * step + s;
-	s64 n;
+	s64 t = os * a->prec;
 
-	if (t < 3 * prec) {
-		*i_s = 0;
-	} else {
-		*i_s = tdiv(t - 3 * prec, step);
-		if ((*i_s & 1) && align != 1)
-			(*i_s)--;
-	}
-	t = oe * prec + crop * step + s;
-	if (t + step + 3 * prec >= in_max * step) {
+	*i_s = t < 3 * a->prec ? 0 : tdiv(t - 3 * a->prec, a->step);
+	t = oe * a->prec + a->step + 3 * a->prec;
+	if (t >= in_max * a->step) {
 		*i_e = in_max;
 	} else {
-		n = t + step + 3 * prec;
-		*i_e = tdiv(n, step);
-		if (*i_e * step == n)
+		*i_e = tdiv(t, a->step);
+		if (*i_e * a->step == t)
 			(*i_e)--;
-		if (!(*i_e & 1) && align != 1)
-			(*i_e)++;
 	}
 }
 
-static void fwd_cub_acc(s64 i_s, s64 i_e, s64 in_max, s64 step, s64 prec,
-			s64 crop, s64 sub, s64 out_max, int align, s64 bos,
-			struct tile_win *w, s64 *o_e)
+static s64 fwd_cub_acc(const struct tile_scl *a, s64 i_s, s64 i_e, s64 in_max,
+		       s64 out_max, s64 bos, struct tile_win *w)
 {
-	s64 s = norm_sub(sub, step);
-	s64 t, off;
+	s64 t, o_e = out_max;
 
-	if (i_e >= in_max) {
-		*o_e = out_max;
-	} else {
-		*o_e = tdiv(i_e * step - crop * step - s, prec) - 3;
-		if (!(*o_e & 1) && align != 1)
-			(*o_e)--;
-	}
-	t = bos * prec + crop * step + s - i_s * step;
-	off = tdiv(t, prec);
-	w->off = off;
-	w->coff = off;
-	w->sp = t - off * prec;
-	w->csp = w->sp;
-	*o_e = min(*o_e, out_max);
+	if (i_e < in_max)
+		o_e = tdiv(i_e * a->step, a->prec) - 3;
+	t = bos * a->prec - i_s * a->step;
+	w->off = tdiv(t, a->prec);
+	w->sp = t - w->off * a->prec;
+	return min(o_e, out_max);
 }
 
 /* Make (xe + 1) a multiple of c by shrinking (tile_wrot_dma_for / post_x) */
@@ -356,14 +275,11 @@ static void tile_axis(const struct tile_frame *fr, const struct tile_scl *a,
 		p_is = p_os;
 		p_ie = p_oe;
 	} else if (a->mode == 0) {
-		back_6tap(p_os, p_oe, a->step, a->prec, 0, 0, full_in - 1, 1,
-			  &p_is, &p_ie);
+		back_6tap(a, p_os, p_oe, full_in - 1, &p_is, &p_ie);
 	} else if (a->mode == 1) {
-		back_src_acc(p_os, p_oe, a->step, a->prec, 0, 0, full_in - 1,
-			     1, &p_is, &p_ie);
+		back_src_acc(a, p_os, p_oe, full_in - 1, &p_is, &p_ie);
 	} else {
-		back_cub_acc(p_os, p_oe, a->step, a->prec, 0, 0, full_in - 1,
-			     1, &p_is, &p_ie);
+		back_cub_acc(a, p_os, p_oe, full_in - 1, &p_is, &p_ie);
 	}
 	r_os = p_is;
 	r_oe = p_ie;
@@ -383,17 +299,15 @@ static void tile_axis(const struct tile_frame *fr, const struct tile_scl *a,
 		f_p_oe = w->r_oe;
 		w->off = 0;
 		w->sp = 0;
-		w->coff = 0;
-		w->csp = 0;
 	} else if (a->mode == 0) {
-		fwd_6tap(w->r_os, w->r_oe, full_in - 1, a->step, a->prec, 0, 0,
-			 full_out - 1, 1, p_os, w, &f_p_oe);
+		f_p_oe = fwd_6tap(a, w->r_os, w->r_oe, full_in - 1,
+				  full_out - 1, p_os, w);
 	} else if (a->mode == 1) {
-		fwd_src_acc(w->r_os, w->r_oe, full_in - 1, a->step, a->prec, 0,
-			    0, full_out - 1, 1, p_os, w, &f_p_oe);
+		f_p_oe = fwd_src_acc(a, w->r_os, w->r_oe, full_in - 1,
+				     full_out - 1, p_os, w);
 	} else {
-		fwd_cub_acc(w->r_os, w->r_oe, full_in - 1, a->step, a->prec, 0,
-			    0, full_out - 1, 1, p_os, w, &f_p_oe);
+		f_p_oe = fwd_cub_acc(a, w->r_os, w->r_oe, full_in - 1,
+				     full_out - 1, p_os, w);
 	}
 	w->p_os = p_os;
 	w->p_oe = min_t(s64, f_p_oe, p_oe);
@@ -410,7 +324,7 @@ static u32 tile_vido_ctrl(const struct tile_fmt *df, u32 rot, bool flip)
 		(u32)flip << 24;
 	u32 b;
 
-	if (df->hs && df->vs) {
+	if (!df->rgb) {
 		switch (rot) {
 		case 0:
 			b = flip ? 0x10000000 : 0;
@@ -460,7 +374,7 @@ static inline void tile_region(struct img_region *r, s32 l, s32 rt, s32 t,
 
 int mdp_tile_gen_config(const struct img_ipi_frameparam *param,
 			const struct mdp_tile_ids *ids,
-			struct img_config *config, struct mdp_tile_info *info)
+			struct img_config *config)
 {
 	/* RDMA RGB->YUV and WROT YUV->RGB matrix selects, by profile */
 	static const u32 rdma_sel[3] = { 2, 3, 0 };
@@ -480,7 +394,7 @@ int mdp_tile_gen_config(const struct img_ipi_frameparam *param,
 	struct tile_win xa, ya;
 	s32 src_w = ib->format.width, src_h = ib->format.height;
 	s32 dst_w = ob->format.width, dst_h = ob->format.height;
-	s32 pw, ph, wcx, wcy, rcx, rcy, xs;
+	s32 pw, ph, wc, rc, xs;
 	u32 rot = out->rotation, prof, i, n = 0;
 	bool flip = out->flags & IMG_CTRL_FLAG_HFLIP;
 	u32 sp0, sp1, dp0, dp1;
@@ -504,9 +418,9 @@ int mdp_tile_gen_config(const struct img_ipi_frameparam *param,
 		return -EINVAL;
 
 	sp0 = ib->format.plane_fmt[0].stride;
-	sp1 = sf.buv ? ib->format.plane_fmt[1].stride : 0;
+	sp1 = sf.rgb ? 0 : ib->format.plane_fmt[1].stride;
 	dp0 = ob->format.plane_fmt[0].stride;
-	dp1 = df.buv ? ob->format.plane_fmt[1].stride : 0;
+	dp1 = df.rgb ? 0 : ob->format.plane_fmt[1].stride;
 
 	if (rot == 90 || rot == 270) {
 		pw = dst_h;
@@ -521,23 +435,14 @@ int mdp_tile_gen_config(const struct img_ipi_frameparam *param,
 	fr.bypass = pw == src_w && ph == src_h;
 	tile_rsz_axis(src_w, pw, &fr.h);
 	tile_rsz_axis(src_h, ph, &fr.v);
-	fr.rdma_cap = (sf.hs && sf.vs) ? 576 : (sf.hs ? 1152 : 2304);
-	rcx = sf.hs ? 2 : 1;
-	rcy = sf.vs ? 2 : 1;
+	fr.rdma_cap = sf.rgb ? 2304 : 576;
+	/* 4:2:0 windows are aligned to the chroma samples */
+	rc = sf.rgb ? 1 : 2;
+	wc = df.rgb ? 1 : 2;
 	/* non-PQ path: vertical_first = 0, the cap is on the PRZ output */
 	if (!fr.bypass)
 		fr.prz_out_cap = fr.v.mode == 0 ? 1088 : 544;
 	fr.wrot_cap = (rot == 90 || rot == 270) ? 512 : 1024;
-	if (df.hs && df.vs) {
-		wcx = 2;
-		wcy = 2;
-	} else if (df.hs) {
-		wcx = 2;
-		wcy = (rot == 90 || rot == 270) ? 2 : 1;
-	} else {
-		wcx = 1;
-		wcy = 1;
-	}
 
 	memset(cfg, 0, sizeof(*cfg));
 	cfg->num_components = 3;
@@ -550,9 +455,9 @@ int mdp_tile_gen_config(const struct img_ipi_frameparam *param,
 
 	/* RDMA frame (DpEngine_RDMA::onConfigFrame) */
 	rdma->rdma.src_ctrl = sf.hw | sf.swap << 14 | 0x80000 |
-			      ((sf.vs && !df.vs) ? 0x400 : 0x600);
+			      ((!sf.rgb && df.rgb) ? 0x400 : 0x600);
 	rdma->rdma.control = BIT(4) | BIT(12);
-	for (i = 0; i < (sf.buv ? 2 : 1); i++) {
+	for (i = 0; i < (sf.rgb ? 1 : 2); i++) {
 		rdma->rdma.iova[i] = ib->iova[i];
 		rdma->rdma.iova_end[i] = ib->iova[i] +
 					 ib->format.plane_fmt[i].size;
@@ -582,7 +487,7 @@ int mdp_tile_gen_config(const struct img_ipi_frameparam *param,
 
 	/* WROT frame (DpEngine_WROT::onConfigFrame) */
 	wrot->wrot.iova[0] = ob->iova[0];
-	if (df.buv)
+	if (!df.rgb)
 		wrot->wrot.iova[1] = ob->iova[1];
 	wrot->wrot.control = tile_vido_ctrl(&df, rot, flip);
 	wrot->wrot.stride[0] = dp0;
@@ -590,8 +495,8 @@ int mdp_tile_gen_config(const struct img_ipi_frameparam *param,
 	wrot->wrot.stride[2] = dp1;
 
 	/* vertical: one row of full-height stripes */
-	tile_axis(&fr, &fr.v, 0, src_h, ph, TILE_MAXDIM, wcy, 0, TILE_MAXDIM,
-		  rcy, &ya);
+	tile_axis(&fr, &fr.v, 0, src_h, ph, TILE_MAXDIM, wc, 0, TILE_MAXDIM,
+		  rc, &ya);
 	if (ya.w_oe != ph - 1)
 		return -EINVAL;
 
@@ -605,8 +510,8 @@ int mdp_tile_gen_config(const struct img_ipi_frameparam *param,
 
 		if (n == TILE_MAX_SUBFRMS)
 			return -E2BIG;
-		tile_axis(&fr, &fr.h, xs, src_w, pw, fr.wrot_cap, wcx,
-			  fr.prz_out_cap, fr.rdma_cap, rcx, &xa);
+		tile_axis(&fr, &fr.h, xs, src_w, pw, fr.wrot_cap, wc,
+			  fr.prz_out_cap, fr.rdma_cap, rc, &xa);
 		if (xa.w_oe < xs)
 			return -EINVAL;
 
@@ -615,9 +520,8 @@ int mdp_tile_gen_config(const struct img_ipi_frameparam *param,
 		tile_region(&c->in, xa.r_is, xa.r_ie, ya.r_is, ya.r_ie);
 		tile_region(&c->out, xa.r_os, xa.r_oe, ya.r_os, ya.r_oe);
 		rs->offset[0] = ya.r_is * sp0 + xa.r_is * sf.bpp;
-		if (sf.buv)
-			rs->offset[1] = (ya.r_is >> sf.vs) * sp1 +
-					(xa.r_is >> sf.hs) * sf.buv;
+		if (!sf.rgb)
+			rs->offset[1] = (ya.r_is >> 1) * sp1 + (xa.r_is & ~1);
 		rs->src = tile_wh(xa.r_is, xa.r_ie, ya.r_is, ya.r_ie);
 		rs->clip = tile_wh(xa.r_os, xa.r_oe, ya.r_os, ya.r_oe);
 		rs->clip_ofst = xa.rbias | ya.rbias << 16;
@@ -630,10 +534,10 @@ int mdp_tile_gen_config(const struct img_ipi_frameparam *param,
 		c->luma.left_subpix = xa.sp;
 		c->luma.top = ya.off;
 		c->luma.top_subpix = ya.sp;
-		c->chroma.left = xa.coff;
-		c->chroma.left_subpix = xa.csp;
-		c->chroma.top = ya.coff;
-		c->chroma.top_subpix = ya.csp;
+		c->chroma.left = xa.off;
+		c->chroma.left_subpix = xa.sp;
+		c->chroma.top = ya.off;
+		c->chroma.top_subpix = ya.sp;
 		zs->src = rs->clip;
 		zs->clip = tile_wh(xa.p_os, xa.p_oe, ya.p_os, ya.p_oe);
 
@@ -669,9 +573,8 @@ int mdp_tile_gen_config(const struct img_ipi_frameparam *param,
 			break;
 		}
 		ws->offset[0] = dp0 * row + df.bpp * col - m1;
-		if (df.buv)
-			ws->offset[1] = (row >> df.vs) * dp1 +
-					(col >> df.hs) * df.buv - m1;
+		if (!df.rgb)
+			ws->offset[1] = (row >> 1) * dp1 + (col & ~1) - m1;
 
 		/* MMSYS routing, written before and cleared after the tile */
 		set[0] = (struct img_mux){ MMSYS_RDMA0_MOUT_EN, 0x1,
@@ -689,19 +592,5 @@ int mdp_tile_gen_config(const struct img_ipi_frameparam *param,
 	for (i = 0; i < 3; i++)
 		cfg->components[i].num_subfrms = n;
 
-	if (info) {
-		info->pw = pw;
-		info->ph = ph;
-		info->bypass = fr.bypass;
-		info->hmode = fr.h.mode;
-		info->vmode = fr.v.mode;
-		info->hstep = fr.h.step;
-		info->vstep = fr.v.step;
-		info->ctrl1 = rsz->rsz.control1;
-		info->rdma_cap = fr.rdma_cap;
-		info->prz_out_cap = fr.prz_out_cap;
-		info->wrot_cap = fr.wrot_cap;
-		info->num = n;
-	}
 	return 0;
 }
