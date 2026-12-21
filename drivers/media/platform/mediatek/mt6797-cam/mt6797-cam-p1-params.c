@@ -789,6 +789,14 @@ static const struct media_entity_operations cam_params_entity_ops = {
 	.link_validate = cam_params_link_validate,
 };
 
+static void cam_params_vdev_release(struct video_device *vdev)
+{
+	struct cam_params *params = video_get_drvdata(vdev);
+
+	video_device_release(vdev);
+	mt6797_cam_put(params->sd);
+}
+
 int cam_params_register(struct cam_params *params)
 {
 	struct vb2_queue *q = &params->queue;
@@ -826,21 +834,21 @@ int cam_params_register(struct cam_params *params)
 	vdev->v4l2_dev = params->sd->v4l2_dev;
 	vdev->queue = &params->queue;
 	vdev->lock = &params->lock;
-	vdev->release = video_device_release;
+	vdev->release = cam_params_vdev_release;
 	vdev->vfl_dir = VFL_DIR_TX;
 	vdev->device_caps = V4L2_CAP_META_OUTPUT | V4L2_CAP_STREAMING |
 			    V4L2_CAP_IO_MC;
 	video_set_drvdata(vdev, params);
+	params->vdev = vdev;
 	ret = video_register_device(vdev, VFL_TYPE_VIDEO, -1);
 	if (ret)
 		goto err_release;
-	params->vdev = vdev;
+	mt6797_cam_get(params->sd);
 
 	ret = media_create_pad_link(&vdev->entity, 0, &params->sd->entity,
 				    CAM_PAD_PARAMS, MEDIA_LNK_FL_ENABLED);
 	if (ret) {
 		vb2_video_unregister_device(vdev);
-		params->vdev = NULL;
 		return ret;
 	}
 	return 0;
@@ -854,8 +862,6 @@ err_queue:
 
 void cam_params_unregister(struct cam_params *params)
 {
-	if (!params || !params->vdev)
-		return;
 	/* vb2_video_unregister_device() releases the queue too. */
 	vb2_video_unregister_device(params->vdev);
 	params->vdev = NULL;
@@ -941,9 +947,8 @@ int cam_params_init(struct device *dev, void __iomem *base,
 		    struct cam_params **out)
 {
 	struct cam_params *params;
-	int ret;
 
-	params = devm_kzalloc(dev, sizeof(*params), GFP_KERNEL);
+	params = kzalloc_obj(*params);
 	if (!params)
 		return -ENOMEM;
 	params->dev = dev;
@@ -954,9 +959,15 @@ int cam_params_init(struct device *dev, void __iomem *base,
 	params->running = running;
 	params->sequence = sequence;
 	INIT_LIST_HEAD(&params->queued);
-	ret = devm_mutex_init(dev, &params->lock);
-	if (ret)
-		return ret;
+	mutex_init(&params->lock);
 	*out = params;
 	return 0;
+}
+
+void cam_params_free(struct cam_params *params)
+{
+	if (!params)
+		return;
+	mutex_destroy(&params->lock);
+	kfree(params);
 }
