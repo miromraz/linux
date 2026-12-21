@@ -22,6 +22,7 @@
 #define IPE_STRIPE_MAX_FETCH	336
 #define IPE_STRIPE_FETCH_MARGIN	4
 #define IPE_STRIPE_ANR_MARGIN	12
+#define IPE_STRIPE_ANR_BYPASS_MARGIN	6
 #define IPE_STRIPE_LTM_MARGIN	2
 #define IPE_STRIPE_TF_MARGIN	6
 #define IPE_STRIPE_TF_NO_GHOST_MARGIN	2
@@ -420,6 +421,14 @@ static u32 ipe_stripe_margin(u32 asf)
 	return margin;
 }
 
+static u32 ipe_stripe_anr_margin(u32 flags)
+{
+	if (!(flags & ICP_IPE_STRIPE_ANR))
+		return 0;
+	return flags & ICP_IPE_STRIPE_ANR_BYPASS ? IPE_STRIPE_ANR_BYPASS_MARGIN :
+						   IPE_STRIPE_ANR_MARGIN;
+}
+
 static void ipe_stripe_set(struct ipe_stripe *stripe,
 			   const struct ipe_stripe_profile *profile,
 			   const struct icp_ipe_stripe_params *params, u32 margin,
@@ -431,7 +440,7 @@ static void ipe_stripe_set(struct ipe_stripe *stripe,
 			 IPE_STRIPE_TF_NO_GHOST_MARGIN : IPE_STRIPE_TF_MARGIN) : 0;
 	u32 tf_crop = margin - tf_margin;
 	/* The ANR full pass widens only the fetch and its own start; every other view keeps the ASF margin. */
-	u32 anr = asf & ICP_IPE_STRIPE_ANR ? IPE_STRIPE_ANR_MARGIN : 0;
+	u32 anr = ipe_stripe_anr_margin(asf);
 	u32 anr_start = start > margin + anr ? start - margin - anr : 0;
 	u32 anr_end = min(profile->width, end + margin + anr);
 	u32 width = profile->width;
@@ -540,7 +549,7 @@ int icp_ipe_stripe_generate_params(void *data, size_t capacity, u32 width, u32 h
 	if (params->flags & ICP_IPE_STRIPE_TF)
 		margin += params->flags & ICP_IPE_STRIPE_TF_GHOST_DISABLE ?
 			  IPE_STRIPE_TF_NO_GHOST_MARGIN : IPE_STRIPE_TF_MARGIN;
-	fetch_margin = margin + (params->flags & ICP_IPE_STRIPE_ANR ? IPE_STRIPE_ANR_MARGIN : 0);
+	fetch_margin = margin + ipe_stripe_anr_margin(params->flags);
 	count = DIV_ROUND_UP(width, IPE_STRIPE_MAX_FETCH - 2 * fetch_margin);
 	maximum = DIV_ROUND_UP(width, IPE_STRIPE_ALLOC_UNIT) + IPE_STRIPE_ALLOC_EXTRA;
 	info->stripes = count;
