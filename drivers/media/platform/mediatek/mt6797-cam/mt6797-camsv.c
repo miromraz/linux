@@ -653,7 +653,6 @@ static int camsv_s_fmt(struct file *file, void *fh, struct v4l2_format *f)
 static int camsv_enum_framesizes(struct file *file, void *fh,
 				 struct v4l2_frmsizeenum *fs)
 {
-
 	if (fs->index || !camsv_find_fourcc(fs->pixel_format))
 		return -EINVAL;
 
@@ -818,6 +817,14 @@ static int camsv_enum_mbus_code(struct v4l2_subdev *sd,
 				struct v4l2_subdev_state *state,
 				struct v4l2_subdev_mbus_code_enum *code)
 {
+	/* The source follows the sink. */
+	if (code->pad == CAMSV_PAD_SOURCE) {
+		if (code->index)
+			return -EINVAL;
+		code->code = v4l2_subdev_state_get_format(state,
+							  CAMSV_PAD_SINK)->code;
+		return 0;
+	}
 
 	if (code->index >= ARRAY_SIZE(camsv_formats))
 		return -EINVAL;
@@ -830,7 +837,23 @@ static int camsv_enum_frame_size(struct v4l2_subdev *sd,
 				 struct v4l2_subdev_state *state,
 				 struct v4l2_subdev_frame_size_enum *fse)
 {
-	if (fse->index || !camsv_find_code(fse->code))
+	const struct v4l2_mbus_framefmt *sink;
+
+	if (fse->index)
+		return -EINVAL;
+
+	if (fse->pad == CAMSV_PAD_SOURCE) {
+		sink = v4l2_subdev_state_get_format(state, CAMSV_PAD_SINK);
+		if (fse->code != sink->code)
+			return -EINVAL;
+		fse->min_width = sink->width;
+		fse->max_width = sink->width;
+		fse->min_height = sink->height;
+		fse->max_height = sink->height;
+		return 0;
+	}
+
+	if (!camsv_find_code(fse->code))
 		return -EINVAL;
 
 	fse->min_width = 4;
@@ -850,6 +873,10 @@ static int camsv_set_fmt(struct v4l2_subdev *sd,
 	/* The source follows the sink. */
 	if (fmt->pad == CAMSV_PAD_SOURCE)
 		return v4l2_subdev_get_fmt(sd, state, fmt);
+
+	if (fmt->which == V4L2_SUBDEV_FORMAT_ACTIVE &&
+	    media_entity_is_streaming(&sd->entity))
+		return -EBUSY;
 
 	if (!camsv_find_code(format->code))
 		format->code = camsv_default_fmt.code;
