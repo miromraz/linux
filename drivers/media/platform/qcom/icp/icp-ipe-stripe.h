@@ -18,7 +18,12 @@
 /* TF adds 6 pixels, or 2 when luma/chroma ghost detection is disabled. */
 #define ICP_IPE_STRIPE_TF		BIT(6)
 #define ICP_IPE_STRIPE_TF_GHOST_DISABLE	BIT(7)
-#define ICP_IPE_STRIPE_MASK		GENMASK(7, 0)
+/*
+ * The ANR full pass with its RNF and filter 2 bypassed (the stock preview and
+ * video module configuration) adds only 6 pixels.
+ */
+#define ICP_IPE_STRIPE_ANR_BYPASS	BIT(8)
+#define ICP_IPE_STRIPE_MASK		GENMASK(8, 0)
 
 struct icp_ipe_stripe_params {
 	u32 flags;
