@@ -336,7 +336,7 @@
 		wakeup-source;
 	};
 
-	hall_gpio_keys: gpio-keys {
+	gpio-keys {
 		compatible = "gpio-keys";
 		pinctrl-names = "default";
 		pinctrl-0 = <&hall_pins>;
@@ -549,7 +549,7 @@
 	 * on I2C1 (left port) has no usable interrupt line and is driven by
 	 * polling, see &i2c1.
 	 */
-	fusb301: typec@25 {
+	typec@25 {
 		compatible = "onnn,fusb301a", "onnn,fusb301";
 		reg = <0x25>;
 		interrupt-parent = <&pio>;
@@ -608,13 +608,13 @@
 	};
 
 	/* FAN49101 is populated, but keep the regulator and consumer disabled. */
-	fan49101: regulator@70 {
+	regulator@70 {
 		compatible = "onnn,fan49101";
 		reg = <0x70>;
 		status = "disabled";
 
 		regulators {
-			fan49101_vout: vout {
+			vout {
 				regulator-name = "fan49101-vout";
 				regulator-min-microvolt = <603000>;
 				regulator-max-microvolt = <1411038>;
@@ -662,7 +662,7 @@
 	 * aeon_gpio.dtsi:143-170. The vendor LCM writes VPOS/VNEG = 0x0f, i.e.
 	 * +/-5.5 V (lp3101.c:105-125).
 	 */
-	lcd_bias: regulator@3e {
+	regulator@3e {
 		compatible = "ti,tps65132";
 		reg = <0x3e>;
 		pinctrl-names = "default";
@@ -704,7 +704,7 @@
 	 * cust_accel@1/cust_gyro@1) expanded through the MediaTek hwmsen
 	 * conversion table (sign {-1,-1,-1}, axis map {1,0,2}).
 	 */
-	bmi160: imu@69 {
+	imu@69 {
 		compatible = "bosch,bmi160";
 		reg = <0x69>;
 		label = "accel-base";
@@ -990,7 +990,7 @@
 	pinctrl-0 = <&i2c6_pins_a>;
 	status = "okay";
 
-	da9214: regulator@68 {
+	regulator@68 {
 		compatible = "dlg,da9214";
 		reg = <0x68>;
 
@@ -1235,7 +1235,7 @@
 		regulator-boot-on;
 	};
 
-	mt6351_va10_reg: ldo-va10 {
+	ldo-va10 {
 		regulator-name = "va10";
 		regulator-min-microvolt = <950000>;
 		regulator-max-microvolt = <950000>;
