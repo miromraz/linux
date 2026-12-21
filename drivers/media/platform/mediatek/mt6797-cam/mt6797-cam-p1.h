@@ -37,4 +37,7 @@ void cam_params_error(struct cam_params *params);
 void cam_params_sof(struct cam_params *params);
 void cam_params_pass1_done(struct cam_params *params);
 
+/* Stops the capture, for a parameters node that stops under it. */
+void cam_params_halt(struct v4l2_subdev *sd);
+
 #endif /* __MT6797_CAM_P1_H */
