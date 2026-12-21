@@ -472,10 +472,9 @@ static int cam_params_queue_setup(struct vb2_queue *q, unsigned int *num_buffers
 				  unsigned int *num_planes, unsigned int sizes[],
 				  struct device *alloc_devs[])
 {
-	if (*num_planes && *num_planes != 1)
-		return -EINVAL;
-	if (sizes[0] && sizes[0] < CAM_PARAMS_DESC_OFFSET)
-		return -EINVAL;
+	if (*num_planes)
+		return sizes[0] < CAM_PARAMS_DESC_OFFSET ? -EINVAL : 0;
+
 	*num_planes = 1;
 	sizes[0] = CAM_PARAMS_DESC_OFFSET;
 	return 0;
@@ -761,7 +760,10 @@ static const struct v4l2_ioctl_ops cam_params_ioctl_ops = {
 	.vidioc_s_fmt_meta_out = cam_params_g_fmt,
 	.vidioc_reqbufs = vb2_ioctl_reqbufs,
 	.vidioc_create_bufs = vb2_ioctl_create_bufs,
-	.vidioc_prepare_buf = vb2_ioctl_prepare_buf,
+	/*
+	 * No VIDIOC_PREPARE_BUF: a buffer is checked against the state the ones
+	 * queued before it leave, so it has to be prepared when it is queued.
+	 */
 	.vidioc_querybuf = vb2_ioctl_querybuf,
 	.vidioc_qbuf = vb2_ioctl_qbuf,
 	.vidioc_expbuf = vb2_ioctl_expbuf,
