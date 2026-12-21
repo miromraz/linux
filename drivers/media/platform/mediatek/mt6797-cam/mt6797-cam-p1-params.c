@@ -131,7 +131,7 @@ struct cam_params {
 	struct v4l2_subdev *sd;
 	struct video_device *vdev;
 	struct media_pad vdev_pad;
-	struct media_pipeline pipe;
+	struct media_pipeline *pipe;	/* shared with the capture nodes */
 	struct vb2_queue queue;
 	struct mutex lock;
 	bool streaming;
@@ -664,7 +664,7 @@ static int cam_params_start_streaming(struct vb2_queue *q, unsigned int count)
 	struct cam_params *params = vb2_get_drv_priv(q);
 	int ret;
 
-	ret = video_device_pipeline_start(params->vdev, &params->pipe);
+	ret = video_device_pipeline_start(params->vdev, params->pipe);
 	if (ret) {
 		struct cam_param_buf *buf, *tmp;
 		unsigned long flags;
@@ -921,8 +921,9 @@ void cam_params_error(struct cam_params *params)
 }
 
 int cam_params_init(struct device *dev, void __iomem *base,
-		    struct v4l2_subdev *sd, spinlock_t *buf_lock,
-		    bool *running, u32 *sequence, struct cam_params **out)
+		    struct v4l2_subdev *sd, struct media_pipeline *pipe,
+		    spinlock_t *buf_lock, bool *running, u32 *sequence,
+		    struct cam_params **out)
 {
 	struct cam_params *params;
 	struct vb2_queue *q;
@@ -934,6 +935,7 @@ int cam_params_init(struct device *dev, void __iomem *base,
 	params->dev = dev;
 	params->base = base;
 	params->sd = sd;
+	params->pipe = pipe;
 	params->buf_lock = buf_lock;
 	params->running = running;
 	params->sequence = sequence;

@@ -1807,8 +1807,9 @@ static int cam_probe(struct platform_device *pdev)
 			return ret;
 	}
 
-	ret = cam_params_init(dev, cam->base, &cam->sd, &cam->buf_lock,
-			      &cam->running, &cam->next_sequence, &cam->params);
+	ret = cam_params_init(dev, cam->base, &cam->sd, &cam->pipe,
+			      &cam->buf_lock, &cam->running,
+			      &cam->next_sequence, &cam->params);
 	if (ret)
 		return ret;
 
