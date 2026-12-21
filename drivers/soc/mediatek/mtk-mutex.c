@@ -333,6 +333,7 @@
 struct mtk_mutex {
 	u8 id;
 	bool claimed;
+	bool initialized;
 };
 
 enum mtk_mutex_sof_id {
@@ -853,6 +854,7 @@ struct mtk_mutex *mtk_mutex_get(struct device *dev)
 	for (i = 0; i < MTK_MUTEX_MAX_HANDLES; i++)
 		if (!mtx->mutex[i].claimed) {
 			mtx->mutex[i].claimed = true;
+			mtx->mutex[i].initialized = false;
 			return &mtx->mutex[i];
 		}
 
@@ -871,11 +873,36 @@ void mtk_mutex_put(struct mtk_mutex *mutex)
 }
 EXPORT_SYMBOL_GPL(mtk_mutex_put);
 
+/*
+ * The boot loader can leave a mutex enabled, with the components of its own
+ * display path selected. Such a mutex never signals SOF to its new owner.
+ */
+static void mtk_mutex_reset(struct mtk_mutex_ctx *mtx, u8 id)
+{
+	writel(0, mtx->regs + DISP_REG_MUTEX_EN(id));
+	writel(1, mtx->regs + DISP_REG_MUTEX_RST(id));
+	writel(0, mtx->regs + DISP_REG_MUTEX_RST(id));
+	writel(0, mtx->regs + DISP_REG_MUTEX_MOD(mtx, 0, id));
+	if (mtx->data->mutex_mod1_reg)
+		writel(0, mtx->regs + DISP_REG_MUTEX_MOD(mtx, 32, id));
+}
+
 int mtk_mutex_prepare(struct mtk_mutex *mutex)
 {
 	struct mtk_mutex_ctx *mtx = container_of(mutex, struct mtk_mutex_ctx,
 						 mutex[mutex->id]);
-	return clk_prepare_enable(mtx->clk);
+	int ret;
+
+	ret = clk_prepare_enable(mtx->clk);
+	if (ret)
+		return ret;
+
+	if (!mutex->initialized) {
+		mtk_mutex_reset(mtx, mutex->id);
+		mutex->initialized = true;
+	}
+
+	return 0;
 }
 EXPORT_SYMBOL_GPL(mtk_mutex_prepare);
 
