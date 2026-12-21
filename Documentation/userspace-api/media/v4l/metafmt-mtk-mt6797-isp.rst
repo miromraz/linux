@@ -3,9 +3,9 @@
 .. _v4l2-meta-fmt-mt6797-isp-stats:
 .. _v4l2-meta-fmt-mt6797-isp-params:
 
-*******************************************************************************
+*********************************************************************************
 V4L2_META_FMT_MT6797_ISP_STATS ('M67S'), V4L2_META_FMT_MT6797_ISP_PARAMS ('MP1P')
-*******************************************************************************
+*********************************************************************************
 
 3A Statistics
 =============
@@ -59,6 +59,8 @@ and carries only the header. Blocks a buffer does not carry keep their state.
 A buffer applies to a later frame and is returned once the hardware no longer
 reads it, so a buffer holding a shading or BPCI table stays with the driver
 until another one replaces the table.
+
+The ``params`` node does not support :ref:`VIDIOC_PREPARE_BUF`.
 
 Stopping the ``params`` node while the hardware still reads one of its buffers
 stops the capture: the capture video nodes then report errors and have to be
