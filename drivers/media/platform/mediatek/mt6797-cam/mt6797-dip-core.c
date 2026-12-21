@@ -95,10 +95,8 @@
 #define DIP_FMT_SEL			0x014
 #define DIP_FMT_CAM_IN			GENMASK(4, 0)
 #define DIP_FMT_IMG3O			GENMASK(22, 20)
-#define DIP_FMT_IMG2O			BIT(24)
 #define DIP_FMT_PIX_ID			GENMASK(29, 28)
 #define DIP_PATH_SEL			0x018
-#define DIP_PATH_CRZ_SEL		GENMASK(13, 12)
 #define DIP_MISC_SEL			0x01c
 #define DIP_INT_EN			0x020
 /* Bit 31 would make the status registers clear on write, not on read. */
@@ -290,7 +288,7 @@ static const struct dip_format dip_imgi_formats[] = {
 	{ V4L2_PIX_FMT_MTISP_SRGGB10, 3 },
 };
 
-/* ponytail: YUYV only; NV12 needs IMG3BO and PLNW1 in the tile generator. */
+/* NV12 would need IMG3BO and its PLNW1 step in the tile generator. */
 static const struct dip_format dip_img3o_formats[] = {
 	{ V4L2_PIX_FMT_YUYV, DIP_IMG3O_YUYV },
 };
@@ -1115,8 +1113,8 @@ static int dip_start_streaming(struct vb2_queue *q, unsigned int count)
 
 	spin_lock_irq(&dip->lock);
 	/*
-	 * ponytail: one output at a time. The stock tile calculator refuses
-	 * IMG3O and IMG2O together at different sizes.
+	 * One output at a time: the stock tile calculator refuses IMG3O and
+	 * IMG2O together at different sizes.
 	 */
 	if (other && other->streaming) {
 		spin_unlock_irq(&dip->lock);
@@ -1520,6 +1518,7 @@ static int dip_probe(struct platform_device *pdev)
 	ret = dma_set_mask_and_coherent(dev, DMA_BIT_MASK(32));
 	if (ret)
 		return ret;
+	vb2_dma_contig_set_max_seg_size(dev, DMA_BIT_MASK(32));
 
 	dip->shm = dmam_alloc_coherent(dev, DIP_SHM_SIZE, &dip->shm_dma,
 				       GFP_KERNEL);
