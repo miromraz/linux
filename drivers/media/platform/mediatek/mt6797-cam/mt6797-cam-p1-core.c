@@ -56,6 +56,8 @@
 					 BIT(23) | BIT(25) | BIT(26))
 #define CAM_CTL_EN_RRZ			(BIT(10) | BIT(12))
 #define CAM_CTL_EN_RMX			BIT(11)
+/* The path to the IMGO DMA: without it the DMA waits for data forever. */
+#define CAM_CTL_EN_IMGO			BIT(15)
 #define CAM_CTL_EN_AA			BIT(19)
 #define CAM_CTL_DMA_EN			0x008
 #define CAM_CTL_FMT_SEL			0x00c
@@ -702,6 +704,7 @@ static void cam_hw_start(struct mt6797_cam *cam)
 		cam_dma_config(cam, CAM_IMGO, geo->imgo_bpl, geo->height,
 			       geo->imgo_bpl);
 		writel(0, cam->base + cam_ports[CAM_IMGO].dma + DMA_CROP);
+		ctl_en |= CAM_CTL_EN_IMGO;
 	}
 	if (cam->ports_on & BIT(CAM_RRZO)) {
 		cam_rrz_config(cam);
