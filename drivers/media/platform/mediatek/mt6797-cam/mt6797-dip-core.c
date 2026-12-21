@@ -103,6 +103,9 @@
 #define DIP_INT_STATUS			0x030
 #define DIP_CQ_INT_STATUS		0x034
 #define DIP_CQ_INT2_STATUS		0x038
+#define DIP_TDR_CTL			0x050
+/* The table loader on; 0x54 holds the enables of the frame mode instead. */
+#define DIP_TDR_CTL_TILE_MODE		(BIT(1) | BIT(3))
 #define DIP_CQ_THR0_CTL			0x104
 #define DIP_CQ_THR0_BASEADDR		0x108
 #define DIP_CQ_THR0_DESC_SIZE		0x110
@@ -709,15 +712,12 @@ static void dip_load(struct mt6797_dip *dip)
 		writel(0, dip->base + DIP_IMG3O + DIP_DMA_CROP);
 	}
 
-	/*
-	 * The tile table loads the tile registers (0x50 to 0x5c); the stock
-	 * library leaves them at zero in the image the CQ loads.
-	 */
-	dip_set(dip, 0x50, 0);
+	/* Load the tile registers from the tile table. */
+	dip_set(dip, DIP_TDR_CTL, DIP_TDR_CTL_TILE_MODE);
 	dip_set(dip, 0x54, 0);
 	dip_set(dip, 0x58, 0);
 	dip_set(dip, 0x5c, 0);
-	dip_load_block(dip, DIP_CQ_SLOT_TDR, 0x50, 4);
+	dip_load_block(dip, DIP_CQ_SLOT_TDR, DIP_TDR_CTL, 4);
 	dip_load_block(dip, DIP_CQ_SLOT_TOP, DIP_YUV_EN, 7);
 
 	writel(dip->shm_dma + DIP_SHM_CQ, dip->base + DIP_CQ_THR0_BASEADDR);
