@@ -1036,6 +1036,7 @@ static int dip_buf_prepare(struct vb2_buffer *vb)
 						       ARRAY_SIZE(dip_block_info));
 	}
 
+	buf->vb.field = V4L2_FIELD_NONE;
 	if (vb2_plane_size(vb, 0) < size)
 		return -EINVAL;
 	/* The DMA address registers are 32 bits wide. */
