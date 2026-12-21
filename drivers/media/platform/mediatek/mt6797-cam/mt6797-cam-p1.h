@@ -26,8 +26,9 @@ enum {
 struct cam_params;
 
 int cam_params_init(struct device *dev, void __iomem *base,
-		    struct v4l2_subdev *sd, spinlock_t *buf_lock,
-		    bool *running, u32 *sequence, struct cam_params **params);
+		    struct v4l2_subdev *sd, struct media_pipeline *pipe,
+		    spinlock_t *buf_lock, bool *running, u32 *sequence,
+		    struct cam_params **params);
 int cam_params_register(struct cam_params *params);
 void cam_params_unregister(struct cam_params *params);
 void cam_params_start(struct cam_params *params, u32 ctl_en, u32 dma_en);
