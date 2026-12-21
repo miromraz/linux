@@ -35,8 +35,8 @@
 	 * board only ever ships FUNC_CODE_1 == 4 (a Speed Bin part), so the
 	 * grid stays enabled for every bin.
 	 *
-	 * panfrost reads the speed bin (FUNC_CODE_1), applies BIT(bin) as the
-	 * supported-hw value, and the OPP core then drops any OPP whose
+	 * The efuse driver turns the speed bin (FUNC_CODE_1) into BIT(bin) for
+	 * the supported-hw value, and the OPP core then drops any OPP whose
 	 * opp-supported-hw does not match. The OPP core rejects the whole
 	 * table once supported_hw is set if any OPP lacks opp-supported-hw, so
 	 * the always-on grid carries opp-supported-hw = <0xffffffff> (match
