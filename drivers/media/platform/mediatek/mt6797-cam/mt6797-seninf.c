@@ -131,7 +131,8 @@
 /*
  * 14 ns at the 325 MHz the block runs at here, rounded up. The vendor
  * library computes it from a hard-coded 286 MHz, which gives 4; any value
- * from 5 to 40 delivered the same frames.
+ * from 5 to 40 delivered the same frames. How it relates to the D-PHY's
+ * settle time is not documented, so it is not derived from the link frequency.
  */
 #define SENINF_SETTLE			5
 
@@ -152,6 +153,7 @@
 #define SENINF_PAD_SOURCE		1
 #define SENINF_NUM_PADS			2
 
+/* The largest frame tested; the limit of the hardware is not documented. */
 #define SENINF_MAX_WIDTH		2592
 #define SENINF_MAX_HEIGHT		1944
 
@@ -756,6 +758,47 @@ static int seninf_add_remote(struct mt6797_seninf *seninf, unsigned int port,
 	return 0;
 }
 
+/* Refuse a sensor connection that seninf_rx_start() does not set up. */
+static int seninf_check_endpoint(struct mt6797_seninf *seninf)
+{
+	struct v4l2_fwnode_endpoint vep = { .bus_type = V4L2_MBUS_CSI2_DPHY };
+	const struct v4l2_mbus_config_mipi_csi2 *csi2 = &vep.bus.mipi_csi2;
+	struct device *dev = seninf->dev;
+	struct fwnode_handle *ep;
+	unsigned int i;
+	int ret;
+
+	ep = fwnode_graph_get_endpoint_by_id(dev_fwnode(dev), SENINF_RX_IF, 0,
+					     0);
+	if (!ep)
+		return dev_err_probe(dev, -ENODEV, "no endpoint on port %u\n",
+				     SENINF_RX_IF);
+
+	ret = v4l2_fwnode_endpoint_parse(ep, &vep);
+	fwnode_handle_put(ep);
+	if (ret)
+		return dev_err_probe(dev, ret, "port %u: not a CSI-2 D-PHY endpoint\n",
+				     SENINF_RX_IF);
+
+	if (csi2->num_data_lanes != SENINF_RX_LANES)
+		return dev_err_probe(dev, -EINVAL,
+				     "port %u: %u data lanes, only %u supported\n",
+				     SENINF_RX_IF, csi2->num_data_lanes,
+				     SENINF_RX_LANES);
+	for (i = 0; i < SENINF_RX_LANES; i++)
+		if (csi2->data_lanes[i] != i + 1)
+			return dev_err_probe(dev, -EINVAL,
+					     "port %u: lane reordering not supported\n",
+					     SENINF_RX_IF);
+	/* The clock lane comes first. */
+	for (i = 0; i <= SENINF_RX_LANES; i++)
+		if (csi2->lane_polarities[i])
+			return dev_err_probe(dev, -EINVAL,
+					     "port %u: inverted lanes not supported\n",
+					     SENINF_RX_IF);
+	return 0;
+}
+
 /*
  * The receiver needs the MIPI RX window and the graph. A device tree with
  * neither still gets the master clocks.
@@ -769,6 +812,10 @@ static int seninf_rx_init(struct mt6797_seninf *seninf)
 
 	if (!fwnode_graph_get_endpoint_count(dev_fwnode(dev), 0))
 		return 0;
+
+	ret = seninf_check_endpoint(seninf);
+	if (ret)
+		return ret;
 
 	seninf->mipi_rx = devm_platform_ioremap_resource_byname(pdev,
 								"mipi-rx");
@@ -802,7 +849,7 @@ static int seninf_rx_init(struct mt6797_seninf *seninf)
 	seninf->notifier.ops = &seninf_notifier_ops;
 	ret = seninf_add_remote(seninf, SENINF_RX_IF, 0, &seninf->sensor_asc);
 	if (ret) {
-		dev_err_probe(dev, ret, "no endpoint on port %u\n",
+		dev_err_probe(dev, ret, "no sensor on port %u\n",
 			      SENINF_RX_IF);
 		goto err_nf;
 	}
