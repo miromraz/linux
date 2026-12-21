@@ -2,13 +2,13 @@
 /*
  * MediaTek MT6797 ISP pass 1 (CAM_A): raw, resized raw and 3A statistics.
  *
- * CAM_A takes a sensor interface mux output through its timing generator
- * (TG) and writes, through the M4U, the raw frame (IMGO), the frame
- * resized by the RRZ scaler (RRZO, MediaTek's full-G Bayer layout), and
- * the AE/AWB statistics (AAO). The flicker statistics (FLKO) come from the
- * shared CAM top block (UNI) next to it. The tuning blocks between the TG
- * and the outputs (OBC, BNR, LSC, RPG, ...) start bypassed and are updated
- * atomically by CQ0 when userspace supplies parameters.
+ * CAM_A takes a sensor interface mux output through its timing generator (TG)
+ * and writes, through the M4U, the raw frame (IMGO), the frame resized by the
+ * RRZ scaler (RRZO), both as packed RAW10, and the AE/AWB statistics (AAO).
+ * The flicker statistics (FLKO) come from the shared CAM top block (UNI) next
+ * to it. The tuning blocks between the TG and the outputs (OBC, BNR, LSC, RPG,
+ * ...) start bypassed and are updated atomically by CQ0 when userspace
+ * supplies parameters.
  *
  * Each DMA port's frame buffer control (FBC) runs in queue mode. Unlike
  * CAMSV, CAM has no address queue: the base address registers are double
@@ -298,17 +298,14 @@ static const struct cam_port cam_ports[CAM_NUM_PORTS] = {
 
 struct cam_format {
 	u32 code;
-	u32 imgo;		/* MediaTek packed RAW10 */
-	u32 rrzo;		/* MediaTek packed full-G RAW10 */
+	u32 fourcc;		/* MediaTek packed RAW10 */
 	u32 pix_id;		/* first pixel: B 0, Gb 1, Gr 2, R 3 */
 };
 
 /* The sensor's mirror changes the Bayer order. */
 static const struct cam_format cam_formats[] = {
-	{ MEDIA_BUS_FMT_SGRBG10_1X10, V4L2_PIX_FMT_MTISP_SGRBG10,
-	  V4L2_PIX_FMT_MTISP_SGRBG10F, 2 },
-	{ MEDIA_BUS_FMT_SRGGB10_1X10, V4L2_PIX_FMT_MTISP_SRGGB10,
-	  V4L2_PIX_FMT_MTISP_SRGGB10F, 3 },
+	{ MEDIA_BUS_FMT_SGRBG10_1X10, V4L2_PIX_FMT_MTISP_SGRBG10, 2 },
+	{ MEDIA_BUS_FMT_SRGGB10_1X10, V4L2_PIX_FMT_MTISP_SRGGB10, 3 },
 };
 
 struct cam_buffer {
@@ -343,7 +340,6 @@ struct cam_geometry {
 	const struct cam_format *fmt;
 	u32 width, height;		/* TG */
 	u32 rrzo_width, rrzo_height;
-	u32 imgo_bpl, rrzo_bpl;
 	u32 awb_x, awb_y, awb_w, awb_h;
 	u32 flk_x, flk_y, flk_w, flk_h;
 };
@@ -405,31 +401,29 @@ static const struct cam_format *cam_find_code(u32 code)
 	return NULL;
 }
 
-static u32 cam_node_fourcc(const struct cam_format *f, unsigned int node)
-{
-	return node == CAM_NODE_IMGO ? f->imgo : f->rrzo;
-}
-
-static const struct cam_format *cam_find_fourcc(unsigned int node, u32 fourcc)
+static const struct cam_format *cam_find_fourcc(u32 fourcc)
 {
 	unsigned int i;
 
 	for (i = 0; i < ARRAY_SIZE(cam_formats); i++)
-		if (cam_node_fourcc(&cam_formats[i], node) == fourcc)
+		if (cam_formats[i].fourcc == fourcc)
 			return &cam_formats[i];
 	return NULL;
 }
 
-/* 4 pixels in 5 bytes, lines padded to 8 bytes. */
-static u32 cam_imgo_bpl(u32 width)
+/*
+ * 4 pixels in 5 bytes. The DMA waits for all the bytes it is told to write, so
+ * this must be what the pixels take, without the padding of the line.
+ */
+static u32 cam_line_bytes(u32 width)
 {
-	return ALIGN(DIV_ROUND_UP(width * 10, 8), 8);
+	return ALIGN(DIV_ROUND_UP(width * 10, 8), 2);
 }
 
-/* Full-G: 3 samples per 2 pixels, 4 samples in 5 bytes, padded to 16. */
-static u32 cam_rrzo_bpl(u32 width)
+/* Lines are padded to 8 bytes. */
+static u32 cam_bpl(u32 width)
 {
-	return ALIGN(DIV_ROUND_UP((width * 3 / 2) * 10, 8), 16);
+	return ALIGN(cam_line_bytes(width), 8);
 }
 
 /*
@@ -701,15 +695,15 @@ static void cam_hw_start(struct mt6797_cam *cam)
 	cam_pipe_config(cam);
 
 	if (cam->ports_on & BIT(CAM_IMGO)) {
-		cam_dma_config(cam, CAM_IMGO, geo->imgo_bpl, geo->height,
-			       geo->imgo_bpl);
+		cam_dma_config(cam, CAM_IMGO, cam_line_bytes(geo->width),
+			       geo->height, cam_bpl(geo->width));
 		writel(0, cam->base + cam_ports[CAM_IMGO].dma + DMA_CROP);
 		ctl_en |= CAM_CTL_EN_IMGO;
 	}
 	if (cam->ports_on & BIT(CAM_RRZO)) {
 		cam_rrz_config(cam);
-		cam_dma_config(cam, CAM_RRZO, geo->rrzo_bpl, geo->rrzo_height,
-			       geo->rrzo_bpl);
+		cam_dma_config(cam, CAM_RRZO, cam_line_bytes(geo->rrzo_width),
+			       geo->rrzo_height, cam_bpl(geo->rrzo_width));
 		ctl_en |= CAM_CTL_EN_RRZ | CAM_CTL_EN_RMX;
 		ctl_sel |= CAM_CTL_SEL_RRZ;
 	}
@@ -1040,8 +1034,6 @@ static int cam_get_geometry(struct mt6797_cam *cam)
 
 	if (!geo->fmt)
 		return -EPIPE;
-	geo->imgo_bpl = cam_imgo_bpl(geo->width);
-	geo->rrzo_bpl = cam_rrzo_bpl(geo->rrzo_width);
 	cam_stats_geometry(geo);
 	return 0;
 }
@@ -1055,13 +1047,13 @@ static int cam_check_formats(struct mt6797_cam *cam)
 	pix = &cam->nodes[CAM_NODE_IMGO].pix;
 	if ((cam->nodes_on & BIT(CAM_NODE_IMGO)) &&
 	    (pix->width != geo->width || pix->height != geo->height ||
-	     pix->pixelformat != geo->fmt->imgo))
+	     pix->pixelformat != geo->fmt->fourcc))
 		return -EPIPE;
 
 	pix = &cam->nodes[CAM_NODE_RRZO].pix;
 	if ((cam->nodes_on & BIT(CAM_NODE_RRZO)) &&
 	    (pix->width != geo->rrzo_width || pix->height != geo->rrzo_height ||
-	     pix->pixelformat != geo->fmt->rrzo))
+	     pix->pixelformat != geo->fmt->fourcc))
 		return -EPIPE;
 
 	return 0;
@@ -1277,36 +1269,33 @@ static int cam_querycap(struct file *file, void *fh,
 
 static int cam_enum_fmt(struct file *file, void *fh, struct v4l2_fmtdesc *f)
 {
-	struct cam_node *node = video_drvdata(file);
 	const struct cam_format *fmt;
 
 	if (f->mbus_code) {
 		fmt = cam_find_code(f->mbus_code);
 		if (f->index || !fmt)
 			return -EINVAL;
-		f->pixelformat = cam_node_fourcc(fmt, node->id);
+		f->pixelformat = fmt->fourcc;
 		return 0;
 	}
 
 	if (f->index >= ARRAY_SIZE(cam_formats))
 		return -EINVAL;
-	f->pixelformat = cam_node_fourcc(&cam_formats[f->index], node->id);
+	f->pixelformat = cam_formats[f->index].fourcc;
 	return 0;
 }
 
 static void cam_fill_fmt(struct cam_node *node, struct v4l2_pix_format *fmt)
 {
-	if (!cam_find_fourcc(node->id, fmt->pixelformat))
-		fmt->pixelformat = cam_node_fourcc(&cam_formats[0], node->id);
-	if (node->id == CAM_NODE_IMGO) {
+	if (!cam_find_fourcc(fmt->pixelformat))
+		fmt->pixelformat = cam_formats[0].fourcc;
+	if (node->id == CAM_NODE_IMGO)
 		fmt->width = clamp_t(u32, ALIGN_DOWN(fmt->width, 4),
 				     CAM_MIN_WIDTH, CAM_MAX_WIDTH);
-		fmt->bytesperline = cam_imgo_bpl(fmt->width);
-	} else {
+	else
 		fmt->width = clamp_t(u32, ALIGN_DOWN(fmt->width, 2), 2,
 				     CAM_MAX_WIDTH);
-		fmt->bytesperline = cam_rrzo_bpl(fmt->width);
-	}
+	fmt->bytesperline = cam_bpl(fmt->width);
 	fmt->height = clamp_t(u32, ALIGN_DOWN(fmt->height, 2), 2,
 			      CAM_MAX_HEIGHT);
 	fmt->field = V4L2_FIELD_NONE;
@@ -1348,7 +1337,7 @@ static int cam_enum_framesizes(struct file *file, void *fh,
 {
 	struct cam_node *node = video_drvdata(file);
 
-	if (fs->index || !cam_find_fourcc(node->id, fs->pixel_format))
+	if (fs->index || !cam_find_fourcc(fs->pixel_format))
 		return -EINVAL;
 
 	fs->type = V4L2_FRMSIZE_TYPE_STEPWISE;
@@ -1445,7 +1434,7 @@ static int cam_register_node(struct mt6797_cam *cam, unsigned int id)
 	} else {
 		node->pix.width = CAM_MAX_WIDTH;
 		node->pix.height = CAM_MAX_HEIGHT;
-		node->pix.pixelformat = cam_node_fourcc(&cam_formats[0], id);
+		node->pix.pixelformat = cam_formats[0].fourcc;
 		cam_fill_fmt(node, &node->pix);
 	}
 

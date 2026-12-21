@@ -3,12 +3,10 @@
 
 .. _V4L2-PIX-FMT-MTISP-SGRBG10:
 .. _V4L2-PIX-FMT-MTISP-SRGGB10:
-.. _V4L2-PIX-FMT-MTISP-SGRBG10F:
-.. _V4L2-PIX-FMT-MTISP-SRGGB10F:
 
-*****************************************************************************************************************************
-V4L2_PIX_FMT_MTISP_SGRBG10 ('MBgA'), V4L2_PIX_FMT_MTISP_SRGGB10 ('MBRA'), V4L2_PIX_FMT_MTISP_SGRBG10F ('MFgA'), V4L2_PIX_FMT_MTISP_SRGGB10F ('MFRA')
-*****************************************************************************************************************************
+************************************************************************
+V4L2_PIX_FMT_MTISP_SGRBG10 ('MBgA'), V4L2_PIX_FMT_MTISP_SRGGB10 ('MBRA')
+************************************************************************
 
 MediaTek packed 10-bit Bayer formats
 
@@ -41,10 +39,4 @@ Four consecutive samples S\ :sub:`0` to S\ :sub:`3`:
     * - 4
       - S\ :sub:`3` bits 9--2
 
-In ``V4L2_PIX_FMT_MTISP_SGRBG10`` and ``V4L2_PIX_FMT_MTISP_SRGGB10`` there
-is one sample per pixel, in the GRBG or RGGB Bayer order.
-
-``V4L2_PIX_FMT_MTISP_SGRBG10F`` and ``V4L2_PIX_FMT_MTISP_SRGGB10F`` are
-MediaTek's "full-G" layout, written by the resized raw output of the ISP: a
-line holds three samples for every two pixels, keeping every green sample. The
-order of the samples within a line is not documented yet.
+There is one sample per pixel, in the GRBG or RGGB Bayer order.

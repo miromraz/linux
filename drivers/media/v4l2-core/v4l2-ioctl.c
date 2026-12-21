@@ -1409,8 +1409,6 @@ static void v4l_fill_fmtdesc(struct v4l2_fmtdesc *fmt)
 	case V4L2_PIX_FMT_SRGGB10ALAW8:	descr = "8-bit Bayer RGRG/GBGB (A-law)"; break;
 	case V4L2_PIX_FMT_MTISP_SGRBG10:	descr = "10-bit GRBG MediaTek Packed"; break;
 	case V4L2_PIX_FMT_MTISP_SRGGB10:	descr = "10-bit RGGB MediaTek Packed"; break;
-	case V4L2_PIX_FMT_MTISP_SGRBG10F:	descr = "10-bit GRBG MediaTek Full-G"; break;
-	case V4L2_PIX_FMT_MTISP_SRGGB10F:	descr = "10-bit RGGB MediaTek Full-G"; break;
 	case V4L2_PIX_FMT_SBGGR10DPCM8:	descr = "8-bit Bayer BGBG/GRGR (DPCM)"; break;
 	case V4L2_PIX_FMT_SGBRG10DPCM8:	descr = "8-bit Bayer GBGB/RGRG (DPCM)"; break;
 	case V4L2_PIX_FMT_SGRBG10DPCM8:	descr = "8-bit Bayer GRGR/BGBG (DPCM)"; break;
