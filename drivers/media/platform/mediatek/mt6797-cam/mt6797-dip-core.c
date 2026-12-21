@@ -955,6 +955,9 @@ static void dip_fill_fmt(const struct dip_node *node,
 		pix->bytesperline = dip_imgi_bpl(pix->width);
 		pix->sizeimage = pix->bytesperline * pix->height;
 		pix->colorspace = V4L2_COLORSPACE_RAW;
+		pix->ycbcr_enc = V4L2_YCBCR_ENC_DEFAULT;
+		pix->quantization = V4L2_QUANTIZATION_DEFAULT;
+		pix->xfer_func = V4L2_XFER_FUNC_DEFAULT;
 		return;
 	}
 
