@@ -4,16 +4,15 @@
 $id: http://devicetree.org/schemas/soc/mediatek/mediatek,mt6797-md1.yaml#
 $schema: http://devicetree.org/meta-schemas/core.yaml#
 
-title: MediaTek MT6797 MD1 resource and power foundation
+title: MediaTek MT6797 modem (MD1)
 
 maintainers:
   - Miroslav Mraz <miroslav.mraz@techmania.cz>
 
-description: |
-  MT6797 MD1 resources and the explicitly opt-in, bounded rails/MTCMOS
-  power-cycle primitive. This is not a usable modem binding: no boot-vector
-  release, PLL initialization, shared-memory ownership, CCCI handshake, AT
-  port or packet-data path is implied. Nodes remain disabled by default.
+description:
+  MD1 is the cellular modem integrated in the MT6797. The application
+  processor controls its supplies and power domain, and exchanges data with
+  it through the CLDMA and CCIF blocks and through shared memory.
 
 properties:
   compatible:
@@ -22,10 +21,9 @@ properties:
   reg:
     minItems: 6
     maxItems: 6
-    description: |
-      Vendor CLDMA and CCIF windows. They are acquired as resources but not
-      mapped by this foundation; neighboring windows retain the vendor's
-      overlapping lengths and must not be independently requested for MMIO.
+    description:
+      CLDMA and CCIF register windows. The vendor lengths of neighbouring
+      windows overlap.
 
   reg-names:
     items:
@@ -74,18 +72,13 @@ properties:
   memory-region:
     minItems: 2
     maxItems: 2
-    description: |
-      Optional modem image reservation followed by the AP/MD shared-memory
-      reservation. Both reservations and a valid v5 CHECK_HEADER are required
-      before an explicit power cycle is admitted. The image's declared memory
-      extent must fit in the first reservation.
+    description:
+      Modem image memory, followed by the memory shared between the
+      application processor and the modem.
 
   firmware-name:
-    $ref: /schemas/types.yaml#/definitions/string
-    description: |
-      Optional image to read for format validation only. The firmware is not
-      copied to a device or executed. Only an optionally wrapped v5
-      CHECK_HEADER with five exactly tiling MPU regions is accepted.
+    maxItems: 1
+    description: Modem firmware image.
 
   vsram-md-supply:
     description: MT6351 VSRAM_MD buck supply, enabled first and disabled last.
