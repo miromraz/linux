@@ -2427,8 +2427,8 @@
 	/*
 	 * Connectivity (Wi-Fi/BT combo, CONSYS). The CONSYS MCU control
 	 * block, the BTIF STP transport (serial@1100c000) and its AP-DMA
-	 * channels, and the Wi-Fi AHB HIF are described here; boards that fit
-	 * the combo add the supplies, the firmware carveout and status = "okay".
+	 * channels, and the Wi-Fi AHB HIF are described in this file; boards that
+	 * fit the combo add the supplies, the firmware carveout and status = "okay".
 	 */
 	consys: consys@18070000 {
 		compatible = "mediatek,mt6797-consys";
