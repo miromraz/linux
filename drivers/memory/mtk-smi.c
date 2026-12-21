@@ -232,50 +232,51 @@ static int mtk_smi_larb_config_port_mt8167(struct device *dev)
 	return 0;
 }
 
-#define MT6797_SMI_LARB_NR		7
-#define MT6797_SMI_LARB_INIT_NR		17
-
 /*
- * Vendor bus-optimisation init for the display larbs: the outstanding
- * request limits must be enabled (OSTDL_SOFT_EN) before the per-port
- * limits take effect.
+ * Display larb setup of the MT6797. The values are those the vendor kernel
+ * writes at every larb power-on (smi_configuration.c), without a description
+ * of the SMI_LARB_CON and SMI_LARB_CMD_THRT_CON fields. The vendor values for
+ * the other larbs allow one outstanding request per port and are not used.
  */
-static const struct mtk_smi_reg_pair
-mtk_smi_larb_mt6797_init[MT6797_SMI_LARB_NR][MT6797_SMI_LARB_INIT_NR] = {
-	[0] = {
-		{SMI_LARB_CON_SET, 0x7f0}, {SMI_LARB_CMD_THRT_CON, 0x370246},
-		{SMI_LARB_WRR_PORTx(0), 0xb}, {SMI_LARB_WRR_PORTx(1), 0xb},
-		{SMI_LARB_WRR_PORTx(2), 0xb}, {SMI_LARB_WRR_PORTx(4), 0x5},
-		{SMI_LARB_WRR_PORTx(6), 0x2},
-		{SMI_LARB_OSTDL_SOFT_EN, 0xffffffff},
-		{SMI_LARB_OSTDL_PORTx(0), 0x1f}, {SMI_LARB_OSTDL_PORTx(1), 0x1f},
-		{SMI_LARB_OSTDL_PORTx(2), 0x1f}, {SMI_LARB_OSTDL_PORTx(3), 0xa},
-		{SMI_LARB_OSTDL_PORTx(4), 0x1}, {SMI_LARB_OSTDL_PORTx(5), 0x1},
-		{SMI_LARB_OSTDL_PORTx(6), 0x1}, {SMI_LARB_OSTDL_PORTx(7), 0x1},
-	},
-	[5] = {
-		{SMI_LARB_CON_SET, 0x7f0}, {SMI_LARB_CMD_THRT_CON, 0x370246},
-		{SMI_LARB_WRR_PORTx(0), 0xb}, {SMI_LARB_WRR_PORTx(1), 0xb},
-		{SMI_LARB_WRR_PORTx(2), 0xb}, {SMI_LARB_WRR_PORTx(6), 0xb},
-		{SMI_LARB_OSTDL_SOFT_EN, 0xffffffff},
-		{SMI_LARB_OSTDL_PORTx(0), 0x1f}, {SMI_LARB_OSTDL_PORTx(1), 0x1f},
-		{SMI_LARB_OSTDL_PORTx(2), 0x1f}, {SMI_LARB_OSTDL_PORTx(3), 0x1},
-		{SMI_LARB_OSTDL_PORTx(4), 0x6}, {SMI_LARB_OSTDL_PORTx(5), 0x6},
-		{SMI_LARB_OSTDL_PORTx(6), 0x1f}, {SMI_LARB_OSTDL_PORTx(7), 0x7},
-		{SMI_LARB_OSTDL_PORTx(8), 0x8}, {SMI_LARB_OSTDL_PORTx(9), 0x1},
-	},
+#define MT6797_SMI_LARB_CON_INIT	0x7f0
+#define MT6797_SMI_LARB_CMD_THRT_INIT	0x370246
+
+/* Weighted round robin, 0: keep the reset value */
+static const u8 mtk_smi_larb_mt6797_wrr[][SMI_LARB_PORT_NR_MAX] = {
+	[0] = {0xb, 0xb, 0xb, 0, 0x5, 0, 0x2},
+	[5] = {0xb, 0xb, 0xb, 0, 0, 0, 0xb},
+};
+
+/* Outstanding requests, 0: no such port */
+static const u8 mtk_smi_larb_mt6797_ostd[][SMI_LARB_PORT_NR_MAX] = {
+	[0] = {0x1f, 0x1f, 0x1f, 0xa, 0x1, 0x1, 0x1, 0x1},
+	[5] = {0x1f, 0x1f, 0x1f, 0x1, 0x6, 0x6, 0x1f, 0x7, 0x8, 0x1},
 };
 
 static int mtk_smi_larb_config_port_mt6797(struct device *dev)
 {
 	struct mtk_smi_larb *larb = dev_get_drvdata(dev);
-	const struct mtk_smi_reg_pair *init;
+	const u8 *wrr, *ostd;
 	int i;
 
-	if (larb->larbid < MT6797_SMI_LARB_NR) {
-		init = mtk_smi_larb_mt6797_init[larb->larbid];
-		for (i = 0; i < MT6797_SMI_LARB_INIT_NR && init[i].offset; i++)
-			writel_relaxed(init[i].value, larb->base + init[i].offset);
+	if (larb->larbid == 0 || larb->larbid == 5) {
+		wrr = mtk_smi_larb_mt6797_wrr[larb->larbid];
+		ostd = mtk_smi_larb_mt6797_ostd[larb->larbid];
+
+		writel_relaxed(MT6797_SMI_LARB_CON_INIT,
+			       larb->base + SMI_LARB_CON_SET);
+		writel_relaxed(MT6797_SMI_LARB_CMD_THRT_INIT,
+			       larb->base + SMI_LARB_CMD_THRT_CON);
+
+		for (i = 0; i < SMI_LARB_PORT_NR_MAX; i++)
+			if (wrr[i])
+				writel_relaxed(wrr[i], larb->base + SMI_LARB_WRR_PORTx(i));
+
+		/* The per-port limits only take effect after this */
+		writel_relaxed(0xffffffff, larb->base + SMI_LARB_OSTDL_SOFT_EN);
+
+		for (i = 0; i < SMI_LARB_PORT_NR_MAX && ostd[i]; i++)
+			writel_relaxed(ostd[i], larb->base + SMI_LARB_OSTDL_PORTx(i));
 	}
 
 	return mtk_smi_larb_config_port_mt8167(dev);
@@ -836,6 +837,7 @@ static const struct mtk_smi_reg_pair mtk_smi_common_mt6795_init[SMI_COMMON_INIT_
 	{SMI_READ_FIFO_TH, 0x191f},
 };
 
+/* From smi_profile_setting_common_init[] of the vendor kernel */
 static const struct mtk_smi_reg_pair mtk_smi_common_mt6797_init[SMI_COMMON_INIT_REGS_NR] = {
 	{SMI_L1LEN, 0xb},
 	{SMI_M4U_TH, 0xf7e19085},
