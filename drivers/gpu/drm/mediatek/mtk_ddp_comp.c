@@ -61,7 +61,8 @@
 #define UFO_BYPASS				BIT(2)
 
 struct mtk_ddp_comp_data {
-	bool no_od_dither;
+	/* The path has a separate DITHER block, OD only passes pixels through */
+	bool od_relay_only;
 };
 
 struct mtk_ddp_comp_dev {
@@ -72,7 +73,7 @@ struct mtk_ddp_comp_dev {
 };
 
 static const struct mtk_ddp_comp_data mt6797_od_data = {
-	.no_od_dither = true,
+	.od_relay_only = true,
 };
 
 void mtk_ddp_write(struct cmdq_pkt *cmdq_pkt, unsigned int value,
@@ -234,7 +235,7 @@ static void mtk_od_config(struct device *dev, unsigned int w,
 
 	mtk_ddp_write(cmdq_pkt, w << 16 | h, &priv->cmdq_reg, priv->regs, DISP_REG_OD_SIZE);
 	mtk_ddp_write(cmdq_pkt, OD_RELAYMODE, &priv->cmdq_reg, priv->regs, DISP_REG_OD_CFG);
-	if (!priv->data || !priv->data->no_od_dither)
+	if (!priv->data || !priv->data->od_relay_only)
 		mtk_dither_set(dev, bpc, DISP_REG_OD_CFG, cmdq_pkt);
 }
 
