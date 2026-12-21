@@ -206,7 +206,7 @@ static void cam_free(struct kref *ref)
 
 	v4l2_subdev_cleanup(&cam->sd);
 	media_entity_cleanup(&cam->sd.entity);
-	cam_params_free(cam->params);
+	mt6797_cam_params_free(cam->params);
 	for (n = 0; n < CAM_NUM_NODES; n++)
 		mutex_destroy(&cam->nodes[n].lock);
 	mutex_destroy(&cam->stream_lock);
@@ -613,7 +613,7 @@ static void cam_hw_start(struct mt6797_cam *cam)
 
 	writel(ctl_en, cam->base + CAM_CTL_EN);
 	writel(dma_en, cam->base + CAM_CTL_DMA_EN);
-	cam_params_start(cam->params, ctl_en, dma_en);
+	mt6797_cam_params_start(cam->params, ctl_en, dma_en);
 	/* Error interrupts wait for the first frame. */
 	writel(CAM_INT_SOF | CAM_INT_PASS1_DON, cam->base + CAM_INT_EN);
 	writel(int2, cam->base + CAM_INT2_EN);
@@ -647,7 +647,7 @@ static void cam_hw_stop(struct mt6797_cam *cam)
 		writel(0, cam_port_base(cam, p) + cam_ports[p].fbc);
 	if (cam_reset(cam))
 		dev_warn(cam->dev, "reset timed out on stop\n");
-	cam_params_stop(cam->params);
+	mt6797_cam_params_stop(cam->params);
 }
 
 /* Called with buf_lock held. */
@@ -744,7 +744,7 @@ static void cam_sof(struct mt6797_cam *cam)
 	unsigned int n;
 
 	cam->next_sequence++;
-	cam_params_sof(cam->params);
+	mt6797_cam_params_sof(cam->params);
 	cam_frame_done(cam);
 
 	/*
@@ -804,7 +804,7 @@ static void cam_error(struct mt6797_cam *cam, u32 status)
 	for (n = 0; n < CAM_NUM_NODES; n++)
 		if (cam->nodes_on & BIT(n))
 			vb2_queue_error(&cam->nodes[n].queue);
-	cam_params_error(cam->params);
+	mt6797_cam_params_error(cam->params);
 }
 
 static irqreturn_t cam_irq(int irq, void *data)
@@ -825,7 +825,7 @@ static irqreturn_t cam_irq(int irq, void *data)
 			cam_frame_done(cam);
 		if (status & CAM_INT_PASS1_DON) {
 			cam->errors = 0;
-			cam_params_pass1_done(cam->params);
+			mt6797_cam_params_pass1_done(cam->params);
 			/* Error interrupts wait for a clean first frame. */
 			if (!cam->errors_on) {
 				cam_update(cam->base, CAM_INT_EN, 0,
@@ -1089,7 +1089,7 @@ static void cam_stop_streaming(struct vb2_queue *q)
 	cam_return_buffers(node, VB2_BUF_STATE_ERROR);
 }
 
-void cam_params_halt(struct v4l2_subdev *sd)
+void mt6797_cam_params_halt(struct v4l2_subdev *sd)
 {
 	struct mt6797_cam *cam = sd_to_cam(sd);
 	unsigned int n;
@@ -1399,7 +1399,7 @@ static int cam_registered(struct v4l2_subdev *sd)
 		if (ret)
 			goto err;
 	}
-	ret = cam_params_register(cam->params);
+	ret = mt6797_cam_params_register(cam->params);
 	if (ret)
 		goto err;
 
@@ -1424,7 +1424,7 @@ static void cam_unregistered(struct v4l2_subdev *sd)
 		vb2_video_unregister_device(cam->nodes[n].vdev);
 		cam->nodes[n].vdev = NULL;
 	}
-	cam_params_unregister(cam->params);
+	mt6797_cam_params_unregister(cam->params);
 }
 
 static void cam_subdev_release(struct v4l2_subdev *sd)
@@ -1556,7 +1556,7 @@ static int cam_set_fmt(struct v4l2_subdev *sd,
 	/* Queued parameters were checked against the frame size. */
 	if (fmt->which == V4L2_SUBDEV_FORMAT_ACTIVE &&
 	    (media_entity_is_streaming(&sd->entity) ||
-	     cam_params_busy(cam->params)))
+	     mt6797_cam_params_busy(cam->params)))
 		return -EBUSY;
 
 	sink = v4l2_subdev_state_get_format(state, CAM_PAD_SINK);
@@ -1722,9 +1722,9 @@ static int cam_probe(struct platform_device *pdev)
 		INIT_LIST_HEAD(&node->hw);
 	}
 
-	ret = cam_params_init(dev, cam->base, &cam->sd, &cam->pipe,
-			      &cam->buf_lock, &cam->running,
-			      &cam->next_sequence, &cam->params);
+	ret = mt6797_cam_params_init(dev, cam->base, &cam->sd, &cam->pipe,
+				     &cam->buf_lock, &cam->running,
+				     &cam->next_sequence, &cam->params);
 	if (ret)
 		return ret;
 

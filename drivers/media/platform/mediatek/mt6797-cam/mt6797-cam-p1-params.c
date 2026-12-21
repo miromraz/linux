@@ -621,7 +621,7 @@ static void cam_params_buf_queue(struct vb2_buffer *vb)
 	spin_unlock_irqrestore(params->buf_lock, flags);
 }
 
-void cam_params_sof(struct cam_params *params)
+void mt6797_cam_params_sof(struct cam_params *params)
 {
 	lockdep_assert_held(params->buf_lock);
 
@@ -650,7 +650,7 @@ void cam_params_sof(struct cam_params *params)
 	}
 }
 
-void cam_params_pass1_done(struct cam_params *params)
+void mt6797_cam_params_pass1_done(struct cam_params *params)
 {
 	lockdep_assert_held(params->buf_lock);
 
@@ -704,7 +704,7 @@ static void cam_params_stop_streaming(struct vb2_queue *q)
 	 * still reading some of them: stop the capture first.
 	 */
 	if (busy)
-		cam_params_halt(params->sd);
+		mt6797_cam_params_halt(params->sd);
 
 	spin_lock_irqsave(params->buf_lock, flags);
 	if (!*params->running) {
@@ -833,7 +833,7 @@ static void cam_params_vdev_release(struct video_device *vdev)
 	mt6797_cam_put(params->sd);
 }
 
-int cam_params_register(struct cam_params *params)
+int mt6797_cam_params_register(struct cam_params *params)
 {
 	struct vb2_queue *q = &params->queue;
 	struct video_device *vdev;
@@ -898,7 +898,7 @@ err_queue:
 	return ret;
 }
 
-void cam_params_unregister(struct cam_params *params)
+void mt6797_cam_params_unregister(struct cam_params *params)
 {
 	/* vb2_video_unregister_device() releases the queue too. */
 	vb2_video_unregister_device(params->vdev);
@@ -906,12 +906,12 @@ void cam_params_unregister(struct cam_params *params)
 }
 
 /* Whether there are buffers, which may hold parameters for the frame size. */
-bool cam_params_busy(struct cam_params *params)
+bool mt6797_cam_params_busy(struct cam_params *params)
 {
 	return vb2_is_busy(&params->queue);
 }
 
-void cam_params_start(struct cam_params *params, u32 ctl_en, u32 dma_en)
+void mt6797_cam_params_start(struct cam_params *params, u32 ctl_en, u32 dma_en)
 {
 	unsigned long flags;
 
@@ -932,7 +932,7 @@ static void cam_params_defer_return(struct list_head *buffers,
 	list_add_tail(&buf->list, buffers);
 }
 
-void cam_params_stop(struct cam_params *params)
+void mt6797_cam_params_stop(struct cam_params *params)
 {
 	struct cam_param_buf *buf, *tmp;
 	LIST_HEAD(buffers);
@@ -972,17 +972,17 @@ void cam_params_stop(struct cam_params *params)
 	}
 }
 
-void cam_params_error(struct cam_params *params)
+void mt6797_cam_params_error(struct cam_params *params)
 {
 	/* Called with buf_lock held; hardware stop returns the buffers. */
 	cam_params_disable_cq(params);
 	vb2_queue_error(&params->queue);
 }
 
-int cam_params_init(struct device *dev, void __iomem *base,
-		    struct v4l2_subdev *sd, struct media_pipeline *pipe,
-		    spinlock_t *buf_lock, bool *running, u32 *sequence,
-		    struct cam_params **out)
+int mt6797_cam_params_init(struct device *dev, void __iomem *base,
+			   struct v4l2_subdev *sd, struct media_pipeline *pipe,
+			   spinlock_t *buf_lock, bool *running, u32 *sequence,
+			   struct cam_params **out)
 {
 	struct cam_params *params;
 
@@ -1002,7 +1002,7 @@ int cam_params_init(struct device *dev, void __iomem *base,
 	return 0;
 }
 
-void cam_params_free(struct cam_params *params)
+void mt6797_cam_params_free(struct cam_params *params)
 {
 	if (!params)
 		return;
