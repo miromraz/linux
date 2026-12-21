@@ -40,6 +40,8 @@
 #include <media/v4l2-subdev.h>
 #include <media/videobuf2-dma-contig.h>
 
+#include "mt6797-cam-node.h"
+
 #define CAMSV_MODULE_EN			0x010
 #define CAMSV_MODULE_EN_TG		BIT(0)
 #define CAMSV_MODULE_EN_PAK_EN		BIT(2)
@@ -145,6 +147,7 @@ struct mt6797_camsv {
 	struct media_pad pads[CAMSV_NUM_PADS];
 
 	struct video_device *vdev;
+	struct module *node_owner;	/* see mt6797-cam-node.h */
 	struct media_pad vdev_pad;
 	struct media_pipeline pipe;
 	struct vb2_queue queue;
@@ -685,10 +688,24 @@ static const struct v4l2_ioctl_ops camsv_ioctl_ops = {
 	.vidioc_streamoff = vb2_ioctl_streamoff,
 };
 
+static int camsv_open(struct file *file)
+{
+	struct mt6797_camsv *cam = video_drvdata(file);
+
+	return mt6797_cam_node_open(file, cam->node_owner);
+}
+
+static int camsv_release(struct file *file)
+{
+	struct mt6797_camsv *cam = video_drvdata(file);
+
+	return mt6797_cam_node_release(file, cam->node_owner);
+}
+
 static const struct v4l2_file_operations camsv_video_fops = {
 	.owner = THIS_MODULE,
-	.open = v4l2_fh_open,
-	.release = vb2_fop_release,
+	.open = camsv_open,
+	.release = camsv_release,
 	.unlocked_ioctl = video_ioctl2,
 	.mmap = vb2_fop_mmap,
 	.poll = vb2_fop_poll,
@@ -714,6 +731,7 @@ static int camsv_registered(struct v4l2_subdev *sd)
 	cam->fmt.height = CAMSV_MAX_HEIGHT;
 	cam->fmt.pixelformat = camsv_formats[0].fourcc;
 	camsv_fill_fmt(cam, &cam->fmt);
+	cam->node_owner = mt6797_cam_node_owner(sd->v4l2_dev);
 
 	q->type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
 	q->io_modes = VB2_MMAP | VB2_DMABUF;
