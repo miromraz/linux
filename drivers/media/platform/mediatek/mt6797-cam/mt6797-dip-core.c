@@ -556,115 +556,70 @@ static void dip_apply_params(struct mt6797_dip *dip,
 }
 
 /*
- * Fill the tile calculator configuration from the register image, the way
- * the stock library's configTpipeData() does.
+ * Describe the job to the tile generator. The stock library's
+ * configTpipeData() takes the same values from the same registers.
  */
 static void dip_fill_tile_cfg(struct mt6797_dip *dip, const struct dip_job *job)
 {
 	struct mt6797_dip_tile_cfg *c = &dip->tile_cfg;
-	const struct v4l2_pix_format *in = &dip->nodes[DIP_NODE_IMGI].pix;
+	const struct dip_node *imgi = &dip->nodes[DIP_NODE_IMGI];
 	const struct v4l2_pix_format *out = &job->out_node->pix;
 	u32 yuv = *dip_shadow(dip, DIP_YUV_EN);
 	u32 rgb = *dip_shadow(dip, DIP_RGB_EN);
-	u32 dma = *dip_shadow(dip, DIP_DMA_EN);
-	u32 fmt = *dip_shadow(dip, DIP_FMT_SEL);
-	u32 path = *dip_shadow(dip, DIP_PATH_SEL);
 	u32 r;
 
 	memset(c, 0, sizeof(*c));
 
-	c->top_pixel_id = FIELD_GET(DIP_FMT_PIX_ID, fmt);
-	c->top_cam_in_fmt = FIELD_GET(DIP_FMT_CAM_IN, fmt);
-	c->top_img3o_fmt = FIELD_GET(DIP_FMT_IMG3O, fmt);
-	c->top_img2o_fmt = FIELD_GET(DIP_FMT_IMG2O, fmt);
-	c->top_imgi_en = !!(dma & DIP_DMA_IMGI);
-	c->top_unp_en = !!(rgb & DIP_RGB_UNP);
-	c->top_sl2_en = !!(rgb & DIP_RGB_SL2);
-	c->top_udm_en = !!(rgb & DIP_RGB_UDM);
-	c->top_g2c_en = !!(yuv & DIP_YUV_G2C);
-	c->top_c42_en = !!(yuv & DIP_YUV_C42);
-	c->top_nbc_en = !!(yuv & DIP_YUV_NBC);
-	c->top_nbc2_en = !!(yuv & DIP_YUV_NBC2);
-	c->top_seee_en = !!(yuv & DIP_YUV_SEEE);
-	c->top_crz_en = !!(yuv & DIP_YUV_CRZ);
-	c->top_img2o_en = !!(dma & DIP_DMA_IMG2O);
-	c->top_img3o_en = !!(dma & DIP_DMA_IMG3O);
-	c->top_dbs2_en = !!(rgb & DIP_RGB_DBS2);
-	c->top_obc2_en = !!(rgb & DIP_RGB_OBC2);
-	c->top_rmm2_en = !!(rgb & DIP_RGB_RMM2);
-	c->top_rmg2_en = !!(rgb & DIP_RGB_RMG2);
-	c->top_bnr2_en = !!(rgb & DIP_RGB_BNR2);
-	c->top_crz_sel = FIELD_GET(DIP_PATH_CRZ_SEL, path);
-	c->top_pca_en = !!(yuv & DIP_YUV_PCA);
-	c->top_pgn_en = !!(rgb & DIP_RGB_PGN);
-	c->top_g2g_en = !!(rgb & DIP_RGB_G2G);
-	c->top_ggm_en = !!(rgb & DIP_RGB_GGM);
-
-	c->sw_log_en = 1;
-	c->sw_src_width = in->width;
-	c->sw_src_height = in->height;
-	c->sw_tpipe_irq_mode = 2;
-	c->sw_tpipe_width = MT6797_DIP_TILE_MAX_WIDTH;
-	c->sw_tpipe_height = MT6797_DIP_TILE_MAX_HEIGHT;
-	c->sw_tpipe_sel_mode = 1;
-	c->imgi_imgi_stride = in->bytesperline;
-
-	if (c->top_bnr2_en) {
-		r = *dip_shadow(dip, 0x1e70);
-		c->bnr_bpc_en = r & 1;
-		c->bnr_bpc_tbl_en = (r >> 4) & 1;
-	}
-	if (c->top_rmg2_en) {
-		r = *dip_shadow(dip, 0x1ef0);
-		c->rmg_rmg_ihdr_en = r & 1;
-		c->rmg_rmg_zhdr_en = (r >> 4) & 1;
-	}
-	r = *dip_shadow(dip, 0x750);
-	c->sl2_sl2_hrz_comp = r & 0x3fff;
-	c->sl2_sl2_vrz_comp = (r >> 16) & 0x3fff;
-	c->udm_bayer_bypass = (*dip_shadow(dip, 0x780) >> 30) & 1;
-	r = *dip_shadow(dip, 0x858);
-	c->g2c_g2c_shade_en = (r >> 29) & 1;
-	c->g2c_g2c_shade_var = r & 0x3ffff;
-	r = *dip_shadow(dip, 0x864);
-	c->g2c_g2c_shade_xmid = r & 0x3fff;
-	c->g2c_g2c_shade_ymid = (r >> 16) & 0x3fff;
-	r = *dip_shadow(dip, 0x4400);
-	c->nbc_anr_eny = (r >> 1) & 1;
-	c->nbc_anr_enc = r & 1;
-	c->nbc_anr_scale_mode = (r >> 4) & 3;
-	r = *dip_shadow(dip, 0xd30);
-	c->nbc2_anr2_eny = (r >> 1) & 1;
-	c->nbc2_anr2_enc = r & 1;
-	c->nbc2_anr2_scale_mode = (r >> 4) & 3;
-	c->nbc2_anr2_mode = (r >> 12) & 1;
-	c->nbc2_anr2_bok_mode = *dip_shadow(dip, 0xde0) & 1;
-	c->seee_itune_see_method = 2;
-	c->seee_se_edge = *dip_shadow(dip, 0x9dc) & 3;
-	r = *dip_shadow(dip, 0x1e00);
-	c->pca_pca_cfc_en = (r >> 6) & 1;
-	c->pca_pca_cnv_en = (r >> 7) & 1;
-
-	if (c->top_crz_en) {
+	c->width = imgi->pix.width;
+	c->height = imgi->pix.height;
+	c->out_width = out->width;
+	c->out_height = out->height;
+	c->pixel_id = imgi->fmt->hw;
+	c->scale = yuv & DIP_YUV_CRZ;
+	if (c->scale) {
 		struct dip_crz_axis h, v;
 
-		dip_crz_get(in, out, &h, &v);
-		c->cdrz_cdrz_horizontal_luma_algorithm = h.algo;
-		c->cdrz_cdrz_vertical_luma_algorithm = v.algo;
-		c->cdrz_cdrz_horizontal_coeff_step = h.step;
-		c->cdrz_cdrz_vertical_coeff_step = v.step;
-		c->cdrz_cdrz_input_crop_width = in->width;
-		c->cdrz_cdrz_input_crop_height = in->height;
-		c->cdrz_cdrz_output_width = out->width;
-		c->cdrz_cdrz_output_height = out->height;
-		c->img2o_img2o_stride = out->bytesperline;
-		c->img2o_img2o_xsize = out->width * 2 - 1;
-		c->img2o_img2o_ysize = out->height - 1;
-	} else {
-		c->img3o_img3o_stride = out->bytesperline;
-		c->img3o_img3o_xsize = out->width * 2 - 1;
-		c->img3o_img3o_ysize = out->height - 1;
+		dip_crz_get(&imgi->pix, out, &h, &v);
+		c->crz_hori_algo = h.algo;
+		c->crz_vert_algo = v.algo;
+		c->crz_hori_step = h.step;
 	}
+
+	c->dbs2_en = rgb & DIP_RGB_DBS2;
+	c->obc2_en = rgb & DIP_RGB_OBC2;
+	c->rmg2_en = rgb & DIP_RGB_RMG2;
+	c->bnr2_en = rgb & DIP_RGB_BNR2;
+	c->rmm2_en = rgb & DIP_RGB_RMM2;
+	c->pgn_en = rgb & DIP_RGB_PGN;
+	c->sl2_en = rgb & DIP_RGB_SL2;
+	c->nbc_en = yuv & DIP_YUV_NBC;
+	c->nbc2_en = yuv & DIP_YUV_NBC2;
+	c->pca_en = yuv & DIP_YUV_PCA;
+	c->seee_en = yuv & DIP_YUV_SEEE;
+
+	/* iHDR and zHDR */
+	if (c->rmg2_en)
+		c->rmg2_hdr = *dip_shadow(dip, 0x1ef0) & (BIT(0) | BIT(4));
+	r = *dip_shadow(dip, 0x750);
+	c->sl2_hrz_comp = r & 0x3fff;
+	c->sl2_vrz_comp = (r >> 16) & 0x3fff;
+	c->udm_bypass = *dip_shadow(dip, 0x780) & BIT(30);
+	r = *dip_shadow(dip, 0x858);
+	c->g2c_shade_en = r & BIT(29);
+	c->g2c_shade_var = r & 0x3ffff;
+	r = *dip_shadow(dip, 0x864);
+	c->g2c_shade_xmid = r & 0x3fff;
+	c->g2c_shade_ymid = (r >> 16) & 0x3fff;
+	r = *dip_shadow(dip, 0x4400);
+	c->nbc_filter = r & (BIT(0) | BIT(1));
+	c->nbc_scale_mode = (r >> 4) & 3;
+	r = *dip_shadow(dip, 0xd30);
+	c->nbc2_filter = r & (BIT(0) | BIT(1));
+	c->nbc2_scale_mode = (r >> 4) & 3;
+	c->nbc2_mode = r & BIT(12);
+	c->nbc2_bok = *dip_shadow(dip, 0xde0) & BIT(0);
+	c->seee_edge = *dip_shadow(dip, 0x9dc) & 3;
+	c->pca_filter = *dip_shadow(dip, 0x1e00) & (BIT(6) | BIT(7));
 }
 
 static void dip_dma_set(struct mt6797_dip *dip, u32 port, dma_addr_t addr,
