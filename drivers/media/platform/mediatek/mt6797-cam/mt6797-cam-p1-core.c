@@ -1311,6 +1311,9 @@ static void cam_fill_fmt(struct cam_node *node, struct v4l2_pix_format *fmt)
 			      CAM_MAX_HEIGHT);
 	fmt->field = V4L2_FIELD_NONE;
 	fmt->colorspace = V4L2_COLORSPACE_RAW;
+	fmt->ycbcr_enc = V4L2_YCBCR_ENC_DEFAULT;
+	fmt->quantization = V4L2_QUANTIZATION_DEFAULT;
+	fmt->xfer_func = V4L2_XFER_FUNC_DEFAULT;
 	fmt->sizeimage = fmt->bytesperline * fmt->height;
 }
 
@@ -1659,6 +1662,9 @@ static void cam_rrzo_clamp(struct v4l2_mbus_framefmt *fmt,
 	fmt->code = sink->code;
 	fmt->field = V4L2_FIELD_NONE;
 	fmt->colorspace = V4L2_COLORSPACE_RAW;
+	fmt->ycbcr_enc = V4L2_YCBCR_ENC_DEFAULT;
+	fmt->quantization = V4L2_QUANTIZATION_DEFAULT;
+	fmt->xfer_func = V4L2_XFER_FUNC_DEFAULT;
 }
 
 static int cam_set_fmt(struct v4l2_subdev *sd,
@@ -1681,6 +1687,9 @@ static int cam_set_fmt(struct v4l2_subdev *sd,
 					 CAM_MIN_HEIGHT, CAM_MAX_HEIGHT);
 		format->field = V4L2_FIELD_NONE;
 		format->colorspace = V4L2_COLORSPACE_RAW;
+		format->ycbcr_enc = V4L2_YCBCR_ENC_DEFAULT;
+		format->quantization = V4L2_QUANTIZATION_DEFAULT;
+		format->xfer_func = V4L2_XFER_FUNC_DEFAULT;
 		*sink = *format;
 		/* IMGO is the full frame; RRZO starts unscaled. */
 		*v4l2_subdev_state_get_format(state, CAM_PAD_IMGO) = *format;
