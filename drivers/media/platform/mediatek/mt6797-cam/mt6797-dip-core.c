@@ -321,6 +321,10 @@ struct dip_node {
 	bool streaming;			/* protected by dip->lock */
 };
 
+/*
+ * Freed with the last reference to v4l2_dev: the bound driver and every open
+ * device node hold one.
+ */
 struct mt6797_dip {
 	struct device *dev;
 	void __iomem *base;
@@ -1308,9 +1312,7 @@ static int dip_register_node(struct mt6797_dip *dip, unsigned int id)
 	node->dip = dip;
 	node->id = id;
 	INIT_LIST_HEAD(&node->pending);
-	ret = devm_mutex_init(dip->dev, &node->lock);
-	if (ret)
-		return ret;
+	mutex_init(&node->lock);
 
 	if (!dip_is_meta(node)) {
 		node->pix.width = 2592;
@@ -1365,7 +1367,7 @@ static int dip_register_node(struct mt6797_dip *dip, unsigned int id)
 
 	ret = video_register_device(vdev, VFL_TYPE_VIDEO, -1);
 	if (ret)
-		goto err_entity;
+		goto err_queue;
 
 	if (output)
 		ret = media_create_pad_link(&vdev->entity, 0, &dip->sd.entity,
@@ -1382,8 +1384,6 @@ static int dip_register_node(struct mt6797_dip *dip, unsigned int id)
 err_unregister:
 	vb2_video_unregister_device(vdev);
 	return ret;
-err_entity:
-	media_entity_cleanup(&vdev->entity);
 err_queue:
 	vb2_queue_release(q);
 	return ret;
@@ -1393,14 +1393,8 @@ static void dip_unregister_nodes(struct mt6797_dip *dip)
 {
 	unsigned int n;
 
-	for (n = 0; n < DIP_NUM_NODES; n++) {
-		struct video_device *vdev = &dip->nodes[n].vdev;
-
-		if (video_is_registered(vdev)) {
-			vb2_video_unregister_device(vdev);
-			media_entity_cleanup(&vdev->entity);
-		}
-	}
+	for (n = 0; n < DIP_NUM_NODES; n++)
+		vb2_video_unregister_device(&dip->nodes[n].vdev);
 }
 
 /* -----------------------------------------------------------------------------
@@ -1450,6 +1444,29 @@ static const struct dev_pm_ops dip_pm_ops = {
 	SYSTEM_SLEEP_PM_OPS(pm_runtime_force_suspend, pm_runtime_force_resume)
 };
 
+static void dip_release(struct v4l2_device *v4l2_dev)
+{
+	struct mt6797_dip *dip = container_of(v4l2_dev, struct mt6797_dip,
+					      v4l2_dev);
+	unsigned int n;
+
+	for (n = 0; n < DIP_NUM_NODES; n++) {
+		media_entity_cleanup(&dip->nodes[n].vdev.entity);
+		mutex_destroy(&dip->nodes[n].lock);
+	}
+	media_entity_cleanup(&dip->sd.entity);
+	media_device_cleanup(&dip->mdev);
+	kfree(dip);
+}
+
+static void dip_put(void *data)
+{
+	struct mt6797_dip *dip = data;
+
+	v4l2_device_unregister(&dip->v4l2_dev);
+	v4l2_device_put(&dip->v4l2_dev);
+}
+
 static int dip_probe(struct platform_device *pdev)
 {
 	struct device *dev = &pdev->dev;
@@ -1462,7 +1479,8 @@ static int dip_probe(struct platform_device *pdev)
 		return dev_err_probe(dev, -EPROBE_DEFER,
 				     "waiting for the IOMMU\n");
 
-	dip = devm_kzalloc(dev, sizeof(*dip), GFP_KERNEL);
+	/* Not devm: a device node can stay open after the driver is unbound. */
+	dip = kzalloc_obj(*dip);
 	if (!dip)
 		return -ENOMEM;
 
@@ -1471,6 +1489,21 @@ static int dip_probe(struct platform_device *pdev)
 	init_completion(&dip->tile_done);
 	INIT_WORK(&dip->work, dip_work);
 	platform_set_drvdata(pdev, dip);
+
+	dip->mdev.dev = dev;
+	strscpy(dip->mdev.model, "mt6797-dip", sizeof(dip->mdev.model));
+	media_device_init(&dip->mdev);
+	dip->v4l2_dev.mdev = &dip->mdev;
+	dip->v4l2_dev.release = dip_release;
+	ret = v4l2_device_register(dev, &dip->v4l2_dev);
+	if (ret) {
+		media_device_cleanup(&dip->mdev);
+		kfree(dip);
+		return ret;
+	}
+	ret = devm_add_action_or_reset(dev, dip_put, dip);
+	if (ret)
+		return ret;
 
 	for (n = 0; n < MT6797_DIP_BLK_NUM; n++)
 		dip_block_info[n].size = MT6797_DIP_BLK_SIZE(dip_blocks[n].words);
@@ -1508,14 +1541,6 @@ static int dip_probe(struct platform_device *pdev)
 	if (ret)
 		return ret;
 
-	dip->mdev.dev = dev;
-	strscpy(dip->mdev.model, "mt6797-dip", sizeof(dip->mdev.model));
-	media_device_init(&dip->mdev);
-	dip->v4l2_dev.mdev = &dip->mdev;
-	ret = v4l2_device_register(dev, &dip->v4l2_dev);
-	if (ret)
-		goto err_media;
-
 	v4l2_subdev_init(&dip->sd, &dip_subdev_ops);
 	dip->sd.dev = dev;
 	dip->sd.owner = THIS_MODULE;
@@ -1527,10 +1552,10 @@ static int dip_probe(struct platform_device *pdev)
 	dip->pads[DIP_NODE_IMG2O].flags = MEDIA_PAD_FL_SOURCE;
 	ret = media_entity_pads_init(&dip->sd.entity, DIP_NUM_NODES, dip->pads);
 	if (ret)
-		goto err_v4l2;
+		return ret;
 	ret = v4l2_device_register_subdev(&dip->v4l2_dev, &dip->sd);
 	if (ret)
-		goto err_entity;
+		return ret;
 
 	for (n = 0; n < DIP_NUM_NODES; n++) {
 		ret = dip_register_node(dip, n);
@@ -1545,13 +1570,6 @@ static int dip_probe(struct platform_device *pdev)
 
 err_nodes:
 	dip_unregister_nodes(dip);
-	v4l2_device_unregister_subdev(&dip->sd);
-err_entity:
-	media_entity_cleanup(&dip->sd.entity);
-err_v4l2:
-	v4l2_device_unregister(&dip->v4l2_dev);
-err_media:
-	media_device_cleanup(&dip->mdev);
 	return ret;
 }
 
@@ -1561,10 +1579,6 @@ static void dip_remove(struct platform_device *pdev)
 
 	media_device_unregister(&dip->mdev);
 	dip_unregister_nodes(dip);
-	v4l2_device_unregister_subdev(&dip->sd);
-	media_entity_cleanup(&dip->sd.entity);
-	v4l2_device_unregister(&dip->v4l2_dev);
-	media_device_cleanup(&dip->mdev);
 	cancel_work_sync(&dip->work);
 }
 
