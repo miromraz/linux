@@ -47,7 +47,8 @@
  * writes its registers and turns the block on. A block sent with
  * %V4L2_ISP_PARAMS_FL_BLOCK_DISABLE turns it off and may carry only the
  * header. Blocks a buffer does not carry keep their state. Every block
- * starts off.
+ * starts off, except UDM, G2G, GGM and G2C: these are always on, start with a
+ * neutral setting and return to it when they are disabled.
  *
  * ANR2, CCR and BOK make up the NBC2 stage, which runs as soon as one of
  * them is on.

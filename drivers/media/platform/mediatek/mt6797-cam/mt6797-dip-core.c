@@ -23,6 +23,9 @@
  * same values, so START finds what the stock library would give it. The
  * START bit of a CQ thread reads 1 until the thread is done.
  *
+ * No output completes without the gamma block (GGM), so the blocks that make
+ * YUV out of a raw frame (UDM, G2G, GGM, G2C) are always on.
+ *
  * Register names follow the vendor kernel's camera_isp.c; the values and
  * the order they are written in follow the vendor camera library.
  *
@@ -32,10 +35,12 @@
 #include <linux/bitfield.h>
 #include <linux/bits.h>
 #include <linux/clk.h>
+#include <linux/completion.h>
 #include <linux/dma-mapping.h>
 #include <linux/interrupt.h>
 #include <linux/io.h>
 #include <linux/iommu.h>
+#include <linux/iopoll.h>
 #include <linux/jiffies.h>
 #include <linux/math64.h>
 #include <linux/media/mediatek/mt6797-dip-config.h>
@@ -47,7 +52,6 @@
 #include <linux/sizes.h>
 #include <linux/slab.h>
 #include <linux/spinlock.h>
-#include <linux/wait.h>
 #include <linux/workqueue.h>
 
 #include <media/media-device.h>
@@ -97,15 +101,29 @@
 #define DIP_PATH_CRZ_SEL		GENMASK(13, 12)
 #define DIP_MISC_SEL			0x01c
 #define DIP_INT_EN			0x020
-#define DIP_CTL_024			0x024
-#define DIP_CQ_INT_EN			0x028
-#define DIP_CQ_INT2_EN			0x02c
-#define DIP_INT_STATUS			0x030
+/* Bit 31 would make the status registers clear on write, not on read. */
+#define DIP_CQ_INT_EN			0x024
 #define DIP_CQ_INT_STATUS		0x034
-#define DIP_CQ_INT2_STATUS		0x038
+#define DIP_CQ_INT_THR0_DONE		BIT(0)
 #define DIP_TDR_CTL			0x050
-/* The table loader on; 0x54 holds the enables of the frame mode instead. */
+/* Load the tiles from the table; DIP_TDR_FRAME is for running without it. */
 #define DIP_TDR_CTL_TILE_MODE		(BIT(1) | BIT(3))
+#define DIP_TDR_FRAME			0x054
+/*
+ * The blocks that take their words from a tile's table, in table order. The
+ * table must hold the words of just these blocks, or the DIP hangs.
+ */
+#define DIP_TDR_EN			0x058
+#define DIP_TDR_EN2			0x05c
+#define DIP_TDR_EN_IMGI			BIT_ULL(1)
+#define DIP_TDR_EN_IMG2O		BIT_ULL(11)
+#define DIP_TDR_EN_IMG3O		BIT_ULL(13)
+#define DIP_TDR_EN_UNP			BIT_ULL(19)
+#define DIP_TDR_EN_CRZ			BIT_ULL(32)
+#define DIP_TDR_EN_C42			BIT_ULL(40)
+/* The blocks of the current tile, bit reversed */
+#define DIP_TDR_BLOCKS			0x060
+#define DIP_TDR_BLOCKS2			0x064
 #define DIP_CQ_THR0_CTL			0x104
 #define DIP_CQ_THR0_BASEADDR		0x108
 #define DIP_CQ_THR0_DESC_SIZE		0x110
@@ -195,32 +213,39 @@ struct dip_block {
 	u8 slot;		/* stock CQ slot */
 	u8 yuv;			/* enable bit in YUV_EN, else in RGB_EN */
 	u32 en;
+	u64 tdr_en;		/* in DIP_TDR_EN2:DIP_TDR_EN */
 };
 
-#define DIP_BLOCK(t, o, w, s, y, e) \
+#define DIP_BLOCK(t, o, w, s, y, e, tdr) \
 	[MT6797_DIP_BLK_ ## t] = { .offset = o, .words = w, .slot = s, \
-				   .yuv = y, .en = e }
+				   .yuv = y, .en = e, .tdr_en = tdr }
 
 /* ANR2, CCR and BOK share the NBC2 enable. */
 static const struct dip_block dip_blocks[MT6797_DIP_BLK_NUM] = {
-	DIP_BLOCK(OBC2, 0x1e40, 8, 176, 0, DIP_RGB_OBC2),
-	DIP_BLOCK(DBS2, 0x1e20, 7, 173, 0, DIP_RGB_DBS2),
-	DIP_BLOCK(BNR2, 0x1e70, 32, 179, 0, DIP_RGB_BNR2),
-	DIP_BLOCK(RMG2, 0x1ef0, 2, 182, 0, DIP_RGB_RMG2),
-	DIP_BLOCK(RMM2, 0x1f10, 9, 185, 0, DIP_RGB_RMM2),
-	DIP_BLOCK(PGN, 0x720, 6, 73, 0, DIP_RGB_PGN),
-	DIP_BLOCK(SL2, 0x740, 10, 76, 0, DIP_RGB_SL2),
-	DIP_BLOCK(UDM, 0x780, 19, 79, 0, DIP_RGB_UDM),
-	DIP_BLOCK(G2G, 0x7f0, 8, 82, 0, DIP_RGB_G2G),
-	DIP_BLOCK(GGM, 0x1000, 289, 167, 0, DIP_RGB_GGM),
-	DIP_BLOCK(G2C, 0x840, 13, 88, 1, DIP_YUV_G2C),
-	DIP_BLOCK(NBC, 0x4000, 292, 194, 1, DIP_YUV_NBC),
-	DIP_BLOCK(ANR2, 0xd30, 30, 137, 1, DIP_YUV_NBC2),
-	DIP_BLOCK(CCR, 0xdb0, 9, 140, 1, DIP_YUV_NBC2),
-	DIP_BLOCK(BOK, 0xde0, 3, 143, 1, DIP_YUV_NBC2),
-	DIP_BLOCK(PCA, 0x1800, 391, 170, 1, DIP_YUV_PCA),
-	DIP_BLOCK(SEEE, 0x990, 27, 98, 1, DIP_YUV_SEEE),
+	DIP_BLOCK(OBC2, 0x1e40, 8, 176, 0, DIP_RGB_OBC2, 0),
+	DIP_BLOCK(DBS2, 0x1e20, 7, 173, 0, DIP_RGB_DBS2, BIT_ULL(47)),
+	DIP_BLOCK(BNR2, 0x1e70, 32, 179, 0, DIP_RGB_BNR2, BIT_ULL(49)),
+	DIP_BLOCK(RMG2, 0x1ef0, 2, 182, 0, DIP_RGB_RMG2, BIT_ULL(48)),
+	DIP_BLOCK(RMM2, 0x1f10, 9, 185, 0, DIP_RGB_RMM2, BIT_ULL(50)),
+	DIP_BLOCK(PGN, 0x720, 6, 73, 0, DIP_RGB_PGN, 0),
+	DIP_BLOCK(SL2, 0x740, 10, 76, 0, DIP_RGB_SL2, BIT_ULL(22)),
+	DIP_BLOCK(UDM, 0x780, 19, 79, 0, DIP_RGB_UDM, BIT_ULL(20)),
+	DIP_BLOCK(G2G, 0x7f0, 8, 82, 0, DIP_RGB_G2G, 0),
+	DIP_BLOCK(GGM, 0x1000, 289, 167, 0, DIP_RGB_GGM, 0),
+	DIP_BLOCK(G2C, 0x840, 13, 88, 1, DIP_YUV_G2C, BIT_ULL(27)),
+	DIP_BLOCK(NBC, 0x4000, 292, 194, 1, DIP_YUV_NBC, BIT_ULL(45)),
+	DIP_BLOCK(ANR2, 0xd30, 30, 137, 1, DIP_YUV_NBC2, BIT_ULL(46)),
+	DIP_BLOCK(CCR, 0xdb0, 9, 140, 1, DIP_YUV_NBC2, BIT_ULL(46)),
+	DIP_BLOCK(BOK, 0xde0, 3, 143, 1, DIP_YUV_NBC2, BIT_ULL(46)),
+	DIP_BLOCK(PCA, 0x1800, 391, 170, 1, DIP_YUV_PCA, BIT_ULL(43)),
+	DIP_BLOCK(SEEE, 0x990, 27, 98, 1, DIP_YUV_SEEE, BIT_ULL(44)),
 };
+
+/* The blocks that are always on. */
+#define DIP_BASE_BLOCKS		(BIT(MT6797_DIP_BLK_UDM) | \
+				 BIT(MT6797_DIP_BLK_G2G) | \
+				 BIT(MT6797_DIP_BLK_GGM) | \
+				 BIT(MT6797_DIP_BLK_G2C))
 
 /* The block sizes, from dip_blocks[], for the parameters validation. */
 static struct v4l2_isp_params_block_type_info dip_block_info[MT6797_DIP_BLK_NUM];
@@ -234,7 +259,6 @@ static const struct {
 	u16 reg;
 	u32 val;
 } dip_init_regs[] = {
-	{ DIP_CTL_024, 0xffffffff },
 	{ DIP_CQ_THR0_CTL, 0x11 },
 	{ DIP_CQ_THR0_DESC_SIZE, DIP_CQ_DESC_SIZE },
 	{ 0x41c, 0x80000080 }, { 0x420, 0x00800080 }, { 0x424, 0x00800080 },
@@ -311,8 +335,7 @@ struct mt6797_dip {
 
 	spinlock_t lock;		/* the pending lists and streaming */
 	struct work_struct work;
-	wait_queue_head_t wq;
-	u32 irq_status[3];		/* protected by lock */
+	struct completion tile_done;
 	u32 sequence;
 
 	/* Shared memory, see DIP_SHM_*. */
@@ -391,10 +414,9 @@ static void dip_hw_init(struct mt6797_dip *dip)
 
 	for (i = 0; i < ARRAY_SIZE(dip_init_regs); i++)
 		writel(dip_init_regs[i].val, dip->base + dip_init_regs[i].reg);
-	/* The stock library enables every interrupt. */
-	writel(0x7fffffff, dip->base + DIP_INT_EN);
-	writel(0x7fffffff, dip->base + DIP_CQ_INT_EN);
-	writel(0x7fffffff, dip->base + DIP_CQ_INT2_EN);
+	/* Status registers clear on read; the CQ thread's end is all we need. */
+	writel(0, dip->base + DIP_INT_EN);
+	writel(DIP_CQ_INT_THR0_DONE, dip->base + DIP_CQ_INT_EN);
 }
 
 static void dip_hw_stop(struct mt6797_dip *dip)
@@ -462,6 +484,53 @@ static dma_addr_t dip_buf_addr(struct dip_buffer *buf)
 	return vb2_dma_contig_plane_dma_addr(&buf->vb.vb2_buf, 0);
 }
 
+/*
+ * The neutral setting of a block that is always on. These are the values the
+ * registers have after a reset, but for GGM.
+ */
+static void dip_set_default(struct mt6797_dip *dip, unsigned int type)
+{
+	/* The unit matrix. Word 6 has the number of fraction bits, 9. */
+	static const u32 g2g[] = {
+		0x00000200, 0x00000000, 0x02000000, 0x00000000, 0x00000000,
+		0x00000200, 0x1fbe0409, 0x1ce729ce,
+	};
+	/* BT.601, full range, no shading */
+	static const u32 g2c[] = {
+		0x012d0099, 0x0000003a, 0x075607aa, 0x00000100, 0x072a0100,
+		0x000007d6, 0x0460003a, 0x0074b740, 0x00000133, 0x079f0a5a,
+		0x00000000, 0x03f70080, 0x1ce539ce,
+	};
+	const struct dip_block *b = &dip_blocks[type];
+	u32 *regs = dip_shadow(dip, b->offset);
+
+	memset(regs, 0, b->words * 4);
+	switch (type) {
+	case MT6797_DIP_BLK_UDM:
+		regs[14] = 0xf;
+		break;
+	case MT6797_DIP_BLK_G2G:
+		memcpy(regs, g2g, sizeof(g2g));
+		break;
+	case MT6797_DIP_BLK_GGM:
+		/* Bypass the table. */
+		regs[288] = 1;
+		break;
+	case MT6797_DIP_BLK_G2C:
+		memcpy(regs, g2c, sizeof(g2c));
+		break;
+	}
+}
+
+static void dip_reset_params(struct mt6797_dip *dip)
+{
+	unsigned int n;
+
+	dip->blk_en = DIP_BASE_BLOCKS;
+	for_each_set_bit(n, &dip->blk_en, MT6797_DIP_BLK_NUM)
+		dip_set_default(dip, n);
+}
+
 static void dip_apply_params(struct mt6797_dip *dip,
 			     const struct v4l2_isp_params_buffer *params)
 {
@@ -475,7 +544,10 @@ static void dip_apply_params(struct mt6797_dip *dip,
 
 		offset += blk->header.size;
 		if (blk->header.flags & V4L2_ISP_PARAMS_FL_BLOCK_DISABLE) {
-			__clear_bit(type, &dip->blk_en);
+			if (DIP_BASE_BLOCKS & BIT(type))
+				dip_set_default(dip, type);
+			else
+				__clear_bit(type, &dip->blk_en);
 			continue;
 		}
 		memcpy(dip_shadow(dip, b->offset), blk->regs, b->words * 4);
@@ -685,12 +757,31 @@ static int dip_setup(struct mt6797_dip *dip, const struct dip_job *job)
 	return 0;
 }
 
+/* The blocks whose words mt6797_dip_tile_build() puts in the table. */
+static u64 dip_tdr_en(struct mt6797_dip *dip)
+{
+	u32 dma = *dip_shadow(dip, DIP_DMA_EN);
+	u64 en = DIP_TDR_EN_IMGI | DIP_TDR_EN_UNP | DIP_TDR_EN_C42;
+	unsigned int n;
+
+	if (dma & DIP_DMA_IMG2O)
+		en |= DIP_TDR_EN_IMG2O;
+	if (dma & DIP_DMA_IMG3O)
+		en |= DIP_TDR_EN_IMG3O;
+	if (*dip_shadow(dip, DIP_YUV_EN) & DIP_YUV_CRZ)
+		en |= DIP_TDR_EN_CRZ;
+	for_each_set_bit(n, &dip->blk_en, MT6797_DIP_BLK_NUM)
+		en |= dip_blocks[n].tdr_en;
+	return en;
+}
+
 /* Write the register image and the CQ list for the frame. */
 static void dip_load(struct mt6797_dip *dip)
 {
 	u32 yuv = *dip_shadow(dip, DIP_YUV_EN);
 	u32 dma = *dip_shadow(dip, DIP_DMA_EN);
 	unsigned int i;
+	u64 tdr_en;
 
 	dip_cq_reset(dip);
 
@@ -712,56 +803,44 @@ static void dip_load(struct mt6797_dip *dip)
 		writel(0, dip->base + DIP_IMG3O + DIP_DMA_CROP);
 	}
 
-	/* Load the tile registers from the tile table. */
+	tdr_en = dip_tdr_en(dip);
 	dip_set(dip, DIP_TDR_CTL, DIP_TDR_CTL_TILE_MODE);
-	dip_set(dip, 0x54, 0);
-	dip_set(dip, 0x58, 0);
-	dip_set(dip, 0x5c, 0);
+	dip_set(dip, DIP_TDR_FRAME, 0);
+	dip_set(dip, DIP_TDR_EN, lower_32_bits(tdr_en));
+	dip_set(dip, DIP_TDR_EN2, upper_32_bits(tdr_en));
 	dip_load_block(dip, DIP_CQ_SLOT_TDR, DIP_TDR_CTL, 4);
 	dip_load_block(dip, DIP_CQ_SLOT_TOP, DIP_YUV_EN, 7);
 
 	writel(dip->shm_dma + DIP_SHM_CQ, dip->base + DIP_CQ_THR0_BASEADDR);
 }
 
-static bool dip_tile_done(struct mt6797_dip *dip)
-{
-	return !(readl(dip->base + DIP_START) & DIP_START_CQ_THR0);
-}
-
-/*
- * Run one tile. The interrupt wakes the wait; without one, the START bit
- * is polled every few milliseconds.
- */
 static int dip_run_tile(struct mt6797_dip *dip, unsigned int t)
 {
-	unsigned long timeout = jiffies + msecs_to_jiffies(DIP_TILE_TIMEOUT_MS);
 	dma_addr_t tdr = dip->shm_dma + DIP_SHM_TDR + dip->tiles[t].word * 4;
+	u32 val;
 
 	dip_set(dip, DIP_TDRI_BASE_ADDR, tdr);
 	dip_set(dip, DIP_TDRI_BASE_ADDR + 4, 0);
 	dip_set(dip, DIP_TDRI_BASE_ADDR + 8, 0);
 	dip_load_block(dip, DIP_CQ_SLOT_TDRI, DIP_TDRI_BASE_ADDR, 3);
 
+	reinit_completion(&dip->tile_done);
 	writel(DIP_START_CQ_THR0, dip->base + DIP_START);
+	if (!wait_for_completion_timeout(&dip->tile_done,
+					 msecs_to_jiffies(DIP_TILE_TIMEOUT_MS)))
+		return -ETIMEDOUT;
 
-	while (!dip_tile_done(dip)) {
-		if (time_after(jiffies, timeout))
-			return dip_tile_done(dip) ? 0 : -ETIMEDOUT;
-		wait_event_timeout(dip->wq, dip_tile_done(dip), 2);
-	}
-	return 0;
+	/* START clears about when the interrupt comes. */
+	return readl_poll_timeout(dip->base + DIP_START, val,
+				  !(val & DIP_START_CQ_THR0), 10, 1000);
 }
 
 static void dip_reset(struct mt6797_dip *dip)
 {
-	u32 st[3];
-
-	spin_lock_irq(&dip->lock);
-	memcpy(st, dip->irq_status, sizeof(st));
-	spin_unlock_irq(&dip->lock);
-	dev_err(dip->dev,
-		"tile timed out: START %#x INT %#x CQ %#x %#x\n",
-		readl(dip->base + DIP_START), st[0], st[1], st[2]);
+	dev_err(dip->dev, "tile timed out: START %#x, tile blocks %#x %#x\n",
+		readl(dip->base + DIP_START),
+		readl(dip->base + DIP_TDR_BLOCKS),
+		readl(dip->base + DIP_TDR_BLOCKS2));
 
 	/*
 	 * No DIP reset is known: the stock library only dumps the registers
@@ -798,10 +877,6 @@ static int dip_run_job(struct mt6797_dip *dip, const struct dip_job *job)
 	if (ret)
 		return ret;
 
-	spin_lock_irq(&dip->lock);
-	memset(dip->irq_status, 0, sizeof(dip->irq_status));
-	spin_unlock_irq(&dip->lock);
-
 	dip_load(dip);
 	for (t = 0; t < ntiles; t++) {
 		ret = dip_run_tile(dip, t);
@@ -811,9 +886,8 @@ static int dip_run_job(struct mt6797_dip *dip, const struct dip_job *job)
 		}
 	}
 
-	dev_dbg(dip->dev, "frame %u: %u tiles, %u words, INT %#x CQ %#x %#x\n",
-		dip->sequence, ntiles, nwords, dip->irq_status[0],
-		dip->irq_status[1], dip->irq_status[2]);
+	dev_dbg(dip->dev, "frame %u: %u tiles, %u words\n", dip->sequence,
+		ntiles, nwords);
 
 	pm_runtime_mark_last_busy(dip->dev);
 	pm_runtime_put_autosuspend(dip->dev);
@@ -880,22 +954,12 @@ static void dip_work(struct work_struct *work)
 static irqreturn_t dip_irq(int irq, void *data)
 {
 	struct mt6797_dip *dip = data;
-	u32 st, cq, cq2;
 
 	/* Read to clear. */
-	st = readl(dip->base + DIP_INT_STATUS);
-	cq = readl(dip->base + DIP_CQ_INT_STATUS);
-	cq2 = readl(dip->base + DIP_CQ_INT2_STATUS);
-	if (!(st | cq | cq2))
+	if (!(readl(dip->base + DIP_CQ_INT_STATUS) & DIP_CQ_INT_THR0_DONE))
 		return IRQ_NONE;
 
-	spin_lock(&dip->lock);
-	dip->irq_status[0] |= st;
-	dip->irq_status[1] |= cq;
-	dip->irq_status[2] |= cq2;
-	spin_unlock(&dip->lock);
-
-	wake_up(&dip->wq);
+	complete(&dip->tile_done);
 	return IRQ_HANDLED;
 }
 
@@ -1101,13 +1165,13 @@ static int dip_start_streaming(struct vb2_queue *q, unsigned int count)
 		return -EBUSY;
 	}
 	/*
-	 * A new stream of input frames starts with all blocks off, not with
+	 * A new stream of input frames starts with the default parameters, not with
 	 * what the last one, maybe another process, left behind. No job runs
 	 * before the input node streams.
 	 */
 	if (node->id == DIP_NODE_IMGI) {
 		dip->sequence = 0;
-		dip->blk_en = 0;
+		dip_reset_params(dip);
 	}
 	node->streaming = true;
 	spin_unlock_irq(&dip->lock);
@@ -1449,7 +1513,7 @@ static int dip_probe(struct platform_device *pdev)
 
 	dip->dev = dev;
 	spin_lock_init(&dip->lock);
-	init_waitqueue_head(&dip->wq);
+	init_completion(&dip->tile_done);
 	INIT_WORK(&dip->work, dip_work);
 	platform_set_drvdata(pdev, dip);
 
