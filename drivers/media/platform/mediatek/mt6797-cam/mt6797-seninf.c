@@ -465,8 +465,8 @@ static int seninf_enable_streams(struct v4l2_subdev *sd,
 		return ret;
 
 	/* The receiver calibrates with the sensor on and its lanes idle. */
-	ret = pm_runtime_resume_and_get(sensor->dev);
-	if (ret)
+	ret = v4l2_subdev_call(sensor, video, pre_streamon, 0);
+	if (ret && ret != -ENOIOCTLCMD)
 		goto put_seninf;
 
 	seninf_rx_start(seninf);
@@ -479,7 +479,7 @@ static int seninf_enable_streams(struct v4l2_subdev *sd,
 
 stop:
 	seninf_rx_stop(seninf);
-	pm_runtime_put(sensor->dev);
+	v4l2_subdev_call(sensor, video, post_streamoff);
 put_seninf:
 	pm_runtime_put(seninf->dev);
 	return ret;
@@ -500,7 +500,7 @@ static int seninf_disable_streams(struct v4l2_subdev *sd,
 		dev_warn(seninf->dev, "the sensor did not stop\n");
 	seninf_rx_stop(seninf);
 	if (!IS_ERR(sensor))
-		pm_runtime_put(sensor->dev);
+		v4l2_subdev_call(sensor, video, post_streamoff);
 	pm_runtime_put(seninf->dev);
 	/*
 	 * The receiver is off either way, and the core would keep the stream
