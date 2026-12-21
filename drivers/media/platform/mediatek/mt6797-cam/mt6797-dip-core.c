@@ -1427,6 +1427,8 @@ static int dip_prepare(struct device *dev)
 static const struct dev_pm_ops dip_pm_ops = {
 	RUNTIME_PM_OPS(dip_runtime_suspend, dip_runtime_resume, NULL)
 	.prepare = pm_sleep_ptr(dip_prepare),
+	/* Autosuspend may leave the device active when the system sleeps. */
+	SYSTEM_SLEEP_PM_OPS(pm_runtime_force_suspend, pm_runtime_force_resume)
 };
 
 static int dip_probe(struct platform_device *pdev)
