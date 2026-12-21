@@ -38,6 +38,12 @@
 #include "../vdec_drv_if.h"
 #include "vdec_h264_req_common.h"
 
+/*
+ * Names not explained by this file are those of the vendor kernel of MT6595,
+ * whose decoder has the same registers. The *_UNK_* registers have no name
+ * there either; they are written with the values of the vendor HAL.
+ */
+
 /* VDEC_SYS (vdecsys syscon) */
 #define SYS_DCM_CON			0x18
 
@@ -52,7 +58,7 @@
 #define MISC_SRST			0xf4
 #define MISC_SAFE_BREAK			0x100
 #define MISC_SAFE_BREAK_STATUS		0x104
-#define MISC_178			0x178
+#define MISC_UNK_178			0x178	/* written along with SPEC_CON and FUNC_CON */
 
 /* VDEC_LD: VLD, bitstream DMA */
 #define VLD_PREFETCH			0x8c
@@ -60,7 +66,7 @@
 #define VLD_RING_START			0xb4
 #define VLD_RING_END			0xb8
 #define VLD_FETCH_STATUS		0xe8
-#define VLD_EC				0xec
+#define VLD_UNK_EC			0xec
 #define VLD_BUSY			0xf4
 #define VLD_SRST			0x108
 #define VLD_WPTR			0x110
@@ -76,12 +82,12 @@
 /* VDEC_CM: MC */
 #define MC_PIC_W			0x208
 #define MC_PIC_H			0x20c
-#define MC_220				0x220
+#define MC_PP_ENABLE			0x220
 #define MC_OUT_Y			0x224
 #define MC_OUT_C			0x228
 #define MC_W_CTB_MBS			0x22c
-#define MC_238				0x238
-#define MC_250				0x250
+#define MC_PP_DBLK_MODE			0x238	/* bit 0: chroma, bit 1: luma */
+#define MC_PP_WB_BY_POST		0x250
 #define MC_W_MBS_M1			0x260
 #define MC_H_MBS_M1			0x264
 #define MC_L0_Y(i)			(0x45c + 4 * (i))
@@ -90,8 +96,8 @@
 #define MC_C_OFFSET			0x934
 #define MC_STRIDE			0x980
 #define MC_UFO				0xa60
-#define MC_AF8				0xaf8
-#define MC_B5C				0xb5c
+#define MC_UNK_AF8			0xaf8
+#define MC_UNK_B5C			0xb5c
 #define MC_L0_C(i)			(0xbe0 + 4 * (i))
 #define MC_L1_C(i)			(0xc60 + 4 * (i))
 
@@ -107,7 +113,7 @@
 #define MV_L1_INFO(i)			(0x378 + 4 * (i))
 
 /* VDEC_PP */
-#define PP_40				0x40
+#define PP_ERR_HANDLING			0x40
 #define PP_SCALING_SRAM			0x504
 #define PP_SCALING_EN			0x630
 #define PP_SCALING_DC0			0x634
@@ -137,7 +143,7 @@
 #define HVLD_RPS			0xc8
 #define HVLD_TOTAL_CURR			0xcc
 #define HVLD_EC_LEN			0xd0
-#define HVLD_EC_D4			0xd4
+#define HVLD_ERR_HANDLING		0xd4
 #define HVLD_ERR_MASK			0xe0
 #define HVLD_ERR0			0xe4
 #define HVLD_ERR1			0xe8
@@ -841,7 +847,7 @@ static void hal_reset(struct vdec_hevc_hal_inst *inst)
 	hal_write(inst, VDEC_LD, VLD_SRST, 0x101);
 	hal_write(inst, VDEC_MISC, MISC_SPEC_CON, 0xfeff);
 	hal_write(inst, VDEC_MISC, MISC_FUNC_CON, 0x77e30182);
-	hal_write(inst, VDEC_MISC, MISC_178, 0xfffffa60);
+	hal_write(inst, VDEC_MISC, MISC_UNK_178, 0xfffffa60);
 	hal_write(inst, VDEC_MISC, MISC_SYS_SEL, 2);
 	hal_write(inst, VDEC_LD, VLD_SRST, 0);
 	mtk_vcodec_write_vdecsys(inst->ctx, SYS_DCM_CON, 1);
@@ -868,7 +874,7 @@ static int hal_init_shifter(struct vdec_hevc_hal_inst *inst, u32 bs, u32 len)
 	int ret;
 
 	hal_write(inst, VDEC_HEVC, HVLD_STATUS, 1);
-	hal_write(inst, VDEC_LD, VLD_EC, 0x10000000);
+	hal_write(inst, VDEC_LD, VLD_UNK_EC, 0x10000000);
 	hal_write(inst, VDEC_LD, VLD_RING_START, bs >> 6);
 	hal_write(inst, VDEC_LD, VLD_RING_END, end >> 6);
 	ret = hal_wait_vld_idle(inst);
@@ -931,8 +937,8 @@ static void hal_write_refs(struct vdec_hevc_hal_inst *inst, u32 len)
 	hal_write(inst, VDEC_HEVC, HVLD_ERR_MASK, 0xfffefffb);
 	/* Picture bytes + 5: the last byte of the end marker */
 	hal_write(inst, VDEC_HEVC, HVLD_EC_LEN, len + 5);
-	hal_write(inst, VDEC_HEVC, HVLD_EC_D4, 0x04011d01);
-	hal_write(inst, VDEC_PP, PP_40,
+	hal_write(inst, VDEC_HEVC, HVLD_ERR_HANDLING, 0x04011d01);
+	hal_write(inst, VDEC_PP, PP_ERR_HANDLING,
 		  pps_flag(inst, V4L2_HEVC_PPS_FLAG_TILES_ENABLED) ? 0x80004011 : 0x7011);
 
 	/* L0 entry with the smallest clipped |POC difference|, first wins */
@@ -981,7 +987,7 @@ static void hal_write_refs(struct vdec_hevc_hal_inst *inst, u32 len)
 				  ((u32)poc_diff(poc, inst->l1[i].poc) & 0xff));
 	}
 	hal_write(inst, VDEC_AV, MV_CUR_BUF, inst->cur.mv >> 4);
-	hal_write(inst, VDEC_CM, MC_B5C, 1);
+	hal_write(inst, VDEC_CM, MC_UNK_B5C, 1);
 	if (!inst->n)
 		return;
 	for (i = 0; i < HEVC_MAX_REFS; i++) {
@@ -1002,17 +1008,17 @@ static void hal_write_output(struct vdec_hevc_hal_inst *inst)
 	struct vdec_pic_info *pic = &inst->ctx->picinfo;
 	u32 wpix = inst->wc * inst->ctb, hpix = inst->hc * inst->ctb;
 
-	hal_set_bits(inst, VDEC_CM, MC_AF8, BIT(8));
+	hal_set_bits(inst, VDEC_CM, MC_UNK_AF8, BIT(8));
 	hal_write(inst, VDEC_CM, MC_PIC_W, inst->w);
 	hal_write(inst, VDEC_CM, MC_PIC_H, inst->h);
 	hal_write(inst, VDEC_CM, MC_STRIDE, pic->buf_w >> 4);
 	hal_write(inst, VDEC_CM, MC_C_OFFSET, inst->cur.c - inst->cur.y);
-	hal_write(inst, VDEC_CM, MC_220, 1);
+	hal_write(inst, VDEC_CM, MC_PP_ENABLE, 1);
 	hal_write(inst, VDEC_CM, MC_OUT_Y, inst->cur.y >> 9);
 	hal_write(inst, VDEC_CM, MC_OUT_C, inst->cur.c >> 8);
 	hal_write(inst, VDEC_CM, MC_W_CTB_MBS, wpix >> 4);
-	hal_write(inst, VDEC_CM, MC_238, 3);
-	hal_write(inst, VDEC_CM, MC_250, 1);
+	hal_write(inst, VDEC_CM, MC_PP_DBLK_MODE, 3);
+	hal_write(inst, VDEC_CM, MC_PP_WB_BY_POST, 1);
 	hal_write(inst, VDEC_CM, MC_W_MBS_M1, (wpix >> 4) - 1);
 	hal_write(inst, VDEC_CM, MC_H_MBS_M1, (hpix >> 4) - 1);
 }
