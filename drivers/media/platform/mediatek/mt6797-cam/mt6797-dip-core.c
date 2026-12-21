@@ -245,6 +245,11 @@ static const struct dip_block dip_blocks[MT6797_DIP_BLK_NUM] = {
 				 BIT(MT6797_DIP_BLK_GGM) | \
 				 BIT(MT6797_DIP_BLK_G2C))
 
+/* The blocks of the NBC2 stage: it runs with the registers of all three. */
+#define DIP_NBC2_BLOCKS		(BIT(MT6797_DIP_BLK_ANR2) | \
+				 BIT(MT6797_DIP_BLK_CCR) | \
+				 BIT(MT6797_DIP_BLK_BOK))
+
 /* The block sizes, from dip_blocks[], for the parameters validation. */
 static struct v4l2_isp_params_block_type_info dip_block_info[MT6797_DIP_BLK_NUM];
 
@@ -488,7 +493,8 @@ static dma_addr_t dip_buf_addr(struct dip_buffer *buf)
 
 /*
  * The neutral setting of a block that is always on. These are the values the
- * registers have after a reset, but for GGM.
+ * registers have after a reset, but for GGM. The other blocks are cleared,
+ * which for ANR2, CCR and BOK, loaded even when off, is the off state.
  */
 static void dip_set_default(struct mt6797_dip *dip, unsigned int type)
 {
@@ -529,7 +535,7 @@ static void dip_reset_params(struct mt6797_dip *dip)
 	unsigned int n;
 
 	dip->blk_en = DIP_BASE_BLOCKS;
-	for_each_set_bit(n, &dip->blk_en, MT6797_DIP_BLK_NUM)
+	for (n = 0; n < MT6797_DIP_BLK_NUM; n++)
 		dip_set_default(dip, n);
 }
 
@@ -546,9 +552,8 @@ static void dip_apply_params(struct mt6797_dip *dip,
 
 		offset += blk->header.size;
 		if (blk->header.flags & V4L2_ISP_PARAMS_FL_BLOCK_DISABLE) {
-			if (DIP_BASE_BLOCKS & BIT(type))
-				dip_set_default(dip, type);
-			else
+			dip_set_default(dip, type);
+			if (!(DIP_BASE_BLOCKS & BIT(type)))
 				__clear_bit(type, &dip->blk_en);
 			continue;
 		}
@@ -737,12 +742,16 @@ static void dip_load(struct mt6797_dip *dip)
 {
 	u32 yuv = *dip_shadow(dip, DIP_YUV_EN);
 	u32 dma = *dip_shadow(dip, DIP_DMA_EN);
+	unsigned long blocks = dip->blk_en;
 	unsigned int i;
 	u64 tdr_en;
 
 	dip_cq_reset(dip);
 
-	for_each_set_bit(i, &dip->blk_en, MT6797_DIP_BLK_NUM) {
+	/* Load the off state of the ones that are off, too. */
+	if (blocks & DIP_NBC2_BLOCKS)
+		blocks |= DIP_NBC2_BLOCKS;
+	for_each_set_bit(i, &blocks, MT6797_DIP_BLK_NUM) {
 		const struct dip_block *b = &dip_blocks[i];
 
 		dip_load_block(dip, b->slot, b->offset, b->words);
