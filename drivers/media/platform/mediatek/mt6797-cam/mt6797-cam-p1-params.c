@@ -151,7 +151,6 @@ struct cam_params {
 	bool actual_bpci;
 	bool next_bpci;
 	bool cq_enabled;
-	bool queue_released;
 };
 
 static const u32 cam_block_enables[MT6797_ISP_BLK_NUM] = {
@@ -797,12 +796,29 @@ static const struct v4l2_file_operations cam_params_fops = {
 
 int cam_params_register(struct cam_params *params)
 {
+	struct vb2_queue *q = &params->queue;
 	struct video_device *vdev;
 	int ret;
 
+	q->type = V4L2_BUF_TYPE_META_OUTPUT;
+	q->io_modes = VB2_MMAP;
+	q->drv_priv = params;
+	q->buf_struct_size = sizeof(struct cam_param_buf);
+	q->ops = &cam_params_vb2_ops;
+	q->mem_ops = &vb2_vmalloc_memops;
+	q->timestamp_flags = V4L2_BUF_FLAG_TIMESTAMP_MONOTONIC;
+	q->min_queued_buffers = 1;
+	q->lock = &params->lock;
+	q->dev = params->dev;
+	ret = vb2_queue_init(q);
+	if (ret)
+		return ret;
+
 	vdev = video_device_alloc();
-	if (!vdev)
-		return -ENOMEM;
+	if (!vdev) {
+		ret = -ENOMEM;
+		goto err_queue;
+	}
 	params->vdev_pad.flags = MEDIA_PAD_FL_SOURCE | MEDIA_PAD_FL_MUST_CONNECT;
 	ret = media_entity_pads_init(&vdev->entity, 1, &params->vdev_pad);
 	if (ret)
@@ -829,28 +845,24 @@ int cam_params_register(struct cam_params *params)
 	if (ret) {
 		vb2_video_unregister_device(vdev);
 		params->vdev = NULL;
-		params->queue_released = true;
 		return ret;
 	}
 	return 0;
 
 err_release:
 	video_device_release(vdev);
+err_queue:
+	vb2_queue_release(q);
 	return ret;
 }
 
 void cam_params_unregister(struct cam_params *params)
 {
-	if (!params || params->queue_released)
+	if (!params || !params->vdev)
 		return;
-	if (params->vdev) {
-		/* vb2_video_unregister_device() releases the queue too. */
-		vb2_video_unregister_device(params->vdev);
-		params->vdev = NULL;
-	} else {
-		vb2_queue_release(&params->queue);
-	}
-	params->queue_released = true;
+	/* vb2_video_unregister_device() releases the queue too. */
+	vb2_video_unregister_device(params->vdev);
+	params->vdev = NULL;
 }
 
 void cam_params_start(struct cam_params *params, u32 ctl_en, u32 dma_en)
@@ -936,7 +948,6 @@ int cam_params_init(struct device *dev, void __iomem *base,
 		    struct cam_params **out)
 {
 	struct cam_params *params;
-	struct vb2_queue *q;
 	int ret;
 
 	params = devm_kzalloc(dev, sizeof(*params), GFP_KERNEL);
@@ -951,21 +962,6 @@ int cam_params_init(struct device *dev, void __iomem *base,
 	params->sequence = sequence;
 	INIT_LIST_HEAD(&params->queued);
 	ret = devm_mutex_init(dev, &params->lock);
-	if (ret)
-		return ret;
-
-	q = &params->queue;
-	q->type = V4L2_BUF_TYPE_META_OUTPUT;
-	q->io_modes = VB2_MMAP;
-	q->drv_priv = params;
-	q->buf_struct_size = sizeof(struct cam_param_buf);
-	q->ops = &cam_params_vb2_ops;
-	q->mem_ops = &vb2_vmalloc_memops;
-	q->timestamp_flags = V4L2_BUF_FLAG_TIMESTAMP_MONOTONIC;
-	q->min_queued_buffers = 1;
-	q->lock = &params->lock;
-	q->dev = dev;
-	ret = vb2_queue_init(q);
 	if (ret)
 		return ret;
 	*out = params;
