@@ -310,7 +310,9 @@ static int mdp_probe(struct platform_device *pdev)
 				goto err_destroy_clock_wq;
 			}
 			mdp->scp = platform_get_drvdata(mm_pdev);
-			put_device(&mm_pdev->dev);
+			/* otherwise scp_put() drops this reference */
+			if (!mdp->scp)
+				put_device(&mm_pdev->dev);
 		}
 
 		if (!mdp->scp) {
