@@ -25,6 +25,7 @@
 
 #define TILE_MAXDIM		0x1fff
 #define TILE_MAX_SUBFRMS	IMG_MAX_SUBFRAMES_8183
+#define TILE_WROT_ROT_W		512	/* widest tile WROT can turn by 90 */
 
 /* MMSYS_CONFIG routing for RDMA0 -> PRZ0 -> WROT0 */
 #define MMSYS_RDMA0_MOUT_EN	0x020
@@ -80,7 +81,7 @@ static int tile_get_fmt(u32 c, struct tile_fmt *f)
 	f->vs = MDP_COLOR_GET_V_SUBSAMPLE(c);
 	f->rgb = MDP_COLOR_IS_RGB(c);
 
-	/* ponytail: RGB and NV12/NV21 only; I420/YUYV/422 need their caps */
+	/* RGB and NV12/NV21 only: I420, YUYV and 4:2:2 need their own caps */
 	if (f->rgb && planes == 1) {
 		f->buv = 0;
 		return 0;
@@ -458,6 +459,30 @@ static inline void tile_region(struct img_region *r, s32 l, s32 rt, s32 t,
 	r->bottom = b;
 }
 
+/*
+ * Lines of the WROT working buffer for a tile of the given width, as in the
+ * vendor's MML driver. For 90 and 270 degrees WROT gathers that many lines
+ * before it writes a block. With 0 it stops once its buffer is full.
+ */
+static u32 tile_wrot_lines(const struct tile_fmt *df, u32 w)
+{
+	u32 max_lines = df->buv ? 64 : 32;
+	u32 y_size = TILE_WROT_ROT_W * max_lines;
+	u32 uv_size = TILE_WROT_ROT_W * (df->buv ? 16 : 32);
+	u32 blocks = DIV_ROUND_UP(w, y_size / (w * 2) * 2);
+	u32 lines = min(round_up(DIV_ROUND_UP(w, blocks), 4), max_lines);
+
+	for (; lines > 4; lines -= 4) {
+		u32 uv_lines = lines >> df->vs;
+
+		if (roundup(w, lines) * lines <= y_size &&
+		    roundup(w >> df->hs, uv_lines) * uv_lines <= uv_size)
+			break;
+	}
+
+	return lines;
+}
+
 int mdp_tile_gen_config(const struct img_ipi_frameparam *param,
 			const struct mdp_tile_ids *ids,
 			struct img_config *config, struct mdp_tile_info *info)
@@ -527,7 +552,7 @@ int mdp_tile_gen_config(const struct img_ipi_frameparam *param,
 	/* non-PQ path: vertical_first = 0, the cap is on the PRZ output */
 	if (!fr.bypass)
 		fr.prz_out_cap = fr.v.mode == 0 ? 1088 : 544;
-	fr.wrot_cap = (rot == 90 || rot == 270) ? 512 : 1024;
+	fr.wrot_cap = (rot == 90 || rot == 270) ? TILE_WROT_ROT_W : 1024;
 	if (df.hs && df.vs) {
 		wcx = 2;
 		wcy = 2;
@@ -644,8 +669,9 @@ int mdp_tile_gen_config(const struct img_ipi_frameparam *param,
 		ws->src = tile_wh(xa.w_is, xa.w_ie, ya.w_is, ya.w_ie);
 		ws->clip = tile_wh(xa.w_os, xa.w_oe, ya.w_os, ya.w_oe);
 		ws->clip_ofst = xa.wbias | ya.wbias << 16;
-		/* the line count stays 0 */
 		ws->main_buf = (u32)(xa.w_oe - xa.w_os + 1) << 16;
+		if (rot == 90 || rot == 270)
+			ws->main_buf |= tile_wrot_lines(&df, xa.w_oe - xa.w_os + 1) << 8;
 		switch (rot) {
 		case 0:
 			row = ya.w_os;
