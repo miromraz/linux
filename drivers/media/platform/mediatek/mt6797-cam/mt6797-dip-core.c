@@ -971,7 +971,7 @@ static void dip_fill_fmt(const struct dip_node *node,
 static u32 dip_size(const struct dip_node *node)
 {
 	return dip_is_meta(node) ?
-	       v4l2_isp_params_buffer_size(MT6797_DIP_PARAMS_MAX_SIZE) :
+	       v4l2_isp_buffer_size(MT6797_DIP_PARAMS_MAX_SIZE) :
 	       node->pix.sizeimage;
 }
 
