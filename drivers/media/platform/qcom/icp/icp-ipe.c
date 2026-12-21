@@ -240,6 +240,15 @@ static int icp_ipe_anr_validate(const struct icp_ipe_anr *anr)
 
 	if (anr->params[0] != 1)
 		return -ERANGE;
+	/*
+	 * Words 1-4: RNF luma, RNF chroma, filter 2 and CYLPF bypass. Only the
+	 * two stock module configurations are taken: stills bypass nothing,
+	 * preview and video bypass RNF and filter 2. The stripes follow them,
+	 * and the firmware hangs when the two disagree.
+	 */
+	if (anr->params[1] > 1 || anr->params[2] != anr->params[1] ||
+	    anr->params[3] != anr->params[1] || anr->params[4])
+		return -ERANGE;
 	for (i = 0; i < ICP_IPE_ANR_REGS; i++)
 		if (anr->reg[i] & ~icp_ipe_anr_reg_mask[i])
 			return -ERANGE;
@@ -408,6 +417,8 @@ u32 icp_ipe_iq_stripe_asf(const struct icp_ipe_iq *iq)
 		return 0;
 	if (iq->anr_enable)
 		flags |= ICP_IPE_STRIPE_ANR;
+	if ((flags & ICP_IPE_STRIPE_ANR) && iq->anr.params[3])
+		flags |= ICP_IPE_STRIPE_ANR_BYPASS;
 	/*
 	 * With data collection on (the original always does that), only the IP
 	 * enable changes the stripes.

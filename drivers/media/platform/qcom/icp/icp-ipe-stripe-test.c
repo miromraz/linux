@@ -385,6 +385,10 @@ static const struct ipe_tf_geometry ipe_tf_native[] = {
 	{ 204, 0, 2016, 1512, 7, 3374784, "b73274599b171106537ebf1bc951bf066c20654cf08ba3d05e002b05070baeae" },
 	{ 204, 0, 3264, 2448, 11, 8871552, "b006e093497f833b283052b5b9a63bbdd6bd9afa1470a01b84fa81230c8361e0" },
 	{ 204, 0, 4032, 3024, 14, 13608000, "99056f0b0c6c7ceca3d7c1fb48c6273a2eaf58735195293d039b0bc1d3a87426" },
+	/* ANR with RNF and filter 2 bypassed, the preview configuration. */
+	{ 272, 0, 1920, 1080, 7, 2203200, "45a30f64ca1cb1516dfbe280524b5f471ab709b45a63500fd247a72a26fcecb4" },
+	{ 272, 0, 2016, 1136, 7, 2426496, "e4d540358cd17d5b2b1a8ac8810e741419b3267cdfbc3273578fa4fdf70b38ba" },
+	{ 272, 0, 2016, 1512, 7, 3229632, "f865a75dd20838266bfabf1ead8bc2bef89bd574ba9861c3531c5c0742463433" },
 };
 
 static void ipe_stripe_tf_native(struct kunit *test)
@@ -439,7 +443,7 @@ static void ipe_stripe_asf_flags(struct kunit *test)
 	struct icp_ipe_stripe_info info;
 	int ret;
 
-	ret = icp_ipe_stripe_generate(NULL, 0, 2016, 1512, BIT(8), &info);
+	ret = icp_ipe_stripe_generate(NULL, 0, 2016, 1512, BIT(9), &info);
 	KUNIT_EXPECT_EQ(test, ret, -EINVAL);
 	/* 128x96 is one stripe at any margin. */
 	ret = icp_ipe_stripe_generate(NULL, 0, 128, 96, ICP_IPE_STRIPE_ASF_MASK, &info);
