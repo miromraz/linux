@@ -7,8 +7,8 @@
  * resized by the RRZ scaler (RRZO, MediaTek's full-G Bayer layout), and
  * the AE/AWB statistics (AAO). The flicker statistics (FLKO) come from the
  * shared CAM top block (UNI) next to it. The tuning blocks between the TG
- * and the outputs (OBC, BNR, LSC, RPG, ...) stay bypassed: IMGO is the
- * sensor's raw data.
+ * and the outputs (OBC, BNR, LSC, RPG, ...) start bypassed and are updated
+ * atomically by CQ0 when userspace supplies parameters.
  *
  * Each DMA port's frame buffer control (FBC) runs in queue mode. Unlike
  * CAMSV, CAM has no address queue: the base address registers are double
@@ -46,6 +46,8 @@
 #include <media/v4l2-subdev.h>
 #include <media/videobuf2-dma-contig.h>
 
+#include "mt6797-cam-p1.h"
+
 /* CAM_A */
 #define CAM_CTL_EN			0x004
 #define CAM_CTL_EN_TG			BIT(0)
@@ -79,9 +81,17 @@
 #define CAM_INT_IMGO_ERR		BIT(20)
 #define CAM_INT_AAO_ERR			BIT(21)
 #define CAM_INT_DMA_ERR			BIT(29)
+#define CAM_INT_CQ_CODE_ERR		BIT(6)
+#define CAM_INT_CQ_APB_ERR		BIT(7)
+#define CAM_INT_CQ_VS_ERR		BIT(8)
+#define CAM_INT_BNR_ERR			BIT(24)
+#define CAM_INT_LSC_ERR			BIT(25)
 #define CAM_INT_ERRORS			(CAM_INT_TG_ERR | CAM_INT_TG_GBERR | \
-					 CAM_INT_RRZO_ERR | CAM_INT_IMGO_ERR | \
-					 CAM_INT_AAO_ERR | CAM_INT_DMA_ERR)
+					 CAM_INT_CQ_CODE_ERR | CAM_INT_CQ_APB_ERR | \
+					 CAM_INT_CQ_VS_ERR | CAM_INT_RRZO_ERR | \
+					 CAM_INT_IMGO_ERR | CAM_INT_AAO_ERR | \
+					 CAM_INT_BNR_ERR | CAM_INT_LSC_ERR | \
+					 CAM_INT_DMA_ERR)
 #define CAM_INT2_EN			0x030
 #define CAM_INT2_STATUS			0x034
 #define CAM_INT2_IMGO_DONE		BIT(0)
@@ -245,15 +255,6 @@ static_assert(CAM_AAO_OFFSET == 256 && CAM_FLKO_OFFSET == 93696);
 static_assert(sizeof(struct mt6797_isp_aao_row) == 1020);
 static_assert(sizeof(struct mt6797_isp_aao) == 93336);
 
-enum {
-	CAM_PAD_SINK,
-	CAM_PAD_IMGO,
-	CAM_PAD_RRZO,
-	CAM_PAD_STATS,
-	/* S2: the parameters sink pad (v4l2-isp buffers) goes here. */
-	CAM_NUM_PADS
-};
-
 enum { CAM_NODE_IMGO, CAM_NODE_RRZO, CAM_NODE_STATS, CAM_NUM_NODES };
 
 enum { CAM_IMGO, CAM_RRZO, CAM_AAO, CAM_FLKO, CAM_NUM_PORTS };
@@ -356,6 +357,7 @@ struct mt6797_cam {
 	struct media_pad pads[CAM_NUM_PADS];
 	struct cam_node nodes[CAM_NUM_NODES];
 	struct media_pipeline pipe;
+	struct cam_params *params;
 
 	/* Starts and stops the hardware for the nodes. */
 	struct mutex stream_lock;
@@ -647,16 +649,10 @@ static void cam_stats_config(struct mt6797_cam *cam)
 	writel(0x60402010, cam->base + CAM_AE_YGAMMA_0);
 	writel(0x80, cam->base + CAM_AE_YGAMMA_1);
 	/*
-	 * The histogram setup comes from the vendor AE algorithm's tables,
-	 * which are not decoded: four histograms over the whole frame, from
-	 * sources 0 to 3, bin mode 0.
+	 * Histogram control, source selection and ranges belong to the AE
+	 * parameter block. Do not invent full-frame defaults for them.
 	 */
-	writel(0xf, cam->base + CAM_AE_HST_CTL);
-	writel(0 << 16 | 1 << 20 | 2 << 24 | 3 << 28,
-	       cam->base + CAM_AE_HST_SET);
-	for (i = 0; i < MT6797_ISP_AE_HIST_NUM; i++)
-		writel(100 << 8 | 100 << 24, cam->base + CAM_AE_HST_RNG(i));
-	writel(0xfe, cam->base + CAM_AE_OVER_EXPO_CFG);
+	writel(0xff, cam->base + CAM_AE_OVER_EXPO_CFG);
 	writel(0, cam->base + CAM_AE_PIX_HST_CTL);
 	writel(0, cam->base + CAM_AE_HST_SEL);
 	writel(CAM_AE_STAT_EN_VAL, cam->base + CAM_AE_STAT_EN);
@@ -761,6 +757,7 @@ static void cam_hw_start(struct mt6797_cam *cam)
 
 	writel(ctl_en, cam->base + CAM_CTL_EN);
 	writel(dma_en, cam->base + CAM_CTL_DMA_EN);
+	cam_params_start(cam->params, ctl_en, dma_en);
 	/* Error interrupts wait for the first frame. */
 	writel(CAM_INT_SOF | CAM_INT_PASS1_DON, cam->base + CAM_INT_EN);
 	writel(int2, cam->base + CAM_INT2_EN);
@@ -794,6 +791,7 @@ static void cam_hw_stop(struct mt6797_cam *cam)
 		writel(0, cam_port_base(cam, p) + cam_ports[p].fbc);
 	if (cam_reset(cam))
 		dev_warn(cam->dev, "reset timed out on stop\n");
+	cam_params_stop(cam->params);
 }
 
 /* Called with buf_lock held. */
@@ -890,6 +888,7 @@ static void cam_sof(struct mt6797_cam *cam)
 	unsigned int n;
 
 	cam->next_sequence++;
+	cam_params_sof(cam->params);
 	cam_frame_done(cam);
 
 	/*
@@ -922,7 +921,6 @@ static void cam_sof(struct mt6797_cam *cam)
 		cam_program(cam, &cam->nodes[n]);
 	}
 
-	/* S2: the parameters for the next frame are written here. */
 }
 
 /* Called with buf_lock held. */
@@ -951,6 +949,7 @@ static void cam_error(struct mt6797_cam *cam, u32 status)
 	for (n = 0; n < CAM_NUM_NODES; n++)
 		if (cam->nodes_on & BIT(n))
 			vb2_queue_error(&cam->nodes[n].queue);
+	cam_params_error(cam->params);
 }
 
 static irqreturn_t cam_irq(int irq, void *data)
@@ -971,6 +970,7 @@ static irqreturn_t cam_irq(int irq, void *data)
 			cam_frame_done(cam);
 		if (status & CAM_INT_PASS1_DON) {
 			cam->errors = 0;
+			cam_params_pass1_done(cam->params);
 			/* Error interrupts wait for a clean first frame. */
 			if (!cam->errors_on) {
 				cam_update(cam->base, CAM_INT_EN, 0,
@@ -1508,6 +1508,9 @@ static int cam_registered(struct v4l2_subdev *sd)
 		if (ret)
 			goto err;
 	}
+	ret = cam_params_register(cam->params);
+	if (ret)
+		goto err;
 	return 0;
 
 err:
@@ -1515,6 +1518,7 @@ err:
 		vb2_video_unregister_device(cam->nodes[n].vdev);
 		cam->nodes[n].vdev = NULL;
 	}
+	cam_params_unregister(cam->params);
 	return ret;
 }
 
@@ -1527,6 +1531,7 @@ static void cam_unregistered(struct v4l2_subdev *sd)
 		vb2_video_unregister_device(cam->nodes[n].vdev);
 		cam->nodes[n].vdev = NULL;
 	}
+	cam_params_unregister(cam->params);
 }
 
 /* -----------------------------------------------------------------------------
@@ -1553,6 +1558,7 @@ static int cam_init_state(struct v4l2_subdev *sd,
 	*v4l2_subdev_state_get_format(state, CAM_PAD_IMGO) = cam_default_fmt;
 	*v4l2_subdev_state_get_format(state, CAM_PAD_RRZO) = cam_default_fmt;
 	*v4l2_subdev_state_get_format(state, CAM_PAD_STATS) = cam_stats_fmt;
+	*v4l2_subdev_state_get_format(state, CAM_PAD_PARAMS) = cam_stats_fmt;
 	return 0;
 }
 
@@ -1567,6 +1573,7 @@ static int cam_enum_mbus_code(struct v4l2_subdev *sd,
 		code->code = cam_formats[code->index].code;
 		return 0;
 	case CAM_PAD_STATS:
+	case CAM_PAD_PARAMS:
 		if (code->index)
 			return -EINVAL;
 		code->code = MEDIA_BUS_FMT_METADATA_FIXED;
@@ -1600,6 +1607,7 @@ static int cam_enum_frame_size(struct v4l2_subdev *sd,
 		fse->max_height = CAM_MAX_HEIGHT;
 		return 0;
 	case CAM_PAD_STATS:
+	case CAM_PAD_PARAMS:
 		return -EINVAL;
 	default:
 		sink = v4l2_subdev_state_get_format(state, CAM_PAD_SINK);
@@ -1798,6 +1806,11 @@ static int cam_probe(struct platform_device *pdev)
 			return ret;
 	}
 
+	ret = cam_params_init(dev, cam->base, &cam->sd, &cam->buf_lock,
+			      &cam->running, &cam->next_sequence, &cam->params);
+	if (ret)
+		return ret;
+
 	ret = devm_pm_runtime_enable(dev);
 	if (ret)
 		return ret;
@@ -1816,6 +1829,7 @@ static int cam_probe(struct platform_device *pdev)
 	cam->pads[CAM_PAD_IMGO].flags = MEDIA_PAD_FL_SOURCE;
 	cam->pads[CAM_PAD_RRZO].flags = MEDIA_PAD_FL_SOURCE;
 	cam->pads[CAM_PAD_STATS].flags = MEDIA_PAD_FL_SOURCE;
+	cam->pads[CAM_PAD_PARAMS].flags = MEDIA_PAD_FL_SINK;
 	ret = media_entity_pads_init(&cam->sd.entity, CAM_NUM_PADS, cam->pads);
 	if (ret)
 		return ret;
@@ -1842,6 +1856,7 @@ static void cam_remove(struct platform_device *pdev)
 	struct mt6797_cam *cam = platform_get_drvdata(pdev);
 
 	v4l2_async_unregister_subdev(&cam->sd);
+	cam_params_unregister(cam->params);
 	v4l2_subdev_cleanup(&cam->sd);
 	media_entity_cleanup(&cam->sd.entity);
 }

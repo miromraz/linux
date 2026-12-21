@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: ((GPL-2.0+ WITH Linux-syscall-note) OR MIT) */
 /*
- * MediaTek MT6797 ISP pass 1 statistics
+ * MediaTek MT6797 ISP pass 1 parameters and statistics
  *
  * Copyright (c) 2026 Gemini PDA Mainline Project
  */
@@ -9,6 +9,116 @@
 #define __UAPI_MT6797_ISP_CONFIG_H
 
 #include <linux/types.h>
+#include <linux/media/v4l2-isp.h>
+
+/*
+ * Pass-1 parameter blocks. Their register words and table contents come from
+ * the stock tuning image or a stock register capture; none are inferred by
+ * the driver.
+ */
+#define MT6797_ISP_BPC_TABLE_MAX_SIZE	65536
+#define MT6797_ISP_LSC_TABLE_MAX_SIZE	65536
+#define MT6797_ISP_PARAMS_MAX_DATA_SIZE	135168
+
+/**
+ * enum mt6797_isp_block_type - pass-1 parameter block types
+ *
+ * @MT6797_ISP_BLK_RMG: HDR gain, 2 words at CAM_A 0x5a0
+ * @MT6797_ISP_BLK_RMM: HDR merge, 9 words at CAM_A 0x5c0
+ * @MT6797_ISP_BLK_OBC: optical black, 8 words at CAM_A 0x5f0
+ * @MT6797_ISP_BLK_BNR: BPC/NR1/PDC, 30 words at CAM_A 0x620, with an
+ *	optional BPCI table at the end of the block
+ * @MT6797_ISP_BLK_LSC: lens shading, 8 words at CAM_A 0x6a0 and an LSCI table
+ * @MT6797_ISP_BLK_RPG: white balance pre-gain, 6 words at CAM_A 0x6c0
+ * @MT6797_ISP_BLK_RRZ: resize, 11 words at CAM_A 0x6e0
+ * @MT6797_ISP_BLK_AWB: AWB statistics, 37 words at CAM_A 0x920
+ * @MT6797_ISP_BLK_AE: AE and histogram statistics, 32 words at CAM_A 0x9c0
+ * @MT6797_ISP_BLK_DBS: dynamic black level, 6 words at CAM_A 0xb40
+ * @MT6797_ISP_BLK_NUM: number of block types
+ *
+ * Blocks not present in a parameter buffer retain their state. A block with
+ * %V4L2_ISP_PARAMS_FL_BLOCK_DISABLE must contain only its header. The stock
+ * command-queue register lists exclude BNR 0x658 and 0x65c, and DBS 0xb58;
+ * those registers are not programmed.
+ */
+enum mt6797_isp_block_type {
+	MT6797_ISP_BLK_RMG,
+	MT6797_ISP_BLK_RMM,
+	MT6797_ISP_BLK_OBC,
+	MT6797_ISP_BLK_BNR,
+	MT6797_ISP_BLK_LSC,
+	MT6797_ISP_BLK_RPG,
+	MT6797_ISP_BLK_RRZ,
+	MT6797_ISP_BLK_AWB,
+	MT6797_ISP_BLK_AE,
+	MT6797_ISP_BLK_DBS,
+	MT6797_ISP_BLK_NUM,
+};
+
+/**
+ * struct mt6797_isp_params_block - a fixed-size pass-1 parameter block
+ *
+ * @header: common v4l2-isp header; @header.type is an
+ *	&enum mt6797_isp_block_type
+ * @regs: register words in the order documented by the block type
+ */
+struct mt6797_isp_params_block {
+	struct v4l2_isp_params_block_header header;
+	__u32 regs[];
+};
+
+/* Fixed blocks are padded to an 8-byte boundary. */
+#define MT6797_ISP_PARAMS_BLOCK_SIZE(words) \
+	(sizeof(struct v4l2_isp_params_block_header) + \
+	 ((((words) * 4) + 7) & ~7))
+
+/**
+ * struct mt6797_isp_bnr_block - BNR parameters and optional BPCI data
+ *
+ * @header: common v4l2-isp header
+ * @regs: 12 BPC, 2 NR1 and 16 PDC register words, in that order
+ * @bpci_size: number of BPCI bytes after this structure, 16-bit units in the
+ *	stock table format; zero retains the current table and must not be used
+ *	to install BPCI for the first time
+ * @reserved: must be zero
+ * @bpci: BPCI table, padded to an 8-byte block boundary
+ */
+struct mt6797_isp_bnr_block {
+	struct v4l2_isp_params_block_header header;
+	__u32 regs[30];
+	__u32 bpci_size;
+	__u32 reserved;
+	__u8 bpci[];
+};
+
+#define MT6797_ISP_BNR_BLOCK_SIZE(bpci_size) \
+	(sizeof(struct mt6797_isp_bnr_block) + (((bpci_size) + 7) & ~7))
+
+/**
+ * struct mt6797_isp_lsc_block - LSC parameters and LSCI table
+ *
+ * @header: common v4l2-isp header
+ * @regs: LSC_CTL1 through LSC_GAIN_TH (0x6a0 through 0x6bc)
+ * @xnum: stock LSC horizontal grid dimension, 1 to 31
+ * @ynum: stock LSC vertical grid dimension, 1 to 31
+ * @table: stock LSCI bytes; (xnum + 1) * 64 bytes per row, ynum + 1 rows
+ *
+ * The DMA stride is (xnum + 1) * 64 bytes and the table occupies exactly
+ * (xnum + 1) * 64 * (ynum + 1) bytes.
+ */
+struct mt6797_isp_lsc_block {
+	struct v4l2_isp_params_block_header header;
+	__u32 regs[8];
+	__u32 xnum;
+	__u32 ynum;
+	__u8 table[];
+};
+
+#define MT6797_ISP_LSC_TABLE_SIZE(xnum, ynum) \
+	(((xnum) + 1) * 64 * ((ynum) + 1))
+#define MT6797_ISP_LSC_BLOCK_SIZE(xnum, ynum) \
+	(sizeof(struct mt6797_isp_lsc_block) + \
+	 MT6797_ISP_LSC_TABLE_SIZE(xnum, ynum))
 
 /* AE/AWB statistics window grid. */
 #define MT6797_ISP_AAO_WIN_X		120
