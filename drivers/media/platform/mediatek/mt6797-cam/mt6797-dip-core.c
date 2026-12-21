@@ -1184,6 +1184,10 @@ static int dip_enum_fmt(struct file *file, void *fh, struct v4l2_fmtdesc *f)
 	const struct dip_format *fmts;
 	unsigned int n;
 
+	/* The DIP works from memory to memory: its pads have no bus format. */
+	if (f->mbus_code && f->mbus_code != MEDIA_BUS_FMT_FIXED)
+		return -EINVAL;
+
 	dip_formats(node, &fmts, &n);
 	if (f->index >= n)
 		return -EINVAL;
@@ -1240,7 +1244,7 @@ static int dip_enum_framesizes(struct file *file, void *fh,
 static int dip_enum_fmt_meta(struct file *file, void *fh,
 			     struct v4l2_fmtdesc *f)
 {
-	if (f->index)
+	if (f->index || (f->mbus_code && f->mbus_code != MEDIA_BUS_FMT_METADATA_FIXED))
 		return -EINVAL;
 	f->pixelformat = V4L2_META_FMT_MT6797_DIP_PARAMS;
 	return 0;
