@@ -39,8 +39,8 @@ static int mtk_efuse_gpu_speedbin_pp(void *context, const char *id, int index,
 {
 	u8 *val = data;
 
-	if (val[0] < 8)
-		val[0] = BIT(val[0]);
+	/* The cell has room for 8 bits, so bins from 7 up share the last one */
+	val[0] = BIT(min(val[0], 7));
 
 	return 0;
 }
@@ -52,10 +52,10 @@ static void mtk_efuse_fixup_dt_cell_info(struct nvmem_device *nvmem,
 
 	/*
 	 * On some SoCs, the GPU speedbin is not read as bitmask but as
-	 * a number with range [0-7] (max 3 bits): post process to use
-	 * it in OPP tables to describe supported-hw.
+	 * a number with range [0-7] (max 3 bits), or [0-15] on MT6797: post
+	 * process to use it in OPP tables to describe supported-hw.
 	 */
-	if (cell->nbits <= 3 &&
+	if (cell->nbits <= 4 &&
 	    strncmp(cell->name, "gpu-speedbin", min(sz, strlen("gpu-speedbin"))) == 0)
 		cell->read_post_process = mtk_efuse_gpu_speedbin_pp;
 }
@@ -117,6 +117,7 @@ static const struct mtk_efuse_pdata mtk_efuse_pdata = {
 };
 
 static const struct of_device_id mtk_efuse_of_match[] = {
+	{ .compatible = "mediatek,mt6797-efuse", .data = &mtk_mt8186_efuse_pdata },
 	{ .compatible = "mediatek,mt8173-efuse", .data = &mtk_efuse_pdata },
 	{ .compatible = "mediatek,mt8186-efuse", .data = &mtk_mt8186_efuse_pdata },
 	{ .compatible = "mediatek,efuse", .data = &mtk_efuse_pdata },
