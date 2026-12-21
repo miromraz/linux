@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: GPL-2.0-only
 config VIDEO_MT6797_SENINF
 	tristate "MediaTek MT6797 SENINF camera receiver"
+	depends on V4L_PLATFORM_DRIVERS
 	depends on ARCH_MEDIATEK || COMPILE_TEST
 	depends on COMMON_CLK && OF && PM
 	depends on VIDEO_DEV
