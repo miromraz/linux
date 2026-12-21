@@ -794,6 +794,16 @@ static const struct v4l2_file_operations cam_params_fops = {
 	.poll = vb2_fop_poll,
 };
 
+/* Metadata has no format that must match the subdev's pad. */
+static int cam_params_link_validate(struct media_link *link)
+{
+	return 0;
+}
+
+static const struct media_entity_operations cam_params_entity_ops = {
+	.link_validate = cam_params_link_validate,
+};
+
 int cam_params_register(struct cam_params *params)
 {
 	struct vb2_queue *q = &params->queue;
@@ -825,6 +835,7 @@ int cam_params_register(struct cam_params *params)
 		goto err_release;
 
 	snprintf(vdev->name, sizeof(vdev->name), "%s params", params->sd->name);
+	vdev->entity.ops = &cam_params_entity_ops;
 	vdev->fops = &cam_params_fops;
 	vdev->ioctl_ops = &cam_params_ioctl_ops;
 	vdev->v4l2_dev = params->sd->v4l2_dev;
