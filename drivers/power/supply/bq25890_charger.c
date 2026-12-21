@@ -15,7 +15,6 @@
 #include <linux/gpio/consumer.h>
 #include <linux/interrupt.h>
 #include <linux/delay.h>
-#include <linux/devm-helpers.h>
 #include <linux/usb/phy.h>
 
 #include <linux/acpi.h>
@@ -32,8 +31,13 @@
 #define PUMP_EXPRESS_MAX_TRIES		6
 #define PUMP_EXPRESS_VBUS_MARGIN_uV	1000000
 
-/* Status polling interval used on boards that do not wire the INT line */
-#define BQ25890_POLL_INTERVAL		HZ
+/*
+ * Status polling on boards that do not wire the INT line. The charger works on
+ * its own, so this only delays reporting; a supplier that reports a change has
+ * the status read as soon as the charger has detected its input.
+ */
+#define BQ25890_POLL_INTERVAL		(10 * HZ)
+#define BQ25890_INPUT_DETECT_DELAY	HZ
 
 enum bq25890_chip_version {
 	BQ25890,
@@ -821,6 +825,10 @@ static void bq25890_charger_external_power_changed(struct power_supply *psy)
 		mutex_lock(&bq->lock);
 		bq25890_charger_set_iinlim_from_vbus_stat(bq);
 		mutex_unlock(&bq->lock);
+		if (bq->client->irq <= 0)
+			mod_delayed_work(system_freezable_power_efficient_wq,
+					 &bq->status_work,
+					 BQ25890_INPUT_DETECT_DELAY);
 		return;
 	}
 
@@ -1056,7 +1064,16 @@ static void bq25890_status_work(struct work_struct *work)
 
 	bq25890_irq_handler_thread(0, bq);
 
-	schedule_delayed_work(&bq->status_work, BQ25890_POLL_INTERVAL);
+	queue_delayed_work(system_freezable_power_efficient_wq,
+			   &bq->status_work, BQ25890_POLL_INTERVAL);
+}
+
+static void bq25890_stop_polling(void *data)
+{
+	struct bq25890_device *bq = data;
+
+	/* The power supply is still registered and may try to queue the work. */
+	disable_delayed_work_sync(&bq->status_work);
 }
 
 static int bq25890_chip_reset(struct bq25890_device *bq)
@@ -1673,6 +1690,7 @@ static int bq25890_probe(struct i2c_client *client)
 
 	mutex_init(&bq->lock);
 	INIT_DELAYED_WORK(&bq->pump_express_work, bq25890_pump_express_work);
+	INIT_DEFERRABLE_WORK(&bq->status_work, bq25890_status_work);
 
 	bq->rmap = devm_regmap_init_i2c(client, &bq25890_regmap_config);
 	if (IS_ERR(bq->rmap))
@@ -1750,12 +1768,12 @@ static int bq25890_probe(struct i2c_client *client)
 		/* No INT line: poll the status registers periodically. */
 		dev_info(dev, "No irq resource found, polling charger status\n");
 
-		ret = devm_delayed_work_autocancel(dev, &bq->status_work,
-						   bq25890_status_work);
+		ret = devm_add_action_or_reset(dev, bq25890_stop_polling, bq);
 		if (ret)
 			return ret;
 
-		schedule_delayed_work(&bq->status_work, BQ25890_POLL_INTERVAL);
+		queue_delayed_work(system_freezable_power_efficient_wq,
+				   &bq->status_work, BQ25890_POLL_INTERVAL);
 	}
 
 	if (!IS_ERR_OR_NULL(bq->usb_phy)) {
@@ -1808,26 +1826,12 @@ static void bq25890_shutdown(struct i2c_client *client)
 static int bq25890_suspend(struct device *dev)
 {
 	struct bq25890_device *bq = dev_get_drvdata(dev);
-	struct i2c_client *client = to_i2c_client(dev);
-	int ret;
-
-	if (client->irq <= 0)
-		cancel_delayed_work_sync(&bq->status_work);
 
 	/*
 	 * If charger is removed, while in suspend, make sure ADC is disabled
 	 * since it consumes slightly more power.
 	 */
-	ret = bq25890_field_write(bq, F_CONV_RATE, 0);
-	if (ret < 0 && client->irq <= 0)
-		/*
-		 * Suspend is aborted on error, so resume will not run to
-		 * re-arm the poll.  Restart it here or status updates stop
-		 * until reboot.
-		 */
-		schedule_delayed_work(&bq->status_work, BQ25890_POLL_INTERVAL);
-
-	return ret;
+	return bq25890_field_write(bq, F_CONV_RATE, 0);
 }
 
 static int bq25890_resume(struct device *dev)
@@ -1853,9 +1857,6 @@ static int bq25890_resume(struct device *dev)
 
 unlock:
 	mutex_unlock(&bq->lock);
-
-	if (to_i2c_client(dev)->irq <= 0)
-		schedule_delayed_work(&bq->status_work, BQ25890_POLL_INTERVAL);
 
 	return ret;
 }
