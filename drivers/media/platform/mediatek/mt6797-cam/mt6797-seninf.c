@@ -114,8 +114,7 @@
 #define MIPI_RX_CON04_MASK		(GENMASK(10, 8) | GENMASK(14, 12))
 #define MIPI_RX_CON04_VAL		((6 << 8) | (1 << 12))
 #define MIPI_RX_LANE(n)			(0x18 + (n) * 4)
-#define MIPI_RX_LANE_MASK		(GENMASK(7, 6) | GENMASK(23, 22))
-#define MIPI_RX_LANE_VAL		((1 << 6) | (1 << 22))
+#define MIPI_RX_LANE_BW			(GENMASK(7, 6) | GENMASK(23, 22))
 #define MIPI_RX_CON80			0x80
 #define MIPI_RX_CON80_MASK		GENMASK(7, 4)
 
@@ -321,9 +320,12 @@ static void seninf_mipi_rx_setup(struct mt6797_seninf *seninf, u32 block)
 			 (block == MIPI_RX_CSI1A ? MIPI_RX_CON00_L2_CKMODE_EN : 0));
 	seninf_rx_update(base + MIPI_RX_CON04, MIPI_RX_CON04_MASK,
 			 MIPI_RX_CON04_VAL);
+	/*
+	 * The vendor's bandwidth setting of 1 gives link errors in one to three
+	 * frames out of 100; 2 and 3 are worse and 0 gives none.
+	 */
 	for (i = 0; i < 3; i++)
-		seninf_rx_update(base + MIPI_RX_LANE(i), MIPI_RX_LANE_MASK,
-				 MIPI_RX_LANE_VAL);
+		seninf_rx_update(base + MIPI_RX_LANE(i), MIPI_RX_LANE_BW, 0);
 }
 
 static void seninf_mipi_rx_set(struct mt6797_seninf *seninf, u32 bits, bool on)
