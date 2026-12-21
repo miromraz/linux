@@ -18,9 +18,20 @@
  * switch with the A53 muxes, and lets the generic mediatek-cpufreq driver run
  * A72 DVFS with the flow it already uses for the A53 clusters.
  *
- * Register access does not take the vendor MCUMIXED hardware semaphore at
- * 0x11015440 (shared with ATF and SPM). That is safe while there is no SPM
- * idle/suspend path; it must be revisited before one is enabled.
+ * MediaTek's kernel wraps every write to this block in a hardware semaphore of
+ * the CPU DVFS processor (0x11015440 for the kernel, +4 for the processor's own
+ * firmware, +8 for the secure firmware). This driver does not take it, because
+ * nobody else writes these registers while it is bound:
+ *
+ * - the DVFS processor runs only firmware that the kernel loads, and none is;
+ * - the secure firmware takes the semaphore to switch the Cortex-A72 mux when
+ *   it powers that cluster on or off. The cluster is powered once, by CPU_ON
+ *   during SMP bring-up, before this driver probes, and stays on;
+ * - the iDVFS call that sets the Cortex-A72 PLL runs under the clock framework's
+ *   prepare lock, like every rate and parent change made here.
+ *
+ * Loading DVFS firmware or taking the Cortex-A72 cluster down at runtime makes
+ * the semaphore necessary.
  */
 
 #include <dt-bindings/clock/mt6797-clk.h>
