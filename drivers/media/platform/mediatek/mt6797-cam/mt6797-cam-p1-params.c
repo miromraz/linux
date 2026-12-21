@@ -134,7 +134,6 @@ struct cam_params {
 	struct media_pipeline *pipe;	/* shared with the capture nodes */
 	struct vb2_queue queue;
 	struct mutex lock;
-	bool streaming;
 
 	spinlock_t *buf_lock;
 	bool *running;
@@ -678,7 +677,6 @@ static int cam_params_start_streaming(struct vb2_queue *q, unsigned int count)
 		spin_unlock_irqrestore(params->buf_lock, flags);
 		return ret;
 	}
-	params->streaming = true;
 	return 0;
 }
 
@@ -688,13 +686,25 @@ static void cam_params_stop_streaming(struct vb2_queue *q)
 	struct cam_param_buf *buf, *tmp;
 	LIST_HEAD(buffers);
 	unsigned long flags;
+	bool busy;
 
-	params->streaming = false;
 	video_device_pipeline_stop(params->vdev);
 
 	spin_lock_irqsave(params->buf_lock, flags);
 	list_splice_tail_init(&params->queued, &buffers);
 	cam_params_rechain(params);
+	busy = *params->running && (params->armed || params->active ||
+				    params->lsc_owner || params->bpci_owner);
+	spin_unlock_irqrestore(params->buf_lock, flags);
+
+	/*
+	 * vb2 reclaims every buffer when this returns, but the hardware is
+	 * still reading some of them: stop the capture first.
+	 */
+	if (busy)
+		cam_params_halt(params->sd);
+
+	spin_lock_irqsave(params->buf_lock, flags);
 	if (!*params->running) {
 		/* CAM_A is runtime suspended here; do not touch its MMIO page. */
 		params->cq_enabled = false;

@@ -1237,6 +1237,21 @@ static void cam_stop_streaming(struct vb2_queue *q)
 	cam_return_buffers(node, VB2_BUF_STATE_ERROR);
 }
 
+void cam_params_halt(struct v4l2_subdev *sd)
+{
+	struct mt6797_cam *cam = sd_to_cam(sd);
+	unsigned int n;
+
+	mutex_lock(&cam->stream_lock);
+	if (cam->running) {
+		cam_stream_off(cam);
+		for (n = 0; n < CAM_NUM_NODES; n++)
+			if (cam->nodes_on & BIT(n))
+				vb2_queue_error(&cam->nodes[n].queue);
+	}
+	mutex_unlock(&cam->stream_lock);
+}
+
 static const struct vb2_ops cam_vb2_ops = {
 	.queue_setup = cam_queue_setup,
 	.buf_prepare = cam_buf_prepare,
