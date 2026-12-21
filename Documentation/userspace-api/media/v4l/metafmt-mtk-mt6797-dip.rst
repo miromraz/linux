@@ -32,8 +32,9 @@ header. Blocks a buffer does not carry keep their state; every block starts
 off, except those that make YUV out of a raw frame. The demosaic (UDM), the
 colour correction (G2G), the gamma (GGM) and the RGB to YUV conversion (G2C)
 are always on. They start with a neutral setting (the unit matrix, a
-linear gamma and full range BT.601) and return to it when disabled. A parameters buffer applies from the next frame the DIP runs, and frames
-run without one when none is queued.
+linear gamma and full range BT.601) and return to it when disabled. A
+parameters buffer applies from the next frame the DIP runs, and frames run
+without one when none is queued.
 
 The unpacker and the 4:4:4 to 4:2:2 converter are always on; the DMA and
 resizer registers are the driver's.
