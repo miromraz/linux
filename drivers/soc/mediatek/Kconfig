@@ -45,6 +45,15 @@ config MTK_INFRACFG
 	  INFRACFG controller contains various infrastructure registers not
 	  directly associated to any device.
 
+config MTK_MT6797_CPU_HOTPLUG
+	bool "MediaTek MT6797 Cortex-A72 hotplug restriction" if COMPILE_TEST
+	default ARCH_MEDIATEK
+	depends on ARM64 && HOTPLUG_CPU
+	help
+	  The secure firmware of the MediaTek MT6797 hangs the SoC when a
+	  Cortex-A72 CPU is taken offline. This makes the kernel refuse to do
+	  so. Say Y if the kernel has to run on this SoC.
+
 config MTK_MT6797_SPM
 	tristate "MediaTek MT6797 System Power Manager"
 	depends on ARCH_MEDIATEK || COMPILE_TEST
