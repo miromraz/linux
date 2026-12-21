@@ -269,7 +269,7 @@ static int nt36672_prepare(struct drm_panel *panel)
 	struct mipi_dsi_multi_context ctx = { .dsi = nt->dsi };
 	int ret;
 
-	gpiod_set_value_cansleep(nt->reset_gpio, 0);
+	gpiod_set_value_cansleep(nt->reset_gpio, 1);
 
 	ret = regulator_bulk_enable(ARRAY_SIZE(nt->supplies), nt->supplies);
 	if (ret)
@@ -277,11 +277,11 @@ static int nt36672_prepare(struct drm_panel *panel)
 
 	msleep(20);
 
-	gpiod_set_value_cansleep(nt->reset_gpio, 1);
-	usleep_range(10000, 20000);
 	gpiod_set_value_cansleep(nt->reset_gpio, 0);
 	usleep_range(10000, 20000);
 	gpiod_set_value_cansleep(nt->reset_gpio, 1);
+	usleep_range(10000, 20000);
+	gpiod_set_value_cansleep(nt->reset_gpio, 0);
 	usleep_range(20000, 30000);
 
 	nt->dsi->mode_flags |= MIPI_DSI_MODE_LPM;
@@ -294,7 +294,7 @@ static int nt36672_prepare(struct drm_panel *panel)
 	mipi_dsi_msleep(&ctx, 10);
 
 	if (ctx.accum_err) {
-		gpiod_set_value_cansleep(nt->reset_gpio, 0);
+		gpiod_set_value_cansleep(nt->reset_gpio, 1);
 		regulator_bulk_disable(ARRAY_SIZE(nt->supplies), nt->supplies);
 	}
 
@@ -313,7 +313,7 @@ static int nt36672_unprepare(struct drm_panel *panel)
 	mipi_dsi_dcs_enter_sleep_mode_multi(&ctx);
 	mipi_dsi_msleep(&ctx, 120);
 
-	gpiod_set_value_cansleep(nt->reset_gpio, 0);
+	gpiod_set_value_cansleep(nt->reset_gpio, 1);
 	regulator_bulk_disable(ARRAY_SIZE(nt->supplies), nt->supplies);
 
 	return 0;
@@ -386,7 +386,7 @@ static int nt36672_probe(struct mipi_dsi_device *dsi)
 	if (ret)
 		return ret;
 
-	nt->reset_gpio = devm_gpiod_get(dev, "reset", GPIOD_OUT_LOW);
+	nt->reset_gpio = devm_gpiod_get(dev, "reset", GPIOD_OUT_HIGH);
 	if (IS_ERR(nt->reset_gpio))
 		return dev_err_probe(dev, PTR_ERR(nt->reset_gpio),
 				     "Failed to get reset GPIO\n");
