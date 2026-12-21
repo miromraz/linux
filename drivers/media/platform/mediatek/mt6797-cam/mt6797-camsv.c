@@ -569,7 +569,6 @@ static int camsv_querycap(struct file *file, void *fh,
 
 static int camsv_enum_fmt(struct file *file, void *fh, struct v4l2_fmtdesc *f)
 {
-	struct mt6797_camsv *cam = video_drvdata(file);
 	const struct camsv_format *fmt;
 
 	if (f->mbus_code) {
@@ -633,7 +632,6 @@ static int camsv_s_fmt(struct file *file, void *fh, struct v4l2_format *f)
 static int camsv_enum_framesizes(struct file *file, void *fh,
 				 struct v4l2_frmsizeenum *fs)
 {
-	struct mt6797_camsv *cam = video_drvdata(file);
 
 	if (fs->index || !camsv_find_fourcc(fs->pixel_format))
 		return -EINVAL;
@@ -783,7 +781,6 @@ static int camsv_enum_mbus_code(struct v4l2_subdev *sd,
 				struct v4l2_subdev_state *state,
 				struct v4l2_subdev_mbus_code_enum *code)
 {
-	struct mt6797_camsv *cam = sd_to_camsv(sd);
 
 	if (code->index >= ARRAY_SIZE(camsv_formats))
 		return -EINVAL;
