@@ -1493,7 +1493,7 @@ static int mt6797_mdp_gen_config(struct mdp_dev *mdp,
 		.mmsys_subsys = mdp->comp[MDP_COMP_RDMA0]->subsys_id,
 	};
 
-	return mdp_tile_gen_config(param, &ids, config, NULL);
+	return mdp_tile_gen_config(param, &ids, config);
 }
 
 const struct mtk_mdp_driver_data mt6797_mdp_driver_data = {
