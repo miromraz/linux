@@ -32,6 +32,8 @@ config VIDEO_MT6797_CAM_P1
 	tristate "MediaTek MT6797 ISP pass 1"
 	depends on VIDEO_MT6797_SENINF
 	select VIDEOBUF2_DMA_CONTIG
+	select VIDEOBUF2_VMALLOC
+	select V4L2_ISP
 	help
 	  Support for the pass 1 path of the MediaTek MT6797 camera ISP
 	  (CAM_A). It writes the raw frame, a resized raw frame and the
