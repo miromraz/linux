@@ -1,0 +1,47 @@
+// SPDX-License-Identifier: (GPL-2.0-only OR BSD-2-Clause)
+/*
+ * MediaTek MT6351 PMIC, connected to the MT6797 PMIC wrapper.
+ * The interrupt line is board wiring and belongs in the board file.
+ */
+
+&pwrap {
+	status = "okay";
+
+	pmic: pmic {
+		compatible = "mediatek,mt6351";
+		interrupt-controller;
+		#interrupt-cells = <2>;
+
+		pmic_adc: adc {
+			compatible = "mediatek,mt6351-auxadc";
+			#io-channel-cells = <1>;
+		};
+
+		mt6351regulator: regulators {
+			compatible = "mediatek,mt6351-regulator";
+		};
+
+		pmic_efuse: efuse {
+			compatible = "mediatek,mt6351-efuse";
+
+			nvmem-layout {
+				compatible = "fixed-layout";
+				#address-cells = <1>;
+				#size-cells = <1>;
+
+				accdet_calibration: accdet-offset@6 {
+					reg = <0x6 0x2>;
+				};
+			};
+		};
+
+		power-controller {
+			compatible = "mediatek,mt6351-pwrc";
+			#power-domain-cells = <0>;
+		};
+
+		rtc: rtc {
+			compatible = "mediatek,mt6351-rtc";
+		};
+	};
+};
