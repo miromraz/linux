@@ -6,6 +6,7 @@
 /dts-v1/;
 
 #include "mt6797.dtsi"
+#include "mt6351.dtsi"
 #include <dt-bindings/gpio/gpio.h>
 #include <dt-bindings/iio/adc/mediatek,mt6351-auxadc.h>
 #include <dt-bindings/input/input.h>
@@ -376,6 +377,9 @@
 };
 
 &pmic {
+	interrupt-parent = <&pio>;
+	interrupts = <176 IRQ_TYPE_LEVEL_HIGH>;
+
 	/*
 	 * MT6351 ISINK current-sink LEDs. Vendor aeon6797_6m_n.dts led@0/led@1
 	 * drive the red/green indicators from ISINK0/ISINK1 (led_mode = 3).
@@ -532,6 +536,12 @@
 			pinmux = <MT6797_GPIO66__FUNC_GPIO66>;
 		};
 	};
+};
+
+&md1 {
+	vsram-md-supply = <&mt6351_vsram_md_reg>;
+	vmd1-supply = <&mt6351_vmd1_reg>;
+	vmodem-supply = <&mt6351_vmodem_reg>;
 };
 
 &uart0 {

@@ -1404,9 +1404,6 @@
 		mediatek,infracfg = <&infrasys>;
 		mediatek,spm = <&mt6797_spm_syscon>;
 		memory-region = <&ccci_md1_memory>, <&ccci_shared_memory>;
-		vsram-md-supply = <&mt6351_vsram_md_reg>;
-		vmd1-supply = <&mt6351_vmd1_reg>;
-		vmodem-supply = <&mt6351_vmodem_reg>;
 		status = "disabled";
 	};
 
@@ -1531,77 +1528,6 @@
 		clock-names = "spi", "wrap";
 		resets = <&infrasys MT6797_INFRA_PMIC_WRAP_RST>;
 		reset-names = "pwrap";
-
-		pmic: pmic {
-			compatible = "mediatek,mt6351";
-			interrupt-parent = <&pio>;
-			interrupts = <176 IRQ_TYPE_LEVEL_HIGH>;
-			interrupt-controller;
-			#interrupt-cells = <2>;
-
-			pmic_adc: adc {
-				compatible = "mediatek,mt6351-auxadc";
-				#io-channel-cells = <1>;
-			};
-
-			mt6351regulator: regulators {
-				compatible = "mediatek,mt6351-regulator";
-
-				/*
-				 * Constraints and 180 us enable ramp from vendor
-				 * mt6797.dtsi:439-467. Unlike the vendor nodes these
-				 * are not always-on/boot-on: an unclaimed MD stays off.
-				 * Do not infer a voltage from the disputed VSRAM_MD
-				 * 0x50 comment; the driver reads the active selector.
-				 */
-				mt6351_vmodem_reg: buck-vmodem {
-					regulator-name = "vmodem";
-					regulator-min-microvolt = <600000>;
-					regulator-max-microvolt = <1393750>;
-					regulator-ramp-delay = <6250>;
-					regulator-enable-ramp-delay = <180>;
-				};
-
-				mt6351_vmd1_reg: buck-vmd1 {
-					regulator-name = "vmd1";
-					regulator-min-microvolt = <600000>;
-					regulator-max-microvolt = <1393750>;
-					regulator-ramp-delay = <6250>;
-					regulator-enable-ramp-delay = <180>;
-				};
-
-				mt6351_vsram_md_reg: buck-vsram-md {
-					regulator-name = "vsram_md";
-					regulator-min-microvolt = <600000>;
-					regulator-max-microvolt = <1393750>;
-					regulator-ramp-delay = <6250>;
-					regulator-enable-ramp-delay = <180>;
-				};
-			};
-
-			pmic_efuse: efuse {
-				compatible = "mediatek,mt6351-efuse";
-
-				nvmem-layout {
-					compatible = "fixed-layout";
-					#address-cells = <1>;
-					#size-cells = <1>;
-
-					accdet_calibration: accdet-offset@6 {
-						reg = <0x6 0x2>;
-					};
-				};
-			};
-
-			power-controller {
-				compatible = "mediatek,mt6351-pwrc";
-				#power-domain-cells = <0>;
-			};
-
-			rtc: rtc {
-				compatible = "mediatek,mt6351-rtc";
-			};
-		};
 	};
 
 	mcumixed: clock-controller@1001a000 {
