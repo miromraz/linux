@@ -48,6 +48,7 @@
 #include <media/v4l2-subdev.h>
 #include <media/videobuf2-dma-contig.h>
 
+#include "mt6797-cam-node.h"
 #include "mt6797-cam-p1.h"
 #include "mt6797-cam-p1-regs.h"
 
@@ -171,6 +172,7 @@ struct mt6797_cam {
 	struct media_pad pads[CAM_NUM_PADS];
 	struct cam_node nodes[CAM_NUM_NODES];
 	struct media_pipeline pipe;
+	struct module *node_owner;	/* see mt6797-cam-node.h */
 	struct cam_params *params;
 
 	/* Starts and stops the hardware for the nodes. */
@@ -1262,10 +1264,24 @@ static const struct v4l2_ioctl_ops cam_meta_ioctl_ops = {
 	.vidioc_streamoff = vb2_ioctl_streamoff,
 };
 
+static int cam_open(struct file *file)
+{
+	struct cam_node *node = video_drvdata(file);
+
+	return mt6797_cam_node_open(file, node->cam->node_owner);
+}
+
+static int cam_release(struct file *file)
+{
+	struct cam_node *node = video_drvdata(file);
+
+	return mt6797_cam_node_release(file, node->cam->node_owner);
+}
+
 static const struct v4l2_file_operations cam_video_fops = {
 	.owner = THIS_MODULE,
-	.open = v4l2_fh_open,
-	.release = vb2_fop_release,
+	.open = cam_open,
+	.release = cam_release,
 	.unlocked_ioctl = video_ioctl2,
 	.mmap = vb2_fop_mmap,
 	.poll = vb2_fop_poll,
@@ -1377,6 +1393,7 @@ static int cam_registered(struct v4l2_subdev *sd)
 	unsigned int n;
 	int ret;
 
+	cam->node_owner = mt6797_cam_node_owner(sd->v4l2_dev);
 	for (n = 0; n < CAM_NUM_NODES; n++) {
 		ret = cam_register_node(cam, n);
 		if (ret)

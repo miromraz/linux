@@ -25,6 +25,7 @@
 #include <media/videobuf2-core.h>
 #include <media/videobuf2-vmalloc.h>
 
+#include "mt6797-cam-node.h"
 #include "mt6797-cam-p1.h"
 #include "mt6797-cam-p1-regs.h"
 
@@ -72,6 +73,7 @@ struct cam_params {
 	void __iomem *base;
 	struct v4l2_subdev *sd;
 	struct video_device *vdev;
+	struct module *node_owner;	/* see mt6797-cam-node.h */
 	struct media_pad vdev_pad;
 	struct media_pipeline *pipe;	/* shared with the capture nodes */
 	struct vb2_queue queue;
@@ -772,10 +774,24 @@ static const struct v4l2_ioctl_ops cam_params_ioctl_ops = {
 	.vidioc_streamoff = vb2_ioctl_streamoff,
 };
 
+static int cam_params_open(struct file *file)
+{
+	struct cam_params *params = video_drvdata(file);
+
+	return mt6797_cam_node_open(file, params->node_owner);
+}
+
+static int cam_params_release(struct file *file)
+{
+	struct cam_params *params = video_drvdata(file);
+
+	return mt6797_cam_node_release(file, params->node_owner);
+}
+
 static const struct v4l2_file_operations cam_params_fops = {
 	.owner = THIS_MODULE,
-	.open = v4l2_fh_open,
-	.release = vb2_fop_release,
+	.open = cam_params_open,
+	.release = cam_params_release,
 	.unlocked_ioctl = video_ioctl2,
 	.mmap = vb2_fop_mmap,
 	.poll = vb2_fop_poll,
@@ -804,6 +820,8 @@ int cam_params_register(struct cam_params *params)
 	struct vb2_queue *q = &params->queue;
 	struct video_device *vdev;
 	int ret;
+
+	params->node_owner = mt6797_cam_node_owner(params->sd->v4l2_dev);
 
 	q->type = V4L2_BUF_TYPE_META_OUTPUT;
 	q->io_modes = VB2_MMAP;
