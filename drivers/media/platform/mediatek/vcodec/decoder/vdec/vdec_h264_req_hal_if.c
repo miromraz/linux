@@ -39,6 +39,12 @@
 #include "../vdec_drv_if.h"
 #include "vdec_h264_req_common.h"
 
+/*
+ * Names not explained by this file are those of the vendor kernel of MT6595,
+ * whose decoder has the same registers. The *_UNK_* registers have no name
+ * there either; they are written with the values of the vendor HAL.
+ */
+
 /* VDEC_SYS (vdecsys syscon) */
 #define SYS_CKEN_SET			0x00
 #define SYS_DCM_CON			0x18
@@ -56,20 +62,20 @@
 #define MISC_SPEC_CON			0xc8
 #define MISC_FUNC_CON			0xcc
 #define MISC_DCM_CON			0xec
-#define MISC_DEC_EN			0xf0
+#define MISC_LAT_BUF_BYPASS		0xf0
 #define MISC_SRST			0xf4
 #define MISC_SAFE_BREAK			0x100
 #define MISC_SAFE_BREAK_STATUS		0x104
-#define MISC_160			0x160
-#define MISC_178			0x178
+#define MISC_UNK_160			0x160
+#define MISC_UNK_178			0x178	/* written along with SPEC_CON and FUNC_CON */
 
 /* VDEC_LD: VLD, bitstream DMA */
 #define VLD_PREFETCH			0x8c
 #define VLD_RPTR			0xb0
 #define VLD_RING_START			0xb4
 #define VLD_RING_END			0xb8
-#define VLD_C0				0xc0
-#define VLD_CC				0xcc
+#define VLD_RDY_SWITCH			0xc0
+#define VLD_BS_SPEEDUP			0xcc
 #define VLD_FETCH_STATUS		0xe8
 #define VLD_BUSY			0xf4
 #define VLD_SRST			0x108
@@ -80,26 +86,26 @@
 /* VDEC_TOP: VLD_TOP */
 #define TOP_28_WORKBUF			0x28
 #define TOP_TIMEOUT_THR			0x50
-#define TOP_54				0x54
-#define TOP_58				0x58
+#define TOP_TIMEOUT_SW			0x54	/* bit 0: count decode cycles */
+#define TOP_BUSY_THR			0x58
 #define TOP_PIC_SIZE_MBS		0x68
 #define TOP_TOTAL_MBS			0x6c
 #define TOP_PIC_SIZE			0x70
 #define TOP_BIT_DEPTH			0x100
 
 /* VDEC_CM: MC */
-#define MC_24				0x24
+#define MC_OPBUF			0x24
 #define MC_LAST_MBX			0x28
 #define MC_LAST_MBY			0x2c
-#define MC_90				0x90
+#define MC_ADDR_SWAP			0x90
 #define MC_PIC_W			0x208
 #define MC_PIC_H			0x20c
-#define MC_220				0x220
+#define MC_PP_ENABLE			0x220
 #define MC_OUT_Y			0x224
 #define MC_OUT_C			0x228
 #define MC_STRIDE_MBS			0x22c
-#define MC_238				0x238
-#define MC_250				0x250
+#define MC_PP_DBLK_MODE			0x238	/* bit 0: chroma, bit 1: luma */
+#define MC_PP_WB_BY_POST		0x250
 #define MC_W_MBS_M1			0x260
 #define MC_H_MBS_M1			0x264
 #define MC_P_REF_Y(i)			(0x3dc + 4 * (i))
@@ -110,12 +116,12 @@
 #define MC_P_REF_VALID			0x564
 #define MC_B0_REF_VALID			0x568
 #define MC_B1_REF_VALID			0x56c
-#define MC_5E4				0x5e4
-#define MC_768				0x768
+#define MC_MODE_CTL			0x5e4	/* bit 12: merge DRAM requests */
+#define MC_NBM_CTRL			0x768	/* bits 2:0: as MC_ADDR_SWAP */
 #define MC_PIC_END			0x850
 #define MC_PIC_START			0x854
 #define MC_PIC_RANGE_EN			0x858
-#define MC_920				0x920
+#define MC_UNK_920			0x920	/* bit 24 clear: compact fields */
 #define MC_STRIDE_MBS2			0x980
 #define MC_WORKBUF0			0xa20
 #define MC_WORKBUF1			0xa24
@@ -142,14 +148,14 @@
 #define AVC_DEC_START			0x238
 #define AVC_UE				0x23c
 #define AVC_SE				0x240
-#define AVC_25C				0x25c
+#define AVC_STATUS			0x25c	/* bit 25: stalled */
 #define AVC_PIC_DONE			0x278
 #define AVC_ERR_MASK			0x280
 #define AVC_ERR_STATUS			0x284
 #define AVC_SHIFTER_INIT		0x28c
-#define AVC_2C8				0x2c8
-#define AVC_2D0				0x2d0
-#define AVC_2D4				0x2d4
+#define AVC_RM03			0x2c8	/* bit 11: found an 03 byte */
+#define AVC_UNK_2D0			0x2d0
+#define AVC_UNK_2D4			0x2d4
 #define AVC_START_CODE_SEARCH		0x2d8
 
 /* VDEC_AV: AVC_MV */
@@ -161,7 +167,7 @@
 #define MV_CUR_POC_TOP			0x204
 #define MV_CUR_POC_BOTTOM		0x208
 #define MV_CUR_BUF			0x20c
-#define MV_220				0x220
+#define MV_REDUCE_BMV			0x220
 
 #define AVC_CFG_VAL			0xae00e007
 #define POC_MASK			GENMASK(17, 0)
@@ -336,14 +342,14 @@ static void hal_reset(struct vdec_h264_hal_inst *inst)
 	hal_write(inst, VDEC_MISC, MISC_CLK_CON, (val & 0xff400000) | 0x801ff0);
 	hal_write(inst, VDEC_MISC, MISC_SPEC_CON, 0xfff7);
 	hal_write(inst, VDEC_MISC, MISC_FUNC_CON, 0x51e30182);
-	hal_write(inst, VDEC_MISC, MISC_178, 0xfffffe60);
+	hal_write(inst, VDEC_MISC, MISC_UNK_178, 0xfffffe60);
 	hal_write(inst, VDEC_MISC, MISC_SRST, 0);
 	hal_write(inst, VDEC_MISC, MISC_SYS_SEL, 2);
 	hal_write(inst, VDEC_LD, VLD_SRST, 0);
 	mtk_vcodec_write_vdecsys(ctx, SYS_DCM_CON, 1);
 	hal_write(inst, VDEC_MISC, MISC_DCM_CON, 1);
 	hal_write(inst, VDEC_MISC, MISC_IRQ_CON, 0x10);
-	hal_write(inst, VDEC_MISC, MISC_160, 0x65ff10);
+	hal_write(inst, VDEC_MISC, MISC_UNK_160, 0x65ff10);
 }
 
 /* Point the bitstream DMA and the shifter at the start of the buffer. */
@@ -352,10 +358,10 @@ static int hal_init_shifter(struct vdec_h264_hal_inst *inst, u32 bs, u32 end)
 	u32 val;
 	int ret;
 
-	hal_write(inst, VDEC_LD, VLD_C0, 0x40000);
+	hal_write(inst, VDEC_LD, VLD_RDY_SWITCH, 0x40000);
 	hal_write(inst, VDEC_AD, AVC_CFG, AVC_CFG_VAL);
-	hal_set_bits(inst, VDEC_TOP, TOP_54, 1);
-	hal_write(inst, VDEC_CM, MC_24, 6);
+	hal_set_bits(inst, VDEC_TOP, TOP_TIMEOUT_SW, 1);
+	hal_write(inst, VDEC_CM, MC_OPBUF, 6);
 	hal_write(inst, VDEC_LD, VLD_RING_START, bs >> 6);
 	hal_write(inst, VDEC_LD, VLD_RING_END, end >> 6);
 	hal_write(inst, VDEC_TOP, TOP_28_WORKBUF, inst->vld_buf.dma_addr);
@@ -371,7 +377,7 @@ static int hal_init_shifter(struct vdec_h264_hal_inst *inst, u32 bs, u32 end)
 	hal_write(inst, VDEC_AD, AVC_SHIFTER_INIT, 1);
 	hal_write(inst, VDEC_LD, VLD_SRST, 0x100);
 	hal_write(inst, VDEC_LD, VLD_SRST, 0);
-	hal_write(inst, VDEC_LD, VLD_CC, 0);
+	hal_write(inst, VDEC_LD, VLD_BS_SPEEDUP, 0);
 	hal_write(inst, VDEC_LD, VLD_PREFETCH, 0x100000);
 	ret = readl_poll_timeout(hal_reg(inst, VDEC_LD, VLD_FETCH_STATUS), val,
 				 val & BIT(0), 0, POLL_TIMEOUT_US);
@@ -401,7 +407,7 @@ static int hal_find_slice(struct vdec_h264_hal_inst *inst, struct vdec_h264_hal_
 			hal_write(inst, VDEC_AD, AVC_START_CODE_SEARCH, 1);
 			if (readl_poll_timeout(hal_reg(inst, VDEC_AD, AVC_START_CODE_SEARCH),
 					       val, !(val & BIT(0)), 0, POLL_TIMEOUT_US) &&
-			    !(hal_read(inst, VDEC_AD, AVC_2C8) & BIT(11))) {
+			    !(hal_read(inst, VDEC_AD, AVC_RM03) & BIT(11))) {
 				mtk_vdec_err(inst->ctx, "no start code found");
 				return -EIO;
 			}
@@ -758,7 +764,7 @@ static int hal_parse_ref_lists(struct vdec_h264_hal_inst *inst,
 	 * to AVC_VLD 0xf0, which is P list entry 18 (fields only). That looks
 	 * like a slip; MISC 0xf0 bit 0 is set again before the decode starts.
 	 */
-	hal_set_bits(inst, VDEC_MISC, MISC_DEC_EN, 1);
+	hal_set_bits(inst, VDEC_MISC, MISC_LAT_BUF_BYPASS, 1);
 	hal_write(inst, VDEC_AD, AVC_PRED_WEIGHT, 1);
 	if (readl_poll_timeout(hal_reg(inst, VDEC_AD, AVC_PRED_WEIGHT), val, val,
 			       0, PARSE_TIMEOUT_US)) {
@@ -789,23 +795,23 @@ static int hal_dec_start(struct vdec_h264_hal_inst *inst,
 	 * The vendor HAL only sets bit 5 with direct_8x8_inference_flag, on
 	 * hardware fresh from a power-up. Clear it for streams without.
 	 */
-	val = hal_read(inst, VDEC_AV, MV_220) & ~0x20;
+	val = hal_read(inst, VDEC_AV, MV_REDUCE_BMV) & ~0x20;
 	if (sps->flags & V4L2_H264_SPS_FLAG_DIRECT_8X8_INFERENCE)
 		val |= 0x20;
-	hal_write(inst, VDEC_AV, MV_220, val);
+	hal_write(inst, VDEC_AV, MV_REDUCE_BMV, val);
 	hal_write(inst, VDEC_MISC, MISC_IRQ_CON, 3);
-	hal_write(inst, VDEC_CM, MC_90, 4);
-	hal_write(inst, VDEC_TOP, TOP_58, 0xffffffff);
+	hal_write(inst, VDEC_CM, MC_ADDR_SWAP, 4);
+	hal_write(inst, VDEC_TOP, TOP_BUSY_THR, 0xffffffff);
 	hal_write(inst, VDEC_CM, MC_PIC_W, w);
 	hal_write(inst, VDEC_CM, MC_PIC_H, h);
 	hal_write(inst, VDEC_MISC, MISC_IRQ_CON, 0x10);
 	hal_write(inst, VDEC_TOP, TOP_PIC_SIZE, w | h << 16);
 	hal_write(inst, VDEC_AD, AVC_ERR_MASK, 0xbfdfb0f7);
-	hal_write(inst, VDEC_CM, MC_220, 1);
+	hal_write(inst, VDEC_CM, MC_PP_ENABLE, 1);
 	hal_write(inst, VDEC_CM, MC_OUT_Y, y >> 9);
 	hal_write(inst, VDEC_CM, MC_OUT_C, c >> 8);
-	hal_write(inst, VDEC_CM, MC_250, 1);
-	hal_write(inst, VDEC_CM, MC_238, 3);
+	hal_write(inst, VDEC_CM, MC_PP_WB_BY_POST, 1);
+	hal_write(inst, VDEC_CM, MC_PP_DBLK_MODE, 3);
 	hal_write(inst, VDEC_CM, MC_W_MBS_M1, sps->pic_width_in_mbs_minus1);
 	hal_write(inst, VDEC_CM, MC_H_MBS_M1, h_mbs - 1);
 	/* MM21 rows are buf_w bytes long: the vendor "stride override" */
@@ -813,11 +819,11 @@ static int hal_dec_start(struct vdec_h264_hal_inst *inst,
 	hal_write(inst, VDEC_CM, MC_PIC_END, end >> 4);
 	hal_write(inst, VDEC_CM, MC_PIC_START, y >> 4);
 	hal_write(inst, VDEC_CM, MC_PIC_RANGE_EN, 1);
-	hal_write(inst, VDEC_CM, MC_5E4, 0x20000);
+	hal_write(inst, VDEC_CM, MC_MODE_CTL, 0x20000);
 	hal_write(inst, VDEC_CM, MC_Y_ADDR, y);
 	hal_write(inst, VDEC_CM, MC_C_OFFSET, pic->fb_sz[0]);
 	hal_write(inst, VDEC_CM, MC_STRIDE_MBS2, pic->buf_w / 16);
-	hal_write(inst, VDEC_AD, AVC_2C8, 0xf9040039);
+	hal_write(inst, VDEC_AD, AVC_RM03, 0xf9040039);
 	hal_write(inst, VDEC_AV, MV_CUR_BUF, inst->cur.mv >> 4);
 	hal_write(inst, VDEC_AD, AVC_SLICE2,
 		  (sh->qp_delta & 0x7f) | (sh->dbk_idc & 3) << 7 |
@@ -826,23 +832,23 @@ static int hal_dec_start(struct vdec_h264_hal_inst *inst,
 		  (sh->cabac_init_idc & 3) << 20);
 	if (pps->flags & V4L2_H264_PPS_FLAG_ENTROPY_CODING_MODE)
 		hal_write(inst, VDEC_AD, AVC_CABAC_INIT, 1);
-	if (readl_poll_timeout(hal_reg(inst, VDEC_AD, AVC_25C), val, !(val & BIT(25)),
+	if (readl_poll_timeout(hal_reg(inst, VDEC_AD, AVC_STATUS), val, !(val & BIT(25)),
 			       0, POLL_TIMEOUT_US)) {
 		mtk_vdec_err(inst->ctx, "AVC_VLD 0x25c stays busy: 0x%08x", val);
 		return -ETIMEDOUT;
 	}
-	hal_set_bits(inst, VDEC_CM, MC_5E4, 0x1000);
+	hal_set_bits(inst, VDEC_CM, MC_MODE_CTL, 0x1000);
 	/* Progressive (frame) picture */
-	hal_set_bits(inst, VDEC_CM, MC_920, BIT(24));
-	val = hal_read(inst, VDEC_CM, MC_768);
-	hal_write(inst, VDEC_CM, MC_768, (val & ~7) | 4);
-	hal_set_bits(inst, VDEC_MISC, MISC_DEC_EN, 1);
+	hal_set_bits(inst, VDEC_CM, MC_UNK_920, BIT(24));
+	val = hal_read(inst, VDEC_CM, MC_NBM_CTRL);
+	hal_write(inst, VDEC_CM, MC_NBM_CTRL, (val & ~7) | 4);
+	hal_set_bits(inst, VDEC_MISC, MISC_LAT_BUF_BYPASS, 1);
 	hal_write(inst, VDEC_TOP, TOP_TOTAL_MBS, (sps->pic_width_in_mbs_minus1 + 1) * h_mbs);
 	hal_write(inst, VDEC_TOP, TOP_TIMEOUT_THR, 0xffffffff);
 	hal_write(inst, VDEC_CM, MC_WORKBUF0, inst->mc_buf0.dma_addr);
 	hal_write(inst, VDEC_CM, MC_WORKBUF1, inst->mc_buf1.dma_addr);
-	hal_write(inst, VDEC_AD, AVC_2D0, 0x101);
-	hal_write(inst, VDEC_AD, AVC_2D4, 0xc210);
+	hal_write(inst, VDEC_AD, AVC_UNK_2D0, 0x101);
+	hal_write(inst, VDEC_AD, AVC_UNK_2D4, 0xc210);
 	hal_set_bits(inst, VDEC_MISC, MISC_DRAM_RANGE_EN, 1);
 	hal_write(inst, VDEC_MISC, MISC_CUR_PIC_START, y);
 	hal_write(inst, VDEC_MISC, MISC_CUR_PIC_END, end);
