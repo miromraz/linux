@@ -15,9 +15,6 @@
 
 #define MDP_PATH_MAX_COMPS	IMG_MAX_COMPONENTS
 
-static bool dry_run;
-module_param(dry_run, bool, 0644);
-MODULE_PARM_DESC(dry_run, "build the GCE packet of each job and save it to debugfs, but do not run it");
 
 struct mdp_path {
 	struct mdp_dev		*mdp_dev;
@@ -738,27 +735,6 @@ int mdp_cmdq_send(struct mdp_dev *mdp, struct mdp_cmdq_param *param)
 			ret = PTR_ERR(cmd[i]);
 			goto err_cancel_job;
 		}
-	}
-
-	if (mdp->last_pkt.data) {
-		mdp->last_pkt.size = min_t(size_t, cmd[0]->pkt.cmd_buf_size, SZ_16K);
-		memcpy(mdp->last_pkt.data, cmd[0]->pkt.va_base, mdp->last_pkt.size);
-	}
-
-	if (dry_run) {
-		for (i = 0; i < pp_used; i++) {
-			enum mdp_pipe_id pipe_id = __get_pipe(mdp, cmd[i]->comps[0].public_id);
-			struct mtk_mutex *mutex;
-
-			mutex = __get_mutex(mdp, &mdp->mdp_data->pipe_info[pipe_id]);
-			mdp_cmdq_mod_clear(mdp, cmd[i], mutex);
-			mtk_mutex_unprepare(mutex);
-			cmdq_pkt_destroy(mdp->cmdq_clt[i], &cmd[i]->pkt);
-			kfree(cmd[i]->comps);
-			kfree(cmd[i]);
-		}
-		ret = -ECANCELED;
-		goto err_cancel_job;
 	}
 
 	for (i = 0; i < pp_used; i++) {
