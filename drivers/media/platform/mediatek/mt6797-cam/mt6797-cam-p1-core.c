@@ -761,10 +761,10 @@ static void cam_sof(struct mt6797_cam *cam)
 	}
 
 	/*
-	 * ponytail: assumes this runs within the frame it was raised in; an
+	 * This assumes that it runs within the frame it was raised in: an
 	 * interrupt delayed by more than a frame programs a buffer one frame
-	 * late (that frame drops). The TG frame counter (TG_INTER_ST) can
-	 * guard it if that ever shows.
+	 * late, and that frame is dropped. The TG frame counter (TG_INTER_ST)
+	 * would tell.
 	 */
 	for (n = 0; n < CAM_NUM_NODES; n++) {
 		if (!(cam->nodes_on & BIT(n)))
@@ -774,7 +774,6 @@ static void cam_sof(struct mt6797_cam *cam)
 			cam->dropped++;
 		cam_program(cam, &cam->nodes[n]);
 	}
-
 }
 
 /* Called with buf_lock held. */
@@ -1693,6 +1692,7 @@ static int cam_probe(struct platform_device *pdev)
 	ret = dma_set_mask_and_coherent(dev, DMA_BIT_MASK(32));
 	if (ret)
 		return ret;
+	vb2_dma_contig_set_max_seg_size(dev, DMA_BIT_MASK(32));
 
 	for (n = 0; n < CAM_NUM_NODES; n++) {
 		struct cam_node *node = &cam->nodes[n];
