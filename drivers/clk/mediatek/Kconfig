@@ -406,10 +406,11 @@ config COMMON_CLK_MT6797_MCU
 	default COMMON_CLK_MT6797
 	help
 	  This driver supports the MediaTek MT6797 MCUMIXED block, which
-	  contains the per-cluster CPU PLLs (the ARMPLLs for the little and
-	  big Cortex-A53 clusters and the CCI PLL) and the muxes that select
-	  each cluster's clock source. These clocks are required for CPU
-	  frequency scaling of the Cortex-A53 clusters.
+	  contains the PLLs of the two Cortex-A53 clusters and of the CCI, and
+	  the muxes that select the clock source of these and of the
+	  Cortex-A72 cluster. The driver also sets the Cortex-A72 PLL, through
+	  secure firmware calls. These clocks are required for frequency
+	  scaling of all CPUs and of the CCI.
 
 config COMMON_CLK_MT7622
 	tristate "Clock driver for MediaTek MT7622"
