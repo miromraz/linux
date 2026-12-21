@@ -135,8 +135,6 @@ void mdp_video_device_release(struct video_device *vdev)
 	destroy_workqueue(mdp->job_wq);
 	destroy_workqueue(mdp->clock_wq);
 
-	pm_runtime_disable(&mdp->pdev->dev);
-
 	vb2_dma_contig_clear_max_seg_size(&mdp->pdev->dev);
 
 	mdp_comp_destroy(mdp);
@@ -154,6 +152,7 @@ void mdp_video_device_release(struct video_device *vdev)
 
 	mdp_vpu_shared_mem_free(&mdp->vpu);
 	v4l2_m2m_release(mdp->m2m_dev);
+	video_device_release(vdev);
 	kfree(mdp);
 }
 
@@ -374,7 +373,13 @@ static void mdp_remove(struct platform_device *pdev)
 {
 	struct mdp_dev *mdp = platform_get_drvdata(pdev);
 
-	v4l2_device_unregister(&mdp->v4l2_dev);
+	if (mdp->m2m_vdev) {
+		v4l2_device_unregister(&mdp->v4l2_dev);
+		/* The last reference to the video device frees mdp. */
+		mdp_m2m_device_unregister(mdp);
+	} else {
+		kfree(mdp);
+	}
 
 	dev_dbg(&pdev->dev, "%s driver unloaded\n", pdev->name);
 }
@@ -421,6 +426,8 @@ static struct platform_driver mdp_driver = {
 		.name	= MDP_MODULE_NAME,
 		.pm	= &mdp_pm_ops,
 		.of_match_table = mdp_of_ids,
+		/* The components do not outlive the binding, open files do. */
+		.suppress_bind_attrs = true,
 	},
 };
 
