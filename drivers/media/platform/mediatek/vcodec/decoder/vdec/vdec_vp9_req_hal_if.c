@@ -44,12 +44,83 @@
 #define MVDEC_HEVC_VLD		0x28000
 #define MVDEC_VP9_VLD		0x28400
 
-#define MISC_SAFE_BREAK		0x100
-#define MISC_SAFE_BREAK_STATUS	0x104
-#define MISC_IRQ_STATUS		0xa4
+/*
+ * Names not explained by this file are those of the vendor kernel of MT6595,
+ * whose decoder has the same registers. The *_UNK_* registers have no name
+ * there either; they are written with the values of the vendor HAL.
+ */
 
+/* MVDEC_GCON */
 #define SYS_CKEN_SET		0x00
 #define SYS_DCM_CON		0x18
+
+/* MVDEC_MISC */
+#define MISC_IRQ_CON		0x04
+#define MISC_SYS_SEL		0x84
+#define MISC_IRQ_STATUS		0xa4
+#define MISC_SPEC_CON		0xc8
+#define MISC_FUNC_CON		0xcc
+#define MISC_DCM_CON		0xec
+#define MISC_SRST		0xf4
+#define MISC_SAFE_BREAK		0x100
+#define MISC_SAFE_BREAK_STATUS	0x104
+#define MISC_UNK_178		0x178	/* written along with SPEC_CON and FUNC_CON */
+
+/* MVDEC_VLD and MVDEC_VLD2 */
+#define VLD_PREFETCH		0x8c
+#define VLD_RPTR		0xb0
+#define VLD_RING_START		0xb4
+#define VLD_RING_END		0xb8
+#define VLD_FETCH_STATUS	0xe8
+#define VLD_UNK_EC		0xec
+#define VLD_BUSY		0xf4
+#define VLD_SRST		0x108
+#define VLD_WPTR		0x110
+#define VLD_UNK_140		0x140
+#define VLD_IQ_SRAM_ADDR	0x260
+#define VLD_IQ_SRAM_DATA	0x264
+
+/* MVDEC_VLD_TOP */
+#define TOP_PIC_SIZE_SBS_M1	0x68
+#define TOP_PIC_SIZE		0x70
+#define TOP_TILE_LIST		0xb8
+#define TOP_SEG_MAP0		0x118
+#define TOP_SEG_MAP1		0x11c
+#define TOP_UNK_124		0x124
+
+/* MVDEC_MC */
+#define MC_PP_ENABLE		0x220
+#define MC_OUT_Y		0x224
+#define MC_OUT_C		0x228
+#define MC_STRIDE_MBS		0x22c
+#define MC_PP_DBLK_MODE		0x238	/* bit 0: chroma, bit 1: luma */
+#define MC_PP_WB_BY_POST	0x250
+#define MC_W_MBS_M1		0x260
+#define MC_H_MBS_M1		0x264
+#define MC_UFO			0xa60
+#define MC_VP9_REF_Y(i)		(0xd28 + 4 * (i))
+#define MC_VP9_REF_C(i)		(0xd34 + 4 * (i))
+#define MC_VP9_REF_SIZE(i)	(0xd4c + 4 * (i))
+#define MC_VP9_REF_STRIDE(i)	(0xd70 + 4 * (i))
+#define MC_VP9_REF_BLK_MAX	0xd7c
+#define MC_VP9_REF_SCALING	0xd80
+#define MC_VP9_MI_SIZE		0xd88
+
+/* MVDEC_MV */
+#define MV_CUR_BUF		0x20c
+#define MV_PREV_BUF		0x3c0
+#define MV_PREV_EN		0x3c4
+
+/* MVDEC_PP */
+#define PP_VP9_LF		0xd8
+#define PP_VP9_LF_REF_DELTAS	0xdc
+#define PP_VP9_LF_MODE_DELTAS	0xe0
+#define PP_VP9_LF_SEG		0xe4
+#define PP_VP9_LF_SEG_LEVELS0	0xe8
+#define PP_VP9_LF_SEG_LEVELS1	0xec
+#define PP_PIC_SIZE		0xf0
+#define PP_IQ_SRAM_32BIT	0x504
+#define PP_UNK_9C0		0x9c0	/* 0xe00 for lossless frames */
 
 #define VP9_TIMEOUT_MS		100
 
@@ -108,11 +179,6 @@
 /* VVLD_DMA_SEL: tables the decoder can copy out after a frame */
 #define DMA_COUNTS		1
 #define DMA_PROBS		2
-
-#define VLD_FETCH		0x8c
-#define VLD_FETCH_STATUS	0xe8
-#define VLD_STATUS		0xf4
-#define VLD_CTRL		0x108
 
 /* Margin past the data that the bitstream window covers. */
 #define VP9_BS_MARGIN		0x200
@@ -757,18 +823,18 @@ static int vp9_check_tiles(const struct vp9_pic *p, const u8 *va, u32 len)
 
 static void vp9_reset(struct vdec_vp9_hal_inst *inst)
 {
-	mvdec_write(inst, MVDEC_GCON + 0x00, 1);
-	mvdec_write(inst, MVDEC_MISC + 0xf4, 0);
-	mvdec_write(inst, MVDEC_MISC + 0xec, 1);
-	mvdec_write(inst, MVDEC_GCON + 0x18, 1);
-	mvdec_write(inst, MVDEC_VLD + VLD_CTRL, 0x101);
-	mvdec_write(inst, MVDEC_MISC + 0xc8, 0xfdff);
+	mvdec_write(inst, MVDEC_GCON + SYS_CKEN_SET, 1);
+	mvdec_write(inst, MVDEC_MISC + MISC_SRST, 0);
+	mvdec_write(inst, MVDEC_MISC + MISC_DCM_CON, 1);
+	mvdec_write(inst, MVDEC_GCON + SYS_DCM_CON, 1);
+	mvdec_write(inst, MVDEC_VLD + VLD_SRST, 0x101);
+	mvdec_write(inst, MVDEC_MISC + MISC_SPEC_CON, 0xfdff);
 	/* Sub-module clock gates, non-compressed output. */
-	mvdec_write(inst, MVDEC_MISC + 0xcc, 0x71e31182);
-	mvdec_write(inst, MVDEC_MISC + 0x178, 0xfffff0c1);
-	mvdec_write(inst, MVDEC_MISC + 0x84, 2);
-	mvdec_write(inst, MVDEC_VLD + VLD_CTRL, 0);
-	mvdec_write(inst, MVDEC_MISC + 0x04, 3);
+	mvdec_write(inst, MVDEC_MISC + MISC_FUNC_CON, 0x71e31182);
+	mvdec_write(inst, MVDEC_MISC + MISC_UNK_178, 0xfffff0c1);
+	mvdec_write(inst, MVDEC_MISC + MISC_SYS_SEL, 2);
+	mvdec_write(inst, MVDEC_VLD + VLD_SRST, 0);
+	mvdec_write(inst, MVDEC_MISC + MISC_IRQ_CON, 3);
 	vvld_write(inst, VVLD_ENABLE, 1);
 }
 
@@ -794,28 +860,28 @@ static int vp9_bitstream(struct vdec_vp9_hal_inst *inst, u32 base, u32 rd, u32 e
 	u32 top = end + VP9_BS_MARGIN, i;
 	int ret;
 
-	mvdec_write(inst, MVDEC_VLD + 0xb4, base >> 6);		/* VFIFO start */
-	mvdec_write(inst, MVDEC_VLD + 0xb8, top >> 6);		/* VFIFO end */
-	mvdec_write(inst, MVDEC_VLD2 + 0xb4, base >> 6);
-	mvdec_write(inst, MVDEC_VLD2 + 0xb8, top >> 6);
-	mvdec_rmw(inst, MVDEC_VLD + 0xec, 0, BIT(28));
-	mvdec_rmw(inst, MVDEC_VLD2 + 0xec, 0, BIT(28));
+	mvdec_write(inst, MVDEC_VLD + VLD_RING_START, base >> 6);
+	mvdec_write(inst, MVDEC_VLD + VLD_RING_END, top >> 6);
+	mvdec_write(inst, MVDEC_VLD2 + VLD_RING_START, base >> 6);
+	mvdec_write(inst, MVDEC_VLD2 + VLD_RING_END, top >> 6);
+	mvdec_rmw(inst, MVDEC_VLD + VLD_UNK_EC, 0, BIT(28));
+	mvdec_rmw(inst, MVDEC_VLD2 + VLD_UNK_EC, 0, BIT(28));
 	/* VLD SRAM: when bit 15 is set, wait for bit 0. */
-	if (mvdec_read(inst, MVDEC_VLD + VLD_STATUS) & BIT(15)) {
-		ret = mvdec_poll(inst, MVDEC_VLD + VLD_STATUS, BIT(0), BIT(0), 50000);
+	if (mvdec_read(inst, MVDEC_VLD + VLD_BUSY) & BIT(15)) {
+		ret = mvdec_poll(inst, MVDEC_VLD + VLD_BUSY, BIT(0), BIT(0), 50000);
 		if (ret)
 			return ret;
 	}
-	mvdec_write(inst, MVDEC_VLD + 0xb0, rd);			/* read pointer */
-	mvdec_write(inst, MVDEC_VLD + 0x110, top & ~0x3f);	/* write pointer */
+	mvdec_write(inst, MVDEC_VLD + VLD_RPTR, rd);
+	mvdec_write(inst, MVDEC_VLD + VLD_WPTR, top & ~0x3f);
 	for (i = 0; i < 5; i++)
-		mvdec_write(inst, MVDEC_VLD + VLD_CTRL, 0x100);
-	mvdec_write(inst, MVDEC_VLD + VLD_CTRL, 0);
-	mvdec_write(inst, MVDEC_VLD + VLD_FETCH, 0x100000);	/* initial fetch */
+		mvdec_write(inst, MVDEC_VLD + VLD_SRST, 0x100);
+	mvdec_write(inst, MVDEC_VLD + VLD_SRST, 0);
+	mvdec_write(inst, MVDEC_VLD + VLD_PREFETCH, 0x100000);	/* initial fetch */
 	ret = mvdec_poll(inst, MVDEC_VLD + VLD_FETCH_STATUS, BIT(0), BIT(0), 50000);
 	if (ret)
 		return ret;
-	mvdec_write(inst, MVDEC_VLD + VLD_FETCH, 0x800000);	/* load the shifter */
+	mvdec_write(inst, MVDEC_VLD + VLD_PREFETCH, 0x800000);	/* load the shifter */
 	/* The shifter loads from a 16-byte boundary: drop the bytes before rd. */
 	for (i = 0; i < (rd & 0xf); i++) {
 		vvld_read(inst, VVLD_PEEK);
@@ -874,8 +940,9 @@ static void vp9_write_header(struct vp9_pic *p)
 	u32 v, lf_en = 0;
 	unsigned int i;
 
-	mvdec_write(inst, MVDEC_VLD_TOP + 0x70, p->w | p->h << 16);
-	mvdec_write(inst, MVDEC_VLD_TOP + 0x68, (p->sb_cols - 1) | (p->sb_rows - 1) << 16);
+	mvdec_write(inst, MVDEC_VLD_TOP + TOP_PIC_SIZE, p->w | p->h << 16);
+	mvdec_write(inst, MVDEC_VLD_TOP + TOP_PIC_SIZE_SBS_M1,
+		    (p->sb_cols - 1) | (p->sb_rows - 1) << 16);
 	vvld_write(inst, VVLD_ENABLE, 1);
 
 	/* Bit 0 (inter frame) stays clear for 8-bit intra-only frames. */
@@ -900,12 +967,12 @@ static void vp9_write_header(struct vp9_pic *p)
 	vvld_write(inst, VVLD_SEG_FEATURES, vp9_seg_features(seg));
 
 	v = lf->flags & V4L2_VP9_LOOP_FILTER_FLAG_DELTA_ENABLED ? 1 : 0;
-	mvdec_write(inst, MVDEC_PP + 0xd8, v | lf->sharpness << 8 | lf->level << 16);
+	mvdec_write(inst, MVDEC_PP + PP_VP9_LF, v | lf->sharpness << 8 | lf->level << 16);
 	if (v) {
 		for (i = 0, v = 0; i < 4; i++)
 			v |= (u32)(u8)lf->ref_deltas[i] << (8 * i);
-		mvdec_write(inst, MVDEC_PP + 0xdc, v);
-		mvdec_write(inst, MVDEC_PP + 0xe0, (u8)lf->mode_deltas[0] |
+		mvdec_write(inst, MVDEC_PP + PP_VP9_LF_REF_DELTAS, v);
+		mvdec_write(inst, MVDEC_PP + PP_VP9_LF_MODE_DELTAS, (u8)lf->mode_deltas[0] |
 			    (u32)(u8)lf->mode_deltas[1] << 8);
 	}
 	if (seg_en) {
@@ -920,12 +987,12 @@ static void vp9_write_header(struct vp9_pic *p)
 		/* The vendor clears the word when no segment uses it. */
 		if (!lf_en && !(seg->flags & V4L2_VP9_SEGMENTATION_FLAG_UPDATE_DATA))
 			v = 0;
-		mvdec_write(inst, MVDEC_PP + 0xe4, v);
-		mvdec_write(inst, MVDEC_PP + 0xe8, vp9_seg_lf(seg, 0));
-		mvdec_write(inst, MVDEC_PP + 0xec, vp9_seg_lf(seg, 4));
+		mvdec_write(inst, MVDEC_PP + PP_VP9_LF_SEG, v);
+		mvdec_write(inst, MVDEC_PP + PP_VP9_LF_SEG_LEVELS0, vp9_seg_lf(seg, 0));
+		mvdec_write(inst, MVDEC_PP + PP_VP9_LF_SEG_LEVELS1, vp9_seg_lf(seg, 4));
 	}
 	if (p->lossless)
-		mvdec_write(inst, MVDEC_PP + 0x9c0, 0xe00);
+		mvdec_write(inst, MVDEC_PP + PP_UNK_9C0, 0xe00);
 }
 
 static void vp9_write_segmentation(struct vdec_vp9_hal_inst *inst, const struct vp9_pic *p)
@@ -940,8 +1007,8 @@ static void vp9_write_segmentation(struct vdec_vp9_hal_inst *inst, const struct 
 	vvld_write(inst, VVLD_SEG_TREE1, t[4] | t[5] << 8 | t[6] << 16);
 	vvld_write(inst, VVLD_SEG_PRED, q[0] | q[1] << 8 | q[2] << 16);
 	/* One segment id map, read for prediction and rewritten. */
-	mvdec_write(inst, MVDEC_VLD_TOP + 0x118, map);
-	mvdec_write(inst, MVDEC_VLD_TOP + 0x11c, map);
+	mvdec_write(inst, MVDEC_VLD_TOP + TOP_SEG_MAP0, map);
+	mvdec_write(inst, MVDEC_VLD_TOP + TOP_SEG_MAP1, map);
 }
 
 static int vp9_update(struct vdec_vp9_hal_inst *inst, u32 cmd)
@@ -1080,51 +1147,51 @@ static void vp9_write_pic(struct vdec_vp9_hal_inst *inst, const struct vp9_pic *
 		   !st->last_intra_only &&
 		   !fflag(p, V4L2_VP9_FRAME_FLAG_INTRA_ONLY) &&
 		   !fflag(p, V4L2_VP9_FRAME_FLAG_ERROR_RESILIENT);
-	mvdec_rmw(inst, MVDEC_MV + 0x3c4, BIT(0), prev_mvs ? BIT(0) : 0);
-	mvdec_write(inst, MVDEC_MV + 0x3c0, mv >> 4);
-	mvdec_write(inst, MVDEC_MV + 0x20c, mv >> 4);
+	mvdec_rmw(inst, MVDEC_MV + MV_PREV_EN, BIT(0), prev_mvs ? BIT(0) : 0);
+	mvdec_write(inst, MVDEC_MV + MV_PREV_BUF, mv >> 4);
+	mvdec_write(inst, MVDEC_MV + MV_CUR_BUF, mv >> 4);
 
 	for (i = 0; i < 3; i++) {
-		mvdec_write(inst, MVDEC_MC + 0xd28 + 4 * i, p->ref_y[i]);
-		mvdec_write(inst, MVDEC_MC + 0xd34 + 4 * i, p->ref_c[i]);
+		mvdec_write(inst, MVDEC_MC + MC_VP9_REF_Y(i), p->ref_y[i]);
+		mvdec_write(inst, MVDEC_MC + MC_VP9_REF_C(i), p->ref_c[i]);
 	}
 	if (!p->key) {
-		mvdec_write(inst, MVDEC_MC + 0xd80, 0);		/* no scaling */
+		mvdec_write(inst, MVDEC_MC + MC_VP9_REF_SCALING, 0);	/* no scaling */
 		/* Reference bounds: height in the low half, width in the high. */
 		for (i = 0; i < 3; i++) {
-			mvdec_write(inst, MVDEC_MC + 0xd4c + 4 * i, p->h | p->w << 16);
-			mvdec_write(inst, MVDEC_MC + 0xd70 + 4 * i, p->pitch >> 4);
+			mvdec_write(inst, MVDEC_MC + MC_VP9_REF_SIZE(i), p->h | p->w << 16);
+			mvdec_write(inst, MVDEC_MC + MC_VP9_REF_STRIDE(i), p->pitch >> 4);
 		}
 		/* Largest reference block, unscaled, for each reference. */
-		mvdec_write(inst, MVDEC_MC + 0xd7c, 0x07770777);
+		mvdec_write(inst, MVDEC_MC + MC_VP9_REF_BLK_MAX, 0x07770777);
 	}
-	mvdec_write(inst, MVDEC_MC + 0xd88, p->mi_rows | p->mi_cols << 16);
+	mvdec_write(inst, MVDEC_MC + MC_VP9_MI_SIZE, p->mi_rows | p->mi_cols << 16);
 
-	mvdec_write(inst, MVDEC_MC + 0x220, 1);
-	mvdec_write(inst, MVDEC_MC + 0x224, p->cur_y >> 9);
-	mvdec_write(inst, MVDEC_MC + 0x228, p->cur_c >> 8);
-	mvdec_write(inst, MVDEC_MC + 0x22c, p->pitch >> 4);
-	mvdec_write(inst, MVDEC_MC + 0x238, 3);
-	mvdec_write(inst, MVDEC_MC + 0x250, 1);
-	mvdec_write(inst, MVDEC_MC + 0x260, p->sb_cols * 4 - 1);
-	mvdec_write(inst, MVDEC_MC + 0x264, p->sb_rows * 4 - 1);
-	mvdec_write(inst, MVDEC_PP + 0xf0, p->w | p->h << 16);
+	mvdec_write(inst, MVDEC_MC + MC_PP_ENABLE, 1);
+	mvdec_write(inst, MVDEC_MC + MC_OUT_Y, p->cur_y >> 9);
+	mvdec_write(inst, MVDEC_MC + MC_OUT_C, p->cur_c >> 8);
+	mvdec_write(inst, MVDEC_MC + MC_STRIDE_MBS, p->pitch >> 4);
+	mvdec_write(inst, MVDEC_MC + MC_PP_DBLK_MODE, 3);
+	mvdec_write(inst, MVDEC_MC + MC_PP_WB_BY_POST, 1);
+	mvdec_write(inst, MVDEC_MC + MC_W_MBS_M1, p->sb_cols * 4 - 1);
+	mvdec_write(inst, MVDEC_MC + MC_H_MBS_M1, p->sb_rows * 4 - 1);
+	mvdec_write(inst, MVDEC_PP + PP_PIC_SIZE, p->w | p->h << 16);
 
 	/* Per segment: Y DC and AC, then UV DC and AC dequantisers. */
-	mvdec_write(inst, MVDEC_PP + 0x504, 1);
+	mvdec_write(inst, MVDEC_PP + PP_IQ_SRAM_32BIT, 1);
 	for (i = 0; i < 8; i++) {
 		q = vp9_qindex(f, i);
-		mvdec_write(inst, MVDEC_VLD + 0x260, 2 * i);
-		mvdec_write(inst, MVDEC_VLD + 0x264,
+		mvdec_write(inst, MVDEC_VLD + VLD_IQ_SRAM_ADDR, 2 * i);
+		mvdec_write(inst, MVDEC_VLD + VLD_IQ_SRAM_DATA,
 			    vp9_q(vp9_dc_q, q, f->quant.delta_q_y_dc) |
 			    vp9_q(vp9_ac_q, q, 0) << 16);
-		mvdec_write(inst, MVDEC_VLD + 0x260, 2 * i + 1);
-		mvdec_write(inst, MVDEC_VLD + 0x264,
+		mvdec_write(inst, MVDEC_VLD + VLD_IQ_SRAM_ADDR, 2 * i + 1);
+		mvdec_write(inst, MVDEC_VLD + VLD_IQ_SRAM_DATA,
 			    vp9_q(vp9_dc_q, q, f->quant.delta_q_uv_dc) |
 			    vp9_q(vp9_ac_q, q, f->quant.delta_q_uv_ac) << 16);
 	}
-	mvdec_write(inst, MVDEC_PP + 0x504, 0);
-	mvdec_write(inst, MVDEC_MC + 0xa60, 0);		/* no compressed output */
+	mvdec_write(inst, MVDEC_PP + PP_IQ_SRAM_32BIT, 0);
+	mvdec_write(inst, MVDEC_MC + MC_UFO, 0);	/* no compressed output */
 }
 
 /*
@@ -1177,10 +1244,10 @@ static void vp9_write_tiles(struct vdec_vp9_hal_inst *inst, const struct vp9_pic
 			}
 		}
 	}
-	mvdec_write(inst, MVDEC_VLD + 0x140, 0x100014);
-	mvdec_write(inst, MVDEC_VLD2 + 0x140, 0x100014);
+	mvdec_write(inst, MVDEC_VLD + VLD_UNK_140, 0x100014);
+	mvdec_write(inst, MVDEC_VLD2 + VLD_UNK_140, 0x100014);
 	if (!fifo)
-		mvdec_write(inst, MVDEC_VLD_TOP + 0xb8,
+		mvdec_write(inst, MVDEC_VLD_TOP + TOP_TILE_LIST,
 			    lower_32_bits(inst->aux[VP9_AUX_TILE].dma_addr));
 	vvld_write(inst, VVLD_TILE_MODE, fifo ? 0x10111 : 0x111);
 }
@@ -1258,7 +1325,7 @@ static int vp9_run(struct vdec_vp9_hal_inst *inst, struct vb2_v4l2_buffer *dst,
 	ret = vp9_clear_counts(inst);
 	if (ret)
 		goto out;
-	mvdec_rmw(inst, MVDEC_VLD_TOP + 0x124, GENMASK(15, 0), 0x10);
+	mvdec_rmw(inst, MVDEC_VLD_TOP + TOP_UNK_124, GENMASK(15, 0), 0x10);
 
 	/* What vp9_done() needs once the frame is decoded. */
 	st->flags = f->flags;
@@ -1339,10 +1406,10 @@ static void hal_recover(struct vdec_vp9_hal_inst *inst)
 	if (readl_poll_timeout(hal_reg(inst, MVDEC_MISC + MISC_SAFE_BREAK_STATUS), val,
 			       (val & 0x11) == 0x11, 0, 10000))
 		mtk_vdec_err(inst->ctx, "safe break timeout: 0x%08x", val);
-	mvdec_write(inst, MVDEC_VLD + VLD_CTRL, 0x101);
-	mvdec_write(inst, MVDEC_VLD + VLD_CTRL, 0);
-	mvdec_write(inst, MVDEC_VLD2 + VLD_CTRL, 0x101);
-	mvdec_write(inst, MVDEC_VLD2 + VLD_CTRL, 0);
+	mvdec_write(inst, MVDEC_VLD + VLD_SRST, 0x101);
+	mvdec_write(inst, MVDEC_VLD + VLD_SRST, 0);
+	mvdec_write(inst, MVDEC_VLD2 + VLD_SRST, 0x101);
+	mvdec_write(inst, MVDEC_VLD2 + VLD_SRST, 0);
 	mvdec_rmw(inst, MVDEC_MISC + MISC_SAFE_BREAK, BIT(0), 0);
 	mvdec_rmw(inst, MVDEC_MISC + MISC_IRQ_STATUS, 0, 0x11);
 	mvdec_rmw(inst, MVDEC_MISC + MISC_IRQ_STATUS, BIT(4), 0);
