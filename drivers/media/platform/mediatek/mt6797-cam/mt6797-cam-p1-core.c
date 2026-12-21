@@ -31,12 +31,14 @@
 #include <linux/io.h>
 #include <linux/iopoll.h>
 #include <linux/iommu.h>
+#include <linux/kref.h>
 #include <linux/math64.h>
 #include <linux/media/mediatek/mt6797-isp-config.h>
 #include <linux/mod_devicetable.h>
 #include <linux/module.h>
 #include <linux/platform_device.h>
 #include <linux/pm_runtime.h>
+#include <linux/slab.h>
 #include <linux/spinlock.h>
 
 #include <media/media-entity.h>
@@ -157,6 +159,8 @@ struct cam_geometry {
 };
 
 struct mt6797_cam {
+	/* Held by the bound driver and by each device node until its last close. */
+	struct kref ref;
 	struct device *dev;
 	void __iomem *base;
 	void __iomem *uni;
@@ -191,6 +195,37 @@ struct mt6797_cam {
 static inline struct mt6797_cam *sd_to_cam(struct v4l2_subdev *sd)
 {
 	return container_of(sd, struct mt6797_cam, sd);
+}
+
+static void cam_free(struct kref *ref)
+{
+	struct mt6797_cam *cam = container_of(ref, struct mt6797_cam, ref);
+	unsigned int n;
+
+	v4l2_subdev_cleanup(&cam->sd);
+	media_entity_cleanup(&cam->sd.entity);
+	cam_params_free(cam->params);
+	for (n = 0; n < CAM_NUM_NODES; n++)
+		mutex_destroy(&cam->nodes[n].lock);
+	mutex_destroy(&cam->stream_lock);
+	kfree(cam);
+}
+
+static void cam_put(void *data)
+{
+	struct mt6797_cam *cam = data;
+
+	kref_put(&cam->ref, cam_free);
+}
+
+void mt6797_cam_get(struct v4l2_subdev *sd)
+{
+	kref_get(&sd_to_cam(sd)->ref);
+}
+
+void mt6797_cam_put(struct v4l2_subdev *sd)
+{
+	cam_put(sd_to_cam(sd));
 }
 
 static void __iomem *cam_port_base(struct mt6797_cam *cam, unsigned int p)
@@ -1240,6 +1275,14 @@ static const char * const cam_node_names[CAM_NUM_NODES] = {
 	"imgo", "rrzo", "stats",
 };
 
+static void cam_vdev_release(struct video_device *vdev)
+{
+	struct cam_node *node = video_get_drvdata(vdev);
+
+	video_device_release(vdev);
+	cam_put(node->cam);
+}
+
 static int cam_register_node(struct mt6797_cam *cam, unsigned int id)
 {
 	struct cam_node *node = &cam->nodes[id];
@@ -1297,16 +1340,18 @@ static int cam_register_node(struct mt6797_cam *cam, unsigned int id)
 	vdev->v4l2_dev = cam->sd.v4l2_dev;
 	vdev->queue = q;
 	vdev->lock = &node->lock;
-	vdev->release = video_device_release;
+	vdev->release = cam_vdev_release;
 	vdev->vfl_dir = VFL_DIR_RX;
 	vdev->device_caps = (meta ? V4L2_CAP_META_CAPTURE :
 				    V4L2_CAP_VIDEO_CAPTURE) |
 			    V4L2_CAP_STREAMING | V4L2_CAP_IO_MC;
 	video_set_drvdata(vdev, node);
 
+	node->vdev = vdev;
 	ret = video_register_device(vdev, VFL_TYPE_VIDEO, -1);
 	if (ret)
 		goto err_release;
+	kref_get(&cam->ref);
 
 	/* Disable a node's link to run the others without it. */
 	ret = media_create_pad_link(&cam->sd.entity, node->pad, &vdev->entity,
@@ -1316,7 +1361,6 @@ static int cam_register_node(struct mt6797_cam *cam, unsigned int id)
 		return ret;
 	}
 
-	node->vdev = vdev;
 	return 0;
 
 err_release:
@@ -1341,6 +1385,9 @@ static int cam_registered(struct v4l2_subdev *sd)
 	ret = cam_params_register(cam->params);
 	if (ret)
 		goto err;
+
+	/* For the subdev node, dropped in cam_subdev_release(). */
+	kref_get(&cam->ref);
 	return 0;
 
 err:
@@ -1348,7 +1395,6 @@ err:
 		vb2_video_unregister_device(cam->nodes[n].vdev);
 		cam->nodes[n].vdev = NULL;
 	}
-	cam_params_unregister(cam->params);
 	return ret;
 }
 
@@ -1362,6 +1408,11 @@ static void cam_unregistered(struct v4l2_subdev *sd)
 		cam->nodes[n].vdev = NULL;
 	}
 	cam_params_unregister(cam->params);
+}
+
+static void cam_subdev_release(struct v4l2_subdev *sd)
+{
+	cam_put(sd_to_cam(sd));
 }
 
 /* -----------------------------------------------------------------------------
@@ -1536,6 +1587,7 @@ static const struct v4l2_subdev_internal_ops cam_internal_ops = {
 	.init_state = cam_init_state,
 	.registered = cam_registered,
 	.unregistered = cam_unregistered,
+	.release = cam_subdev_release,
 };
 
 static const struct media_entity_operations cam_entity_ops = {
@@ -1600,9 +1652,18 @@ static int cam_probe(struct platform_device *pdev)
 		return dev_err_probe(dev, -EPROBE_DEFER,
 				     "waiting for the IOMMU\n");
 
-	cam = devm_kzalloc(dev, sizeof(*cam), GFP_KERNEL);
+	/* Not devm: a device node can stay open after the driver is unbound. */
+	cam = kzalloc_obj(*cam);
 	if (!cam)
 		return -ENOMEM;
+
+	kref_init(&cam->ref);
+	mutex_init(&cam->stream_lock);
+	for (n = 0; n < CAM_NUM_NODES; n++)
+		mutex_init(&cam->nodes[n].lock);
+	ret = devm_add_action_or_reset(dev, cam_put, cam);
+	if (ret)
+		return ret;
 
 	cam->dev = dev;
 	spin_lock_init(&cam->buf_lock);
@@ -1632,10 +1693,6 @@ static int cam_probe(struct platform_device *pdev)
 	if (ret)
 		return ret;
 
-	ret = devm_mutex_init(dev, &cam->stream_lock);
-	if (ret)
-		return ret;
-
 	for (n = 0; n < CAM_NUM_NODES; n++) {
 		struct cam_node *node = &cam->nodes[n];
 
@@ -1645,9 +1702,6 @@ static int cam_probe(struct platform_device *pdev)
 		node->ports = node_ports[n];
 		INIT_LIST_HEAD(&node->pending);
 		INIT_LIST_HEAD(&node->hw);
-		ret = devm_mutex_init(dev, &node->lock);
-		if (ret)
-			return ret;
 	}
 
 	ret = cam_params_init(dev, cam->base, &cam->sd, &cam->pipe,
@@ -1681,19 +1735,9 @@ static int cam_probe(struct platform_device *pdev)
 
 	ret = v4l2_subdev_init_finalize(&cam->sd);
 	if (ret)
-		goto err_entity;
+		return ret;
 
-	ret = v4l2_async_register_subdev(&cam->sd);
-	if (ret)
-		goto err_state;
-
-	return 0;
-
-err_state:
-	v4l2_subdev_cleanup(&cam->sd);
-err_entity:
-	media_entity_cleanup(&cam->sd.entity);
-	return ret;
+	return v4l2_async_register_subdev(&cam->sd);
 }
 
 static void cam_remove(struct platform_device *pdev)
@@ -1701,9 +1745,6 @@ static void cam_remove(struct platform_device *pdev)
 	struct mt6797_cam *cam = platform_get_drvdata(pdev);
 
 	v4l2_async_unregister_subdev(&cam->sd);
-	cam_params_unregister(cam->params);
-	v4l2_subdev_cleanup(&cam->sd);
-	media_entity_cleanup(&cam->sd.entity);
 }
 
 static const struct of_device_id cam_of_match[] = {
