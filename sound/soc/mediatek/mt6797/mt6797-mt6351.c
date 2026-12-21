@@ -231,6 +231,11 @@ static struct snd_soc_card mt6797_mt6351_card = {
 	.num_controls = ARRAY_SIZE(mt6797_mt6351_controls),
 };
 
+static void mt6797_mt6351_put_node(void *np)
+{
+	of_node_put(np);
+}
+
 static int mt6797_mt6351_dev_probe(struct platform_device *pdev)
 {
 	struct snd_soc_card *card = &mt6797_mt6351_card;
@@ -272,6 +277,13 @@ static int mt6797_mt6351_dev_probe(struct platform_device *pdev)
 	 */
 	accdet_node = of_parse_phandle(np, "mediatek,accdet", 0);
 	if (accdet_node) {
+		/* The card uses the node for as long as it is registered. */
+		ret = devm_add_action_or_reset(&pdev->dev,
+					       mt6797_mt6351_put_node,
+					       accdet_node);
+		if (ret)
+			return ret;
+
 		aux[num_aux].dlc.of_node = accdet_node;
 		aux[num_aux].init = mt6797_mt6351_accdet_init;
 		num_aux++;
@@ -282,15 +294,14 @@ static int mt6797_mt6351_dev_probe(struct platform_device *pdev)
 	if (of_property_present(np, "audio-routing")) {
 		ret = snd_soc_of_parse_audio_routing(card, "audio-routing");
 		if (ret)
-			goto put_accdet_node;
+			return ret;
 	}
 
 	platform_node = of_parse_phandle(pdev->dev.of_node,
 					 "mediatek,platform", 0);
 	if (!platform_node) {
 		dev_err(&pdev->dev, "Property 'platform' missing or invalid\n");
-		ret = -EINVAL;
-		goto put_accdet_node;
+		return -EINVAL;
 	}
 	for_each_card_prelinks(card, i, dai_link) {
 		if (dai_link->platforms->name)
@@ -319,8 +330,6 @@ static int mt6797_mt6351_dev_probe(struct platform_device *pdev)
 	of_node_put(codec_node);
 put_platform_node:
 	of_node_put(platform_node);
-put_accdet_node:
-	of_node_put(accdet_node);
 	return ret;
 }
 
