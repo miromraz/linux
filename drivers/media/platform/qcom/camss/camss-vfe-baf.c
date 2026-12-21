@@ -8,10 +8,11 @@
 #include "camss-vfe.h"
 #include "camss-vfe-baf.h"
 
-bool vfe170_baf;
+/* Reserve space on sunfish. Only a stream with a validated BF block uses it. */
+bool vfe170_baf = true;
 module_param_named(titan170_baf, vfe170_baf, bool, 0444);
 MODULE_PARM_DESC(titan170_baf,
-	"Enable startup-only, single-ROI Titan170 BF v2.4 statistics (default: 0)");
+	"Enable startup-only, single-ROI Titan170 BF v2.4 statistics (default: 1)");
 
 /* Offsets and fields: original camxifebfstats24.cpp and titan170_ife.h. */
 #define VFE_BAF_H1_IIR_EN		BIT(9)

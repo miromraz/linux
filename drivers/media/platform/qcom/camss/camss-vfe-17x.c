@@ -2545,12 +2545,8 @@ static irqreturn_t vfe_isr(int irq, void *dev)
 	}
 
 	for (wm = 0; wm < MSM_VFE_IMAGE_MASTERS_NUM; wm++) {
-		/* PIX planes complete through their composite group only */
-		if (pix && vfe->wm_output_map[wm] == VFE_LINE_PIX)
-			continue;
-		if (status0 & BIT(9))
-			if (vfe_bus_status[1] & STATUS1_WM_CLIENT_BUF_DONE(wm))
-				vfe->isr_ops.wm_done(vfe, wm);
+		if (vfe_bus_status[1] & STATUS1_WM_CLIENT_BUF_DONE(wm))
+			vfe->isr_ops.wm_done(vfe, wm);
 	}
 
 	return IRQ_HANDLED;
@@ -2733,7 +2729,8 @@ static void vfe_isr_reg_update(struct vfe_device *vfe, enum vfe_line_id line_id)
  */
 static void vfe_isr_wm_done(struct vfe_device *vfe, u8 wm)
 {
-	struct vfe_line *line = &vfe->line[vfe->wm_output_map[wm]];
+	enum vfe_line_id id;
+	struct vfe_line *line;
 	struct camss_buffer *ready_buf;
 	struct vfe_output *output;
 	unsigned long flags;
@@ -2742,12 +2739,19 @@ static void vfe_isr_wm_done(struct vfe_device *vfe, u8 wm)
 
 	spin_lock_irqsave(&vfe->output_lock, flags);
 
-	if (vfe->wm_output_map[wm] == VFE_LINE_NONE) {
+	id = vfe->wm_output_map[wm];
+	if ((unsigned int)id >= ARRAY_SIZE(vfe->line)) {
 		dev_err_ratelimited(vfe->camss->dev,
 				    "Received wm done for unmapped index\n");
 		goto out_unlock;
 	}
-	output = &vfe->line[vfe->wm_output_map[wm]].output;
+	line = &vfe->line[id];
+
+	/* PIX planes complete through their composite group only */
+	if (vfe_line_is_pix(line))
+		goto out_unlock;
+
+	output = &line->output;
 
 	ready_buf = output->buf[0];
 	if (!ready_buf) {
