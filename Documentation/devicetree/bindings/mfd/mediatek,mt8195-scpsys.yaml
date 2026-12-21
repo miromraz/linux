@@ -20,6 +20,7 @@ properties:
     items:
       - enum:
           - mediatek,mt6795-scpsys
+          - mediatek,mt6797-scpsys
           - mediatek,mt6893-scpsys
           - mediatek,mt8167-scpsys
           - mediatek,mt8173-scpsys
@@ -39,9 +40,23 @@ properties:
   power-controller:
     $ref: /schemas/power/mediatek,power-controller.yaml#
 
+  spm:
+    $ref: /schemas/soc/mediatek/mediatek,mt6797-spm.yaml#
+
 required:
   - compatible
   - reg
+
+allOf:
+  - if:
+      properties:
+        compatible:
+          not:
+            contains:
+              const: mediatek,mt6797-scpsys
+    then:
+      properties:
+        spm: false
 
 additionalProperties: false
 
