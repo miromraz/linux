@@ -17490,6 +17490,22 @@ F:	include/dt-bindings/reset/mediatek,mt6735-mfgcfg.h
 F:	include/dt-bindings/reset/mediatek,mt6735-pericfg.h
 F:	include/dt-bindings/reset/mediatek,mt6735-vdecsys.h
 
+MEDIATEK MT6797 CAMERA DRIVERS
+M:	miromraz <mraz.miro@seznam.cz>
+L:	linux-media@vger.kernel.org
+L:	linux-mediatek@lists.infradead.org (moderated for non-subscribers)
+S:	Maintained
+F:	Documentation/devicetree/bindings/media/mediatek,mt6797-cam.yaml
+F:	Documentation/devicetree/bindings/media/mediatek,mt6797-camsv.yaml
+F:	Documentation/devicetree/bindings/media/mediatek,mt6797-dip.yaml
+F:	Documentation/devicetree/bindings/media/mediatek,mt6797-seninf.yaml
+F:	Documentation/userspace-api/media/v4l/metafmt-mtk-mt6797-dip.rst
+F:	Documentation/userspace-api/media/v4l/metafmt-mtk-mt6797-isp.rst
+F:	Documentation/userspace-api/media/v4l/pixfmt-mtisp.rst
+F:	drivers/media/platform/mediatek/mt6797-cam/
+F:	include/uapi/linux/media/mediatek/mt6797-dip-config.h
+F:	include/uapi/linux/media/mediatek/mt6797-isp-config.h
+
 MEDIATEK MT76 WIRELESS LAN DRIVER
 M:	Felix Fietkau <nbd@nbd.name>
 M:	Lorenzo Bianconi <lorenzo@kernel.org>
