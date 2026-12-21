@@ -30,6 +30,12 @@
 #include "../vdec_drv_if.h"
 #include "vdec_h264_req_common.h"
 
+/*
+ * Names not explained by this file are those of the vendor kernel of MT6595,
+ * whose decoder has the same registers. The *_UNK_* registers have no name
+ * there either; they are written with the values of the vendor HAL.
+ */
+
 /* VDEC_SYS (vdecsys syscon) */
 #define SYS_CKEN_SET			0x00
 #define SYS_DCM_CON			0x18
@@ -43,12 +49,12 @@
 #define MISC_SPEC_CON			0xc8
 #define MISC_FUNC_CON			0xcc
 #define MISC_DCM_CON			0xec
-#define MISC_DEC_EN			0xf0
+#define MISC_LAT_BUF_BYPASS		0xf0
 #define MISC_SRST			0xf4
 #define MISC_SAFE_BREAK			0x100
 #define MISC_SAFE_BREAK_STATUS		0x104
-#define MISC_160			0x160
-#define MISC_178			0x178
+#define MISC_UNK_160			0x160
+#define MISC_UNK_178			0x178	/* written along with SPEC_CON and FUNC_CON */
 
 /* VDEC_LD and VDEC_HWB: the two input VLDs */
 #define VLD_PREFETCH			0x8c
@@ -59,16 +65,16 @@
 #define VLD_BUSY			0xf4
 #define VLD_SRST			0x108
 #define VLD_BS_END			0x110
-#define VLD_120				0x120
+#define VLD_UNK_120			0x120
 #define VLD_DEQUANT_ADDR		0x260
 #define VLD_DEQUANT_DATA		0x264
 
 /* VDEC_TOP */
 #define TOP_VLD_WORKBUF			0x28
-#define TOP_2C				0x2c
+#define TOP_PRED_SRAM_CFG		0x2c	/* bit 30: bypass, bit 31: outrange */
 #define TOP_SEGID_BUF			0x3c
-#define TOP_40				0x40
-#define TOP_5C				0x5c
+#define TOP_PRED_MODE			0x40
+#define TOP_ERR_CONCEAL			0x5c
 #define TOP_PIC_SIZE_MBS		0x68
 
 /* VDEC_CM */
@@ -76,12 +82,12 @@
 #define MC_LAST_MBY			0x2c
 #define MC_PIC_W			0x208
 #define MC_PIC_H			0x20c
-#define MC_220				0x220
+#define MC_PP_ENABLE			0x220
 #define MC_OUT_Y			0x224
 #define MC_OUT_C			0x228
 #define MC_STRIDE_MBS			0x22c
-#define MC_238				0x238
-#define MC_250				0x250
+#define MC_PP_DBLK_MODE			0x238	/* bit 0: chroma, bit 1: luma */
+#define MC_PP_WB_BY_POST		0x250
 #define MC_W_MBS_M1			0x260
 #define MC_H_MBS_M1			0x264
 #define MC_WRAP_Y			0x2c8
@@ -89,14 +95,14 @@
 #define MC_REF_LAST_Y			0x3e0
 #define MC_REF_GOLDEN_Y			0x3e4
 #define MC_REF_ALT_Y			0x3e8
-#define MC_57C				0x57c
-#define MC_834				0x834
+#define MC_WRAPPER_SWITCH		0x57c
+#define MC_DDR3_EN			0x834
 #define MC_PIC_END			0x850
 #define MC_PIC_START			0x854
 #define MC_PIC_RANGE_EN			0x858
-#define MC_920				0x920
+#define MC_UNK_920			0x920	/* bit 24 clear: compact fields */
 #define MC_C_OFFSET			0x934
-#define MC_97C				0x97c
+#define MC_VP8_SETTING			0x97c	/* bit 4: six-tap, bit 8: full pel */
 #define MC_STRIDE_MBS2			0x980
 #define MC_WORKBUF0			0xa20
 #define MC_WORKBUF1			0xa24
@@ -109,7 +115,7 @@
 #define PP_SEG_LEVELS			0x24
 #define PP_REF_DELTAS			0x28
 #define PP_MODE_DELTAS			0x2c
-#define PP_30				0x30
+#define PP_SPECIAL_MODE			0x30
 
 /* VDEC_HWD: VP8 bool decoder and control */
 #define HWD_PEEK			0x00
@@ -248,13 +254,13 @@ static void hal_reset_channel(struct vdec_vp8_hal_inst *inst, int bank)
 	hal_write(inst, VDEC_MISC, MISC_SYS_SEL, 1);
 	hal_write(inst, VDEC_MISC, MISC_SPEC_CON, 0xff7f);
 	hal_write(inst, VDEC_MISC, MISC_FUNC_CON, 0x71201102);
-	hal_write(inst, VDEC_MISC, MISC_178, 0xfffffffb);
-	hal_set_bits(inst, VDEC_CM, MC_920, BIT(24));
+	hal_write(inst, VDEC_MISC, MISC_UNK_178, 0xfffffffb);
+	hal_set_bits(inst, VDEC_CM, MC_UNK_920, BIT(24));
 	hal_write(inst, bank, VLD_SRST, 0);
 	mtk_vcodec_write_vdecsys(inst->ctx, SYS_DCM_CON, 1);
 	hal_write(inst, VDEC_MISC, MISC_DCM_CON, 1);
 	hal_write(inst, VDEC_HWD, HWD_CTRL, 1);
-	hal_write(inst, VDEC_MISC, MISC_160, 0x65ff10);
+	hal_write(inst, VDEC_MISC, MISC_UNK_160, 0x65ff10);
 }
 
 /*
@@ -789,7 +795,7 @@ static void vp8_write_loop_filter(struct vdec_vp8_hal_inst *inst,
 		}
 		levels |= (u32)clamp(level, 0, 63) << (8 * i);
 	}
-	hal_write(inst, VDEC_CM, MC_238, simple ? 2 : 3);
+	hal_write(inst, VDEC_CM, MC_PP_DBLK_MODE, simple ? 2 : 3);
 	hal_write(inst, VDEC_PP, PP_FILTER,
 		  BIT(0) | simple << 4 |
 		  !!(lf->flags & V4L2_VP8_LF_ADJ_ENABLE) << 8 |
@@ -894,19 +900,19 @@ static void vp8_write_frame(struct vdec_vp8_hal_inst *inst,
 	hal_write(inst, VDEC_CM, MC_STRIDE_MBS2, pic->buf_w / 16);
 	hal_write(inst, VDEC_CM, MC_W_MBS_M1, w_mbs - 1);
 	hal_write(inst, VDEC_CM, MC_H_MBS_M1, h_mbs - 1);
-	val = hal_read(inst, VDEC_CM, MC_97C);
-	hal_write(inst, VDEC_CM, MC_97C,
+	val = hal_read(inst, VDEC_CM, MC_VP8_SETTING);
+	hal_write(inst, VDEC_CM, MC_VP8_SETTING,
 		  ((val & 1) | (flags & BIT(2)) << 2 | (flags & BIT(3)) << 5) ^ BIT(4));
 
 	/* Wrapper buffers match both the MT6797 stock path and MT8183 sizes. */
 	hal_write(inst, VDEC_TOP, TOP_VLD_WORKBUF, inst->vld_buf.dma_addr);
 	hal_write(inst, VDEC_TOP, TOP_SEGID_BUF, inst->seg_id_buf.dma_addr);
-	hal_write(inst, VDEC_TOP, TOP_2C, 0xc0000000);
-	hal_write(inst, VDEC_TOP, TOP_40, 0x13);
-	hal_write(inst, VDEC_CM, MC_834, 1);
-	hal_write(inst, VDEC_CM, MC_57C, 0);
-	hal_write(inst, VDEC_CM, MC_57C, 1);
-	hal_set_bits(inst, VDEC_PP, PP_30, BIT(12));
+	hal_write(inst, VDEC_TOP, TOP_PRED_SRAM_CFG, 0xc0000000);
+	hal_write(inst, VDEC_TOP, TOP_PRED_MODE, 0x13);
+	hal_write(inst, VDEC_CM, MC_DDR3_EN, 1);
+	hal_write(inst, VDEC_CM, MC_WRAPPER_SWITCH, 0);
+	hal_write(inst, VDEC_CM, MC_WRAPPER_SWITCH, 1);
+	hal_set_bits(inst, VDEC_PP, PP_SPECIAL_MODE, BIT(12));
 	hal_write(inst, VDEC_CM, MC_WRAP_Y, inst->wrap_y_buf.dma_addr >> 4);
 	hal_write(inst, VDEC_CM, MC_WRAP_C, inst->wrap_c_buf.dma_addr >> 4);
 
@@ -916,11 +922,11 @@ static void vp8_write_frame(struct vdec_vp8_hal_inst *inst,
 	hal_write(inst, VDEC_CM, MC_C_OFFSET, pic->fb_sz[0]);
 	hal_write(inst, VDEC_CM, MC_OUT_Y, inst->cur_y >> 9);
 	hal_write(inst, VDEC_CM, MC_OUT_C, c >> 8);
-	hal_write(inst, VDEC_CM, MC_220, 1);
-	hal_write(inst, VDEC_CM, MC_250, 1);
-	hal_set_bits(inst, VDEC_MISC, MISC_DEC_EN, 1);
-	val = hal_read(inst, VDEC_LD, VLD_120);
-	hal_write(inst, VDEC_TOP, TOP_5C, (val & 0x9fffffff) | 0x20000000);
+	hal_write(inst, VDEC_CM, MC_PP_ENABLE, 1);
+	hal_write(inst, VDEC_CM, MC_PP_WB_BY_POST, 1);
+	hal_set_bits(inst, VDEC_MISC, MISC_LAT_BUF_BYPASS, 1);
+	val = hal_read(inst, VDEC_LD, VLD_UNK_120);
+	hal_write(inst, VDEC_TOP, TOP_ERR_CONCEAL, (val & 0x9fffffff) | 0x20000000);
 	hal_write(inst, VDEC_CM, MC_PIC_END, end >> 4);
 	hal_write(inst, VDEC_CM, MC_PIC_START, inst->cur_y >> 4);
 	hal_write(inst, VDEC_CM, MC_PIC_RANGE_EN, 1);
@@ -1088,7 +1094,7 @@ static int vp8_decode_frame(struct vdec_vp8_hal_inst *inst,
 	vp8_write_dequant(inst, hdr);
 	vp8_write_loop_filter(inst, hdr);
 	hal_write(inst, VDEC_MISC, MISC_IRQ_CON,
-		  ((hal_read(inst, VDEC_CM, MC_220) & 1) << 1) | 1);
+		  ((hal_read(inst, VDEC_CM, MC_PP_ENABLE) & 1) << 1) | 1);
 	hal_write(inst, VDEC_HWD, HWD_START, 1);
 	hal_write(inst, VDEC_HWD, HWD_START, 0);
 
