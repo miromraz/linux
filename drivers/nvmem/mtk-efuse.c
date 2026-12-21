@@ -8,12 +8,12 @@
 #include <linux/module.h>
 #include <linux/io.h>
 #include <linux/nvmem-provider.h>
+#include <linux/of.h>
 #include <linux/platform_device.h>
 #include <linux/property.h>
 
 struct mtk_efuse_pdata {
 	bool uses_post_processing;
-	bool no_socinfo;
 };
 
 struct mtk_efuse_priv {
@@ -69,6 +69,7 @@ static int mtk_efuse_probe(struct platform_device *pdev)
 	struct mtk_efuse_priv *priv;
 	const struct mtk_efuse_pdata *pdata;
 	struct platform_device *socinfo;
+	struct device_node *np;
 
 	priv = devm_kzalloc_obj(dev, *priv);
 	if (!priv)
@@ -92,9 +93,11 @@ static int mtk_efuse_probe(struct platform_device *pdev)
 	if (IS_ERR(nvmem))
 		return PTR_ERR(nvmem);
 
-	/* mtk-socinfo has no efuse identity cells for this SoC. */
-	if (pdata->no_socinfo)
+	/* mtk-socinfo needs identity cells, which not every SoC describes. */
+	np = of_get_child_by_name(dev->of_node, "socinfo-data1");
+	if (!np)
 		return 0;
+	of_node_put(np);
 
 	socinfo = platform_device_register_data(&pdev->dev, "mtk-socinfo",
 						PLATFORM_DEVID_AUTO, NULL, 0);
@@ -113,12 +116,7 @@ static const struct mtk_efuse_pdata mtk_efuse_pdata = {
 	.uses_post_processing = false,
 };
 
-static const struct mtk_efuse_pdata mtk_mt6797_efuse_pdata = {
-	.no_socinfo = true,
-};
-
 static const struct of_device_id mtk_efuse_of_match[] = {
-	{ .compatible = "mediatek,mt6797-efuse", .data = &mtk_mt6797_efuse_pdata },
 	{ .compatible = "mediatek,mt8173-efuse", .data = &mtk_efuse_pdata },
 	{ .compatible = "mediatek,mt8186-efuse", .data = &mtk_mt8186_efuse_pdata },
 	{ .compatible = "mediatek,efuse", .data = &mtk_efuse_pdata },
