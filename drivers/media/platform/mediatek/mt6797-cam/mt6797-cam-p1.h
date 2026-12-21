@@ -8,6 +8,7 @@
 #ifndef __MT6797_CAM_P1_H
 #define __MT6797_CAM_P1_H
 
+#include <linux/io.h>
 #include <linux/spinlock.h>
 #include <linux/types.h>
 
@@ -27,6 +28,11 @@ enum {
 #define CAM_AWB_MIN_PITCH_X		4
 
 struct cam_params;
+
+static inline void cam_update(void __iomem *base, u32 reg, u32 mask, u32 val)
+{
+	writel((readl(base + reg) & ~mask) | val, base + reg);
+}
 
 int cam_params_init(struct device *dev, void __iomem *base,
 		    struct v4l2_subdev *sd, struct media_pipeline *pipe,

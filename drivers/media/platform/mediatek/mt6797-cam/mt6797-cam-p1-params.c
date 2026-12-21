@@ -3,8 +3,8 @@
  * MediaTek MT6797 ISP pass 1: V4L2 parameters and CAM_A command queue
  *
  * Every enabled block is applied by CQ0 at an SOF boundary. The initial
- * register setup remains in mt6797-cam-p1.c; parameter buffers contain only
- * stock-derived register words and tables.
+ * register setup remains in mt6797-cam-p1-core.c; parameter buffers contain
+ * only stock-derived register words and tables.
  *
  * Copyright (c) 2026 Gemini PDA Mainline Project
  */
@@ -26,67 +26,7 @@
 #include <media/videobuf2-vmalloc.h>
 
 #include "mt6797-cam-p1.h"
-
-#define CAM_CTL_EN			0x004
-#define CAM_CTL_DMA_EN			0x008
-#define CAM_CQ_EN			0x160
-#define CAM_CQ_EN_DB			BIT(4)
-#define CAM_CQ_THR0_CTL			0x164
-#define CAM_CQ_THR0_ENABLE		BIT(0)
-#define CAM_CQ_THR0_MODE		GENMASK(5, 4)
-#define CAM_CQ_THR0_MODE_SOF		FIELD_PREP(CAM_CQ_THR0_MODE, 2)
-#define CAM_CQ_THR0_BASE		0x168
-#define CAM_CQ_THR0_DESC_SIZE		0x170
-
-#define CAM_CTL_EN_RMG			BIT(3)
-#define CAM_CTL_EN_RMM			BIT(4)
-#define CAM_CTL_EN_OBC			BIT(5)
-#define CAM_CTL_EN_BNR			BIT(6)
-#define CAM_CTL_EN_LSC			BIT(7)
-#define CAM_CTL_EN_RPG			BIT(9)
-#define CAM_CTL_EN_AA			BIT(19)
-#define CAM_CTL_EN_DBS			BIT(28)
-
-#define CAM_RMG_HDR_CFG			0x5a0
-#define CAM_RMM_OSC			0x5c0
-#define CAM_OBC_OFFST0			0x5f0	/* through 0x60c: 8 words */
-#define CAM_BNR_BPC_CON			0x620	/* through 0x64c: 12 words */
-#define CAM_BNR_NR1_CON			0x650	/* through 0x654: 2 words */
-#define CAM_BNR_PDC_CON			0x660	/* through 0x69c: 16 words */
-#define CAM_LSC_CTL1			0x6a0	/* through 0x6bc: 8 words */
-#define CAM_RPG_SATU_1			0x6c0	/* through 0x6d4: 6 words */
-#define CAM_AWB_WIN_ORG			0x920	/* through 0x9b0: 37 words */
-#define CAM_AE_HST_CTL			0x9c0	/* through 0xa38: 32 words */
-#define CAM_DBS_SIGMA			0xb40	/* through 0xb54: 6 words */
-
-#define CAM_BPCI_BASE			0x370
-#define CAM_BPCI_OFST			0x378
-#define CAM_BPCI_XSIZE			0x380
-#define CAM_BPCI_YSIZE			0x384
-#define CAM_BPCI_STRIDE			0x388
-#define CAM_BPCI_CON			0x38c
-#define CAM_BPCI_CON2			0x390
-#define CAM_BPCI_CON3			0x394
-#define CAM_LSCI_BASE			0x3d0
-#define CAM_LSCI_OFST			0x3d8
-#define CAM_LSCI_XSIZE			0x3e0
-#define CAM_LSCI_YSIZE			0x3e4
-#define CAM_LSCI_STRIDE			0x3e8
-#define CAM_LSCI_CON			0x3ec
-#define CAM_LSCI_CON2			0x3f0
-#define CAM_LSCI_CON3			0x3f4
-#define CAM_TABLE_DMA_CON		0x80000020
-#define CAM_TABLE_DMA_CON2		0
-#define CAM_TABLE_DMA_CON3		0
-
-/*
- * A descriptor of the command queue: the low 16 bits of the physical address of
- * the first register, the number of registers less one, and bits 18:16 of the
- * address, which are 0 for CAM_A; then the address of the values.
- */
-#define CAM_CQ_OFFSET(reg)		(0x4000 + (reg))
-#define CAM_CQ_COUNT			GENMASK(25, 16)
-#define CAM_CQ_END			0x1c000000
+#include "mt6797-cam-p1-regs.h"
 
 #define CAM_CQ_MAX_DESCRIPTORS		32	/* with the end */
 #define CAM_CQ_MAX_SCRATCH		32
@@ -178,11 +118,6 @@ static const u32 cam_block_sizes[MT6797_ISP_BLK_NUM] = {
 	[MT6797_ISP_BLK_AE] = CAM_PARAMS_BLOCK_SIZE(32),
 	[MT6797_ISP_BLK_DBS] = CAM_PARAMS_BLOCK_SIZE(6),
 };
-
-static void cam_update(void __iomem *base, u32 reg, u32 mask, u32 val)
-{
-	writel((readl(base + reg) & ~mask) | val, base + reg);
-}
 
 static void cam_params_rechain(struct cam_params *params);
 static void cam_params_defer_return(struct list_head *buffers,
