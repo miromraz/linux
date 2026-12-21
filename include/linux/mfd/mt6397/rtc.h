@@ -11,10 +11,13 @@
 
 #include <linux/jiffies.h>
 #include <linux/mutex.h>
+#include <linux/reboot-mode.h>
 #include <linux/regmap.h>
 #include <linux/rtc.h>
 
 #define RTC_BBPU               0x0000
+#define RTC_BBPU_PWREN         BIT(0)
+#define RTC_BBPU_AUTO          BIT(3)
 #define RTC_BBPU_CBUSY         BIT(6)
 #define RTC_BBPU_KEY            (0x43 << 8)
 
@@ -48,6 +51,8 @@
 #define RTC_OFFSET_COUNT       7
 
 #define RTC_AL_SEC             0x0018
+#define RTC_AL_SEC_AUTO_PDN_SEL BIT(6)
+#define RTC_AL_SEC_2SEC_EN     BIT(8)
 
 /* The high byte of four of the alarms is spare, always-on storage */
 #define RTC_AL_HOU             0x001c
@@ -63,6 +68,11 @@
 #define RTC_AL_DOW_MASK        0x0007
 #define RTC_AL_MTH_MASK        0x000f
 #define RTC_AL_YEA_MASK        0x007f
+
+#define RTC_PDN1               0x002c
+/* Boot-mode spare bits read by the boot loader (LK) after a warm reset. */
+#define RTC_PDN1_RECOVERY_MASK 0x0030
+#define RTC_PDN1_FASTBOOT      BIT(13)
 
 #define RTC_PDN2               0x002e
 #define RTC_PDN2_PWRON_ALARM   BIT(4)
@@ -83,6 +93,7 @@ struct mt6397_rtc {
 	int                     irq;
 	u32                     addr_base;
 	const struct mtk_rtc_data *data;
+	struct reboot_mode_driver reboot_mode;
 };
 
 #endif /* _LINUX_MFD_MT6397_RTC_H_ */

@@ -13,6 +13,7 @@
 #include <linux/of.h>
 #include <linux/platform_device.h>
 #include <linux/pm_runtime.h>
+#include <linux/reset.h>
 #include <linux/soc/mediatek/mtk-cmdq.h>
 
 #include "mtk_crtc.h"
@@ -41,6 +42,24 @@
 #define OVL_CONST_BLEND					BIT(28)
 #define DISP_REG_OVL_RDMA_CTRL(n)		(0x00c0 + 0x20 * (n))
 #define DISP_REG_OVL_RDMA_GMC(n)		(0x00c8 + 0x20 * (n))
+#define DISP_REG_OVL_RDMA_FIFO_CTRL(n)		(0x00d0 + 0x20 * (n))
+#define DISP_REG_OVL_RDMA_GREQ_NUM		0x01f8
+#define DISP_REG_OVL_RDMA_GREQ_URG_NUM		0x01fc
+#define DISP_REG_OVL_RDMA_ULTRA_SRC		0x020c
+#define DISP_REG_OVL_RDMA_BUF_LOW(n)		(0x0210 + 0x04 * (n))
+#define DISP_REG_OVL_FUNC_DCM0			0x02a0
+#define DISP_REG_OVL_FUNC_DCM1			0x02a4
+/*
+ * "Golden" layer-RDMA bandwidth settings taken from the vendor real-time
+ * display path. The reset-default request credits are too small to sustain
+ * a high-resolution video-mode panel; without these the OVL stalls with a
+ * frame underrun on the first frame.
+ */
+#define OVL_RDMA_GREQ_NUM_BASE			0x51ff0000
+#define OVL_RDMA_GREQ_LAYER_NUM			0xb
+#define OVL_RDMA_MEM_GMC_GOLDEN			0x0000ffff
+#define OVL_RDMA_FIFO_CTRL_GOLDEN		0x01200000
+#define OVL_RDMA_ULTRA_SRC_GOLDEN		0x00008040
 #define DISP_REG_OVL_ADDR_MT2701		0x0040
 #define DISP_REG_OVL_CLRFMT_EXT			0x02d0
 #define OVL_CON_CLRFMT_BIT_DEPTH_MASK(n)		(GENMASK(1, 0) << (4 * (n)))
@@ -145,6 +164,7 @@ struct mtk_disp_ovl_data {
 	unsigned int layer_nr;
 	bool fmt_rgb565_is_0;
 	bool smi_id_en;
+	bool golden_setting;
 	bool supports_afbc;
 	const u32 blend_modes;
 	const u32 *formats;
@@ -257,6 +277,29 @@ void mtk_ovl_clk_disable(struct device *dev)
 	clk_disable_unprepare(ovl->clk);
 }
 
+static void mtk_ovl_golden_setting(struct mtk_disp_ovl *ovl)
+{
+	unsigned int greq = 0;
+	unsigned int i;
+
+	for (i = 0; i < ovl->data->layer_nr; i++)
+		greq |= OVL_RDMA_GREQ_LAYER_NUM << (4 * i);
+
+	writel_relaxed(OVL_RDMA_GREQ_NUM_BASE | greq,
+		       ovl->regs + DISP_REG_OVL_RDMA_GREQ_NUM);
+	writel_relaxed(greq, ovl->regs + DISP_REG_OVL_RDMA_GREQ_URG_NUM);
+	writel_relaxed(OVL_RDMA_ULTRA_SRC_GOLDEN,
+		       ovl->regs + DISP_REG_OVL_RDMA_ULTRA_SRC);
+	writel_relaxed(0x0, ovl->regs + DISP_REG_OVL_FUNC_DCM0);
+	writel_relaxed(0x0, ovl->regs + DISP_REG_OVL_FUNC_DCM1);
+
+	for (i = 0; i < ovl->data->layer_nr; i++) {
+		writel_relaxed(OVL_RDMA_FIFO_CTRL_GOLDEN,
+			       ovl->regs + DISP_REG_OVL_RDMA_FIFO_CTRL(i));
+		writel_relaxed(0x0, ovl->regs + DISP_REG_OVL_RDMA_BUF_LOW(i));
+	}
+}
+
 void mtk_ovl_start(struct device *dev)
 {
 	struct mtk_disp_ovl *ovl = dev_get_drvdata(dev);
@@ -268,6 +311,8 @@ void mtk_ovl_start(struct device *dev)
 		reg = reg | OVL_LAYER_SMI_ID_EN;
 		writel_relaxed(reg, ovl->regs + DISP_REG_OVL_DATAPATH_CON);
 	}
+	if (ovl->data->golden_setting)
+		mtk_ovl_golden_setting(ovl);
 	writel_relaxed(0x1, ovl->regs + DISP_REG_OVL_EN);
 }
 
@@ -375,15 +420,19 @@ void mtk_ovl_layer_on(struct device *dev, unsigned int idx,
 
 	mtk_ddp_write(cmdq_pkt, 0x1, &ovl->cmdq_reg, ovl->regs,
 		      DISP_REG_OVL_RDMA_CTRL(idx));
-	gmc_thrshd_l = GMC_THRESHOLD_LOW >>
-		      (GMC_THRESHOLD_BITS - ovl->data->gmc_bits);
-	gmc_thrshd_h = GMC_THRESHOLD_HIGH >>
-		      (GMC_THRESHOLD_BITS - ovl->data->gmc_bits);
-	if (ovl->data->gmc_bits == 10)
-		gmc_value = gmc_thrshd_h | gmc_thrshd_h << 16;
-	else
-		gmc_value = gmc_thrshd_l | gmc_thrshd_l << 8 |
-			    gmc_thrshd_h << 16 | gmc_thrshd_h << 24;
+	if (ovl->data->golden_setting) {
+		gmc_value = OVL_RDMA_MEM_GMC_GOLDEN;
+	} else {
+		gmc_thrshd_l = GMC_THRESHOLD_LOW >>
+			      (GMC_THRESHOLD_BITS - ovl->data->gmc_bits);
+		gmc_thrshd_h = GMC_THRESHOLD_HIGH >>
+			      (GMC_THRESHOLD_BITS - ovl->data->gmc_bits);
+		if (ovl->data->gmc_bits == 10)
+			gmc_value = gmc_thrshd_h | gmc_thrshd_h << 16;
+		else
+			gmc_value = gmc_thrshd_l | gmc_thrshd_l << 8 |
+				    gmc_thrshd_h << 16 | gmc_thrshd_h << 24;
+	}
 	mtk_ddp_write(cmdq_pkt, gmc_value,
 		      &ovl->cmdq_reg, ovl->regs, DISP_REG_OVL_RDMA_GMC(idx));
 	mtk_ddp_write_mask(cmdq_pkt, BIT(idx), &ovl->cmdq_reg, ovl->regs,
@@ -486,6 +535,70 @@ static void mtk_ovl_afbc_layer_config(struct mtk_disp_ovl *ovl,
 	}
 }
 
+static unsigned int mtk_ovl_flip_con(unsigned int rotation)
+{
+	unsigned int con = 0;
+
+	/*
+	 * Treat rotate 180 as flip x + flip y, and XOR the original rotation value
+	 * to flip x + flip y to support both in the same time.
+	 */
+	if (rotation & DRM_MODE_ROTATE_180)
+		rotation ^= DRM_MODE_REFLECT_X | DRM_MODE_REFLECT_Y;
+
+	if (rotation & DRM_MODE_REFLECT_Y)
+		con |= OVL_CON_VIRT_FLIP;
+
+	if (rotation & DRM_MODE_REFLECT_X)
+		con |= OVL_CON_HORZ_FLIP;
+
+	return con;
+}
+
+/**
+ * mtk_ovl_layer_park() - switch a layer off before changing its fetch geometry
+ * @dev: OVL device
+ * @idx: layer index
+ * @state: new plane state of the layer
+ *
+ * Without shadow registers the layer registers take effect while a frame is
+ * being fetched. When the CPU programs the layer from the frame-done IRQ and
+ * that IRQ is served after the next frame has started, the frame continues
+ * from the address it started with but uses the new pitch, size or direction,
+ * and can read past the end of the old buffer.
+ *
+ * If the layer is enabled and @state changes its pitch, size, colour format
+ * or flip direction, switch the layer off and leave all other registers
+ * untouched. The caller must apply @state with mtk_ovl_layer_config() at the
+ * next frame, when it is programmed from the disabled state.
+ *
+ * Return: true if the layer was switched off and @state is still to be applied.
+ */
+bool mtk_ovl_layer_park(struct device *dev, unsigned int idx,
+			struct mtk_plane_state *state)
+{
+	struct mtk_disp_ovl *ovl = dev_get_drvdata(dev);
+	struct mtk_plane_pending_state *pending = &state->pending;
+	unsigned int con, pitch, src_size;
+
+	if (!pending->enable ||
+	    !(readl(ovl->regs + DISP_REG_OVL_SRC_CON) & BIT(idx)))
+		return false;
+
+	con = mtk_ovl_fmt_convert(ovl, state) | mtk_ovl_flip_con(pending->rotation);
+	pitch = pending->pitch & GENMASK(15, 0);
+	src_size = (pending->height << 16) | pending->width;
+
+	if ((readl(ovl->regs + DISP_REG_OVL_CON(idx)) &
+	     ~(OVL_CON_AEN | OVL_CON_ALPHA)) == con &&
+	    (readl(ovl->regs + DISP_REG_OVL_PITCH(idx)) & GENMASK(15, 0)) == pitch &&
+	    readl(ovl->regs + DISP_REG_OVL_SRC_SIZE(idx)) == src_size)
+		return false;
+
+	mtk_ovl_layer_off(dev, idx, NULL);
+	return true;
+}
+
 void mtk_ovl_layer_config(struct device *dev, unsigned int idx,
 			  struct mtk_plane_state *state,
 			  struct cmdq_pkt *cmdq_pkt)
@@ -495,7 +608,6 @@ void mtk_ovl_layer_config(struct device *dev, unsigned int idx,
 	unsigned int addr = pending->addr;
 	unsigned int pitch_lsb = pending->pitch & GENMASK(15, 0);
 	unsigned int fmt = pending->format;
-	unsigned int rotation = pending->rotation;
 	unsigned int offset = (pending->y << 16) | pending->x;
 	unsigned int src_size = (pending->height << 16) | pending->width;
 	unsigned int blend_mode = state->base.pixel_blend_mode;
@@ -529,22 +641,13 @@ void mtk_ovl_layer_config(struct device *dev, unsigned int idx,
 			ignore_pixel_alpha = OVL_CONST_BLEND;
 	}
 
-	/*
-	 * Treat rotate 180 as flip x + flip y, and XOR the original rotation value
-	 * to flip x + flip y to support both in the same time.
-	 */
-	if (rotation & DRM_MODE_ROTATE_180)
-		rotation ^= DRM_MODE_REFLECT_X | DRM_MODE_REFLECT_Y;
+	con |= mtk_ovl_flip_con(pending->rotation);
 
-	if (rotation & DRM_MODE_REFLECT_Y) {
-		con |= OVL_CON_VIRT_FLIP;
+	if (con & OVL_CON_VIRT_FLIP)
 		addr += (pending->height - 1) * pending->pitch;
-	}
 
-	if (rotation & DRM_MODE_REFLECT_X) {
-		con |= OVL_CON_HORZ_FLIP;
+	if (con & OVL_CON_HORZ_FLIP)
 		addr += pending->pitch - 1;
-	}
 
 	if (ovl->data->supports_afbc)
 		mtk_ovl_set_afbc(ovl, cmdq_pkt, idx,
@@ -591,7 +694,26 @@ void mtk_ovl_bgclr_in_off(struct device *dev)
 static int mtk_disp_ovl_bind(struct device *dev, struct device *master,
 			     void *data)
 {
-	return 0;
+	struct mtk_disp_ovl *ovl = dev_get_drvdata(dev);
+	int ret;
+
+	/* A synchronous engine reset only takes effect while the clock runs. */
+	ret = pm_runtime_resume_and_get(dev);
+	if (ret < 0)
+		return ret;
+
+	ret = clk_prepare_enable(ovl->clk);
+	if (ret)
+		goto out_put;
+
+	/* Clear any state the bootloader left behind (e.g. enabled layers). */
+	ret = device_reset_optional(dev);
+
+	clk_disable_unprepare(ovl->clk);
+out_put:
+	pm_runtime_put(dev);
+
+	return ret;
 }
 
 static void mtk_disp_ovl_unbind(struct device *dev, struct device *master,
@@ -636,6 +758,25 @@ static int mtk_disp_ovl_probe(struct platform_device *pdev)
 
 	priv->data = of_device_get_match_data(dev);
 	platform_set_drvdata(pdev, priv);
+
+	/*
+	 * DRM_MEDIATEK is a module, so this runs after clk_disable_unused()
+	 * has gated the engine clock. The bootloader keeps OVL0 running to
+	 * show its logo and can leave a frame-completion interrupt latched;
+	 * requesting the IRQ would then immediately run the handler, which
+	 * acknowledges it by writing DISP_REG_OVL_INTSTA on the now unclocked
+	 * engine. Mask and clear the interrupt registers with the clock
+	 * enabled first, as mtk_disp_rdma_probe() does. The MM power domain is
+	 * resident at probe, so the clock is the only reference needed.
+	 */
+	ret = clk_prepare_enable(priv->clk);
+	if (ret)
+		return dev_err_probe(dev, ret, "failed to enable ovl clk\n");
+
+	writel(0x0, priv->regs + DISP_REG_OVL_INTEN);
+	writel(0x0, priv->regs + DISP_REG_OVL_INTSTA);
+
+	clk_disable_unprepare(priv->clk);
 
 	ret = devm_request_irq(dev, irq, mtk_disp_ovl_irq_handler,
 			       IRQF_TRIGGER_NONE, dev_name(dev), priv);
@@ -686,6 +827,28 @@ static const struct mtk_disp_ovl_data mt8173_ovl_driver_data = {
 	.layer_nr = 4,
 	.fmt_rgb565_is_0 = true,
 	.blend_modes = BIT(DRM_MODE_BLEND_COVERAGE),
+	.formats = mt8173_formats,
+	.num_formats = ARRAY_SIZE(mt8173_formats),
+};
+
+static const struct mtk_disp_ovl_data mt6797_ovl_driver_data = {
+	.addr = DISP_REG_OVL_ADDR_MT8173,
+	.gmc_bits = 8,
+	.layer_nr = 4,
+	.fmt_rgb565_is_0 = true,
+	.smi_id_en = true,
+	.golden_setting = true,
+	.formats = mt8173_formats,
+	.num_formats = ARRAY_SIZE(mt8173_formats),
+};
+
+static const struct mtk_disp_ovl_data mt6797_ovl_2l_driver_data = {
+	.addr = DISP_REG_OVL_ADDR_MT8173,
+	.gmc_bits = 8,
+	.layer_nr = 2,
+	.fmt_rgb565_is_0 = true,
+	.smi_id_en = true,
+	.golden_setting = true,
 	.formats = mt8173_formats,
 	.num_formats = ARRAY_SIZE(mt8173_formats),
 };
@@ -758,6 +921,10 @@ static const struct of_device_id mtk_disp_ovl_driver_dt_match[] = {
 	  .data = &mt8167_ovl_driver_data},
 	{ .compatible = "mediatek,mt8173-disp-ovl",
 	  .data = &mt8173_ovl_driver_data},
+	{ .compatible = "mediatek,mt6797-disp-ovl",
+	  .data = &mt6797_ovl_driver_data},
+	{ .compatible = "mediatek,mt6797-disp-ovl-2l",
+	  .data = &mt6797_ovl_2l_driver_data},
 	{ .compatible = "mediatek,mt8183-disp-ovl",
 	  .data = &mt8183_ovl_driver_data},
 	{ .compatible = "mediatek,mt8183-disp-ovl-2l",

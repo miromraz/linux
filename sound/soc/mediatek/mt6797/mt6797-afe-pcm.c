@@ -383,6 +383,8 @@ static const struct snd_soc_dapm_route mt6797_memif_routes[] = {
 
 static const struct snd_soc_component_driver mt6797_afe_pcm_dai_component = {
 	.name = "mt6797-afe-pcm-dai",
+	/* The PCM platform component on the same device owns the plain name. */
+	.debugfs_prefix = "dai",
 };
 
 static const struct mtk_base_memif_data memif_data[MT6797_MEMIF_NUM] = {
@@ -400,6 +402,8 @@ static const struct mtk_base_memif_data memif_data[MT6797_MEMIF_NUM] = {
 		.enable_shift = DL1_ON_SFT,
 		.hd_reg = AFE_MEMIF_HD_MODE,
 		.hd_shift = DL1_HD_SFT,
+		.hd_align_reg = AFE_MEMIF_HDALIGN,
+		.hd_align_mshift = DL1_HD_ALIGN_SFT,
 		.agent_disable_reg = -1,
 		.msb_reg = -1,
 	},
@@ -417,6 +421,8 @@ static const struct mtk_base_memif_data memif_data[MT6797_MEMIF_NUM] = {
 		.enable_shift = DL2_ON_SFT,
 		.hd_reg = AFE_MEMIF_HD_MODE,
 		.hd_shift = DL2_HD_SFT,
+		.hd_align_reg = AFE_MEMIF_HDALIGN,
+		.hd_align_mshift = DL2_HD_ALIGN_SFT,
 		.agent_disable_reg = -1,
 		.msb_reg = -1,
 	},
@@ -434,6 +440,8 @@ static const struct mtk_base_memif_data memif_data[MT6797_MEMIF_NUM] = {
 		.enable_shift = DL3_ON_SFT,
 		.hd_reg = AFE_MEMIF_HD_MODE,
 		.hd_shift = DL3_HD_SFT,
+		.hd_align_reg = AFE_MEMIF_HDALIGN,
+		.hd_align_mshift = DL3_HD_ALIGN_SFT,
 		.agent_disable_reg = -1,
 		.msb_reg = -1,
 	},
@@ -451,6 +459,8 @@ static const struct mtk_base_memif_data memif_data[MT6797_MEMIF_NUM] = {
 		.enable_shift = VUL_ON_SFT,
 		.hd_reg = AFE_MEMIF_HD_MODE,
 		.hd_shift = VUL_HD_SFT,
+		.hd_align_reg = AFE_MEMIF_HDALIGN,
+		.hd_align_mshift = VUL_HD_ALIGN_SFT,
 		.agent_disable_reg = -1,
 		.msb_reg = -1,
 	},
@@ -468,6 +478,8 @@ static const struct mtk_base_memif_data memif_data[MT6797_MEMIF_NUM] = {
 		.enable_shift = AWB_ON_SFT,
 		.hd_reg = AFE_MEMIF_HD_MODE,
 		.hd_shift = AWB_HD_SFT,
+		.hd_align_reg = AFE_MEMIF_HDALIGN,
+		.hd_align_mshift = AWB_HD_ALIGN_SFT,
 		.agent_disable_reg = -1,
 		.msb_reg = -1,
 	},
@@ -485,6 +497,8 @@ static const struct mtk_base_memif_data memif_data[MT6797_MEMIF_NUM] = {
 		.enable_shift = VUL_DATA2_ON_SFT,
 		.hd_reg = AFE_MEMIF_HD_MODE,
 		.hd_shift = VUL_DATA2_HD_SFT,
+		.hd_align_reg = AFE_MEMIF_HDALIGN,
+		.hd_align_mshift = VUL_DATA2_HD_ALIGN_SFT,
 		.agent_disable_reg = -1,
 		.msb_reg = -1,
 	},
@@ -502,6 +516,8 @@ static const struct mtk_base_memif_data memif_data[MT6797_MEMIF_NUM] = {
 		.enable_shift = DAI_ON_SFT,
 		.hd_reg = AFE_MEMIF_HD_MODE,
 		.hd_shift = DAI_HD_SFT,
+		.hd_align_reg = AFE_MEMIF_HDALIGN,
+		.hd_align_mshift = DAI_ALIGN_SFT,
 		.agent_disable_reg = -1,
 		.msb_reg = -1,
 	},
@@ -519,6 +535,8 @@ static const struct mtk_base_memif_data memif_data[MT6797_MEMIF_NUM] = {
 		.enable_shift = MOD_DAI_ON_SFT,
 		.hd_reg = AFE_MEMIF_HD_MODE,
 		.hd_shift = MOD_DAI_HD_SFT,
+		.hd_align_reg = AFE_MEMIF_HDALIGN,
+		.hd_align_mshift = MOD_DAI_HD_ALIGN_SFT,
 		.agent_disable_reg = -1,
 		.msb_reg = -1,
 	},
@@ -872,6 +890,8 @@ static const struct of_device_id mt6797_afe_pcm_dt_match[] = {
 MODULE_DEVICE_TABLE(of, mt6797_afe_pcm_dt_match);
 
 static const struct dev_pm_ops mt6797_afe_pm_ops = {
+	SYSTEM_SLEEP_PM_OPS(pm_runtime_force_suspend,
+			    pm_runtime_force_resume)
 	RUNTIME_PM_OPS(mt6797_afe_runtime_suspend,
 		       mt6797_afe_runtime_resume, NULL)
 };
