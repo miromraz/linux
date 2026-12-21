@@ -133,7 +133,7 @@ struct vfe_params {
 	u32 expected_sequence;
 	u8 active_bank, staged_bank;
 	bool cancelled;
-	bool late;	/* committed as the next frame began: RUP may lag a SOF */
+	bool sof_passed;	/* a SOF of this commit came without its RUP */
 	bool streaming;
 	bool registered;
 };
