@@ -23,6 +23,9 @@ enum {
 	CAM_NUM_PADS
 };
 
+/* The AA block stalls on narrower windows. */
+#define CAM_AWB_MIN_PITCH_X		4
+
 struct cam_params;
 
 int cam_params_init(struct device *dev, void __iomem *base,
@@ -31,6 +34,7 @@ int cam_params_init(struct device *dev, void __iomem *base,
 		    struct cam_params **params);
 int cam_params_register(struct cam_params *params);
 void cam_params_unregister(struct cam_params *params);
+bool cam_params_busy(struct cam_params *params);
 void cam_params_start(struct cam_params *params, u32 ctl_en, u32 dma_en);
 void cam_params_stop(struct cam_params *params);
 void cam_params_error(struct cam_params *params);

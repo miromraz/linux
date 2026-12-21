@@ -44,14 +44,8 @@
 #define CAM_CTL_EN_BNR			BIT(6)
 #define CAM_CTL_EN_LSC			BIT(7)
 #define CAM_CTL_EN_RPG			BIT(9)
-#define CAM_CTL_EN_RRZ			(BIT(10) | BIT(12))
 #define CAM_CTL_EN_AA			BIT(19)
 #define CAM_CTL_EN_DBS			BIT(28)
-#define CAM_CTL_EN_PARAMS		(CAM_CTL_EN_RMG | CAM_CTL_EN_RMM | \
-					 CAM_CTL_EN_OBC | CAM_CTL_EN_BNR | \
-					 CAM_CTL_EN_LSC | CAM_CTL_EN_RPG | \
-					 CAM_CTL_EN_RRZ | CAM_CTL_EN_AA | \
-					 CAM_CTL_EN_DBS)
 
 #define CAM_RMG_HDR_CFG			0x5a0
 #define CAM_RMM_OSC			0x5c0
@@ -61,7 +55,6 @@
 #define CAM_BNR_PDC_CON			0x660	/* through 0x69c: 16 words */
 #define CAM_LSC_CTL1			0x6a0	/* through 0x6bc: 8 words */
 #define CAM_RPG_SATU_1			0x6c0	/* through 0x6d4: 6 words */
-#define CAM_RRZ_CTL			0x6e0	/* through 0x708: 11 words */
 #define CAM_AWB_WIN_ORG			0x920	/* through 0x9b0: 37 words */
 #define CAM_AE_HST_CTL			0x9c0	/* through 0xa38: 32 words */
 #define CAM_DBS_SIGMA			0xb40	/* through 0xb54: 6 words */
@@ -86,7 +79,16 @@
 #define CAM_TABLE_DMA_CON2		0
 #define CAM_TABLE_DMA_CON3		0
 
-#define CAM_CQ_MAX_DESCRIPTORS		32
+/*
+ * A descriptor of the command queue: the low 16 bits of the physical address of
+ * the first register, the number of registers less one, and bits 18:16 of the
+ * address, which are 0 for CAM_A; then the address of the values.
+ */
+#define CAM_CQ_OFFSET(reg)		(0x4000 + (reg))
+#define CAM_CQ_COUNT			GENMASK(25, 16)
+#define CAM_CQ_END			0x1c000000
+
+#define CAM_CQ_MAX_DESCRIPTORS		32	/* with the end */
 #define CAM_CQ_MAX_SCRATCH		32
 #define CAM_PARAMS_CONFIG_OFFSET	8
 #define CAM_PARAMS_DESC_OFFSET \
@@ -160,7 +162,6 @@ static const u32 cam_block_enables[MT6797_ISP_BLK_NUM] = {
 	[MT6797_ISP_BLK_BNR] = CAM_CTL_EN_BNR,
 	[MT6797_ISP_BLK_LSC] = CAM_CTL_EN_LSC,
 	[MT6797_ISP_BLK_RPG] = CAM_CTL_EN_RPG,
-	[MT6797_ISP_BLK_RRZ] = CAM_CTL_EN_RRZ,
 	[MT6797_ISP_BLK_AWB] = CAM_CTL_EN_AA,
 	[MT6797_ISP_BLK_AE] = CAM_CTL_EN_AA,
 	[MT6797_ISP_BLK_DBS] = CAM_CTL_EN_DBS,
@@ -173,7 +174,6 @@ static const u32 cam_block_sizes[MT6797_ISP_BLK_NUM] = {
 	[MT6797_ISP_BLK_BNR] = 0,
 	[MT6797_ISP_BLK_LSC] = 0,
 	[MT6797_ISP_BLK_RPG] = CAM_PARAMS_BLOCK_SIZE(6),
-	[MT6797_ISP_BLK_RRZ] = CAM_PARAMS_BLOCK_SIZE(11),
 	[MT6797_ISP_BLK_AWB] = CAM_PARAMS_BLOCK_SIZE(37),
 	[MT6797_ISP_BLK_AE] = CAM_PARAMS_BLOCK_SIZE(32),
 	[MT6797_ISP_BLK_DBS] = CAM_PARAMS_BLOCK_SIZE(6),
@@ -210,13 +210,12 @@ static int cam_params_desc(struct cam_param_buf *buf, u32 reg,
 {
 	struct cam_cq_desc *desc;
 
-	if (!words || words > 1024 || reg & 3 || reg >= 0x4000 ||
-	    buf->desc_count == CAM_CQ_MAX_DESCRIPTORS)
+	if (buf->desc_count == CAM_CQ_MAX_DESCRIPTORS - 1)
 		return -EINVAL;
 
 	desc = &buf->desc[buf->desc_count++];
-	desc->command = cpu_to_le32(reg | ((reg >> 16) << 29) |
-				    ((words - 1) << 16));
+	desc->command = cpu_to_le32(CAM_CQ_OFFSET(reg) |
+				    FIELD_PREP(CAM_CQ_COUNT, words - 1));
 	desc->address = cpu_to_le32(lower_32_bits(address));
 	return 0;
 }
@@ -338,7 +337,49 @@ static int cam_params_lsc(struct cam_param_buf *buf,
 	return 0;
 }
 
-static int cam_params_fixed(struct cam_param_buf *buf,
+/*
+ * The AAO DMA waits for the size of struct mt6797_isp_aao and holds up the
+ * whole pass until it has it, so refuse everything that changes the amount of
+ * data: other outputs or histograms, another grid, and windows that overlap,
+ * leave the frame or come faster than the block can write them.
+ */
+static bool cam_params_ae_valid(const u32 *regs)
+{
+	return regs[MT6797_ISP_AE_PIX_HST_CTL] == MT6797_ISP_AE_PIX_HST_CTL_VAL &&
+	       regs[MT6797_ISP_AE_HST_SEL] == MT6797_ISP_AE_HST_SEL_VAL &&
+	       regs[MT6797_ISP_AE_STAT_EN] == MT6797_ISP_AE_STAT_EN_VAL;
+}
+
+static bool cam_params_awb_axis_valid(u32 org, u32 size, u32 pitch, u32 num,
+				      u32 min_pitch, u32 frame)
+{
+	return size >= 2 && pitch >= max(size, min_pitch) &&
+	       org + (num - 1) * pitch + size <= frame;
+}
+
+static bool cam_params_awb_valid(struct cam_params *params, const u32 *regs)
+{
+	u32 org = regs[MT6797_ISP_AWB_WIN_ORG];
+	u32 size = regs[MT6797_ISP_AWB_WIN_SIZE];
+	u32 pitch = regs[MT6797_ISP_AWB_WIN_PIT];
+	struct v4l2_subdev_state *state;
+	u32 width, height;
+
+	state = v4l2_subdev_lock_and_get_active_state(params->sd);
+	width = v4l2_subdev_state_get_format(state, 0)->width;
+	height = v4l2_subdev_state_get_format(state, 0)->height;
+	v4l2_subdev_unlock_state(state);
+
+	return regs[MT6797_ISP_AWB_WIN_NUM] == MT6797_ISP_AWB_WIN_NUM_VAL &&
+	       cam_params_awb_axis_valid(org & 0xffff, size & 0xffff,
+					 pitch & 0xffff, MT6797_ISP_AAO_WIN_X,
+					 CAM_AWB_MIN_PITCH_X, width) &&
+	       cam_params_awb_axis_valid(org >> 16, size >> 16, pitch >> 16,
+					 MT6797_ISP_AAO_WIN_Y, 2, height);
+}
+
+static int cam_params_fixed(struct cam_params *params,
+			    struct cam_param_buf *buf,
 			    struct v4l2_isp_params_buffer *config,
 			    size_t offset, unsigned int type)
 {
@@ -350,11 +391,18 @@ static int cam_params_fixed(struct cam_param_buf *buf,
 		[MT6797_ISP_BLK_RMM] = { CAM_RMM_OSC, 9 },
 		[MT6797_ISP_BLK_OBC] = { CAM_OBC_OFFST0, 8 },
 		[MT6797_ISP_BLK_RPG] = { CAM_RPG_SATU_1, 6 },
-		[MT6797_ISP_BLK_RRZ] = { CAM_RRZ_CTL, 11 },
 		[MT6797_ISP_BLK_AWB] = { CAM_AWB_WIN_ORG, 37 },
 		[MT6797_ISP_BLK_AE] = { CAM_AE_HST_CTL, 32 },
 		[MT6797_ISP_BLK_DBS] = { CAM_DBS_SIGMA, 6 },
 	};
+
+	const u32 *regs = ((struct mt6797_isp_params_block *)
+			   cam_block_at(config, offset))->regs;
+
+	if (type == MT6797_ISP_BLK_AE && !cam_params_ae_valid(regs))
+		return -EINVAL;
+	if (type == MT6797_ISP_BLK_AWB && !cam_params_awb_valid(params, regs))
+		return -EINVAL;
 
 	return cam_params_desc_regs(buf, info[type].reg, info[type].words,
 				    offset + sizeof(struct v4l2_isp_params_block_header));
@@ -458,7 +506,7 @@ static int cam_params_buf_prepare(struct vb2_buffer *vb)
 		default:
 			expected = cam_block_sizes[type];
 			ret = header->size != expected ? -EINVAL :
-			      cam_params_fixed(buf, config, offset, type);
+			      cam_params_fixed(params, buf, config, offset, type);
 			break;
 		}
 		if (ret)
@@ -473,6 +521,8 @@ static int cam_params_buf_prepare(struct vb2_buffer *vb)
 	ret |= cam_params_desc_value(buf, CAM_CTL_DMA_EN, params->base_dma_en);
 	if (ret)
 		return ret;
+	buf->desc[buf->desc_count].command = cpu_to_le32(CAM_CQ_END);
+	buf->desc[buf->desc_count++].address = 0;
 
 	buf->blocks = blocks;
 	buf->effective_bpci = have_bpci;
@@ -876,25 +926,20 @@ void cam_params_unregister(struct cam_params *params)
 	params->vdev = NULL;
 }
 
+/* Whether there are buffers, which may hold parameters for the frame size. */
+bool cam_params_busy(struct cam_params *params)
+{
+	return vb2_is_busy(&params->queue);
+}
+
 void cam_params_start(struct cam_params *params, u32 ctl_en, u32 dma_en)
 {
 	unsigned long flags;
-	unsigned int i;
 
 	spin_lock_irqsave(params->buf_lock, flags);
-	params->base_ctl_en = ctl_en & ~CAM_CTL_EN_PARAMS;
+	/* What the capture nodes need stays on, whatever the parameters do. */
+	params->base_ctl_en = ctl_en;
 	params->base_dma_en = dma_en;
-	params->actual_blocks = 0;
-	for (i = 0; i < MT6797_ISP_BLK_NUM; i++)
-		if ((ctl_en & cam_block_enables[i]) == cam_block_enables[i])
-			params->actual_blocks |= BIT(i);
-	params->next_blocks = params->actual_blocks;
-	params->actual_bpci = false;
-	params->next_bpci = false;
-	params->armed = NULL;
-	params->active = NULL;
-	params->lsc_owner = NULL;
-	params->bpci_owner = NULL;
 	cam_params_arm(params);
 	spin_unlock_irqrestore(params->buf_lock, flags);
 }
@@ -936,6 +981,8 @@ void cam_params_stop(struct cam_params *params)
 		cam_params_defer_return(&buffers, params->bpci_owner);
 		params->bpci_owner = NULL;
 	}
+	/* The next start resets the hardware. */
+	params->actual_blocks = 0;
 	params->actual_bpci = false;
 	cam_params_rechain(params);
 	spin_unlock_irqrestore(params->buf_lock, flags);

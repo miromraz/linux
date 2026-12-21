@@ -27,7 +27,7 @@ The buffer has three parts:
 - the AAO output at offset 256 (:c:type:`mt6797_isp_aao`): a grid of
   120 x 90 windows, each with the mean red, green and blue of its pixels
   (AWB), a luminance (AE) and a count of overexposed pixels, followed by
-  four 128-bin luminance histograms;
+  four 128-bin histograms;
 - the FLKO output at offset 93696: per line of each of the 3 x 3 flicker
   windows, the sum of the window's pixels on that line. Mains flicker shows
   as a 100 Hz or 120 Hz component along each window's sums.

@@ -200,7 +200,6 @@
 #define CAM_AWB_L9_Y			0x9a8
 #define CAM_AWB_MOTION_THR		0x9b0
 /* AE statistics */
-#define CAM_AE_HST_CTL			0x9c0
 #define CAM_AE_GAIN2_0			0x9c4
 #define CAM_AE_GAIN2_1			0x9c8
 #define CAM_AE_LMT2_0			0x9cc
@@ -208,14 +207,15 @@
 #define CAM_AE_RC_CNV(n)		(0x9d4 + (n) * 4)
 #define CAM_AE_YGAMMA_0			0x9e8
 #define CAM_AE_YGAMMA_1			0x9ec
-#define CAM_AE_HST_SET			0x9f0
-#define CAM_AE_HST_RNG(n)		(0x9f4 + (n) * 4)
 #define CAM_AE_OVER_EXPO_CFG		0xa08
 #define CAM_AE_PIX_HST_CTL		0xa0c
+#define CAM_AE_PIX_HST_SET		0xa10
+/* Histogram 0 counts red, green and blue, the others the luminance. */
+#define CAM_AE_PIX_HST_SET_VAL		0x44430003
+#define CAM_AE_PIX_HST_YRNG(n)		(0xa14 + (n) * 8)	/* 2 lines */
+#define CAM_AE_PIX_HST_XRNG(n)		(0xa18 + (n) * 8)	/* 4 pixels */
 #define CAM_AE_HST_SEL			0xa34
 #define CAM_AE_STAT_EN			0xa38
-/* TSF, overexposure count and HDR outputs: the AAO layout of the uAPI. */
-#define CAM_AE_STAT_EN_VAL		(BIT(0) | BIT(1) | BIT(2))
 
 /* UNI (CAM top) */
 #define UNI_MOD_EN			0x010
@@ -227,6 +227,7 @@
 /* HDS2_SEL and FLK2_SEL: the UNI blocks take CAM_A's pixels. */
 #define UNI_PATH_SEL_CAM_A		(GENMASK(1, 0) | GENMASK(9, 8))
 #define UNI_FLKO_ERR_STAT		0x378
+#define UNI_DMA_FRAME_HEADER_EN		0x3c0
 #define UNI_SGG3_PGN			0x520
 #define UNI_SGG3_PGN_VAL		0x10
 #define UNI_SGG3_GMRC_1			0x524
@@ -239,8 +240,8 @@
 
 #define CAM_MAX_WIDTH			2592
 #define CAM_MAX_HEIGHT			1944
-/* Large enough for a 2-pixel AE/AWB window and the flicker windows. */
-#define CAM_MIN_WIDTH			320
+/* Large enough for the smallest AE/AWB window and the flicker windows. */
+#define CAM_MIN_WIDTH			(MT6797_ISP_AAO_WIN_X * CAM_AWB_MIN_PITCH_X)
 #define CAM_MIN_HEIGHT			240
 
 /* A bad line length raises errors per line: stop well before a flood. */
@@ -644,16 +645,25 @@ static void cam_stats_config(struct mt6797_cam *cam)
 	writel(0x90200, cam->base + CAM_AE_RC_CNV(4));
 	writel(0x60402010, cam->base + CAM_AE_YGAMMA_0);
 	writel(0x80, cam->base + CAM_AE_YGAMMA_1);
-	/*
-	 * Histogram control, source selection and ranges belong to the AE
-	 * parameter block. Do not invent full-frame defaults for them.
-	 */
-	writel(0xff, cam->base + CAM_AE_OVER_EXPO_CFG);
-	writel(0, cam->base + CAM_AE_PIX_HST_CTL);
-	writel(0, cam->base + CAM_AE_HST_SEL);
-	writel(CAM_AE_STAT_EN_VAL, cam->base + CAM_AE_STAT_EN);
+	/* Overexposed: luminance above 254. */
+	writel(0xfe, cam->base + CAM_AE_OVER_EXPO_CFG);
+	/* The pixel histograms, each over the whole frame. */
+	writel(MT6797_ISP_AE_PIX_HST_CTL_VAL, cam->base + CAM_AE_PIX_HST_CTL);
+	writel(CAM_AE_PIX_HST_SET_VAL, cam->base + CAM_AE_PIX_HST_SET);
+	for (i = 0; i < MT6797_ISP_AE_HIST_NUM; i++) {
+		writel((geo->height / 2 - 1) << 16,
+		       cam->base + CAM_AE_PIX_HST_YRNG(i));
+		writel((geo->width / 4 - 1) << 16,
+		       cam->base + CAM_AE_PIX_HST_XRNG(i));
+	}
+	writel(MT6797_ISP_AE_HST_SEL_VAL, cam->base + CAM_AE_HST_SEL);
+	writel(MT6797_ISP_AE_STAT_EN_VAL, cam->base + CAM_AE_STAT_EN);
 
-	/* Flicker: 3 x 3 windows through SGG3 at unit gain. */
+	/*
+	 * Flicker: 3 x 3 windows through SGG3 at unit gain. The DMA would also
+	 * write a frame header, to an address of its own.
+	 */
+	cam_update(cam->uni, UNI_DMA_FRAME_HEADER_EN, UNI_DMA_EN_FLKO, 0);
 	cam_update(cam->uni, UNI_PATH_SEL, UNI_PATH_SEL_CAM_A, 0);
 	writel(UNI_SGG3_PGN_VAL, cam->uni + UNI_SGG3_PGN);
 	writel(UNI_SGG3_GMRC_1_VAL, cam->uni + UNI_SGG3_GMRC_1);
@@ -709,8 +719,12 @@ static void cam_hw_start(struct mt6797_cam *cam)
 	}
 	if (cam->ports_on & BIT(CAM_AAO)) {
 		cam_stats_config(cam);
+		/*
+		 * One line. The AA block has to produce exactly this many
+		 * bytes: the frame does not end while the DMA waits for more.
+		 */
 		cam_dma_config(cam, CAM_AAO, sizeof(struct mt6797_isp_aao), 1,
-			       sizeof(struct mt6797_isp_aao) & 0xffff);
+			       sizeof(struct mt6797_isp_aao));
 		cam_dma_config(cam, CAM_FLKO, 18 * geo->flk_h, 1,
 			       18 * geo->flk_h);
 		ctl_en |= CAM_CTL_EN_AA;
@@ -1661,8 +1675,15 @@ static int cam_set_fmt(struct v4l2_subdev *sd,
 		       struct v4l2_subdev_state *state,
 		       struct v4l2_subdev_format *fmt)
 {
+	struct mt6797_cam *cam = sd_to_cam(sd);
 	struct v4l2_mbus_framefmt *format = &fmt->format;
 	struct v4l2_mbus_framefmt *sink;
+
+	/* Queued parameters were checked against the frame size. */
+	if (fmt->which == V4L2_SUBDEV_FORMAT_ACTIVE &&
+	    (media_entity_is_streaming(&sd->entity) ||
+	     cam_params_busy(cam->params)))
+		return -EBUSY;
 
 	sink = v4l2_subdev_state_get_format(state, CAM_PAD_SINK);
 

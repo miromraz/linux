@@ -30,9 +30,10 @@
  *	optional BPCI table at the end of the block
  * @MT6797_ISP_BLK_LSC: lens shading, 8 words at CAM_A 0x6a0 and an LSCI table
  * @MT6797_ISP_BLK_RPG: white balance pre-gain, 6 words at CAM_A 0x6c0
- * @MT6797_ISP_BLK_RRZ: resize, 11 words at CAM_A 0x6e0
- * @MT6797_ISP_BLK_AWB: AWB statistics, 37 words at CAM_A 0x920
- * @MT6797_ISP_BLK_AE: AE and histogram statistics, 32 words at CAM_A 0x9c0
+ * @MT6797_ISP_BLK_AWB: AWB statistics, 37 words at CAM_A 0x920, see
+ *	%MT6797_ISP_AWB_WIN_NUM
+ * @MT6797_ISP_BLK_AE: AE and histogram statistics, 32 words at CAM_A 0x9c0,
+ *	see %MT6797_ISP_AE_STAT_EN
  * @MT6797_ISP_BLK_DBS: dynamic black level, 6 words at CAM_A 0xb40
  * @MT6797_ISP_BLK_NUM: number of block types
  *
@@ -48,7 +49,6 @@ enum mt6797_isp_block_type {
 	MT6797_ISP_BLK_BNR,
 	MT6797_ISP_BLK_LSC,
 	MT6797_ISP_BLK_RPG,
-	MT6797_ISP_BLK_RRZ,
 	MT6797_ISP_BLK_AWB,
 	MT6797_ISP_BLK_AE,
 	MT6797_ISP_BLK_DBS,
@@ -127,6 +127,37 @@ struct mt6797_isp_lsc_block {
 #define MT6797_ISP_AE_HIST_NUM		4
 #define MT6797_ISP_AE_HIST_BINS		128
 
+/*
+ * Words of the AWB block that place the windows. WIN_NUM has to be
+ * MT6797_ISP_AWB_WIN_NUM_VAL. The others hold x in bits 15:0 and y in bits
+ * 31:16: the windows have to be at least 2 x 2 pixels, lie in the frame and not
+ * overlap, with a pitch of at least 4 pixels in x.
+ */
+#define MT6797_ISP_AWB_WIN_ORG		0
+#define MT6797_ISP_AWB_WIN_SIZE		1
+#define MT6797_ISP_AWB_WIN_PIT		2
+#define MT6797_ISP_AWB_WIN_NUM		3
+#define MT6797_ISP_AWB_WIN_NUM_VAL \
+	(MT6797_ISP_AAO_WIN_X | MT6797_ISP_AAO_WIN_Y << 16)
+
+/*
+ * Words of the AE block that select what &struct mt6797_isp_aao holds: the four
+ * pixel histograms, not the window histograms, and all outputs per window. They
+ * have to be the values given here.
+ *
+ * Word 20 configures the pixel histograms: the mode of histogram n in bits
+ * 4n+1:4n and its source in bits 4n+18:4n+16, which is 0 for red, 1 for green,
+ * 2 for blue, 3 for all three or 4 for the luminance. Words 21 + 2n and 22 + 2n
+ * hold the rows, in units of 2 lines, and the columns, in units of 4 pixels, of
+ * its area: the first in bits 15:0, the last in bits 31:16.
+ */
+#define MT6797_ISP_AE_PIX_HST_CTL	19
+#define MT6797_ISP_AE_PIX_HST_CTL_VAL	0xf
+#define MT6797_ISP_AE_HST_SEL		29
+#define MT6797_ISP_AE_HST_SEL_VAL	0
+#define MT6797_ISP_AE_STAT_EN		30
+#define MT6797_ISP_AE_STAT_EN_VAL	0x7
+
 /* Flicker statistics windows (3 x 3) and the most lines a window covers. */
 #define MT6797_ISP_FLK_WIN_X		3
 #define MT6797_ISP_FLK_WIN_Y		3
@@ -160,26 +191,36 @@ struct mt6797_isp_awb_win {
  * @y_lsb: the 4 low bits of a 12-bit luminance, two windows per byte: window
  *	2i in bits 3:0, window 2i + 1 in bits 7:4. The 12-bit value is
  *	y << 4 | nibble.
- * @overexposed: count of overexposed pixels per window
- * @tsf: temperature shading statistics, 2 bytes per window; the encoding
- *	is not known yet
- *
- * This is the layout of one AAO line as the hardware writes it with the
- * AE HDR, overexposure count and TSF outputs on.
+ * @overexposed: count of overexposed samples per window. The AE block takes one
+ *	sample from every 4 x 2 pixels.
+ * @awb_lsb: the 4 low bits of 12-bit AWB means: red in bits 3:0 and green in
+ *	bits 7:4 of the first byte, blue in bits 3:0 of the second
  */
 struct mt6797_isp_aao_row {
 	struct mt6797_isp_awb_win awb[MT6797_ISP_AAO_WIN_X];
 	__u8 y[MT6797_ISP_AAO_WIN_X];
 	__u8 y_lsb[MT6797_ISP_AAO_WIN_X / 2];
 	__u8 overexposed[MT6797_ISP_AAO_WIN_X];
-	__u8 tsf[MT6797_ISP_AAO_WIN_X][2];
+	__u8 awb_lsb[MT6797_ISP_AAO_WIN_X][2];
 };
 
 /**
  * struct mt6797_isp_aao - the AAO DMA output
  *
  * @rows: the window rows, top first
- * @hist: four 128-bin AE histograms, each bin a 24-bit little-endian count
+ * @hist: four 128-bin AE histograms, each bin a 24-bit little-endian count of
+ *	AE samples
+ *
+ * The AE block sets the source, the bins and the area of each histogram. The
+ * driver's defaults cover the whole frame and all sample values.
+ *
+ * Histogram 0 has three groups of 40 bins, for red, green and blue. With mode
+ * m, a bin is 4 << m wide in 10-bit samples, and samples beyond the last bin
+ * are not counted. The default is mode 3.
+ *
+ * Histograms 1 to 3 count one source in 128 bins, over all values in modes 0
+ * and 1, over the lower half in mode 2 and the upper half in mode 3. The
+ * default is the luminance in mode 0.
  */
 struct mt6797_isp_aao {
 	struct mt6797_isp_aao_row rows[MT6797_ISP_AAO_WIN_Y];
