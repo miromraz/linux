@@ -1428,6 +1428,36 @@ static void csiphy_gen2_config_lanes(struct csiphy_device *csiphy,
 	}
 }
 
+/*
+ * C1 test: vendor cam_csiphy_cphy_data_rate_config() with data_rate_delta_table_1_2_2.
+ * The vendor rate is symbol rate * 2.28 per trio. First entry at or above the
+ * rate wins; nothing is written above 10.26 Gbps.
+ */
+static void csiphy_c1_data_rate(struct csiphy_device *csiphy, s64 link_freq)
+{
+	static const u16 common[] = { 0x144, 0x344, 0x544 };
+	static const u16 lane[] = { 0x900, 0xa00, 0xb00 };
+	u64 rate = div_u64((u64)link_freq * 228, 100);
+	bool high = rate > 5700000000ULL;
+	int i;
+
+	if (link_freq <= 0 || rate > 10260000000ULL)
+		return;
+
+	for (i = 0; i < ARRAY_SIZE(common); i++)
+		writel_relaxed(high ? 0xa2 : 0x22, csiphy->base + common[i]);
+	for (i = 0; i < ARRAY_SIZE(lane); i++)
+		writel_relaxed(high ? 0x20 : 0xa0, csiphy->base + lane[i] + 0x84);
+	for (i = 0; high && i < ARRAY_SIZE(lane); i++) {
+		writel_relaxed(0x05, csiphy->base + lane[i] + 0x88);
+		writel_relaxed(0x60, csiphy->base + lane[i] + 0x80);
+	}
+
+	dev_info_once(csiphy->camss->dev,
+		      "C1: CSIPHY data-rate table entry %d for %llu bps\n",
+		      high, rate);
+}
+
 static u8 csiphy_get_lane_mask(struct csiphy_lanes_cfg *lane_cfg)
 {
 	u8 lane_mask = 0;
@@ -1612,6 +1642,11 @@ static void csiphy_lanes_enable(struct csiphy_device *csiphy,
 		csiphy_gen2_config_lanes(csiphy, settle_cnt);
 	else
 		csiphy_gen1_config_lanes(csiphy, cfg, settle_cnt);
+
+	if (camss_c1_csiphy_stock &&
+	    csiphy->camss->res->version == CAMSS_7180 &&
+	    c->phy_cfg == V4L2_MBUS_CSI2_CPHY)
+		csiphy_c1_data_rate(csiphy, link_freq);
 
 	/* IRQ_MASK registers - disable all interrupts */
 	for (i = 11; i < 22; i++) {

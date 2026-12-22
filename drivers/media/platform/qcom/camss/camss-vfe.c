@@ -1112,6 +1112,12 @@ static int vfe_set_clock_rates(struct vfe_device *vfe)
 			if (min_rate == 0)
 				j = clock->nfreqs - 1;
 
+			/* C1 test: IFE at its top rate, as stock's TURBO enable */
+			if (camss_c1_ife_600 &&
+			    vfe->camss->res->version == CAMSS_7180 &&
+			    !strncmp(clock->name, "vfe", 3))
+				j = clock->nfreqs - 1;
+
 			rate = clk_round_rate(clock->clk, clock->freq[j]);
 			if (rate < 0) {
 				dev_err(dev, "clk round rate failed: %ld\n",
@@ -1225,6 +1231,8 @@ int vfe_get(struct vfe_device *vfe)
 					  vfe->camss->dev);
 		if (ret < 0)
 			goto error_pm_runtime_get;
+
+		camss_c1_write_cpas(vfe->camss);
 
 		ret = vfe_reset(vfe);
 		if (ret < 0)

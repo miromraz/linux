@@ -9,6 +9,7 @@
  */
 #include <linux/clk.h>
 #include <linux/interconnect.h>
+#include <linux/io.h>
 #include <linux/media-bus-format.h>
 #include <linux/media.h>
 #include <linux/module.h>
@@ -5666,6 +5667,109 @@ fail_pm:
 	return ret;
 }
 
+/*
+ * TEMPORARY C1 diagnostic knobs for Galaxy A52 4G (SM7125), one A/B session.
+ * Not for merging.
+ */
+bool camss_c1_stock_cpas;
+module_param_named(c1_stock_cpas, camss_c1_stock_cpas, bool, 0444);
+MODULE_PARM_DESC(c1_stock_cpas, "C1 test: write the stock CPAS/CAMNOC QoS registers at VFE power-up");
+bool camss_c1_ife_600;
+module_param_named(c1_ife_600, camss_c1_ife_600, bool, 0444);
+MODULE_PARM_DESC(c1_ife_600, "C1 test: run the IFE clock at its top rate (600 MHz)");
+static bool camss_c1_hold_noc;
+module_param_named(c1_hold_noc, camss_c1_hold_noc, bool, 0444);
+MODULE_PARM_DESC(c1_hold_noc, "C1 test: hold the interconnect votes from probe until remove");
+bool camss_c1_csiphy_stock;
+module_param_named(c1_csiphy_stock, camss_c1_csiphy_stock, bool, 0444);
+MODULE_PARM_DESC(c1_csiphy_stock, "C1 test: apply the stock C-PHY data-rate register table");
+
+/* Vendor atoll-camera.dtsi, qcom,cam-cpas "cam_camnoc"; not in the camss node */
+#define C1_CAMNOC_PHYS	0x0ac42000
+#define C1_CAMNOC_SIZE	0x5000
+
+/*
+ * Vendor cpastop_v150_110.h (Titan 150 v1.1.0), in the order
+ * cam_cpastop_poweron() writes them. mask != 0: read-modify-write.
+ */
+static const struct {
+	u16 reg;
+	u32 mask;
+	u32 val;
+} camss_c1_cpas[] = {
+	/* CDM: priority low/high, urgency */
+	{ 0x0030, 0, 0x22222222 }, { 0x0034, 0, 0x22222222 }, { 0x0038, 0x7, 0x2 },
+	/* IFE02: priority low/high, urgency, danger, safe */
+	{ 0x0430, 0, 0x66665433 }, { 0x0434, 0, 0x66666666 }, { 0x0438, 0x70, 0x30 },
+	{ 0x0440, 0, 0xffffff00 }, { 0x0448, 0, 0x1 },
+	/* IFE13 */
+	{ 0x0830, 0, 0x66665433 }, { 0x0834, 0, 0x66666666 }, { 0x0838, 0x70, 0x30 },
+	{ 0x0840, 0, 0xffffff00 }, { 0x0848, 0, 0x1 },
+	/* IPE/BPS/LRME read */
+	{ 0x0c30, 0, 0x33333333 }, { 0x0c34, 0, 0x33333333 }, { 0x0c38, 0x7, 0x3 },
+	/* IPE/BPS/LRME write */
+	{ 0x1030, 0, 0x33333333 }, { 0x1034, 0, 0x33333333 }, { 0x1038, 0x70, 0x30 },
+	/* JPEG */
+	{ 0x1430, 0, 0x22222222 }, { 0x1434, 0, 0x22222222 }, { 0x1438, 0, 0x22 },
+	/* ICP: SBM_FLAGOUTSET0_LOW */
+	{ 0x2088, 0, 0x100000 },
+};
+
+/* Caller holds camnoc_axi and cpas_ahb on; redone after every VFE power-up */
+void camss_c1_write_cpas(struct camss *camss)
+{
+	void __iomem *base = camss->c1_camnoc;
+	int i;
+
+	if (!base)
+		return;
+
+	for (i = 0; i < ARRAY_SIZE(camss_c1_cpas); i++) {
+		u32 val = camss_c1_cpas[i].val;
+
+		if (camss_c1_cpas[i].mask)
+			val |= readl(base + camss_c1_cpas[i].reg) &
+			       ~camss_c1_cpas[i].mask;
+		writel(val, base + camss_c1_cpas[i].reg);
+	}
+
+	dev_info_once(camss->dev,
+		      "C1: CAMNOC written, readback 430=%#x 438=%#x 440=%#x 830=%#x\n",
+		      readl(base + 0x430), readl(base + 0x438),
+		      readl(base + 0x440), readl(base + 0x830));
+}
+
+static int camss_c1_init(struct camss *camss)
+{
+	const struct resources_icc *icc_res = camss->res->icc_res;
+	int i, ret;
+
+	if (camss->res->version != CAMSS_7180)
+		return 0;
+
+	dev_info(camss->dev,
+		 "C1 diagnostic knobs: stock_cpas=%d ife_600=%d hold_noc=%d csiphy_stock=%d\n",
+		 camss_c1_stock_cpas, camss_c1_ife_600, camss_c1_hold_noc,
+		 camss_c1_csiphy_stock);
+
+	if (camss_c1_stock_cpas) {
+		camss->c1_camnoc = devm_ioremap(camss->dev, C1_CAMNOC_PHYS,
+						C1_CAMNOC_SIZE);
+		if (!camss->c1_camnoc)
+			return -ENOMEM;
+	}
+
+	/* dropped by the devm icc_put() on remove */
+	for (i = 0; camss_c1_hold_noc && i < camss->res->icc_path_num; i++) {
+		ret = icc_set_bw(camss->icc_path[i], icc_res[i].icc_bw_tbl.avg,
+				 icc_res[i].icc_bw_tbl.peak);
+		if (ret)
+			return ret;
+	}
+
+	return 0;
+}
+
 static int camss_icc_get(struct camss *camss)
 {
 	const struct resources_icc *icc_res;
@@ -5797,6 +5901,10 @@ static int camss_probe(struct platform_device *pdev)
 		return -ENOMEM;
 
 	ret = camss_icc_get(camss);
+	if (ret < 0)
+		return ret;
+
+	ret = camss_c1_init(camss);
 	if (ret < 0)
 		return ret;
 
@@ -6196,6 +6304,8 @@ static int __maybe_unused camss_runtime_suspend(struct device *dev)
 	int ret;
 
 	for (i = 0; i < camss->res->icc_path_num; i++) {
+		if (camss_c1_hold_noc && camss->res->version == CAMSS_7180)
+			break;
 		ret = icc_set_bw(camss->icc_path[i], 0, 0);
 		if (ret)
 			return ret;
