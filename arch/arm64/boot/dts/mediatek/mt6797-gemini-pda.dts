@@ -391,7 +391,9 @@
 				"Speaker", "Speaker Amp 1 OUT",
 				"Speaker", "Speaker Amp 2 OUT",
 				"Headphones", "Headphone L",
-				"Headphones", "Headphone R";
+				"Headphones", "Headphone R",
+				"AIN0", "Main Mic",
+				"AIN2", "Back Mic";
 	};
 };
 
