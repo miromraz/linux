@@ -1,0 +1,248 @@
+// SPDX-License-Identifier: GPL-2.0-only
+/*
+ * BPS job builder tests. The byte comparison with stock needs a private blob
+ * that is not in the tree (cameras/bps/make_blobs.py writes it); give it to
+ * the test kernel with CONFIG_EXTRA_FIRMWARE{,_DIR}. Without it that case is
+ * skipped.
+ */
+#include <kunit/device.h>
+#include <kunit/test.h>
+#include <linux/firmware.h>
+
+#define BPS_T_GOLDEN	"qcom-icp-test/bps-golden.bin"
+#define BPS_T_MAGIC	0x47535042	/* "BPSG" */
+
+/* One captured stock job: what went in and every byte that must come out. */
+struct icp_bps_golden {
+	struct icp_bps_template tmpl;
+	struct icp_bps_addrs addrs;
+	struct icp_bps_params params;
+	__le32 config_io[ICP_BPS_CONFIG_IO_WORDS];
+	u8 frame[ICP_BPS_FRAME_BYTES];
+	u8 iq[ICP_BPS_IQ_BYTES];
+	u8 striping[ICP_BPS_STRIPE_BYTES];
+	u8 program[ICP_BPS_PROGRAM_BYTES];
+	u8 dmi[12 * ICP_BPS_NUM_DMI];
+	u8 lut[ICP_BPS_LUT_BYTES];
+};
+
+static struct icp_bps_addrs icp_bps_t_addrs(void)
+{
+	return (struct icp_bps_addrs){
+		.raw = 0x11000000, .full = 0x13000000, .ds4 = 0x15000000,
+		.ds16 = 0x16000000, .ds64 = 0x17000000, .fw = 0x07f10000,
+		.cdm = 0x18000000, .lut = 0x19000000, .work_size = 160416,
+		.request_id = 7, .user_arg = 9,
+	};
+}
+
+static struct icp_bps_buffers icp_bps_t_buffers(struct kunit *test)
+{
+	struct icp_bps_buffers b = {
+		.fw = kunit_kzalloc(test, ICP_BPS_FW_SIZE, GFP_KERNEL),
+		.cdm = kunit_kzalloc(test, ICP_BPS_CDM_SIZE, GFP_KERNEL),
+		.lut = kunit_kzalloc(test, ICP_BPS_LUT_SIZE, GFP_KERNEL),
+	};
+
+	KUNIT_ASSERT_NOT_NULL(test, b.fw);
+	KUNIT_ASSERT_NOT_NULL(test, b.cdm);
+	KUNIT_ASSERT_NOT_NULL(test, b.lut);
+	return b;
+}
+
+static void icp_bps_structure_test(struct kunit *test)
+{
+	struct icp_bps_template *t = kunit_kzalloc(test, sizeof(*t), GFP_KERNEL);
+	struct icp_bps_params *p = kunit_kzalloc(test, sizeof(*p), GFP_KERNEL);
+	struct icp_bps_buffers b = icp_bps_t_buffers(test);
+	struct icp_bps_addrs a = icp_bps_t_addrs();
+	const __le32 *f, *cdm, *dmi;
+	unsigned int i, words = 0, lut = 0;
+
+	KUNIT_ASSERT_NOT_NULL(test, t);
+	KUNIT_ASSERT_NOT_NULL(test, p);
+	KUNIT_EXPECT_EQ(test, icp_bps_template_check(t, sizeof(*t)), -EINVAL);
+	t->magic = cpu_to_le32(ICP_BPS_TEMPLATE_MAGIC);
+	t->version = cpu_to_le32(ICP_BPS_TEMPLATE_VERSION);
+	KUNIT_EXPECT_EQ(test, icp_bps_template_check(t, sizeof(*t)), 0);
+	KUNIT_EXPECT_EQ(test, icp_bps_template_check(t, sizeof(*t) - 1), -EINVAL);
+	for (i = 0; i < ICP_BPS_REG_WORDS; i++)
+		t->regs[i] = cpu_to_le32(0x1000 + i);
+
+	KUNIT_ASSERT_EQ(test, icp_bps_build(t, p, &a, &b), 0);
+	f = b.fw + ICP_BPS_FRAME_AT;
+	KUNIT_EXPECT_EQ(test, le32_to_cpu(f[5]), a.full + 4624 * 3468);
+	KUNIT_EXPECT_EQ(test, le32_to_cpu(f[44]), a.fw + ICP_BPS_FRAME_AT + 192);
+	KUNIT_EXPECT_EQ(test, le32_to_cpu(f[49]), 8);
+
+	/* register blocks fill the program exactly, template words in order */
+	cdm = b.cdm;
+	for (i = 0; i < ARRAY_SIZE(bps_reg_blocks); i++) {
+		KUNIT_EXPECT_EQ(test, le32_to_cpu(cdm[0]),
+				BPS_CDM_REG_CONT | bps_reg_blocks[i].words);
+		KUNIT_EXPECT_EQ(test, le32_to_cpu(cdm[2]), 0x1000 + words);
+		words += bps_reg_blocks[i].words;
+		cdm += 2 + bps_reg_blocks[i].words;
+	}
+	KUNIT_EXPECT_EQ(test, words, ICP_BPS_REG_WORDS);
+	KUNIT_EXPECT_EQ(test, (void *)cdm - b.cdm, ICP_BPS_PROGRAM_BYTES);
+
+	/* every DMI entry reads inside the LUT buffer, without overlap */
+	dmi = b.cdm + ICP_BPS_DMI_AT;
+	for (i = 0; i < ICP_BPS_NUM_DMI; i++, dmi += 3) {
+		u32 at = le32_to_cpu(dmi[1]) - a.lut;
+		u32 len = (le32_to_cpu(dmi[0]) & 0xffff) + 1;
+
+		KUNIT_EXPECT_LE(test, at + len, ICP_BPS_LUT_SIZE);
+		if (i)
+			KUNIT_EXPECT_GE(test, at,
+					bps_dmi[i - 1].at + bps_dmi[i - 1].bytes);
+		lut += len;
+	}
+	KUNIT_EXPECT_EQ(test, lut, ICP_BPS_LUT_BYTES);
+}
+
+static void icp_bps_reject_test(struct kunit *test)
+{
+	struct icp_bps_template *t = kunit_kzalloc(test, sizeof(*t), GFP_KERNEL);
+	struct icp_bps_params *p = kunit_kzalloc(test, sizeof(*p), GFP_KERNEL);
+	struct icp_bps_buffers b = icp_bps_t_buffers(test);
+	struct icp_bps_addrs a = icp_bps_t_addrs();
+
+	KUNIT_ASSERT_NOT_NULL(test, t);
+	KUNIT_ASSERT_NOT_NULL(test, p);
+	p->valid = ICP_BPS_SET_ALL + 1;
+	KUNIT_EXPECT_EQ(test, icp_bps_build(t, p, &a, &b), -EINVAL);
+#define BPS_T_BAD(bit, spoil) do {				\
+		memset(p, 0, sizeof(*p));				\
+		p->wb = (struct icp_bps_wb){ 1024, 1024, 1024, 0 };	\
+		p->demux.gain_r = 1024;					\
+		p->demux.gain_ge = 1024;				\
+		p->demux.gain_go = 1024;				\
+		p->demux.gain_b = 1024;					\
+		p->valid = (bit);					\
+		KUNIT_EXPECT_EQ(test, icp_bps_build(t, p, &a, &b), 0);	\
+		(spoil);						\
+		KUNIT_EXPECT_EQ(test, icp_bps_build(t, p, &a, &b), -ERANGE); \
+	} while (0)
+	BPS_T_BAD(ICP_BPS_SET_WB, p->wb.b = 0);
+	BPS_T_BAD(ICP_BPS_SET_DEMUX, p->demux.black = 4096);
+	BPS_T_BAD(ICP_BPS_SET_DEMOSAIC, p->demosaic.noise = 401);
+	BPS_T_BAD(ICP_BPS_SET_CC, p->cc.matrix[8] = 2048);
+	BPS_T_BAD(ICP_BPS_SET_CST, p->cst.s[2] = -1025);
+	BPS_T_BAD(ICP_BPS_SET_LIN, p->lin.slope[3][8] = 16384);
+	BPS_T_BAD(ICP_BPS_SET_GAMMA, p->gamma.r[64] = 1025);
+	BPS_T_BAD(ICP_BPS_SET_GAMMA, p->gamma.g[1] = 512);
+#undef BPS_T_BAD
+	p->valid = 0;
+	a.ds64 += 4;
+	KUNIT_EXPECT_EQ(test, icp_bps_build(t, p, &a, &b), -ERANGE);
+	a = icp_bps_t_addrs();
+	a.full = 0xfffff000;
+	KUNIT_EXPECT_EQ(test, icp_bps_build(t, p, &a, &b), -ERANGE);
+	a = icp_bps_t_addrs();
+	a.work_size = ICP_BPS_WORK_MAX + 1;
+	KUNIT_EXPECT_EQ(test, icp_bps_build(t, p, &a, &b), -ERANGE);
+}
+
+/* Poison what @valid must rewrite, so that a skipped word fails the compare. */
+static void icp_bps_t_poison(struct icp_bps_template *t, u32 valid)
+{
+	static const struct {
+		u32 bit;
+		u16 reg, words, dmi, num_dmi;
+	} block[] = {
+		{ ICP_BPS_SET_WB, BPS_REG_WB, 4 },
+		{ ICP_BPS_SET_DEMUX, BPS_REG_DEMUX, 5 },
+		{ ICP_BPS_SET_DEMOSAIC, BPS_REG_DEMOSAIC, 2 },
+		{ ICP_BPS_SET_CC, BPS_REG_CC, 9 },
+		{ ICP_BPS_SET_CST, BPS_REG_CST, 12 },
+		{ ICP_BPS_SET_LIN, BPS_REG_LIN, 16, BPS_DMI_LIN, 1 },
+		{ ICP_BPS_SET_GAMMA, 0, 0, BPS_DMI_GAMMA, 3 },
+	};
+	unsigned int i, j, at;
+
+	for (i = 0; i < ARRAY_SIZE(block); i++) {
+		if (!(valid & block[i].bit))
+			continue;
+		memset(&t->regs[block[i].reg], 0xa5, 4 * block[i].words);
+		for (j = 0, at = 0; j < block[i].dmi + block[i].num_dmi; j++) {
+			if (j >= block[i].dmi)
+				memset(t->lut + at, 0xa5, bps_dmi[j].bytes);
+			at += bps_dmi[j].bytes;
+		}
+	}
+	if (valid & ICP_BPS_SET_DEMOSAIC)
+		memset(t->iq + BPS_IQ_DEMOSAIC, 0xa5, 24);
+}
+
+static void icp_bps_stock_test(struct kunit *test)
+{
+	const struct icp_bps_golden *g;
+	const struct firmware *fw;
+	struct icp_bps_template *t;
+	struct icp_bps_buffers b;
+	__le32 *cfg;
+	struct device *dev;
+	unsigned int i, j, n, at;
+
+	t = kunit_kzalloc(test, sizeof(*t), GFP_KERNEL);
+	cfg = kunit_kzalloc(test, sizeof(g->config_io), GFP_KERNEL);
+	b = icp_bps_t_buffers(test);
+	KUNIT_ASSERT_NOT_NULL(test, t);
+	KUNIT_ASSERT_NOT_NULL(test, cfg);
+	dev = kunit_device_register(test, "icp-bps-test");
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, dev);
+	if (firmware_request_nowarn(&fw, BPS_T_GOLDEN, dev))
+		kunit_skip(test, "no private golden blob");
+
+	/* no assertions past this point: they would leak fw */
+	n = fw->size > 8 && get_unaligned_le32(fw->data) == BPS_T_MAGIC ?
+	    get_unaligned_le32(fw->data + 4) : 0;
+	if (!n || fw->size != 8 + n * sizeof(*g)) {
+		KUNIT_FAIL(test, "malformed private blob");
+		n = 0;
+	}
+	g = (const void *)(fw->data + 8);
+
+	icp_bps_config_io(cfg);
+	for (i = 0; i < n; i++, g++) {
+		memcpy(t, &g->tmpl, sizeof(*t));
+		KUNIT_EXPECT_EQ(test, icp_bps_template_check(t, sizeof(*t)), 0);
+		KUNIT_EXPECT_EQ(test, g->params.valid, ICP_BPS_SET_ALL);
+		icp_bps_t_poison(t, g->params.valid);
+		KUNIT_EXPECT_EQ(test,
+				icp_bps_build(t, &g->params, &g->addrs, &b), 0);
+		KUNIT_EXPECT_MEMEQ(test, cfg, g->config_io, sizeof(g->config_io));
+		KUNIT_EXPECT_MEMEQ(test, b.fw + ICP_BPS_FRAME_AT, g->frame,
+				   sizeof(g->frame));
+		KUNIT_EXPECT_MEMEQ(test, b.fw + ICP_BPS_IQ_AT, g->iq,
+				   sizeof(g->iq));
+		KUNIT_EXPECT_MEMEQ(test, b.fw, g->striping, sizeof(g->striping));
+		KUNIT_EXPECT_MEMEQ(test, b.cdm, g->program, sizeof(g->program));
+		KUNIT_EXPECT_MEMEQ(test, b.cdm + ICP_BPS_DMI_AT, g->dmi,
+				   sizeof(g->dmi));
+		for (j = 0, at = 0; j < ICP_BPS_NUM_DMI; j++) {
+			KUNIT_EXPECT_MEMEQ(test, b.lut + bps_dmi[j].at,
+					   g->lut + at, bps_dmi[j].bytes);
+			at += bps_dmi[j].bytes;
+		}
+		kunit_info(test, "stock job %u (request %u) compared\n", i,
+			   g->addrs.request_id);
+	}
+	release_firmware(fw);
+}
+
+static struct kunit_case icp_bps_job_cases[] = {
+	KUNIT_CASE(icp_bps_structure_test),
+	KUNIT_CASE(icp_bps_reject_test),
+	KUNIT_CASE(icp_bps_stock_test),
+	{}
+};
+
+static struct kunit_suite icp_bps_job_suite = {
+	.name = "qcom-icp-bps-job",
+	.test_cases = icp_bps_job_cases,
+};
+
+kunit_test_suite(icp_bps_job_suite);
