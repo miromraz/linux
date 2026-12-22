@@ -41,6 +41,29 @@
 	};
 
 	/*
+	 * Goodix GW9558 optical under-display sensor. Its SPI bus (QUP SE6,
+	 * gpio59-62) belongs to TrustZone; Linux only drives power and reset.
+	 */
+	fingerprint {
+		compatible = "goodix,gw9558";
+		vdd-supply = <&vreg_l11c_3p3>;
+		reset-gpios = <&tlmm 91 GPIO_ACTIVE_HIGH>;
+		pinctrl-names = "default";
+		pinctrl-0 = <&fp_reset_default>;
+		goodix,chip-id = "GW9558";
+		goodix,position = "11.81,-0.02,9.10,9.10,14.80,14.80,12.00,12.00,5.00";
+		goodix,rb = "547,215,-1,FFFFFF,A9A9A9";
+		goodix,model-info = "A525";
+		spi-max-frequency = <25000000>;
+	};
+
+	/* /dev/qseecom for the vendor securefp stack */
+	qseecom {
+		compatible = "omamobile,qseecom-compat";
+		memory-region = <&qseecom_region>;
+	};
+
+	/*
 	 * Publish the AP sleep state to the ADSP sensor framework (SEE).
 	 * Without it the ADSP faults on system suspend, see
 	 * drivers/soc/qcom/smp2p_sleepstate.c.
@@ -602,6 +625,13 @@
 };
 
 &tlmm {
+	fp_reset_default: fp-reset-default-state {
+		pins = "gpio91";
+		function = "gpio";
+		drive-strength = <2>;
+		bias-pull-down;
+	};
+
 	nfc_default: nfc-default-state {
 		int-pins {
 			pins = "gpio31", "gpio37";
