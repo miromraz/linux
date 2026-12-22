@@ -236,6 +236,11 @@ static const u32 icp_ipe_anr_reg_mask[ICP_IPE_ANR_REGS] = {
 
 static int icp_ipe_anr_validate(const struct icp_ipe_anr *anr)
 {
+	/*
+	 * Words 5-10, the lens noise reduction geometry: fields of 24 and 17
+	 * signed bits (CylpfParameters, IPE_IPE_0_NPS_CLC_ANR_CYLPF_LG_*).
+	 */
+	static const u8 signed_bits[] = { 24, 17, 24, 24, 17, 17 };
 	unsigned int i;
 
 	if (anr->params[0] != 1)
@@ -248,6 +253,13 @@ static int icp_ipe_anr_validate(const struct icp_ipe_anr *anr)
 	 */
 	if (anr->params[1] > 1 || anr->params[2] != anr->params[1] ||
 	    anr->params[3] != anr->params[1] || anr->params[4])
+		return -ERANGE;
+	for (i = 0; i < ARRAY_SIZE(signed_bits); i++)
+		if (sign_extend32(anr->params[5 + i], signed_bits[i] - 1) !=
+		    (s32)anr->params[5 + i])
+			return -ERANGE;
+	/* lnrRadiusRange, lnrRadialShape */
+	if (anr->params[11] > 7 || anr->params[12] > 1)
 		return -ERANGE;
 	for (i = 0; i < ICP_IPE_ANR_REGS; i++)
 		if (anr->reg[i] & ~icp_ipe_anr_reg_mask[i])

@@ -521,6 +521,39 @@ static void ipe_stripe_anr_lnr(struct kunit *test)
 	}
 }
 
+/* The radius at the end of the line must fit too, and nothing may overflow. */
+static void ipe_stripe_anr_lnr_range(struct kunit *test)
+{
+	static const struct {
+		s32 x, scale, y;
+		int ret;
+	} rows[] = {
+		{ -0x800000, 0, 0x800000 - 1, -ENOSPC },
+		{ 0, 8322, 0, -ENOSPC },	/* 1008 steps to 2^23 - 32 */
+		{ 0, 8323, 0, -ERANGE },
+		{ 0, -8322, 0, -ENOSPC },
+		{ 0, -8323, 0, -ERANGE },
+		{ 0, S32_MAX, 0, -ERANGE },
+		{ -1, S32_MIN, 0, -ERANGE },
+		{ 0x800000, 0, 0, -ERANGE },
+		{ 0, 0, -0x800000 - 1, -ERANGE },
+	};
+	struct icp_ipe_stripe_info info;
+	unsigned int i;
+
+	for (i = 0; i < ARRAY_SIZE(rows); i++) {
+		struct icp_ipe_stripe_params params = {
+			.flags = ICP_IPE_STRIPE_ANR,
+			.anr_lnr_start = { rows[i].x, rows[i].y },
+			.anr_lnr_scale = rows[i].scale,
+		};
+
+		KUNIT_EXPECT_EQ_MSG(test, icp_ipe_stripe_generate_params(NULL, 0, 2016, 1136,
+									 &params, &info),
+				    rows[i].ret, "row %u", i);
+	}
+}
+
 static void ipe_stripe_asf_flags(struct kunit *test)
 {
 	struct icp_ipe_stripe_info info;
@@ -586,6 +619,7 @@ static struct kunit_case ipe_stripe_cases[] = {
 	KUNIT_CASE(ipe_stripe_asf_native),
 	KUNIT_CASE(ipe_stripe_tf_native),
 	KUNIT_CASE(ipe_stripe_anr_lnr),
+	KUNIT_CASE(ipe_stripe_anr_lnr_range),
 	KUNIT_CASE(ipe_stripe_asf_flags),
 	KUNIT_CASE(ipe_stripe_failure_preserves_output),
 	KUNIT_CASE(ipe_stripe_rejects_noncanonical),
