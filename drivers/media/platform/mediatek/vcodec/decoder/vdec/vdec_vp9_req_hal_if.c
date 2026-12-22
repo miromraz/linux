@@ -100,10 +100,15 @@
 #define MC_UFO			0xa60
 #define MC_VP9_REF_Y(i)		(0xd28 + 4 * (i))
 #define MC_VP9_REF_C(i)		(0xd34 + 4 * (i))
+#define MC_VP9_REF_STEP(i)	(0xd40 + 4 * (i))
 #define MC_VP9_REF_SIZE(i)	(0xd4c + 4 * (i))
+#define MC_VP9_REF_SCALE_X(i)	(0xd58 + 8 * (i))
+#define MC_VP9_REF_SCALE_Y(i)	(0xd5c + 8 * (i))
 #define MC_VP9_REF_STRIDE(i)	(0xd70 + 4 * (i))
 #define MC_VP9_REF_BLK_MAX	0xd7c
 #define MC_VP9_REF_SCALING	0xd80
+/* Reference i in REF_SCALING and in both halves (x, y) of REF_BLK_MAX. */
+#define MC_VP9_REF_SHIFT(i)	(4 * (2 - (i)))
 #define MC_VP9_MI_SIZE		0xd88
 
 /* MVDEC_MV */
@@ -123,6 +128,7 @@
 #define PP_UNK_9C0		0x9c0	/* 0xe00 for lossless frames */
 
 #define VP9_TIMEOUT_MS		100
+#define VP9_SCALE_ONE		BIT(14)	/* reference scale factor of 1.0 */
 
 /* VP9 VLD: bit reader, bool decoder, header registers, probability SRAM */
 #define VVLD_PEEK		0x00	/* 32-bit window, no shift */
@@ -385,14 +391,20 @@ struct vdec_vp9_hal_counts {
 	u32 hp[2][2];
 };
 
+/* A decoded picture; buffers of an earlier format keep their own layout. */
+struct vp9_ref {
+	u32 y, c;
+	u32 pitch;
+	u32 w, h;
+};
+
 struct vdec_vp9_hal_state {
 	struct v4l2_vp9_frame_context ctx[V4L2_VP9_NUM_FRAME_CTX];
 	struct v4l2_vp9_frame_symbol_counts counts;
 	struct vdec_vp9_hal_counts copies;
-	u16 buf_w[VB2_MAX_FRAME];
-	u16 buf_h[VB2_MAX_FRAME];
+	struct vp9_ref bufs[VB2_MAX_FRAME];
+	struct vp9_ref cur;
 	u32 flags;
-	u16 w, h;
 	u8 fctx, tx_mode, ref_mode, interp;
 	u16 last_w, last_h;
 	bool last_show, last_inter, last_intra_only;
@@ -464,7 +476,7 @@ struct vp9_pic {
 	u32 mi_cols, mi_rows, sb_cols, sb_rows;
 	u32 pitch;
 	u32 cur_y, cur_c;
-	u32 ref_y[3], ref_c[3];
+	struct vp9_ref ref[3];
 	bool key, intra, lossless;
 	u8 tx_mode, ref_mode;
 };
@@ -752,34 +764,55 @@ static int vp9_buf(struct vdec_vp9_hal_inst *inst, struct vb2_buffer *vb,
 	return 0;
 }
 
+/* Limits of the size of a reference, see frame_size_with_refs(). */
+static bool vp9_ref_usable(const struct vp9_pic *p, const struct vp9_ref *ref)
+{
+	return ref->w <= 2 * p->w && ref->h <= 2 * p->h &&
+	       p->w <= 16 * ref->w && p->h <= 16 * ref->h;
+}
+
 /*
  * LAST, GOLDEN and ALTREF. Intra frames point all three at the output
- * buffer; inter frames need each reference decoded at the frame's size.
+ * buffer. References of another size are scaled by the decoder.
  */
 static int vp9_refs(struct vdec_vp9_hal_inst *inst, struct vp9_pic *p)
 {
 	struct vb2_queue *vq = v4l2_m2m_get_dst_vq(inst->ctx->m2m_ctx);
-	const struct vdec_vp9_hal_state *st = &inst->vp9;
+	const struct vp9_ref *usable = NULL;
 	const u64 ts[3] = {
 		p->f->last_frame_ts, p->f->golden_frame_ts, p->f->alt_frame_ts,
 	};
 	struct vb2_buffer *vb;
+	struct vp9_ref *ref;
 	unsigned int i;
-	int ret;
 
 	for (i = 0; i < 3; i++) {
+		ref = &p->ref[i];
 		if (p->intra) {
-			p->ref_y[i] = p->cur_y;
-			p->ref_c[i] = p->cur_c;
+			*ref = inst->vp9.cur;
 			continue;
 		}
 		vb = vb2_find_buffer(vq, ts[i]);
-		if (!vb || st->buf_w[vb->index] != p->w || st->buf_h[vb->index] != p->h)
+		if (!vb)
 			return -EINVAL;
-		ret = vp9_buf(inst, vb, &p->ref_y[i], &p->ref_c[i]);
-		if (ret)
-			return ret;
+		*ref = inst->vp9.bufs[vb->index];
+		/* Not decoded yet, or reallocated since then. */
+		if (!ref->w || ref->y != vb2_dma_contig_plane_dma_addr(vb, 0))
+			return -EINVAL;
+		if (!usable && vp9_ref_usable(p, ref))
+			usable = ref;
 	}
+	if (p->intra)
+		return 0;
+	if (!usable) {
+		mtk_vdec_err(inst->ctx, "no reference can be scaled to %ux%u",
+			     p->w, p->h);
+		return -EINVAL;
+	}
+	/* The other references are legal as long as no block uses them. */
+	for (i = 0; i < 3; i++)
+		if (!vp9_ref_usable(p, &p->ref[i]))
+			p->ref[i] = *usable;
 	return 0;
 }
 
@@ -1130,6 +1163,45 @@ static u32 vp9_q(const u16 *table, u32 q, s32 delta)
 	return table[clamp((s32)q + delta, 0, 255)];
 }
 
+/* Limit of the reference block of a scaled reference: 4, or 3 to scale down. */
+static u32 vp9_ref_blk_max(u32 scale)
+{
+	return scale * 1000 > VP9_SCALE_ONE * 1001 ? 3 : 4;
+}
+
+static void vp9_write_refs(struct vdec_vp9_hal_inst *inst, const struct vp9_pic *p)
+{
+	u32 scaling = 0, blk_max = 0;
+	unsigned int i;
+
+	for (i = 0; i < 3; i++) {
+		const struct vp9_ref *ref = &p->ref[i];
+		u32 x = ref->w * VP9_SCALE_ONE / p->w;
+		u32 y = ref->h * VP9_SCALE_ONE / p->h;
+		u32 blk = 7 << 16 | 7;		/* not scaled */
+
+		mvdec_write(inst, MVDEC_MC + MC_VP9_REF_Y(i), ref->y);
+		mvdec_write(inst, MVDEC_MC + MC_VP9_REF_C(i), ref->c);
+		if (p->key)
+			continue;
+		mvdec_write(inst, MVDEC_MC + MC_VP9_REF_SIZE(i), ref->h | ref->w << 16);
+		mvdec_write(inst, MVDEC_MC + MC_VP9_REF_STRIDE(i), ref->pitch >> 4);
+		mvdec_write(inst, MVDEC_MC + MC_VP9_REF_SCALE_X(i), x);
+		mvdec_write(inst, MVDEC_MC + MC_VP9_REF_SCALE_Y(i), y);
+		/* Step between two samples in 1/16 sample units. */
+		mvdec_write(inst, MVDEC_MC + MC_VP9_REF_STEP(i), y >> 10 | x >> 10 << 16);
+		if (x != VP9_SCALE_ONE || y != VP9_SCALE_ONE) {
+			scaling |= BIT(MC_VP9_REF_SHIFT(i));
+			blk = vp9_ref_blk_max(x) << 16 | vp9_ref_blk_max(y);
+		}
+		blk_max |= blk << MC_VP9_REF_SHIFT(i);
+	}
+	if (p->key)
+		return;
+	mvdec_write(inst, MVDEC_MC + MC_VP9_REF_SCALING, scaling);
+	mvdec_write(inst, MVDEC_MC + MC_VP9_REF_BLK_MAX, blk_max);
+}
+
 static void vp9_write_pic(struct vdec_vp9_hal_inst *inst, const struct vp9_pic *p)
 {
 	const struct vdec_vp9_hal_state *st = &inst->vp9;
@@ -1151,20 +1223,7 @@ static void vp9_write_pic(struct vdec_vp9_hal_inst *inst, const struct vp9_pic *
 	mvdec_write(inst, MVDEC_MV + MV_PREV_BUF, mv >> 4);
 	mvdec_write(inst, MVDEC_MV + MV_CUR_BUF, mv >> 4);
 
-	for (i = 0; i < 3; i++) {
-		mvdec_write(inst, MVDEC_MC + MC_VP9_REF_Y(i), p->ref_y[i]);
-		mvdec_write(inst, MVDEC_MC + MC_VP9_REF_C(i), p->ref_c[i]);
-	}
-	if (!p->key) {
-		mvdec_write(inst, MVDEC_MC + MC_VP9_REF_SCALING, 0);	/* no scaling */
-		/* Reference bounds: height in the low half, width in the high. */
-		for (i = 0; i < 3; i++) {
-			mvdec_write(inst, MVDEC_MC + MC_VP9_REF_SIZE(i), p->h | p->w << 16);
-			mvdec_write(inst, MVDEC_MC + MC_VP9_REF_STRIDE(i), p->pitch >> 4);
-		}
-		/* Largest reference block, unscaled, for each reference. */
-		mvdec_write(inst, MVDEC_MC + MC_VP9_REF_BLK_MAX, 0x07770777);
-	}
+	vp9_write_refs(inst, p);
 	mvdec_write(inst, MVDEC_MC + MC_VP9_MI_SIZE, p->mi_rows | p->mi_cols << 16);
 
 	mvdec_write(inst, MVDEC_MC + MC_PP_ENABLE, 1);
@@ -1292,6 +1351,9 @@ static int vp9_run(struct vdec_vp9_hal_inst *inst, struct vb2_v4l2_buffer *dst,
 		     !f->quant.delta_q_uv_dc && !f->quant.delta_q_uv_ac;
 
 	ret = vp9_buf(inst, &dst->vb2_buf, &p.cur_y, &p.cur_c);
+	st->cur = (struct vp9_ref) {
+		.y = p.cur_y, .c = p.cur_c, .pitch = p.pitch, .w = p.w, .h = p.h,
+	};
 	if (!ret)
 		ret = vp9_refs(inst, &p);
 	if (!ret)
@@ -1333,8 +1395,6 @@ static int vp9_run(struct vdec_vp9_hal_inst *inst, struct vb2_v4l2_buffer *dst,
 	st->tx_mode = p.tx_mode;
 	st->ref_mode = p.ref_mode;
 	st->interp = f->interpolation_filter;
-	st->w = p.w;
-	st->h = p.h;
 	vvld_write(inst, VVLD_START, 1);
 out:
 	if (ret)
@@ -1387,10 +1447,9 @@ static int vp9_done(struct vdec_vp9_hal_inst *inst, struct vb2_v4l2_buffer *dst)
 		}
 	}
 	/* A failed frame must not become eligible as a reference. */
-	st->buf_w[dst->vb2_buf.index] = st->w;
-	st->buf_h[dst->vb2_buf.index] = st->h;
-	st->last_w = st->w;
-	st->last_h = st->h;
+	st->bufs[dst->vb2_buf.index] = st->cur;
+	st->last_w = st->cur.w;
+	st->last_h = st->cur.h;
 	st->last_show = st->flags & V4L2_VP9_FRAME_FLAG_SHOW_FRAME;
 	st->last_inter = !(st->flags & V4L2_VP9_FRAME_FLAG_KEY_FRAME);
 	st->last_intra_only = st->flags & V4L2_VP9_FRAME_FLAG_INTRA_ONLY;
