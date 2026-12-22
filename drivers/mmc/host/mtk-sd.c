@@ -2162,6 +2162,8 @@ static void msdc_ops_set_ios(struct mmc_host *mmc, struct mmc_ios *ios)
 	/* Suspend/Resume will do power off/on */
 	switch (ios->power_mode) {
 	case MMC_POWER_UP:
+		/* The card starts over: HS400 is prepared again if wanted */
+		host->hs400_mode = false;
 		if (!IS_ERR(mmc->supply.vmmc)) {
 			msdc_init_hw(host);
 			ret = mmc_regulator_set_ocr(mmc, mmc->supply.vmmc,
