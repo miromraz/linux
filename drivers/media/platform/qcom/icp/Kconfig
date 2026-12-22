@@ -40,3 +40,16 @@ config VIDEO_QCOM_ICP_HW_TEST
 	  reset; this is not an image-engine recovery mechanism.
 
 	  If unsure, say N.
+
+config VIDEO_QCOM_ICP_REPLAY
+	bool "Debug: replay captured ICP frame packets through debugfs"
+	depends on VIDEO_QCOM_ICP && DEBUG_KERNEL && DEBUG_FS
+	default n
+	help
+	  Test interface only, not an ABI and not for production kernels.
+	  Adds debugfs qcom-icp/replay, through which root (CAP_SYS_RAWIO)
+	  submits a captured firmware program with its buffers and reads the
+	  outputs back, to compare the engines with stock. The program words
+	  are not audited: whoever can write them can misprogram BPS and IPE.
+
+	  If unsure, say N.

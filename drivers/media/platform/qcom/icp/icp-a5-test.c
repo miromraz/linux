@@ -1856,7 +1856,7 @@ static void icp_boot_publishes_after_cpu_start(struct kunit *test)
 		{ HFI_TRACE_PTR, ICP_QDSS_IOVA },
 		{ HFI_TRACE_LEN, ICP_TRACE_SIZE },
 		{ HFI_IMAGE_PTR, ICP_IMAGE_IOVA },
-		{ HFI_IMAGE_LEN, ICP_IMAGE_SIZE },
+		{ HFI_IMAGE_LEN, ICP_HFI_IMAGE_SIZE },
 		{ HFI_INIT_REQUEST, 1 },
 	};
 	struct icp_boot_test_context *ctx;

@@ -49,6 +49,9 @@
 #define ICP_QDSS_IOVA		0x10b00000
 #define ICP_IMAGE_IOVA		ICP_IPE_IMAGE_IOVA
 #define ICP_IMAGE_SIZE		ICP_IPE_IMAGE_SIZE
+/* Replayed stock programs keep buffers up to 0xdff00000 (vendor IO region). */
+#define ICP_HFI_IMAGE_SIZE	(IS_ENABLED(CONFIG_VIDEO_QCOM_ICP_REPLAY) ? \
+				 0xcf300000U : ICP_IMAGE_SIZE)
 #define ICP_HFI_SIZE		SZ_256K
 #define ICP_HEAP_SIZE		SZ_1M
 #define ICP_TRACE_SIZE		SZ_1M
@@ -246,6 +249,10 @@ struct icp_a5 {
 	atomic_t fault;
 	struct list_head quarantine;
 	struct icp_ipe_m2m *m2m;
+#ifdef CONFIG_VIDEO_QCOM_ICP_REPLAY
+	struct dentry *replay_dir;
+	u32 *replay_rc;		/* set: the awaited ACK is a replay one */
+#endif
 };
 
 /* Failed halt retains its complete non-devm resource owner, not just pages. */
@@ -284,6 +291,18 @@ static void icp_fail(struct icp_a5 *icp, int error)
 		complete(&icp->reply);
 }
 
+#ifdef CONFIG_VIDEO_QCOM_ICP_REPLAY
+static int icp_replay_match(const void *buf, size_t size, u32 type, u32 opcode,
+			    u64 cookie1, u64 cookie2, u32 *rc);
+static void icp_replay_register(struct icp_a5 *icp);
+static void icp_replay_unregister(struct icp_a5 *icp);
+#define icp_replay_waiting(icp)	((icp)->replay_rc)
+#else
+static inline void icp_replay_register(struct icp_a5 *icp) { }
+static inline void icp_replay_unregister(struct icp_a5 *icp) { }
+#define icp_replay_waiting(icp)	NULL
+#endif
+
 static void icp_receive(struct icp_a5 *icp, const void *packet, size_t size)
 {
 	const struct icp_hfi_pkt_hdr *header = packet;
@@ -297,7 +316,15 @@ static void icp_receive(struct icp_a5 *icp, const void *packet, size_t size)
 	}
 	spin_lock_irqsave(&icp->reply_lock, flags);
 	if (icp->waiting) {
-		if (icp->expected_opcode == ICP_HFI_OP_IPE_FRAME_PROCESS)
+		if (icp_replay_waiting(icp))
+#ifdef CONFIG_VIDEO_QCOM_ICP_REPLAY
+			ret = icp_replay_match(packet, size, icp->expected_type,
+					       icp->expected_opcode, icp->expected_cookie,
+					       icp->expected_cookie2, icp->replay_rc);
+#else
+			ret = -EINVAL;
+#endif
+		else if (icp->expected_opcode == ICP_HFI_OP_IPE_FRAME_PROCESS)
 			ret = icp_hfi_match_frame_response(packet, size, icp->expected_cookie,
 						      icp->expected_cookie2, &icp->frame_result);
 		else if (icp->expected_cookie2)
@@ -1449,7 +1476,7 @@ static int icp_boot(struct icp_a5 *icp)
 	writel(ICP_QDSS_IOVA, icp->sierra + HFI_TRACE_PTR);
 	writel(ICP_TRACE_SIZE, icp->sierra + HFI_TRACE_LEN);
 	writel(ICP_IMAGE_IOVA, icp->sierra + HFI_IMAGE_PTR);
-	writel(ICP_IMAGE_SIZE, icp->sierra + HFI_IMAGE_LEN);
+	writel(ICP_HFI_IMAGE_SIZE, icp->sierra + HFI_IMAGE_LEN);
 	wmb();
 	writel(1, icp->sierra + HFI_INIT_REQUEST);
 	ret = readl_poll_timeout(icp->sierra + HFI_INIT_RESPONSE, response,
@@ -1989,6 +2016,7 @@ static int icp_probe(struct platform_device *pdev)
 	icp->m2m = icp_ipe_m2m_register(icp->dev);
 	if (IS_ERR(icp->m2m))
 		dev_warn(icp->dev, "no IPE mem2mem device: %pe\n", icp->m2m);
+	icp_replay_register(icp);
 	return 0;
 free:
 	platform_set_drvdata(pdev, NULL);
@@ -2002,6 +2030,7 @@ static void icp_remove(struct platform_device *pdev)
 
 	if (!icp)
 		return;
+	icp_replay_unregister(icp);
 	icp_ipe_m2m_unregister(icp->m2m);
 	icp_hw_test_cancel(&pdev->dev);
 	mutex_lock(&icp->session_lock);
@@ -2075,6 +2104,10 @@ module_exit(icp_exit);
 
 MODULE_DESCRIPTION("Qualcomm SM7150/SM7125 A5 image control processor HFI provider");
 MODULE_LICENSE("GPL");
+
+#ifdef CONFIG_VIDEO_QCOM_ICP_REPLAY
+#include "icp-replay.c"
+#endif
 
 #if IS_ENABLED(CONFIG_VIDEO_QCOM_ICP_KUNIT_TEST)
 #include "icp-a5-test.c"
