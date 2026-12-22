@@ -542,6 +542,7 @@ struct hci_dev {
 	bool			discovery_paused;
 	int			advertising_old_state;
 	bool			advertising_paused;
+	bool			hibernating;
 
 	struct notifier_block	suspend_notifier;
 	enum suspended_state	suspend_state_next;

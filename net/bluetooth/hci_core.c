@@ -2471,6 +2471,7 @@ static int hci_suspend_notifier(struct notifier_block *nb, unsigned long action,
 	switch (action) {
 	case PM_HIBERNATION_PREPARE:
 	case PM_SUSPEND_PREPARE:
+		hdev->hibernating = action == PM_HIBERNATION_PREPARE;
 		ret = hci_suspend_dev(hdev);
 		break;
 	case PM_POST_HIBERNATION:

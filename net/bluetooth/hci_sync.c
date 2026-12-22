@@ -2943,6 +2943,93 @@ static int hci_le_add_accept_list_sync(struct hci_dev *hdev,
 	return 0;
 }
 
+/* Copy the instance identifiers in list order under hdev->lock.
+ * There are at most U8_MAX instances, with identifiers 1..U8_MAX.
+ * Callers can then wait for commands without retaining list pointers.
+ */
+static size_t adv_instance_list_copy(struct hci_dev *hdev, u8 *ids)
+{
+	struct adv_info *adv;
+	size_t n = 0;
+
+	hci_dev_lock(hdev);
+
+	list_for_each_entry(adv, &hdev->adv_instances, list)
+		ids[n++] = adv->instance;
+
+	hci_dev_unlock(hdev);
+
+	return n;
+}
+
+static bool adv_keep_in_suspend(struct hci_dev *hdev, u8 instance)
+{
+	struct adv_info *adv;
+	bool keep = false;
+
+	/* The controller loses power on hibernation. With LL Privacy the
+	 * resolving list cannot be updated while a set is left enabled.
+	 */
+	if (!hci_test_quirk(hdev, HCI_QUIRK_ADV_IN_SUSPEND) ||
+	    hdev->hibernating || ll_privacy_capable(hdev) ||
+	    mgmt_get_connectable(hdev))
+		return false;
+
+	hci_dev_lock(hdev);
+	adv = hci_find_adv_instance(hdev, instance);
+	if (adv)
+		keep = adv->enabled &&
+		       (adv->flags & MGMT_ADV_FLAG_KEEP_IN_SUSPEND) &&
+		       !(adv->flags & MGMT_ADV_FLAG_CONNECTABLE);
+	hci_dev_unlock(hdev);
+
+	return keep;
+}
+
+/* Like hci_disable_advertising_sync(), but leaves the sets of instances which
+ * asked to keep advertising during suspend.
+ */
+static int hci_suspend_advertising_sync(struct hci_dev *hdev)
+{
+	u8 ids[U8_MAX];
+	bool keep[U8_MAX];
+	bool any = false;
+	size_t i, n;
+	int err;
+
+	if (!ext_adv_capable(hdev))
+		return hci_disable_advertising_sync(hdev);
+
+	n = adv_instance_list_copy(hdev, ids);
+	for (i = 0; i < n; i++) {
+		keep[i] = adv_keep_in_suspend(hdev, ids[i]);
+		any |= keep[i];
+	}
+
+	/* Nothing to keep: disable all sets, including unknown ones */
+	if (!any)
+		return hci_disable_advertising_sync(hdev);
+
+	if (hci_dev_test_flag(hdev, HCI_LE_ADV_0)) {
+		err = hci_disable_ext_adv_legacy_instance_sync(hdev);
+		if (err)
+			return err;
+		/* hci_resume_advertising_sync() needs it to re-enable */
+		hci_dev_set_flag(hdev, HCI_LE_ADV_0);
+	}
+
+	for (i = 0; i < n; i++) {
+		if (keep[i])
+			continue;
+
+		err = hci_disable_ext_adv_instance_sync(hdev, ids[i]);
+		if (err)
+			return err;
+	}
+
+	return 0;
+}
+
 /* This function disables/pause all advertising instances */
 static int hci_pause_advertising_sync(struct hci_dev *hdev)
 {
@@ -2977,7 +3064,10 @@ static int hci_pause_advertising_sync(struct hci_dev *hdev)
 	/* Call to disable any advertisements active on the controller.
 	 * This will succeed even if no advertisements are configured.
 	 */
-	err = hci_disable_advertising_sync(hdev);
+	if (hdev->suspended)
+		err = hci_suspend_advertising_sync(hdev);
+	else
+		err = hci_disable_advertising_sync(hdev);
 	if (err)
 		return err;
 
@@ -2989,25 +3079,6 @@ static int hci_pause_advertising_sync(struct hci_dev *hdev)
 	hdev->advertising_old_state = old_state;
 
 	return 0;
-}
-
-/* Copy the instance identifiers in list order under hdev->lock.
- * There are at most U8_MAX instances, with identifiers 1..U8_MAX.
- * Callers can then wait for commands without retaining list pointers.
- */
-static size_t adv_instance_list_copy(struct hci_dev *hdev, u8 *ids)
-{
-	struct adv_info *adv;
-	size_t n = 0;
-
-	hci_dev_lock(hdev);
-
-	list_for_each_entry(adv, &hdev->adv_instances, list)
-		ids[n++] = adv->instance;
-
-	hci_dev_unlock(hdev);
-
-	return n;
 }
 
 /* This function enables all user advertising instances */
