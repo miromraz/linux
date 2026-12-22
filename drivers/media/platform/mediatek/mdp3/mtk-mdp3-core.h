@@ -65,6 +65,8 @@ struct mdp_platform_config {
 	bool	rsz_no_control2;
 	/* MT6797: WROT DMA pre-ultra thresholds */
 	bool	wrot_mt6797_preultra;
+	/* YCbCr CAPTURE can have another matrix or range than OUTPUT */
+	bool	ycbcr_csc;
 	/* clear the mutex MOD bits of a job when it ends */
 	bool	mutex_mod_clear;
 	/* abort a GCE job that has not finished after this time, 0: never */

@@ -1340,6 +1340,7 @@ static const struct mdp_platform_config mt6797_plat_cfg = {
 	.rsz_no_control2		= true,
 	.wrot_event_num			= 2,
 	.wrot_mt6797_preultra		= true,
+	.ycbcr_csc			= true,
 	.mutex_mod_clear		= true,
 	.job_timeout_ms			= 500,
 };
