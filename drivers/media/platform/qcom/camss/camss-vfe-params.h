@@ -44,6 +44,7 @@
 #define VFE_BANK_LSC 2
 #define VFE_BANK_ABF 3
 #define VFE_BANK_GTM 4
+#define VFE_BANK_BAF 5
 
 /* One allowlisted DMI LUT: bank-0 select, bank-1 select step, owner. */
 struct vfe_iq_lut {
