@@ -796,8 +796,7 @@ static int vp9_refs(struct vdec_vp9_hal_inst *inst, struct vp9_pic *p)
 		if (!vb)
 			return -EINVAL;
 		*ref = inst->vp9.bufs[vb->index];
-		/* Not decoded yet, or reallocated since then. */
-		if (!ref->w || ref->y != vb2_dma_contig_plane_dma_addr(vb, 0))
+		if (!ref->w)
 			return -EINVAL;
 		if (!usable && vp9_ref_usable(p, ref))
 			usable = ref;
@@ -1526,6 +1525,11 @@ static int vdec_vp9_hal_decode(void *h_vdec, struct mtk_vcodec_mem *bs,
 	src_buf = container_of(bs, struct mtk_video_dec_buf, bs_buffer);
 	dst_buf = container_of(fb, struct mtk_video_dec_buf, frame_buffer);
 	v4l2_m2m_buf_copy_metadata(&src_buf->m2m_buf.vb, &dst_buf->m2m_buf.vb);
+	/*
+	 * vb2_find_buffer() can return the buffer from now on. What bufs[] says
+	 * about an earlier frame or an earlier allocation is no longer true.
+	 */
+	inst->vp9.bufs[dst_buf->m2m_buf.vb.vb2_buf.index].w = 0;
 
 	plane_sz = vb2_plane_size(&src_buf->m2m_buf.vb.vb2_buf, 0);
 	if (bs->size > plane_sz)
