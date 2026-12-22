@@ -1,0 +1,68 @@
+# SPDX-License-Identifier: (GPL-2.0-only OR BSD-2-Clause)
+%YAML 1.2
+---
+$id: http://devicetree.org/schemas/misc/goodix,gw9558.yaml#
+$schema: http://devicetree.org/meta-schemas/core.yaml#
+
+title: Goodix GW9558 optical under-display fingerprint sensor (QSEE bus)
+
+maintainers:
+  - Santiago Villavicencio <villavicencioandrs@gmail.com>
+
+description:
+  Goodix GW9558 optical fingerprint sensor under an AMOLED panel, as in the
+  Samsung Galaxy S20 FE (r8q). Its QUP7 SPI bus is owned by a Qualcomm QSEE
+  trusted application ("securefp"), so the node is not on an SPI controller;
+  it describes only the power and reset GPIOs and optical calibration metadata
+  handled by the application processor.
+
+properties:
+  compatible:
+    const: goodix,gw9558
+
+  power-gpios:
+    maxItems: 1
+    description: Sensor LDO enable GPIO.
+
+  reset-gpios:
+    maxItems: 1
+    description: Sensor reset GPIO.
+
+  goodix,chip-id:
+    $ref: /schemas/types.yaml#/definitions/string
+    description: Sensor chip identifier reported to userspace.
+
+  goodix,position:
+    $ref: /schemas/types.yaml#/definitions/string
+    description: Optical sensor geometry string (mm) for the biometric stack.
+
+  goodix,rb:
+    $ref: /schemas/types.yaml#/definitions/string
+    description: Optical display illumination coordinates and RGB string.
+
+  goodix,model-info:
+    $ref: /schemas/types.yaml#/definitions/string
+    description: Device model identifier reported via sysfs.
+
+  spi-max-frequency:
+    $ref: /schemas/types.yaml#/definitions/uint32
+    description: Maximum SPI frequency configured by the secure-world TA.
+
+required:
+  - compatible
+  - reset-gpios
+
+additionalProperties: false
+
+examples:
+  - |
+    #include <dt-bindings/gpio/gpio.h>
+
+    fingerprint {
+        compatible = "goodix,gw9558";
+        power-gpios = <&tlmm 67 GPIO_ACTIVE_HIGH>;
+        reset-gpios = <&tlmm 131 GPIO_ACTIVE_HIGH>;
+        goodix,chip-id = "GW9558";
+        goodix,model-info = "G781";
+        spi-max-frequency = <25000000>;
+    };
