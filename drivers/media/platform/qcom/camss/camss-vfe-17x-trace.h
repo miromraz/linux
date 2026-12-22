@@ -10,6 +10,82 @@
 
 #include <linux/tracepoint.h>
 
+/* Read-only first-error register observations; not an atomic hardware dump. */
+TRACE_EVENT(camss_vfe_error_reg,
+	TP_PROTO(u8 vfe, u32 offset, u32 value),
+	TP_ARGS(vfe, offset, value),
+	TP_STRUCT__entry(
+		__field(u8, vfe)
+		__field(u32, offset)
+		__field(u32, value)
+	),
+	TP_fast_assign(
+		__entry->vfe = vfe;
+		__entry->offset = offset;
+		__entry->value = value;
+	),
+	TP_printk("vfe%u offset=0x%04x value=0x%08x",
+		  __entry->vfe, __entry->offset, __entry->value)
+);
+
+/* Same composite completion as BHIST; addresses are observations, not drain. */
+TRACE_EVENT(camss_awbbg_done,
+	TP_PROTO(u8 vfe, u32 generation, u32 sequence, u32 addr, u32 last, u32 counter),
+	TP_ARGS(vfe, generation, sequence, addr, last, counter),
+	TP_STRUCT__entry(
+		__field(u8, vfe)
+		__field(u32, generation)
+		__field(u32, sequence)
+		__field(u32, addr)
+		__field(u32, last)
+		__field(u32, counter)
+	),
+	TP_fast_assign(
+		__entry->vfe = vfe;
+		__entry->generation = generation;
+		__entry->sequence = sequence;
+		__entry->addr = addr;
+		__entry->last = last;
+		__entry->counter = counter;
+	),
+	TP_printk("vfe%u gen=%u seq=%u addr=0x%08x last=0x%08x counter=0x%08x",
+		  __entry->vfe, __entry->generation, __entry->sequence,
+		  __entry->addr, __entry->last, __entry->counter)
+);
+
+/* event: 0 startup, 1 upload, 2 ready, 3 commit, 4 effective, 5 cancel, 6 fault */
+TRACE_EVENT(camss_params,
+	TP_PROTO(u8 vfe, u64 generation, u64 serial, u32 event, u32 phase,
+		 u32 sequence, u32 mask, u8 bank, int result),
+	TP_ARGS(vfe, generation, serial, event, phase, sequence, mask, bank, result),
+	TP_STRUCT__entry(
+		__field(u8, vfe)
+		__field(u64, generation)
+		__field(u64, serial)
+		__field(u32, event)
+		__field(u32, phase)
+		__field(u32, sequence)
+		__field(u32, mask)
+		__field(u8, bank)
+		__field(int, result)
+	),
+	TP_fast_assign(
+		__entry->vfe = vfe;
+		__entry->generation = generation;
+		__entry->serial = serial;
+		__entry->event = event;
+		__entry->phase = phase;
+		__entry->sequence = sequence;
+		__entry->mask = mask;
+		__entry->bank = bank;
+		__entry->result = result;
+	),
+	TP_printk("vfe%u gen=%llu serial=%llu event=%u phase=%u seq=%u mask=0x%x bank=%u result=%d",
+		  __entry->vfe, __entry->generation, __entry->serial, __entry->event,
+		  __entry->phase, __entry->sequence, __entry->mask, __entry->bank,
+		  __entry->result)
+);
+
 /*
  * One interrupt snapshot of a PIX capable VFE: top and BUS status as read,
  * and the staging frames in the two programmed address slots at that time
@@ -126,6 +202,79 @@ TRACE_EVENT(camss_pix_done,
 		  __entry->valid, __entry->frame, __entry->addr,
 		  __entry->delivered, __entry->last_y, __entry->last_c,
 		  __entry->diag_frm_cnt)
+);
+
+TRACE_EVENT(camss_bhist_done,
+	TP_PROTO(u8 vfe, u32 generation, u32 sequence, bool valid,
+		 u32 addr, u32 last, u32 counter, bool delivered),
+	TP_ARGS(vfe, generation, sequence, valid, addr, last, counter, delivered),
+	TP_STRUCT__entry(
+		__field(u8, vfe)
+		__field(u32, generation)
+		__field(u32, sequence)
+		__field(bool, valid)
+		__field(u32, addr)
+		__field(u32, last)
+		__field(u32, counter)
+		__field(bool, delivered)
+	),
+	TP_fast_assign(
+		__entry->vfe = vfe;
+		__entry->generation = generation;
+		__entry->sequence = sequence;
+		__entry->valid = valid;
+		__entry->addr = addr;
+		__entry->last = last;
+		__entry->counter = counter;
+		__entry->delivered = delivered;
+	),
+	TP_printk("vfe%u gen=%u seq=%u valid=%u addr=0x%08x last=0x%08x counter=0x%08x delivered=%u",
+		  __entry->vfe, __entry->generation, __entry->sequence,
+		  __entry->valid, __entry->addr, __entry->last,
+		  __entry->counter, __entry->delivered)
+);
+
+/* Software-programmed addresses only; no extra MMIO reads. */
+TRACE_EVENT(camss_pix_addr,
+	TP_PROTO(u8 vfe, u64 generation, u8 wm, u8 frame, u32 addr),
+	TP_ARGS(vfe, generation, wm, frame, addr),
+	TP_STRUCT__entry(
+		__field(u8, vfe)
+		__field(u64, generation)
+		__field(u8, wm)
+		__field(u8, frame)
+		__field(u32, addr)
+	),
+	TP_fast_assign(
+		__entry->vfe = vfe;
+		__entry->generation = generation;
+		__entry->wm = wm;
+		__entry->frame = frame;
+		__entry->addr = addr;
+	),
+	TP_printk("vfe%u gen=%llu wm=%u frame=%u addr=0x%08x",
+		  __entry->vfe, __entry->generation, __entry->wm,
+		  __entry->frame, __entry->addr)
+);
+
+/* Debug readback before streaming: sel 0 = MMIO offset, else DMI select/word. */
+TRACE_EVENT(camss_iq_reg,
+	TP_PROTO(u8 vfe, u8 sel, u16 index, u32 value),
+	TP_ARGS(vfe, sel, index, value),
+	TP_STRUCT__entry(
+		__field(u8, vfe)
+		__field(u8, sel)
+		__field(u16, index)
+		__field(u32, value)
+	),
+	TP_fast_assign(
+		__entry->vfe = vfe;
+		__entry->sel = sel;
+		__entry->index = index;
+		__entry->value = value;
+	),
+	TP_printk("vfe%u sel=%u index=0x%03x value=0x%08x",
+		  __entry->vfe, __entry->sel, __entry->index, __entry->value)
 );
 
 #endif /* _CAMSS_VFE170_TRACE_H */

@@ -303,6 +303,8 @@ static const u32 vfe_pix_170_sink_codes[] = {
 /* FULL output limit of the Titan 170 bus (cam_vfe170.h max_width/height) */
 #define VFE_PIX_170_MAX_WIDTH	4096
 #define VFE_PIX_170_MAX_HEIGHT	4096
+/* Single-IFE input line buffer (CamX MaxIFELineWidthTitan175, also 170) */
+#define VFE_PIX_170_MAX_IN_WIDTH	4920
 
 bool vfe_line_is_pix(struct vfe_line *line)
 {
@@ -1473,7 +1475,9 @@ static void vfe_pix_try_format(struct vfe_line *line,
 			       struct v4l2_mbus_framefmt *fmt,
 			       enum v4l2_subdev_format_whence which)
 {
+	struct v4l2_mbus_framefmt *sink;
 	unsigned int i;
+	u32 width, height;
 
 	if (pad == MSM_VFE_PAD_SINK) {
 		for (i = 0; i < ARRAY_SIZE(vfe_pix_170_sink_codes); i++)
@@ -1483,7 +1487,7 @@ static void vfe_pix_try_format(struct vfe_line *line,
 			fmt->code = vfe_pix_170_sink_codes[0];
 
 		fmt->width = clamp_t(u32, fmt->width, 16,
-				     VFE_PIX_170_MAX_WIDTH) & ~0xf;
+				     VFE_PIX_170_MAX_IN_WIDTH) & ~0xf;
 		fmt->height = clamp_t(u32, fmt->height, 2,
 				      VFE_PIX_170_MAX_HEIGHT) & ~0x1;
 		fmt->field = V4L2_FIELD_NONE;
@@ -1494,7 +1498,15 @@ static void vfe_pix_try_format(struct vfe_line *line,
 		return;
 	}
 
-	*fmt = *__vfe_get_format(line, sd_state, MSM_VFE_PAD_SINK, which);
+	/* MN downscale only, at most 16:1; 1:1 is the default. */
+	sink = __vfe_get_format(line, sd_state, MSM_VFE_PAD_SINK, which);
+	width = clamp_t(u32, fmt->width, round_up(DIV_ROUND_UP(sink->width, 16), 16),
+			min_t(u32, sink->width, VFE_PIX_170_MAX_WIDTH));
+	height = clamp_t(u32, fmt->height, round_up(DIV_ROUND_UP(sink->height, 16), 2),
+			 sink->height);
+	*fmt = *sink;
+	fmt->width = round_down(width, 16);
+	fmt->height = round_down(height, 2);
 	fmt->code = MEDIA_BUS_FMT_YUYV8_1_5X8;
 	fmt->colorspace = V4L2_COLORSPACE_RAW;
 	fmt->ycbcr_enc = V4L2_YCBCR_ENC_601;
@@ -1586,7 +1598,7 @@ static void vfe_try_compose(struct vfe_line *line,
 
 	fmt = __vfe_get_format(line, sd_state, MSM_VFE_PAD_SINK, which);
 
-	/* ponytail: the PIX scaler is programmed 1:1 only; MNDS downscale is untested */
+	/* PIX downscales to its source pad format; compose stays the full sink. */
 	if (vfe_line_is_pix(line)) {
 		rect->left = 0;
 		rect->top = 0;
@@ -1681,6 +1693,13 @@ static int vfe_enum_mbus_code(struct v4l2_subdev *sd,
 {
 	struct vfe_line *line = v4l2_get_subdevdata(sd);
 
+	if (code->pad == MSM_VFE_PAD_STATS || code->pad == MSM_VFE_PAD_PARAMS) {
+		if (code->index)
+			return -EINVAL;
+		code->code = MEDIA_BUS_FMT_METADATA_FIXED;
+		return 0;
+	}
+
 	if (code->pad == MSM_VFE_PAD_SINK && vfe_line_is_pix(line)) {
 		if (code->index >= ARRAY_SIZE(vfe_pix_170_sink_codes))
 			return -EINVAL;
@@ -1721,6 +1740,15 @@ static int vfe_enum_frame_size(struct v4l2_subdev *sd,
 	struct vfe_line *line = v4l2_get_subdevdata(sd);
 	struct v4l2_mbus_framefmt format;
 
+	if (fse->pad == MSM_VFE_PAD_STATS || fse->pad == MSM_VFE_PAD_PARAMS) {
+		if (fse->index || fse->code != MEDIA_BUS_FMT_METADATA_FIXED)
+			return -EINVAL;
+		fse->min_width = fse->max_width = fse->pad == MSM_VFE_PAD_STATS ?
+			sizeof(struct vfe_bhist_buffer) : VFE_PARAMS_SIZE;
+		fse->min_height = fse->max_height = 1;
+		return 0;
+	}
+
 	if (fse->index != 0)
 		return -EINVAL;
 
@@ -1759,6 +1787,17 @@ static int vfe_get_format(struct v4l2_subdev *sd,
 	struct vfe_line *line = v4l2_get_subdevdata(sd);
 	struct v4l2_mbus_framefmt *format;
 
+	if (fmt->pad == MSM_VFE_PAD_STATS || fmt->pad == MSM_VFE_PAD_PARAMS) {
+		fmt->format = (struct v4l2_mbus_framefmt) {
+			.code = MEDIA_BUS_FMT_METADATA_FIXED,
+			.width = fmt->pad == MSM_VFE_PAD_STATS ?
+				sizeof(struct vfe_bhist_buffer) : VFE_PARAMS_SIZE,
+			.height = 1,
+			.field = V4L2_FIELD_NONE,
+		};
+		return 0;
+	}
+
 	format = __vfe_get_format(line, sd_state, fmt->pad, fmt->which);
 	if (format == NULL)
 		return -EINVAL;
@@ -1788,6 +1827,17 @@ static int vfe_set_format(struct v4l2_subdev *sd,
 {
 	struct vfe_line *line = v4l2_get_subdevdata(sd);
 	struct v4l2_mbus_framefmt *format;
+
+	if (fmt->pad == MSM_VFE_PAD_STATS || fmt->pad == MSM_VFE_PAD_PARAMS) {
+		fmt->format = (struct v4l2_mbus_framefmt) {
+			.code = MEDIA_BUS_FMT_METADATA_FIXED,
+			.width = fmt->pad == MSM_VFE_PAD_STATS ?
+				sizeof(struct vfe_bhist_buffer) : VFE_PARAMS_SIZE,
+			.height = 1,
+			.field = V4L2_FIELD_NONE,
+		};
+		return 0;
+	}
 
 	format = __vfe_get_format(line, sd_state, fmt->pad, fmt->which);
 	if (format == NULL)
@@ -2329,10 +2379,15 @@ int msm_vfe_register_entities(struct vfe_device *vfe,
 
 		pads[MSM_VFE_PAD_SINK].flags = MEDIA_PAD_FL_SINK;
 		pads[MSM_VFE_PAD_SRC].flags = MEDIA_PAD_FL_SOURCE;
+		if (vfe_line_is_pix(&vfe->line[i]) && vfe170_bhist) {
+			pads[MSM_VFE_PAD_STATS].flags = MEDIA_PAD_FL_SOURCE;
+			pads[MSM_VFE_PAD_PARAMS].flags = MEDIA_PAD_FL_SINK;
+		}
 
 		sd->entity.function = MEDIA_ENT_F_PROC_VIDEO_PIXEL_FORMATTER;
 		sd->entity.ops = &vfe_media_ops;
-		ret = media_entity_pads_init(&sd->entity, MSM_VFE_PADS_NUM,
+		ret = media_entity_pads_init(&sd->entity,
+				(vfe_line_is_pix(&vfe->line[i]) && vfe170_bhist) ? 4 : 2,
 					     pads);
 		if (ret < 0) {
 			dev_err(dev, "Failed to init media entity: %d\n", ret);
@@ -2378,6 +2433,16 @@ int msm_vfe_register_entities(struct vfe_device *vfe,
 				ret);
 			goto error_link;
 		}
+		if (vfe_line_is_pix(&vfe->line[i]) && vfe170_bhist) {
+			ret = vfe_stats_register(&vfe->line[i], v4l2_dev);
+			if (ret)
+				goto error_link;
+			ret = vfe_params_register(&vfe->line[i], v4l2_dev);
+			if (ret) {
+				vfe_stats_unregister(&vfe->line[i]);
+				goto error_link;
+			}
+		}
 	}
 
 	return 0;
@@ -2397,6 +2462,8 @@ error_init:
 		video_out = &vfe->line[i].video_out;
 
 		msm_video_unregister(video_out);
+		vfe_params_unregister(&vfe->line[i]);
+		vfe_stats_unregister(&vfe->line[i]);
 		v4l2_device_unregister_subdev(sd);
 		media_entity_cleanup(&sd->entity);
 	}
@@ -2417,6 +2484,8 @@ void msm_vfe_unregister_entities(struct vfe_device *vfe)
 		struct camss_video *video_out = &vfe->line[i].video_out;
 
 		msm_video_unregister(video_out);
+		vfe_params_unregister(&vfe->line[i]);
+		vfe_stats_unregister(&vfe->line[i]);
 		v4l2_device_unregister_subdev(sd);
 		media_entity_cleanup(&sd->entity);
 	}
