@@ -868,8 +868,7 @@ static struct mtk_btcvsd_snd_stream *get_bt_stream
 
 /* pcm ops */
 static const struct snd_pcm_hardware mtk_btcvsd_hardware = {
-	.info = (SNDRV_PCM_INFO_MMAP | SNDRV_PCM_INFO_INTERLEAVED |
-		 SNDRV_PCM_INFO_RESUME),
+	.info = (SNDRV_PCM_INFO_INTERLEAVED | SNDRV_PCM_INFO_RESUME),
 	.formats = SNDRV_PCM_FMTBIT_S16_LE,
 	.buffer_bytes_max = 24 * 1024,
 	.period_bytes_max = 24 * 1024,
@@ -1264,9 +1263,22 @@ static int mtk_btcvsd_snd_component_probe(struct snd_soc_component *component)
 		ARRAY_SIZE(mtk_btcvsd_snd_controls));
 }
 
+static int mtk_pcm_btcvsd_new(struct snd_soc_component *component,
+			      struct snd_soc_pcm_runtime *rtd)
+{
+	/*
+	 * Samples go through .copy, but the core fills silence into
+	 * runtime->dma_area, so there has to be a buffer behind it.
+	 */
+	snd_pcm_set_managed_buffer_all(rtd->pcm, SNDRV_DMA_TYPE_VMALLOC,
+				       NULL, 0, 0);
+	return 0;
+}
+
 static const struct snd_soc_component_driver mtk_btcvsd_snd_platform = {
 	.name		= BTCVSD_SND_NAME,
 	.probe		= mtk_btcvsd_snd_component_probe,
+	.pcm_new	= mtk_pcm_btcvsd_new,
 	.open		= mtk_pcm_btcvsd_open,
 	.close		= mtk_pcm_btcvsd_close,
 	.hw_params	= mtk_pcm_btcvsd_hw_params,
