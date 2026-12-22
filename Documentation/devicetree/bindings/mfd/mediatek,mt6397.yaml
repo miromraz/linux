@@ -155,6 +155,13 @@ properties:
     $ref: /schemas/power/supply/mediatek,mt6351-fuel-gauge.yaml#
     unevaluatedProperties: false
 
+  voltage-monitor:
+    type: object
+    $ref: /schemas/hwmon/mediatek,mt6351-lbat.yaml#
+    unevaluatedProperties: false
+    description:
+      Low battery comparator of the MT6351.
+
   audio-codec:
     type: object
     description:
