@@ -409,6 +409,18 @@ static void csid_configure_stream(struct csid_device *csid, u8 enable)
 	/* Loop through all enabled ports and configure a stream for each */
 	for (i = 0; i < MSM_CSID_MAX_SRC_STREAMS; i++)
 		if (csid->phy.en_vc & BIT(i)) {
+			/*
+			 * Stop: only request the halt. Clearing RDI_CFG0_ENABLE
+			 * here would cut the frame in flight.
+			 */
+			if (!enable) {
+				if (csid_port_is_ipp(csid, i))
+					__csid_ctrl_ipp(csid, 0);
+				else
+					__csid_ctrl_rdi(csid, 0, i);
+				continue;
+			}
+
 			if (tg->enabled)
 				__csid_configure_testgen(csid, enable, i, 0);
 

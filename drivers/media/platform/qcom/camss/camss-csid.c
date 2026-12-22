@@ -834,7 +834,11 @@ static int csid_set_stream(struct v4l2_subdev *sd, int enable)
 		return 0;
 	}
 
-	if (csid->phy.need_vc_update) {
+	if (!enable && camss_csid_halt_first) {
+		/* halt RDI at a frame boundary; the next start reconfigures */
+		csid->res->hw_ops->configure_stream(csid, 0);
+		csid->phy.need_vc_update = true;
+	} else if (csid->phy.need_vc_update) {
 		csid->res->hw_ops->configure_stream(csid, enable);
 		csid->phy.need_vc_update = false;
 	}

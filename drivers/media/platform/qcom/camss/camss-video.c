@@ -7,6 +7,7 @@
  * Copyright (c) 2013-2015, The Linux Foundation. All rights reserved.
  * Copyright (C) 2015-2018 Linaro Ltd.
  */
+#include <linux/delay.h>
 #include <linux/slab.h>
 #include <media/media-entity.h>
 #include <media/v4l2-dev.h>
@@ -276,10 +277,21 @@ static void video_stop_subdevs(struct camss_video *video,
 	int ret;
 
 	for (i = 0; i < num; i++) {
-		ret = v4l2_subdev_call(sds[i], video, s_stream, 0);
+		/*
+		 * sds[] is ordered sink first: VFE, CSID, CSIPHY, sensor.
+		 * To halt CSID first, swap the first two.
+		 */
+		unsigned int n = camss_csid_halt_first && num > 1 && i < 2 ?
+				 !i : i;
+
+		ret = v4l2_subdev_call(sds[n], video, s_stream, 0);
 		if (ret && ret != -ENOIOCTLCMD)
 			dev_err(video->camss->dev,
 				"Video pipeline stop failed: %d\n", ret);
+
+		/* let the frame in flight drain before the VFE is stopped */
+		if (!i && camss_csid_halt_first)
+			msleep(camss_stop_drain_ms);
 	}
 }
 
