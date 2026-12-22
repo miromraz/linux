@@ -107,6 +107,11 @@ module_param(listener_allowlist, charp, 0444);
 MODULE_PARM_DESC(listener_allowlist,
 		 "Comma-separated listener IDs that may register (default: none)");
 
+static bool trust_load_id;
+module_param(trust_load_id, bool, 0444);
+MODULE_PARM_DESC(trust_load_id,
+		 "keep a loaded TA that the lookup by name reports as not found, using the app id APP_START returned, as downstream does (default off)");
+
 static bool allow_rpmb;
 module_param(allow_rpmb, bool, 0444);
 MODULE_PARM_DESC(allow_rpmb,
@@ -791,6 +796,11 @@ static int qsc_app_shutdown(struct qsc *qsc, u32 app_id)
  * allowlisted TA's signed name (@signed_name), answers with the id the
  * load returned. Shut down a TA that fails this, so that nothing outside
  * app_allowlist stays loaded. cmd_mutex held.
+ *
+ * Downstream never looks a TA up after loading it, and SM7125 QSEE answers
+ * "not found" for the securefp it has just loaded. With trust_load_id such
+ * a TA is kept, and the allowlisted name is no longer checked against the
+ * image. A lookup that returns another app id is refused either way.
  */
 static int qsc_app_verify(struct qsc *qsc, const char *name,
 			  const char *signed_name, u32 app_id)
@@ -804,6 +814,12 @@ static int qsc_app_verify(struct qsc *qsc, const char *name,
 	ret = qcom_scm_qseecom_app_get_id(signed_name, &named_id);
 	if (!ret && named_id == app_id)
 		return 0;
+
+	if (ret == -ENOENT && trust_load_id && !qsc_app_find_id(qsc, app_id)) {
+		dev_warn(qsc->dev, "TA %s: lookup of %s found nothing, trusting app id %u from the load (name not verified)\n",
+			 name, signed_name, app_id);
+		return 0;
+	}
 
 	if (ret)
 		dev_err(qsc->dev, "TA %s: the image loaded as app id %u, but the lookup of %s failed (%d): refused\n",
