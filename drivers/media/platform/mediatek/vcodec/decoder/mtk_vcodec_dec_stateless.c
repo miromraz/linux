@@ -585,6 +585,10 @@ static void mtk_vcodec_dec_fill_h264_level(struct v4l2_ctrl_config *cfg,
 	case MTK_VDEC_MT8195:
 		cfg->max = V4L2_MPEG_VIDEO_H264_LEVEL_6_0;
 		break;
+	case MTK_VDEC_MT6797:
+		/* The lowest level that allows 3840x2160 frames. */
+		cfg->max = V4L2_MPEG_VIDEO_H264_LEVEL_5_1;
+		break;
 	case MTK_VDEC_MT8183:
 	case MTK_VDEC_MT8186:
 		cfg->max = V4L2_MPEG_VIDEO_H264_LEVEL_4_2;
