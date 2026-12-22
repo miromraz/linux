@@ -1614,6 +1614,28 @@
 		};
 	};
 
+	vcorefs: memory-controller@10004000 {
+		compatible = "mediatek,mt6797-vcorefs";
+		reg = <0 0x10004000 0 0x1000>,
+		      <0 0x1000f000 0 0x1000>,
+		      <0 0x10203000 0 0x1000>,
+		      <0 0x11015000 0 0x1000>;
+		reg-names = "dramc", "ddrphy", "emi", "dvfsp";
+		clocks = <&infrasys CLK_INFRA_DRAMC_CONF>,
+			 <&infrasys CLK_INFRA_DRAMC_B_CONF>,
+			 <&topckgen CLK_TOP_MUX_AXI>,
+			 <&topckgen CLK_TOP_MUX_ULPOSC_AXI_CK_MUX>,
+			 <&topckgen CLK_TOP_SYSPLL1_D4>,
+			 <&infrasys CLK_INFRA_DVFS_SPM1>;
+		clock-names = "dramc-a", "dramc-b", "axi", "axi-low",
+			      "axi-low-parent", "dvfsp2";
+		memory-region = <&spm_pcm_memory>;
+		mediatek,scpsys = <&scpsys>;
+		mediatek,infracfg = <&infrasys>;
+		mediatek,pwrap = <&pwrap>;
+		status = "disabled";
+	};
+
 	pio: pinctrl@10005000 {
 		compatible = "mediatek,mt6797-pinctrl";
 		reg = <0 0x10005000 0 0x1000>,
