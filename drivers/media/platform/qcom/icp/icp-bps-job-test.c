@@ -120,6 +120,7 @@ static void icp_bps_reject_test(struct kunit *test)
 		p->demux.gain_ge = 1024;				\
 		p->demux.gain_go = 1024;				\
 		p->demux.gain_b = 1024;					\
+		memset16(&p->lsc.gain[0][0], 1024, 4 * 221);		\
 		p->valid = (bit);					\
 		KUNIT_EXPECT_EQ(test, icp_bps_build(t, p, &a, &b), 0);	\
 		(spoil);						\
@@ -133,6 +134,18 @@ static void icp_bps_reject_test(struct kunit *test)
 	BPS_T_BAD(ICP_BPS_SET_LIN, p->lin.slope[3][8] = 16384);
 	BPS_T_BAD(ICP_BPS_SET_GAMMA, p->gamma.r[64] = 1025);
 	BPS_T_BAD(ICP_BPS_SET_GAMMA, p->gamma.g[1] = 512);
+	BPS_T_BAD(ICP_BPS_SET_LSC, p->lsc.gain[3][220] = 8192);
+	BPS_T_BAD(ICP_BPS_SET_LSC, p->lsc.gain[0][0] = 1023);
+	BPS_T_BAD(ICP_BPS_SET_BLS, p->bls.scale = 0x20000);
+	BPS_T_BAD(ICP_BPS_SET_GTM, p->gtm.base[63] = 0x40000);
+	BPS_T_BAD(ICP_BPS_SET_GTM, p->gtm.slope[0] = BIT(25));
+	BPS_T_BAD(ICP_BPS_SET_ABF, p->abf.rnr_slope1[0] = 512);
+	BPS_T_BAD(ICP_BPS_SET_ABF, p->abf.curve_offset[3] = 128);
+	BPS_T_BAD(ICP_BPS_SET_ABF, p->abf.noise[64] = 512);
+	BPS_T_BAD(ICP_BPS_SET_PDPC, p->pdpc.cross = 2);
+	BPS_T_BAD(ICP_BPS_SET_GIC, p->gic.noise[64] = 2049);
+	BPS_T_BAD(ICP_BPS_SET_HNR, p->hnr.config[1] = BIT(10));
+	BPS_T_BAD(ICP_BPS_SET_HNR, p->hnr.snr[16] = 32);
 #undef BPS_T_BAD
 	p->valid = 0;
 	a.ds64 += 4;
@@ -159,6 +172,17 @@ static void icp_bps_t_poison(struct icp_bps_template *t, u32 valid)
 		{ ICP_BPS_SET_CST, BPS_REG_CST, 12 },
 		{ ICP_BPS_SET_LIN, BPS_REG_LIN, 16, BPS_DMI_LIN, 1 },
 		{ ICP_BPS_SET_GAMMA, 0, 0, BPS_DMI_GAMMA, 3 },
+		{ ICP_BPS_SET_LSC, 0, 0, BPS_DMI_LSC, 2 },
+		{ ICP_BPS_SET_BLS, BPS_REG_BLS, 4 },
+		{ ICP_BPS_SET_BLS, BPS_REG_PDPC_BLACK, 1 },
+		{ ICP_BPS_SET_GTM, 0, 0, BPS_DMI_GTM, 1 },
+		{ ICP_BPS_SET_ABF, BPS_REG_ABF, 42, BPS_DMI_ABF, 4 },
+		{ ICP_BPS_SET_PDPC, BPS_REG_PDPC, 2 },
+		{ ICP_BPS_SET_PDPC, BPS_REG_PDPC_2, 2 },
+		{ ICP_BPS_SET_GIC, BPS_REG_GIC, 2, BPS_DMI_GIC, 1 },
+		{ ICP_BPS_SET_GIC, BPS_REG_GIC_PNR, 1 },
+		{ ICP_BPS_SET_HNR, BPS_REG_HNR, 19, BPS_DMI_HNR, 6 },
+		{ ICP_BPS_SET_HNR, BPS_REG_HNR_2, 17 },
 	};
 	unsigned int i, j, at;
 
@@ -174,6 +198,8 @@ static void icp_bps_t_poison(struct icp_bps_template *t, u32 valid)
 	}
 	if (valid & ICP_BPS_SET_DEMOSAIC)
 		memset(t->iq + BPS_IQ_DEMOSAIC, 0xa5, 24);
+	if (valid & ICP_BPS_SET_PDPC)
+		memset(t->iq + BPS_IQ_PDPC_CROSS, 0xa5, 4);
 }
 
 static void icp_bps_stock_test(struct kunit *test)

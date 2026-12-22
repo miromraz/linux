@@ -4,7 +4,8 @@
  *
  * Block packing follows the Pixel 4a BengalOS tools/camera/bps-{demux13,wb13,
  * demosaic36,cc13,gamma16,cst12}.h (SPDX MIT) as ported to Python for the A52
- * in cameras/bps/modules; the descriptor shape follows BengalOS
+ * in cameras/bps/modules, which also holds the A52 packing of LSC, BLS, GTM,
+ * ABF, PDPC, GIC and HNR; the descriptor shape follows BengalOS
  * tools/camera/bps-kernel/icp-bps.c.
  */
 
@@ -13,26 +14,42 @@
 #include <linux/errno.h>
 #include <linux/limits.h>
 #include <linux/mm.h>
+#include <linux/stddef.h>
 #include <linux/string.h>
 #include <linux/unaligned.h>
 
 #include "icp-bps-job.h"
 
 static_assert(sizeof(struct icp_bps_template) == 15988);
-static_assert(sizeof(struct icp_bps_params) == 708);
+static_assert(sizeof(struct icp_bps_params) == 3960);
 
 /* Word index of each register block in struct icp_bps_template.regs */
+#define BPS_REG_ABF		0
+#define BPS_REG_BLS		42
 #define BPS_REG_LIN		46
+#define BPS_REG_PDPC_BLACK	62
+#define BPS_REG_PDPC		64
+#define BPS_REG_PDPC_2		72
 #define BPS_REG_DEMUX		75
+#define BPS_REG_GIC		82
+#define BPS_REG_GIC_PNR		103
 #define BPS_REG_WB		111
 #define BPS_REG_DEMOSAIC	115
 #define BPS_REG_CC		117
 #define BPS_REG_CST		126
+#define BPS_REG_HNR		138
+#define BPS_REG_HNR_2		169
+#define BPS_IQ_PDPC_CROSS	68
 #define BPS_IQ_DEMOSAIC		264
 
 /* Index of the first DMI entry of the patched LUTs */
+#define BPS_DMI_ABF		0
 #define BPS_DMI_LIN		4
+#define BPS_DMI_GIC		5
+#define BPS_DMI_LSC		6
+#define BPS_DMI_GTM		8
 #define BPS_DMI_GAMMA		9
+#define BPS_DMI_HNR		12
 
 #define BPS_CDM_REG_CONT	0x03000000U
 #define BPS_CDM_DMI		0x01000000U
@@ -80,6 +97,146 @@ static const struct {
 };
 
 #define BPS_PROGRAM_GENERIC	20
+
+/*
+ * One ABF register field: a member of struct icp_bps_abf and its place. The
+ * first member (r_square_init) is the only u32, the others are 16 bit.
+ */
+struct bps_abf_field {
+	u16 member;
+	u8 sign, reg, shift, width;
+};
+
+#define BPS_ABF(m, sign, reg, shift, width)				\
+	{ offsetof(struct icp_bps_abf, m), sign, reg, shift, width }
+
+static_assert(!offsetof(struct icp_bps_abf, r_square_init));
+
+static const struct bps_abf_field bps_abf_fields[] = {
+	BPS_ABF(r_square_init, 0, 9, 0, 28),
+	BPS_ABF(edge_softness[0], 0, 1, 0, 12),
+	BPS_ABF(edge_softness[1], 0, 0, 0, 12),
+	BPS_ABF(edge_softness[2], 0, 0, 16, 12),
+	BPS_ABF(edge_softness[3], 0, 1, 16, 12),
+	BPS_ABF(distance_level[0][0], 0, 3, 0, 3),
+	BPS_ABF(distance_level[0][1], 0, 3, 4, 2),
+	BPS_ABF(distance_level[0][2], 0, 3, 6, 1),
+	BPS_ABF(distance_level[0][3], 0, 2, 0, 3),
+	BPS_ABF(distance_level[0][4], 0, 2, 4, 2),
+	BPS_ABF(distance_level[0][5], 0, 2, 6, 1),
+	BPS_ABF(distance_level[1][0], 0, 3, 8, 3),
+	BPS_ABF(distance_level[1][1], 0, 3, 12, 2),
+	BPS_ABF(distance_level[1][2], 0, 3, 14, 1),
+	BPS_ABF(distance_level[1][3], 0, 2, 8, 3),
+	BPS_ABF(distance_level[1][4], 0, 2, 12, 2),
+	BPS_ABF(distance_level[1][5], 0, 2, 14, 1),
+	BPS_ABF(distance_level[2][0], 0, 3, 16, 3),
+	BPS_ABF(distance_level[2][1], 0, 3, 20, 2),
+	BPS_ABF(distance_level[2][2], 0, 3, 22, 1),
+	BPS_ABF(distance_level[2][3], 0, 2, 16, 3),
+	BPS_ABF(distance_level[2][4], 0, 2, 20, 2),
+	BPS_ABF(distance_level[2][5], 0, 2, 22, 1),
+	BPS_ABF(curve_offset[0], 0, 4, 8, 7),
+	BPS_ABF(curve_offset[1], 0, 4, 0, 7),
+	BPS_ABF(curve_offset[2], 0, 4, 24, 7),
+	BPS_ABF(curve_offset[3], 0, 4, 16, 7),
+	BPS_ABF(filter_strength[0], 0, 5, 16, 9),
+	BPS_ABF(filter_strength[1], 0, 5, 0, 9),
+	BPS_ABF(filter_strength[2], 0, 6, 0, 9),
+	BPS_ABF(filter_strength[3], 0, 6, 16, 9),
+	BPS_ABF(minmax_bls, 0, 7, 20, 12),
+	BPS_ABF(minmax_max_shift, 0, 7, 0, 4),
+	BPS_ABF(minmax_min_shift, 0, 7, 16, 4),
+	BPS_ABF(minmax_offset, 0, 7, 4, 12),
+	BPS_ABF(bx, 1, 8, 0, 14),
+	BPS_ABF(by, 1, 8, 16, 14),
+	BPS_ABF(r_square_scale, 0, 10, 4, 7),
+	BPS_ABF(r_square_shift, 0, 10, 0, 4),
+	BPS_ABF(rnr_anchor[0], 0, 11, 0, 12),
+	BPS_ABF(rnr_anchor[1], 0, 11, 16, 12),
+	BPS_ABF(rnr_anchor[2], 0, 12, 0, 12),
+	BPS_ABF(rnr_anchor[3], 0, 12, 16, 12),
+	BPS_ABF(rnr_base0[0], 0, 13, 0, 12),
+	BPS_ABF(rnr_base0[1], 0, 13, 16, 12),
+	BPS_ABF(rnr_base0[2], 0, 14, 0, 12),
+	BPS_ABF(rnr_base0[3], 0, 14, 16, 12),
+	BPS_ABF(rnr_slope0[0], 0, 15, 0, 12),
+	BPS_ABF(rnr_slope0[1], 0, 15, 16, 12),
+	BPS_ABF(rnr_slope0[2], 0, 16, 0, 12),
+	BPS_ABF(rnr_slope0[3], 0, 16, 16, 12),
+	BPS_ABF(rnr_shift0[0], 0, 17, 0, 4),
+	BPS_ABF(rnr_shift0[1], 0, 17, 4, 4),
+	BPS_ABF(rnr_shift0[2], 0, 17, 8, 4),
+	BPS_ABF(rnr_shift0[3], 0, 17, 12, 4),
+	BPS_ABF(rnr_shift1[0], 0, 17, 16, 4),
+	BPS_ABF(rnr_shift1[1], 0, 17, 20, 4),
+	BPS_ABF(rnr_shift1[2], 0, 17, 24, 4),
+	BPS_ABF(rnr_shift1[3], 0, 17, 28, 4),
+	BPS_ABF(rnr_base1[0], 0, 18, 0, 9),
+	BPS_ABF(rnr_base1[1], 0, 18, 16, 9),
+	BPS_ABF(rnr_base1[2], 0, 19, 0, 9),
+	BPS_ABF(rnr_base1[3], 0, 19, 16, 9),
+	BPS_ABF(rnr_slope1[0], 1, 20, 0, 10),
+	BPS_ABF(rnr_slope1[1], 1, 20, 16, 10),
+	BPS_ABF(rnr_slope1[2], 1, 21, 0, 10),
+	BPS_ABF(rnr_slope1[3], 1, 21, 16, 10),
+	BPS_ABF(nprsv_anchor[0], 0, 22, 0, 12),
+	BPS_ABF(nprsv_anchor[1], 0, 22, 16, 12),
+	BPS_ABF(nprsv_anchor[2], 0, 23, 0, 12),
+	BPS_ABF(nprsv_anchor[3], 0, 23, 16, 12),
+	BPS_ABF(nprsv_base[0][0], 0, 24, 0, 9),
+	BPS_ABF(nprsv_base[0][1], 0, 24, 16, 9),
+	BPS_ABF(nprsv_base[0][2], 0, 25, 0, 9),
+	BPS_ABF(nprsv_base[0][3], 0, 25, 16, 9),
+	BPS_ABF(nprsv_base[1][0], 0, 29, 0, 9),
+	BPS_ABF(nprsv_base[1][1], 0, 29, 16, 9),
+	BPS_ABF(nprsv_base[1][2], 0, 30, 0, 9),
+	BPS_ABF(nprsv_base[1][3], 0, 30, 16, 9),
+	BPS_ABF(nprsv_slope[0][0], 1, 26, 0, 10),
+	BPS_ABF(nprsv_slope[0][1], 1, 26, 16, 10),
+	BPS_ABF(nprsv_slope[0][2], 1, 27, 0, 10),
+	BPS_ABF(nprsv_slope[0][3], 1, 27, 16, 10),
+	BPS_ABF(nprsv_slope[1][0], 1, 31, 0, 10),
+	BPS_ABF(nprsv_slope[1][1], 1, 31, 16, 10),
+	BPS_ABF(nprsv_slope[1][2], 1, 32, 0, 10),
+	BPS_ABF(nprsv_slope[1][3], 1, 32, 16, 10),
+	BPS_ABF(nprsv_shift[0][0], 0, 28, 0, 4),
+	BPS_ABF(nprsv_shift[0][1], 0, 28, 4, 4),
+	BPS_ABF(nprsv_shift[0][2], 0, 28, 8, 4),
+	BPS_ABF(nprsv_shift[0][3], 0, 28, 12, 4),
+	BPS_ABF(nprsv_shift[1][0], 0, 28, 16, 4),
+	BPS_ABF(nprsv_shift[1][1], 0, 28, 20, 4),
+	BPS_ABF(nprsv_shift[1][2], 0, 28, 24, 4),
+	BPS_ABF(nprsv_shift[1][3], 0, 28, 28, 4),
+	BPS_ABF(activity_factor0, 0, 33, 0, 13),
+	BPS_ABF(activity_factor1, 0, 33, 16, 13),
+	BPS_ABF(activity_threshold0, 0, 34, 0, 13),
+	BPS_ABF(activity_threshold1, 0, 34, 16, 12),
+	BPS_ABF(activity_smooth_threshold0, 0, 35, 0, 8),
+	BPS_ABF(activity_smooth_threshold1, 0, 35, 8, 8),
+	BPS_ABF(dark_threshold, 0, 35, 16, 12),
+	BPS_ABF(gr_ratio, 0, 36, 0, 12),
+	BPS_ABF(rg_ratio, 0, 36, 16, 12),
+	BPS_ABF(bg_ratio, 0, 37, 16, 12),
+	BPS_ABF(gb_ratio, 0, 37, 0, 12),
+	BPS_ABF(br_ratio, 0, 38, 16, 12),
+	BPS_ABF(rb_ratio, 0, 38, 0, 12),
+	BPS_ABF(edge_count_low, 0, 39, 16, 5),
+	BPS_ABF(edge_detect_threshold, 0, 39, 0, 4),
+	BPS_ABF(edge_detect_noise_scalar, 0, 39, 4, 12),
+	BPS_ABF(edge_smooth_strength, 0, 39, 24, 7),
+	BPS_ABF(edge_smooth_noise_scalar[0], 0, 40, 16, 12),
+	BPS_ABF(edge_smooth_noise_scalar[1], 0, 40, 0, 12),
+	BPS_ABF(edge_smooth_noise_scalar[2], 0, 41, 0, 12),
+	BPS_ABF(edge_smooth_noise_scalar[3], 0, 41, 16, 12),
+};
+
+static const u32 bps_hnr_config_mask[22] = {
+	0x00ff7ff7, 0x000003ff, 0x0ff3ffff, 0x0fffffff, 0xffffffff,
+	0x03ff03ff, 0x03ff03ff, 0x03ff03ff, 0x03ff03ff, 0x03ff03ff, 0x03ff03ff,
+	0x07ff000f, 0x07ff000f, 0x07ff000f, 0x07ff000f, 0x07ff000f, 0x07ff000f,
+	0x3fff3fff, 0x0fffffff, 0x00007f0f, 0x0007ffff, 0x0003333f,
+};
 
 int icp_bps_template_check(const void *data, size_t size)
 {
@@ -154,6 +311,94 @@ static bool bps_gamma_valid(const u16 *t)
 	return t[64] <= 1024;
 }
 
+static s32 bps_abf_get(const struct icp_bps_abf *a,
+		       const struct bps_abf_field *f)
+{
+	const void *m = (const u8 *)a + f->member;
+
+	if (!f->member)
+		return *(const u32 *)m;
+	return f->sign ? *(const s16 *)m : *(const u16 *)m;
+}
+
+static bool bps_u8_in(const u8 *v, size_t n, u8 max)
+{
+	while (n--)
+		if (v[n] > max)
+			return false;
+	return true;
+}
+
+static bool bps_abf_valid(const struct icp_bps_abf *a)
+{
+	unsigned int i;
+
+	for (i = 0; i < ARRAY_SIZE(bps_abf_fields); i++) {
+		const struct bps_abf_field *f = &bps_abf_fields[i];
+		s32 v = bps_abf_get(a, f);
+		s32 min = f->sign ? -(s32)BIT(f->width - 1) : 0;
+		s32 max = f->sign ? BIT(f->width - 1) - 1 : BIT(f->width) - 1;
+
+		if (v < min || v > max)
+			return false;
+	}
+	return bps_in(a->noise, ARRAY_SIZE(a->noise), 0, 511) &&
+	       bps_in(a->activity, ARRAY_SIZE(a->activity), 0, 511) &&
+	       bps_in(a->dark, ARRAY_SIZE(a->dark), 0, 256);
+}
+
+static bool bps_hnr_valid(const struct icp_bps_hnr *h)
+{
+	unsigned int i;
+
+	for (i = 0; i < ARRAY_SIZE(h->config); i++)
+		if (h->config[i] & ~bps_hnr_config_mask[i])
+			return false;
+	return bps_u8_in(h->lnr, ARRAY_SIZE(h->lnr), 63) &&
+	       bps_u8_in(h->fnr_gain, ARRAY_SIZE(h->fnr_gain), 63) &&
+	       bps_u8_in(h->fnr_ac, ARRAY_SIZE(h->fnr_ac), 63) &&
+	       bps_u8_in(h->snr, ARRAY_SIZE(h->snr), 31) &&
+	       bps_u8_in(h->blend_snr, ARRAY_SIZE(h->blend_snr), 31) &&
+	       bps_u8_in(h->cnr_gain, ARRAY_SIZE(h->cnr_gain), 63) &&
+	       h->smoothing <= 3;
+}
+
+/* The blocks that struct icp_bps_params gained after the first seven */
+static int bps_params_check_more(const struct icp_bps_params *p)
+{
+	const struct icp_bps_pdpc *d = &p->pdpc;
+	const struct icp_bps_gic *g = &p->gic;
+	unsigned int i;
+
+	if (p->valid & ICP_BPS_SET_LSC &&
+	    !bps_in(&p->lsc.gain[0][0], 4 * 221, 1024, 8191))
+		return -ERANGE;
+	if (p->valid & ICP_BPS_SET_BLS &&
+	    (p->bls.offset > 16383 || p->bls.scale > 0x1ffff ||
+	     !bps_in(p->bls.threshold, 4, 0, 16383)))
+		return -ERANGE;
+	if (p->valid & ICP_BPS_SET_GTM)
+		for (i = 0; i < 64; i++)
+			if (p->gtm.base[i] > 0x3ffff ||
+			    p->gtm.slope[i] < -(s32)BIT(25) ||
+			    p->gtm.slope[i] >= (s32)BIT(25))
+				return -ERANGE;
+	if (p->valid & ICP_BPS_SET_ABF && !bps_abf_valid(&p->abf))
+		return -ERANGE;
+	if (p->valid & ICP_BPS_SET_PDPC &&
+	    (d->v0 > 255 || d->v1 > 255 || d->v4 > 16383 || d->v5 > 16383 ||
+	     d->v6 > 16383 || d->v7 > 16383 || d->v8 > 16383 ||
+	     d->v11 > 16383 || d->cross > 1))
+		return -ERANGE;
+	if (p->valid & ICP_BPS_SET_GIC &&
+	    (g->strength > 256 || g->scale > 1023 || g->offset > 16383 ||
+	     g->pnr > 256 || !bps_in(g->noise, ARRAY_SIZE(g->noise), 0, 2048)))
+		return -ERANGE;
+	if (p->valid & ICP_BPS_SET_HNR && !bps_hnr_valid(&p->hnr))
+		return -ERANGE;
+	return 0;
+}
+
 static int bps_params_check(const struct icp_bps_params *p)
 {
 	const struct icp_bps_demosaic *d = &p->demosaic;
@@ -196,7 +441,7 @@ static int bps_params_check(const struct icp_bps_params *p)
 	    (!bps_gamma_valid(p->gamma.g) || !bps_gamma_valid(p->gamma.b) ||
 	     !bps_gamma_valid(p->gamma.r)))
 		return -ERANGE;
-	return 0;
+	return bps_params_check_more(p);
 }
 
 static int bps_addr_check(u32 iova, u32 size)
@@ -317,6 +562,166 @@ static void bps_pack_luts(u8 *lut, const struct icp_bps_params *p)
 	}
 }
 
+/* @n bytes, @per_word to a word, LSB first at @shift bits each */
+static void bps_join(u32 *w, const u8 *v, unsigned int n,
+		     unsigned int per_word, unsigned int shift)
+{
+	unsigned int i;
+
+	for (i = 0; i < n; i++) {
+		if (!(i % per_word))
+			w[i / per_word] = 0;
+		w[i / per_word] |= (u32)v[i] << (shift * (i % per_word));
+	}
+}
+
+static void bps_pack_regs_more(u32 *r, const struct icp_bps_params *p)
+{
+	unsigned int i;
+
+	if (p->valid & ICP_BPS_SET_ABF) {
+		memset(&r[BPS_REG_ABF], 0, 42 * sizeof(*r));
+		for (i = 0; i < ARRAY_SIZE(bps_abf_fields); i++) {
+			const struct bps_abf_field *f = &bps_abf_fields[i];
+			u32 v = bps_abf_get(&p->abf, f);
+
+			r[BPS_REG_ABF + f->reg] |=
+				(v & GENMASK(f->width - 1, 0)) << f->shift;
+		}
+	}
+	if (p->valid & ICP_BPS_SET_BLS) {
+		const struct icp_bps_bls *b = &p->bls;
+
+		r[BPS_REG_BLS] = b->threshold[1] | (u32)b->threshold[2] << 16;
+		r[BPS_REG_BLS + 1] = b->threshold[0] |
+				     (u32)b->threshold[3] << 16;
+		r[BPS_REG_BLS + 2] = b->offset;
+		r[BPS_REG_BLS + 3] = b->scale;
+		r[BPS_REG_PDPC_BLACK] = min_t(u32, b->offset, 4095);
+	}
+	if (p->valid & ICP_BPS_SET_PDPC) {
+		const struct icp_bps_pdpc *d = &p->pdpc;
+
+		r[BPS_REG_PDPC] = d->v1 | (u32)d->v0 << 8 | (u32)d->v8 << 16;
+		r[BPS_REG_PDPC + 1] = d->v4 | (u32)d->v5 << 16;
+		r[BPS_REG_PDPC_2] = d->v6 | (u32)d->v7 << 16;
+		r[BPS_REG_PDPC_2 + 1] = d->v11;
+	}
+	if (p->valid & ICP_BPS_SET_GIC) {
+		r[BPS_REG_GIC] = p->gic.strength | (u32)p->gic.scale << 16;
+		r[BPS_REG_GIC + 1] = p->gic.offset;
+		r[BPS_REG_GIC_PNR] = p->gic.pnr;
+	}
+	if (p->valid & ICP_BPS_SET_HNR) {
+		const struct icp_bps_hnr *h = &p->hnr;
+
+		bps_join(&r[BPS_REG_HNR], h->nr_gain, 33, 4, 8);
+		r[BPS_REG_HNR + 9] = h->config[0];
+		r[BPS_REG_HNR + 10] = h->config[1];
+		bps_join(&r[BPS_REG_HNR + 11], h->cnr_gain, 25, 5, 6);
+		for (i = 0; i < 3; i++)
+			r[BPS_REG_HNR + 16 + i] = h->config[2 + i];
+		r[BPS_REG_HNR + 16] |= (u32)h->smoothing << 28;
+		for (i = 0; i < 17; i++)
+			r[BPS_REG_HNR_2 + i] = h->config[5 + i];
+	}
+}
+
+/* A knot in the low bits, its successor (the last one: itself) above */
+static void bps_pair_lut(u8 *w, const u8 *v, unsigned int n,
+			 unsigned int shift)
+{
+	unsigned int i;
+
+	for (i = 0; i < n; i++, w += 4)
+		put_unaligned_le32(v[i] | (u32)v[min(i + 1, n - 1)] << shift,
+				   w);
+}
+
+static void bps_pack_luts_more(u8 *lut, const struct icp_bps_params *p)
+{
+	unsigned int i;
+
+	if (p->valid & ICP_BPS_SET_ABF) {
+		const struct icp_bps_abf *a = &p->abf;
+		u8 *w = lut + bps_dmi[BPS_DMI_ABF].at;
+
+		/* the noise table goes up twice; a falling step saturates */
+		for (i = 0; i < 64; i++, w += 4) {
+			u32 delta = min_t(u32, a->noise[i + 1] - a->noise[i],
+					  511);
+			u32 v = a->noise[i] | delta << 9;
+
+			put_unaligned_le32(v, w);
+			put_unaligned_le32(v, lut + bps_dmi[BPS_DMI_ABF + 1].at +
+					      4 * i);
+		}
+		for (i = 0; i < ARRAY_SIZE(a->activity); i++)
+			put_unaligned_le32(a->activity[i],
+					   lut + bps_dmi[BPS_DMI_ABF + 2].at +
+					   4 * i);
+		for (i = 0; i < ARRAY_SIZE(a->dark); i++)
+			put_unaligned_le32(a->dark[i],
+					   lut + bps_dmi[BPS_DMI_ABF + 3].at +
+					   4 * i);
+	}
+	if (p->valid & ICP_BPS_SET_GIC) {
+		const u16 *n = p->gic.noise;
+		u8 *w = lut + bps_dmi[BPS_DMI_GIC].at;
+
+		for (i = 0; i < 64; i++, w += 4)
+			put_unaligned_le32(n[i] |
+					   (u32)((n[i + 1] - n[i]) & 0x3fff) << 14, w);
+	}
+	if (p->valid & ICP_BPS_SET_LSC) {
+		u8 *rg = lut + bps_dmi[BPS_DMI_LSC].at;
+		u8 *bg = lut + bps_dmi[BPS_DMI_LSC + 1].at;
+
+		/* R | Gr << 13 and B | Gb << 13 */
+		for (i = 0; i < 221; i++, rg += 4, bg += 4) {
+			put_unaligned_le32(p->lsc.gain[0][i] |
+					   (u32)p->lsc.gain[1][i] << 13, rg);
+			put_unaligned_le32(p->lsc.gain[3][i] |
+					   (u32)p->lsc.gain[2][i] << 13, bg);
+		}
+	}
+	if (p->valid & ICP_BPS_SET_GTM) {
+		u8 *w = lut + bps_dmi[BPS_DMI_GTM].at;
+
+		for (i = 0; i < 64; i++, w += 8) {
+			u64 v = p->gtm.base[i] |
+				(u64)(p->gtm.slope[i] & GENMASK(25, 0)) << 18;
+
+			put_unaligned_le64(v, w);
+		}
+	}
+	if (p->valid & ICP_BPS_SET_HNR) {
+		const struct icp_bps_hnr *h = &p->hnr;
+		u8 *w = lut + bps_dmi[BPS_DMI_HNR + 1].at;
+
+		bps_pair_lut(lut + bps_dmi[BPS_DMI_HNR].at, h->lnr, 33, 6);
+		for (i = 0; i < 17; i++, w += 4) {
+			unsigned int next = min(i + 1, 16U);
+			u32 gain = h->fnr_gain[i] |
+				   (u32)h->fnr_gain[next] << 6;
+			u32 clamp = h->fnr_clamp[i] |
+				    (u32)h->fnr_clamp[next] << 8;
+
+			put_unaligned_le32(gain << 16 | clamp, w);
+		}
+		bps_pair_lut(lut + bps_dmi[BPS_DMI_HNR + 2].at, h->fnr_ac, 17, 6);
+		bps_pair_lut(lut + bps_dmi[BPS_DMI_HNR + 4].at, h->blend_lnr, 17, 8);
+		for (i = 0; i < 17; i++) {
+			put_unaligned_le32(h->snr[i],
+					   lut + bps_dmi[BPS_DMI_HNR + 3].at +
+					   4 * i);
+			put_unaligned_le32(h->blend_snr[i],
+					   lut + bps_dmi[BPS_DMI_HNR + 5].at +
+					   4 * i);
+		}
+	}
+}
+
 static void bps_frame(__le32 *f, const struct icp_bps_addrs *a)
 {
 	unsigned int i;
@@ -389,9 +794,14 @@ int icp_bps_build(const struct icp_bps_template *tmpl,
 						  BPS_IQ_DEMOSAIC + 4 * i);
 	}
 
+	if (params->valid & ICP_BPS_SET_PDPC)
+		put_unaligned_le32(params->pdpc.cross,
+				   fw + ICP_BPS_IQ_AT + BPS_IQ_PDPC_CROSS);
+
 	for (i = 0; i < ICP_BPS_REG_WORDS; i++)
 		regs[i] = le32_to_cpu(tmpl->regs[i]);
 	bps_pack_regs(regs, params);
+	bps_pack_regs_more(regs, params);
 	memset(cdm, 0, ICP_BPS_CDM_SIZE);
 	for (i = 0, n = 0, at = 0; i < ARRAY_SIZE(bps_reg_blocks); i++) {
 		unsigned int j;
@@ -413,6 +823,7 @@ int icp_bps_build(const struct icp_bps_template *tmpl,
 		*dmi++ = cpu_to_le32((u32)bps_dmi[i].sel << 24 | bps_dmi[i].cfg);
 	}
 	bps_pack_luts(lut, params);
+	bps_pack_luts_more(lut, params);
 	return 0;
 }
 

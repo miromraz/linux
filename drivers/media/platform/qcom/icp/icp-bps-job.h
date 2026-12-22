@@ -71,8 +71,9 @@ struct icp_bps_template {
 
 /*
  * Per-block field values in hardware fixed point. A block whose bit is clear
- * in @valid keeps the template value, as do the blocks with no struct here
- * (BLS, PDPC, GIC, ABF, LSC, GTM, HNR). Out-of-range fields are rejected.
+ * in @valid keeps the template value. The LSC grid registers and the geometry
+ * and policy words of GIC and HNR always come from the template.
+ * Out-of-range fields are rejected.
  * The layout has no implicit padding, so it can back compound controls.
  */
 #define ICP_BPS_SET_WB		BIT(0)
@@ -82,7 +83,14 @@ struct icp_bps_template {
 #define ICP_BPS_SET_CST		BIT(4)
 #define ICP_BPS_SET_LIN		BIT(5)
 #define ICP_BPS_SET_GAMMA	BIT(6)
-#define ICP_BPS_SET_ALL		GENMASK(6, 0)
+#define ICP_BPS_SET_LSC		BIT(7)
+#define ICP_BPS_SET_BLS		BIT(8)
+#define ICP_BPS_SET_GTM		BIT(9)
+#define ICP_BPS_SET_ABF		BIT(10)
+#define ICP_BPS_SET_PDPC	BIT(11)
+#define ICP_BPS_SET_GIC		BIT(12)
+#define ICP_BPS_SET_HNR		BIT(13)
+#define ICP_BPS_SET_ALL		GENMASK(13, 0)
 
 struct icp_bps_wb {
 	u16 r, g, b;		/* Q10, 1..32767 */
@@ -128,6 +136,106 @@ struct icp_bps_gamma {		/* 65 knots, 0..1023 (last: 1024) */
 	u16 reserved;
 };
 
+struct icp_bps_lsc {		/* 17x13 meshes R, Gr, Gb, B; Q10, 1024..8191 */
+	u16 gain[4][221];
+};
+
+struct icp_bps_bls {		/* black level; also subtracted by PDPC */
+	u16 offset;		/* 14 bit */
+	u16 reserved;
+	u32 scale;		/* Q11, 17 bit */
+	u16 threshold[4];	/* R, Gr, Gb, B; 14 bit */
+};
+
+struct icp_bps_gtm {		/* 64 LUT entries */
+	u32 base[64];		/* 18 bit */
+	s32 slope[64];		/* 26 bit */
+};
+
+/* Fields of the 42 ABF registers 0x2268..0x230c, then the three LUTs */
+struct icp_bps_abf {
+	u32 r_square_init;
+	u16 edge_softness[4];
+	u16 distance_level[3][6];
+	u16 curve_offset[4];
+	u16 filter_strength[4];
+	u16 minmax_bls;
+	u16 minmax_max_shift;
+	u16 minmax_min_shift;
+	u16 minmax_offset;
+	s16 bx;
+	s16 by;
+	u16 r_square_scale;
+	u16 r_square_shift;
+	u16 rnr_anchor[4];
+	u16 rnr_base0[4];
+	u16 rnr_slope0[4];
+	u16 rnr_shift0[4];
+	u16 rnr_shift1[4];
+	u16 rnr_base1[4];
+	s16 rnr_slope1[4];
+	u16 nprsv_anchor[4];
+	u16 nprsv_base[2][4];
+	s16 nprsv_slope[2][4];
+	u16 nprsv_shift[2][4];
+	u16 activity_factor0;
+	u16 activity_factor1;
+	u16 activity_threshold0;
+	u16 activity_threshold1;
+	u16 activity_smooth_threshold0;
+	u16 activity_smooth_threshold1;
+	u16 dark_threshold;
+	u16 gr_ratio;
+	u16 rg_ratio;
+	u16 bg_ratio;
+	u16 gb_ratio;
+	u16 br_ratio;
+	u16 rb_ratio;
+	u16 edge_count_low;
+	u16 edge_detect_threshold;
+	u16 edge_detect_noise_scalar;
+	u16 edge_smooth_strength;
+	u16 edge_smooth_noise_scalar[4];
+	u16 noise[65];
+	u16 activity[32];
+	u16 dark[42];
+};
+
+struct icp_bps_pdpc {		/* named by tuning value index */
+	u16 v0, v1;		/* 8 bit */
+	u16 v4, v5, v6, v7, v8, v11;	/* 14 bit */
+	u16 cross;		/* 0 or 1 */
+	u16 reserved;
+};
+
+struct icp_bps_gic {
+	u16 strength;		/* Q8, <= 256 */
+	u16 scale;		/* Q6, 10 bit */
+	u16 offset;		/* 14 bit */
+	u16 pnr;		/* Q8, <= 256 */
+	u16 noise[65];		/* Q2, <= 2048 */
+	u16 reserved;
+};
+
+struct icp_bps_hnr {
+	/*
+	 * Non-face configuration registers 0x3c8c, 0x3c90, 0x3ca8..0x3cb0 and
+	 * 0x3ce4..0x3d24 as words; bits outside the known fields are rejected.
+	 */
+	u32 config[22];
+	u8 lnr[33];		/* 6 bit */
+	u8 fnr_gain[17];	/* 6 bit */
+	u8 fnr_clamp[17];
+	u8 fnr_ac[17];		/* 6 bit */
+	u8 snr[17];		/* 5 bit */
+	u8 blend_lnr[17];
+	u8 blend_snr[17];	/* 5 bit */
+	u8 nr_gain[33];
+	u8 cnr_gain[25];	/* 6 bit */
+	u8 smoothing;		/* 0x3ca8 bits 29:28, firmware policy */
+	u8 reserved[2];
+};
+
 struct icp_bps_params {
 	u32 valid;		/* ICP_BPS_SET_* */
 	struct icp_bps_wb wb;
@@ -137,6 +245,13 @@ struct icp_bps_params {
 	struct icp_bps_cst cst;
 	struct icp_bps_lin lin;
 	struct icp_bps_gamma gamma;
+	struct icp_bps_lsc lsc;
+	struct icp_bps_bls bls;
+	struct icp_bps_gtm gtm;
+	struct icp_bps_abf abf;
+	struct icp_bps_pdpc pdpc;
+	struct icp_bps_gic gic;
+	struct icp_bps_hnr hnr;
 };
 
 /* Device addresses, page aligned. Kernel owned. */
