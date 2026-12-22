@@ -124,6 +124,7 @@ struct mtk_enc_params {
  *
  * @q_mutex: vb2_queue mutex.
  * @vpu_inst: vpu instance pointer.
+ * @sequence: sequence number of the next buffer of each queue, indexed like @q_data
  */
 struct mtk_vcodec_enc_ctx {
 	enum mtk_instance_type type;
@@ -158,6 +159,7 @@ struct mtk_vcodec_enc_ctx {
 
 	struct mutex q_mutex;
 	void *vpu_inst;
+	u32 sequence[2];
 };
 
 /**
