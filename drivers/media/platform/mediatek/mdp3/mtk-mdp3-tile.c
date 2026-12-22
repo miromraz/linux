@@ -5,7 +5,7 @@
  * MT8183 has the SCP firmware compute the per-tile register values
  * (struct img_config); MT6797 has no such firmware, so this file computes
  * them in the kernel for the path RDMA0 -> RSZ0 -> WROT0: one row of
- * full-height vertical stripes, no crop.
+ * full-height vertical stripes.
  *
  * The tile rules (tile width limits, scaler flags, corner-aligned sampling,
  * WROT rotation/flip addressing) follow the vendor MT6797 libdpframework.
@@ -151,7 +151,8 @@ static void tile_rsz_axis(u32 n_in, u32 n_out, struct tile_scl *s)
 /*
  * The scaler's back functions give the input window that an output window
  * needs, the forward functions the last output column an input window gives
- * and the offset of the first one. There is no crop, so both start at 0.
+ * and the offset of the first one. Input positions count from the start of
+ * the crop rectangle.
  */
 static void back_6tap(const struct tile_scl *a, s64 os, s64 oe, s64 in_max,
 		      s64 *i_s, s64 *i_e)
@@ -252,12 +253,14 @@ static s32 align_down_end(s32 xe, s32 c)
 
 /*
  * One tile along one axis: backward from the WROT output window to the RDMA
- * input window, then forward again.
+ * input window, then forward again. RDMA reads whole chroma samples (rc
+ * pixels) and drops what is outside the crop rectangle, so that the scaler
+ * only sees the rectangle.
  * A cap of 0 means no cap.
  */
 static void tile_axis(const struct tile_frame *fr, const struct tile_scl *a,
-		      s32 xs_out, s32 full_in, s32 full_out, s32 cap_wrot,
-		      s32 wc, s32 cap_prz, s32 cap_rdma, s32 rc,
+		      s32 xs_out, s32 crop_s, s32 full_in, s32 full_out,
+		      s32 cap_wrot, s32 wc, s32 cap_prz, s32 cap_rdma, s32 rc,
 		      struct tile_win *w)
 {
 	s64 p_is, p_ie, f_p_oe;
@@ -282,32 +285,32 @@ static void tile_axis(const struct tile_frame *fr, const struct tile_scl *a,
 	} else {
 		back_cub_acc(a, p_os, p_oe, full_in - 1, &p_is, &p_ie);
 	}
-	r_os = p_is;
-	r_oe = p_ie;
+	r_os = crop_s + p_is;
+	r_oe = crop_s + p_ie;
 	r_is = r_os - r_os % rc;			/* pre_x alignment */
 	r_ie = r_oe + (rc - (r_oe + 1) % rc) % rc;
-	r_ie = min(r_ie, full_in - 1);
 	if (cap_rdma && r_is + cap_rdma <= r_ie)	/* post_x input cap */
 		r_ie = align_down_end(r_is + cap_rdma - 1, rc);
 
 	/* forward: RDMA, PRZ, WROT */
 	w->r_is = r_is;
 	w->r_ie = r_ie;
-	w->r_os = max(r_is, r_os);
-	w->rbias = w->r_os - r_is;
+	w->r_os = r_os;
+	w->rbias = r_os - r_is;
 	w->r_oe = min(r_ie, r_oe);
+	p_ie = w->r_oe - crop_s;
 	if (fr->bypass) {
-		f_p_oe = w->r_oe;
+		f_p_oe = p_ie;
 		w->off = 0;
 		w->sp = 0;
 	} else if (a->mode == 0) {
-		f_p_oe = fwd_6tap(a, w->r_os, w->r_oe, full_in - 1,
+		f_p_oe = fwd_6tap(a, p_is, p_ie, full_in - 1,
 				  full_out - 1, p_os, w);
 	} else if (a->mode == 1) {
-		f_p_oe = fwd_src_acc(a, w->r_os, w->r_oe, full_in - 1,
+		f_p_oe = fwd_src_acc(a, p_is, p_ie, full_in - 1,
 				     full_out - 1, p_os, w);
 	} else {
-		f_p_oe = fwd_cub_acc(a, w->r_os, w->r_oe, full_in - 1,
+		f_p_oe = fwd_cub_acc(a, p_is, p_ie, full_in - 1,
 				     full_out - 1, p_os, w);
 	}
 	w->p_os = p_os;
@@ -418,7 +421,8 @@ int mdp_tile_gen_config(const struct img_ipi_frameparam *param,
 	struct tile_fmt sf, df;
 	struct tile_frame fr;
 	struct tile_win xa, ya;
-	s32 src_w = ib->format.width, src_h = ib->format.height;
+	const struct img_crop *crop = &out->crop;
+	s32 src_w = crop->width, src_h = crop->height;
 	s32 dst_w = ob->format.width, dst_h = ob->format.height;
 	s32 pw, ph, wc, rc, xs;
 	u32 rot = out->rotation, prof, i, n = 0;
@@ -433,14 +437,13 @@ int mdp_tile_gen_config(const struct img_ipi_frameparam *param,
 	if (rot != 0 && rot != 90 && rot != 180 && rot != 270)
 		return -EINVAL;
 	if (src_w < 1 || src_h < 1 || dst_w < 1 || dst_h < 1 ||
-	    src_w > TILE_MAXDIM || src_h > TILE_MAXDIM ||
+	    ib->format.width > TILE_MAXDIM || ib->format.height > TILE_MAXDIM ||
 	    dst_w > TILE_MAXDIM || dst_h > TILE_MAXDIM)
 		return -EINVAL;
-	/* no crop yet: it would have to be split between RDMA and RSZ */
-	if (out->crop.left || out->crop.top || out->crop.width != src_w ||
-	    out->crop.height != src_h || out->crop.left_subpix ||
-	    out->crop.top_subpix || out->crop.width_subpix ||
-	    out->crop.height_subpix)
+	if (crop->left < 0 || crop->left + src_w > ib->format.width ||
+	    crop->top < 0 || crop->top + src_h > ib->format.height ||
+	    crop->left_subpix || crop->top_subpix ||
+	    crop->width_subpix || crop->height_subpix)
 		return -EINVAL;
 
 	sp0 = ib->format.plane_fmt[0].stride;
@@ -521,8 +524,8 @@ int mdp_tile_gen_config(const struct img_ipi_frameparam *param,
 	wrot->wrot.stride[2] = dp1;
 
 	/* vertical: one row of full-height stripes */
-	tile_axis(&fr, &fr.v, 0, src_h, ph, TILE_MAXDIM, wc, 0, TILE_MAXDIM,
-		  rc, &ya);
+	tile_axis(&fr, &fr.v, 0, crop->top, src_h, ph, TILE_MAXDIM, wc, 0,
+		  TILE_MAXDIM, rc, &ya);
 	if (ya.w_oe != ph - 1)
 		return -EINVAL;
 
@@ -536,8 +539,8 @@ int mdp_tile_gen_config(const struct img_ipi_frameparam *param,
 
 		if (n == TILE_MAX_SUBFRMS)
 			return -E2BIG;
-		tile_axis(&fr, &fr.h, xs, src_w, pw, fr.wrot_cap, wc,
-			  fr.prz_out_cap, fr.rdma_cap, rc, &xa);
+		tile_axis(&fr, &fr.h, xs, crop->left, src_w, pw, fr.wrot_cap,
+			  wc, fr.prz_out_cap, fr.rdma_cap, rc, &xa);
 		if (xa.w_oe < xs)
 			return -EINVAL;
 
