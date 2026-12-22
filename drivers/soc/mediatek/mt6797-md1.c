@@ -19,20 +19,26 @@
 #include <linux/io.h>
 #include <linux/ioport.h>
 #include <linux/jiffies.h>
+#include <linux/kthread.h>
 #include <linux/ktime.h>
 #include <linux/mfd/syscon.h>
+#include <linux/miscdevice.h>
 #include <linux/module.h>
 #include <linux/mutex.h>
 #include <linux/of.h>
 #include <linux/of_reserved_mem.h>
 #include <linux/platform_device.h>
 #include <linux/pm.h>
+#include <linux/poll.h>
 #include <linux/random.h>
 #include <linux/regmap.h>
 #include <linux/regulator/consumer.h>
 #include <linux/remoteproc.h>
+#include <linux/skbuff.h>
 #include <linux/slab.h>
+#include <linux/uaccess.h>
 #include <linux/unaligned.h>
+#include <linux/wait.h>
 
 /* vendor arch/arm64/boot/dts/mt6797.dtsi:1784-1792 */
 static const char * const mtk_md1_window_names[] = {
@@ -239,6 +245,30 @@ struct mtk_md1_image_info {
 	u32 domain_attr[3];	/* AP, MD, MD hardware */
 };
 
+/*
+ * What the modem asks the AP about each SIM hot-plug interrupt, in the order of
+ * the query types (vendor eccci/port_rpc.h:171-177).
+ */
+enum {
+	MTK_MD1_SIM_EINT_NUMBER,
+	MTK_MD1_SIM_DEBOUNCE_MS,
+	MTK_MD1_SIM_POLARITY,
+	MTK_MD1_SIM_SENSITIVITY,
+	MTK_MD1_SIM_SOCKET_TYPE,
+	MTK_MD1_SIM_DEDICATED,
+	MTK_MD1_SIM_SOURCE_PIN,
+	MTK_MD1_SIM_ATTRS,
+};
+
+/* vendor eccci/port_rpc.c:178-181. */
+#define MTK_MD1_SIMS			4
+
+struct mtk_md1_sim {
+	bool present;
+	u8 valid;			/* one bit per attribute */
+	s32 value[MTK_MD1_SIM_ATTRS];
+};
+
 struct mtk_md1;
 
 struct mtk_md1_ops {
@@ -320,6 +350,7 @@ struct mtk_md1 {
 	struct mutex power_lock;
 	struct mtk_md1_boot *boot;
 	struct rproc *rproc;
+	struct mtk_md1_sim sim[MTK_MD1_SIMS];
 };
 
 static bool mtk_md1_power_cycle;
@@ -1569,8 +1600,10 @@ unlock:
 /*
  * Staged boot up to handshake 2.  Writing "start" to the remoteproc runs the
  * stages up to the stage= parameter and holds there; "stop" (or unbind) undoes
- * them.  CLDMA is polled and no interrupt is requested.  Nothing here sends an
- * AT command or enables the radio.
+ * them.  CLDMA is polled and no interrupt is requested.  RPC requests are
+ * answered here and the file service channel is handed to user space.  There
+ * is no AT, data or SIM channel: nothing here asks the modem to register or
+ * transmit.
  *
  * "vendor" below is MediaTek's 3.18 kernel, drivers/misc/mediatek/.
  */
@@ -1642,6 +1675,7 @@ MODULE_PARM_DESC(trust_lk_image,
 #define MTK_CLDMA_UL_START_ADDR(q)	(0x04 + 4 * (q))
 #define MTK_CLDMA_UL_STATUS		0x50
 #define MTK_CLDMA_UL_START_CMD		0x54
+#define MTK_CLDMA_UL_RESUME_CMD		0x58
 #define MTK_CLDMA_UL_STOP_CMD		0x5c
 #define MTK_CLDMA_UL_ERROR		0x60
 #define MTK_CLDMA_UL_CFG		0x74
@@ -1659,8 +1693,9 @@ MODULE_PARM_DESC(trust_lk_image,
 #define MTK_CCIF_SRAM		0x100
 #define MTK_CCIF_SRAM_SIZE	0x200
 
-/* Control is queue 0, FS/RPC queue 1 (vendor modem_cldma.c queue mapping). */
+/* Control is queue 0, FS/RPC queue 1, both ways (vendor eccci/port_cfg.c). */
 #define MTK_MD1_RXQ		2
+#define MTK_MD1_TXQ		2
 #define MTK_MD1_RXD		4
 #define MTK_MD1_QMASK		GENMASK(MTK_MD1_RXQ - 1, 0)
 /* vendor ccci_bm.h: SKB_4K. */
@@ -1685,7 +1720,7 @@ static_assert(sizeof(struct mtk_md1_gpd) == 16);
 
 struct mtk_md1_dma {
 	struct mtk_md1_gpd rx[MTK_MD1_RXQ][MTK_MD1_RXD];
-	struct mtk_md1_gpd tx;
+	struct mtk_md1_gpd tx[MTK_MD1_TXQ];
 	u8 rxbuf[MTK_MD1_RXQ][MTK_MD1_RXD][MTK_MD1_BUF];
 	u8 txbuf[MTK_MD1_BUF];
 };
@@ -1700,6 +1735,12 @@ struct mtk_md1_ccci_header {
 
 #define MTK_CCCI_CONTROL_RX	0
 #define MTK_CCCI_CONTROL_TX	1
+/* vendor eccci/ccci_core.h channel numbers, eccci/port_cfg.c:48,65. */
+#define MTK_CCCI_FS_RX		14
+#define MTK_CCCI_FS_TX		15
+#define MTK_CCCI_RPC_RX		32
+#define MTK_CCCI_RPC_TX		33
+#define MTK_CCCI_TX_CHANNELS	(MTK_CCCI_RPC_TX + 1)
 #define MTK_CCCI_SEQ_ASSERT	BIT(15)
 #define MTK_CCCI_HS_MAGIC	0x5555ffff
 #define MTK_CCCI_MSG_HS		0
@@ -1709,6 +1750,34 @@ struct mtk_md1_ccci_header {
 #define MTK_CCCI_FEATURES	64
 /* Control messages to accept while waiting for a handshake one. */
 #define MTK_MD1_HS_MSGS		32
+/*
+ * A handshake wait restarts while file traffic flows, like the vendor's
+ * (eccci/ccci_fsm.c:232-235), but not for longer than this.
+ */
+#define MTK_MD1_HS_MS		10000
+#define MTK_MD1_HS_CAP_MS	120000
+
+/*
+ * vendor eccci/port_rpc.h:149-151 and :155-162 (status), ccci_ipc_msg_id and
+ * port_rpc.c:821,1097 (operations), port_rpc.c:1190 (request slots).
+ */
+#define MTK_CCCI_RPC_ARGS	6
+#define MTK_CCCI_RPC_PARAMS	2048
+#define MTK_CCCI_RPC_REPLY	0xffff0000
+#define MTK_CCCI_RPC_MAX_SLOT	2
+#define MTK_CCCI_RPC_EINT	0x4005
+#define MTK_CCCI_RPC_USIM2NFC	0x400a
+#define MTK_CCCI_RPC_NO_OP	(-1)
+#define MTK_CCCI_RPC_BAD_PARAM	(-2)
+#define MTK_CCCI_RPC_BAD_TYPE	(-14)
+#define MTK_CCCI_RPC_BAD_NAME	(-15)
+#define MTK_CCCI_RPC_REPLY_MAX	64
+
+/* FS request slots in the header's reserved word (INFERRED, ccci-fsd). */
+#define MTK_CCCI_FS_SLOTS	5
+#define MTK_MD1_FS_QLEN		64
+#define MTK_MD1_FS_OPEN		0
+#define MTK_MD1_FS_RESET	1
 
 #define MTK_CCCI_NOT_EXIST	0
 #define MTK_CCCI_NOT_SUPPORT	1
@@ -1762,6 +1831,19 @@ struct mtk_md1_boot {
 	unsigned int mpu_used;
 	unsigned int rx_next[MTK_MD1_RXQ];
 	struct mtk_md1_md_query query;
+	struct mutex tx_lock;		/* the transmit side, below */
+	bool tx_up;
+	unsigned long txq_started;
+	u16 tx_seq[MTK_CCCI_TX_CHANNELS];
+	bool ready;			/* handshake 2 done */
+	struct task_struct *rx_thread;
+	u8 *ctrl;			/* control message, rx_thread only */
+	u8 *rpc;			/* RPC request, the current poller's */
+	struct miscdevice fs;
+	struct sk_buff_head fs_rx;
+	wait_queue_head_t fs_wait;
+	unsigned long fs_flags;
+	bool fs_activity;
 	u32 lk_loaded;
 	bool image_no_map;
 	bool active;
@@ -2422,6 +2504,318 @@ static int mtk_md1_boot_power(struct mtk_md1 *md)
 	return mtk_md1_boot_protect_header(md, 2, MTK_MD1_MPU_FIRST_PERMISSION);
 }
 
+static void mtk_md1_rpc_put(u8 *out, size_t *off, const void *data, u32 len)
+{
+	put_unaligned_le32(len, out + *off);
+	memset(out + *off + 4, 0, ALIGN(len, 4));
+	memcpy(out + *off + 4, data, len);
+	*off += 4 + ALIGN(len, 4);
+}
+
+/* vendor eccci/port_rpc.c:162-307 get_eint_attr_DTSVal(). */
+static int mtk_md1_rpc_eint(const struct mtk_md1_sim *sim, const u8 *name,
+			    u32 name_len, u32 type, s32 *value)
+{
+	size_t len = strnlen(name, name_len);
+	char node[] = "MD1_SIM0_HOT_PLUG_EINT";
+	unsigned int i;
+
+	if (type >= MTK_MD1_SIM_ATTRS)
+		return MTK_CCCI_RPC_BAD_TYPE;
+	for (i = 0; i < MTK_MD1_SIMS; i++) {
+		node[7] = '1' + i;
+		if (!sim[i].present || len != strlen(node) ||
+		    memcmp(name, node, len))
+			continue;
+		if (!(sim[i].valid & BIT(type)))
+			return MTK_CCCI_RPC_BAD_TYPE;
+		*value = sim[i].value[type];
+		return 0;
+	}
+	return MTK_CCCI_RPC_BAD_NAME;
+}
+
+/*
+ * Answer one request on the RPC channel.  req is the whole CCCI packet, out
+ * holds MTK_CCCI_RPC_REPLY_MAX bytes.  Returns the reply length, or -EINVAL
+ * for a request too broken to answer.  Framing and replies are those of
+ * vendor eccci/port_rpc.c:1166-1250 and ccci_rpc_work_helper().
+ */
+static int mtk_md1_rpc_reply(const struct mtk_md1_sim *sim, const u8 *req,
+			     size_t len, u8 *out)
+{
+	struct mtk_md1_ccci_header hdr;
+	const size_t params = sizeof(hdr) + 8;
+	const u8 *arg[MTK_CCCI_RPC_ARGS];
+	u32 arg_len[MTK_CCCI_RPC_ARGS];
+	__le32 status, result;
+	size_t off = params;
+	u32 op, count, i;
+	s32 value = 0;
+	int ret;
+
+	if (len < params || len > params + MTK_CCCI_RPC_PARAMS)
+		return -EINVAL;
+	memcpy(&hdr, req, sizeof(hdr));
+	op = get_unaligned_le32(req + sizeof(hdr));
+	count = get_unaligned_le32(req + sizeof(hdr) + 4);
+	if (le32_to_cpu(hdr.reserved) > MTK_CCCI_RPC_MAX_SLOT ||
+	    count > MTK_CCCI_RPC_ARGS)
+		return -EINVAL;
+	for (i = 0; i < count; i++) {
+		if (off > len || len - off < 4)
+			return -EINVAL;
+		arg_len[i] = get_unaligned_le32(req + off);
+		off += 4;
+		if (arg_len[i] > len - off)
+			return -EINVAL;
+		arg[i] = req + off;
+		off += ALIGN(arg_len[i], 4);
+	}
+
+	off = params;
+	switch (op) {
+	case MTK_CCCI_RPC_EINT:
+		if (count < 3 || !arg_len[0] || arg_len[2] < 4)
+			ret = MTK_CCCI_RPC_BAD_PARAM;
+		else
+			ret = mtk_md1_rpc_eint(sim, arg[0], arg_len[0],
+					       get_unaligned_le32(arg[2]),
+					       &value);
+		status = cpu_to_le32(ret);
+		result = ret ? status : cpu_to_le32(value);
+		mtk_md1_rpc_put(out, &off, &status, sizeof(status));
+		mtk_md1_rpc_put(out, &off, &result, sizeof(result));
+		count = 2;
+		break;
+	case MTK_CCCI_RPC_USIM2NFC:
+		/* No NFC controller to tell: acknowledge and echo. */
+		ret = count == 1 && arg_len[0] ? 0 : MTK_CCCI_RPC_BAD_PARAM;
+		status = cpu_to_le32(ret);
+		mtk_md1_rpc_put(out, &off, &status, sizeof(status));
+		if (ret)
+			mtk_md1_rpc_put(out, &off, &status, sizeof(status));
+		else
+			mtk_md1_rpc_put(out, &off, arg[0], 1);
+		count = 2;
+		break;
+	default:
+		status = cpu_to_le32(MTK_CCCI_RPC_NO_OP);
+		mtk_md1_rpc_put(out, &off, &status, sizeof(status));
+		count = 1;
+		break;
+	}
+
+	hdr.data[1] = cpu_to_le32(off);
+	hdr.channel = cpu_to_le16(MTK_CCCI_RPC_TX);
+	memcpy(out, &hdr, sizeof(hdr));
+	put_unaligned_le32(op | MTK_CCCI_RPC_REPLY, out + sizeof(hdr));
+	put_unaligned_le32(count, out + sizeof(hdr) + 4);
+	return off;
+}
+
+/*
+ * Send one packet, CCCI header first, and wait until the engine has taken it.
+ * The sequence number is filled in here: vendor eccci/ccci_modem.h:160-176
+ * counts per channel and asks the modem to check it for the control channel,
+ * and for FS and RPC only until handshake 2.
+ */
+static int mtk_md1_send(struct mtk_md1 *md, struct mtk_md1_ccci_header *pkt,
+			size_t len)
+{
+	struct mtk_md1_boot *boot = md->boot;
+	unsigned int channel = le16_to_cpu(pkt->channel);
+	unsigned int q = channel == MTK_CCCI_CONTROL_TX ? 0 : 1;
+	void __iomem *pdn;
+	struct mtk_md1_gpd *gpd;
+	unsigned int i;
+	int ret = 0;
+	u16 seq;
+
+	mutex_lock(&boot->tx_lock);
+	if (!boot->tx_up) {
+		ret = -ENETDOWN;
+		goto unlock;
+	}
+	pdn = boot->win[MTK_MD1_WIN_PDN];
+	gpd = &boot->dma->tx[q];
+	seq = boot->tx_seq[channel]++ & ~MTK_CCCI_SEQ_ASSERT;
+	if (channel == MTK_CCCI_CONTROL_TX || !READ_ONCE(boot->ready))
+		seq |= MTK_CCCI_SEQ_ASSERT;
+	pkt->seq = cpu_to_le16(seq);
+	memcpy(boot->dma->txbuf, pkt, len);
+	gpd->len = cpu_to_le16(len);
+	gpd->tail = cpu_to_le16(1 << 8);
+	/* Buffer and length are visible before ownership moves. */
+	dma_wmb();
+	gpd->flags = MTK_MD1_GPD_TX_INIT | MTK_MD1_GPD_HWO;
+	/* Ownership is visible before the engine is started. */
+	wmb();
+	/* vendor modem_cldma.c: start a queue once, then resume it. */
+	writel(BIT(q), pdn + (__test_and_set_bit(q, &boot->txq_started) ?
+			      MTK_CLDMA_UL_RESUME_CMD : MTK_CLDMA_UL_START_CMD));
+	readl(pdn + MTK_CLDMA_UL_START_CMD);
+
+	for (i = 0; i < 100; i++) {
+		if (!(READ_ONCE(gpd->flags) & MTK_MD1_GPD_HWO))
+			goto unlock;
+		usleep_range(1000, 2000);
+	}
+	/* The engine may still read the buffer: send nothing more. */
+	boot->tx_up = false;
+	dev_err(md->dev, "channel %u message was not sent\n", channel);
+	ret = -ETIMEDOUT;
+unlock:
+	mutex_unlock(&boot->tx_lock);
+	return ret;
+}
+
+static void mtk_md1_rpc(struct mtk_md1 *md, const u8 *req, size_t len)
+{
+	__le32 out[MTK_CCCI_RPC_REPLY_MAX / 4];
+	int ret;
+
+	ret = mtk_md1_rpc_reply(md->sim, req, len, (u8 *)out);
+	if (ret < 0) {
+		dev_warn_ratelimited(md->dev, "malformed RPC request, len %zu\n",
+				     len);
+		return;
+	}
+	dev_info(md->dev, "RPC op %#x: status %d\n",
+		 get_unaligned_le32(req + sizeof(struct mtk_md1_ccci_header)),
+		 (s32)get_unaligned_le32((u8 *)out +
+					 sizeof(struct mtk_md1_ccci_header) + 12));
+	ret = mtk_md1_send(md, (struct mtk_md1_ccci_header *)out, ret);
+	if (ret)
+		dev_warn(md->dev, "RPC reply not sent: %d\n", ret);
+}
+
+/*
+ * The file service channel goes to user space, one CCCI packet per read or
+ * write.  The WWAN core has no port type for a service the modem calls on the
+ * host, and ModemManager must not probe one, so this is a misc device.
+ */
+static void mtk_md1_fs_rx(struct mtk_md1 *md, const void *data, size_t len)
+{
+	struct mtk_md1_boot *boot = md->boot;
+	struct sk_buff *skb;
+
+	if (skb_queue_len(&boot->fs_rx) >= MTK_MD1_FS_QLEN) {
+		dev_warn_ratelimited(md->dev, "FS queue full, request dropped\n");
+		return;
+	}
+	skb = alloc_skb(len, GFP_KERNEL);
+	if (!skb)
+		return;
+	skb_put_data(skb, data, len);
+	skb_queue_tail(&boot->fs_rx, skb);
+	WRITE_ONCE(boot->fs_activity, true);
+	wake_up_interruptible(&boot->fs_wait);
+}
+
+static struct mtk_md1_boot *mtk_md1_fs_boot(struct file *file)
+{
+	return container_of(file->private_data, struct mtk_md1_boot, fs);
+}
+
+static int mtk_md1_fs_open(struct inode *inode, struct file *file)
+{
+	struct mtk_md1_boot *boot = mtk_md1_fs_boot(file);
+
+	if (test_and_set_bit(MTK_MD1_FS_OPEN, &boot->fs_flags))
+		return -EBUSY;
+	clear_bit(MTK_MD1_FS_RESET, &boot->fs_flags);
+	return nonseekable_open(inode, file);
+}
+
+static int mtk_md1_fs_release(struct inode *inode, struct file *file)
+{
+	clear_bit(MTK_MD1_FS_OPEN, &mtk_md1_fs_boot(file)->fs_flags);
+	return 0;
+}
+
+/* A read of 0 bytes says the modem stopped: forget all open state. */
+static ssize_t mtk_md1_fs_read(struct file *file, char __user *buf,
+			       size_t count, loff_t *ppos)
+{
+	struct mtk_md1_boot *boot = mtk_md1_fs_boot(file);
+	struct sk_buff *skb;
+	ssize_t ret;
+
+	for (;;) {
+		if (test_and_clear_bit(MTK_MD1_FS_RESET, &boot->fs_flags))
+			return 0;
+		skb = skb_dequeue(&boot->fs_rx);
+		if (skb)
+			break;
+		if (file->f_flags & O_NONBLOCK)
+			return -EAGAIN;
+		ret = wait_event_interruptible(boot->fs_wait,
+					       !skb_queue_empty(&boot->fs_rx) ||
+					       test_bit(MTK_MD1_FS_RESET,
+							&boot->fs_flags));
+		if (ret)
+			return ret;
+	}
+	if (count < skb->len) {
+		skb_queue_head(&boot->fs_rx, skb);
+		return -EMSGSIZE;
+	}
+	ret = skb->len;
+	if (copy_to_user(buf, skb->data, skb->len))
+		ret = -EFAULT;
+	consume_skb(skb);
+	return ret;
+}
+
+static ssize_t mtk_md1_fs_write(struct file *file, const char __user *buf,
+				size_t count, loff_t *ppos)
+{
+	struct mtk_md1_boot *boot = mtk_md1_fs_boot(file);
+	struct mtk_md1 *md = dev_get_drvdata(boot->fs.parent);
+	struct mtk_md1_ccci_header *pkt;
+	int ret;
+
+	if (count < sizeof(*pkt) + 4 || count > MTK_MD1_BUF)
+		return -EINVAL;
+	pkt = memdup_user(buf, count);
+	if (IS_ERR(pkt))
+		return PTR_ERR(pkt);
+	/* The channel, the length and the sequence number are not user's. */
+	pkt->channel = cpu_to_le16(MTK_CCCI_FS_TX);
+	pkt->data[1] = cpu_to_le32(count);
+	if (le32_to_cpu(pkt->reserved) >= MTK_CCCI_FS_SLOTS)
+		ret = -EINVAL;
+	else
+		ret = mtk_md1_send(md, pkt, count);
+	kfree(pkt);
+	if (ret)
+		return ret;
+	WRITE_ONCE(boot->fs_activity, true);
+	return count;
+}
+
+static __poll_t mtk_md1_fs_poll(struct file *file, poll_table *wait)
+{
+	struct mtk_md1_boot *boot = mtk_md1_fs_boot(file);
+	__poll_t mask = EPOLLOUT | EPOLLWRNORM;
+
+	poll_wait(file, &boot->fs_wait, wait);
+	if (!skb_queue_empty(&boot->fs_rx) ||
+	    test_bit(MTK_MD1_FS_RESET, &boot->fs_flags))
+		mask |= EPOLLIN | EPOLLRDNORM;
+	return mask;
+}
+
+static const struct file_operations mtk_md1_fs_fops = {
+	.owner = THIS_MODULE,
+	.open = mtk_md1_fs_open,
+	.release = mtk_md1_fs_release,
+	.read = mtk_md1_fs_read,
+	.write = mtk_md1_fs_write,
+	.poll = mtk_md1_fs_poll,
+};
+
 static void mtk_md1_rx_arm(struct mtk_md1_gpd *gpd)
 {
 	gpd->len = 0;
@@ -2469,11 +2863,13 @@ static int mtk_md1_cldma_start(struct mtk_md1 *md)
 			mtk_md1_rx_arm(gpd);
 		}
 	}
-	dma->tx.flags = MTK_MD1_GPD_TX_INIT;
-	dma->tx.data = cpu_to_le32(boot->dma_handle +
-				   offsetof(struct mtk_md1_dma, txbuf));
-	dma->tx.next = cpu_to_le32(boot->dma_handle +
-				   offsetof(struct mtk_md1_dma, tx));
+	for (q = 0; q < MTK_MD1_TXQ; q++) {
+		dma->tx[q].flags = MTK_MD1_GPD_TX_INIT;
+		dma->tx[q].data = cpu_to_le32(boot->dma_handle +
+					      offsetof(struct mtk_md1_dma, txbuf));
+		dma->tx[q].next = cpu_to_le32(boot->dma_handle +
+					      offsetof(struct mtk_md1_dma, tx[q]));
+	}
 
 	mtk_md1_cldma_set(ao + MTK_CLDMA_SO_CFG, 0x5);
 	mtk_md1_cldma_set(ao + MTK_CLDMA_BUS_CFG, 0x2);
@@ -2484,16 +2880,24 @@ static int mtk_md1_cldma_start(struct mtk_md1 *md)
 	mtk_md1_cldma_set(ao + MTK_CLDMA_SO_CFG, 0x40);
 	writel(0, ao + MTK_CLDMA_DEBUG_ID_EN);
 
-	writel(boot->dma_handle + offsetof(struct mtk_md1_dma, tx),
-	       pdn + MTK_CLDMA_UL_START_ADDR(0));
-	writel(boot->dma_handle + offsetof(struct mtk_md1_dma, tx),
-	       ao + MTK_CLDMA_UL_START_BK(0));
+	for (q = 0; q < MTK_MD1_TXQ; q++) {
+		writel(boot->dma_handle + offsetof(struct mtk_md1_dma, tx[q]),
+		       pdn + MTK_CLDMA_UL_START_ADDR(q));
+		writel(boot->dma_handle + offsetof(struct mtk_md1_dma, tx[q]),
+		       ao + MTK_CLDMA_UL_START_BK(q));
+	}
 	for (q = 0; q < MTK_MD1_RXQ; q++)
 		writel(boot->dma_handle + offsetof(struct mtk_md1_dma, rx[q][0]),
 		       ao + MTK_CLDMA_SO_START_ADDR(q));
 	boot->cldma_on = true;
 	writel(MTK_MD1_QMASK, pdn + MTK_CLDMA_SO_START_CMD);
 	readl(pdn + MTK_CLDMA_SO_START_CMD);
+
+	mutex_lock(&boot->tx_lock);
+	boot->tx_up = true;
+	boot->txq_started = 0;
+	memset(boot->tx_seq, 0, sizeof(boot->tx_seq));
+	mutex_unlock(&boot->tx_lock);
 	return 0;
 }
 
@@ -2562,65 +2966,108 @@ static int mtk_md1_boot_release(struct mtk_md1 *md)
 }
 
 /*
- * Poll the receive queues until a control-channel message arrives.  Packets
- * of other channels are only counted in the log: nothing serves them yet.
+ * Take at most one packet from each receive queue.  Returns 1 with a control
+ * message in out, 0 when other packets were handled, -EAGAIN when idle.
  */
+static int mtk_md1_poll(struct mtk_md1 *md, u8 *out, size_t *out_len)
+{
+	struct mtk_md1_boot *boot = md->boot;
+	int ret = -EAGAIN;
+	unsigned int q;
+
+	for (q = 0; q < MTK_MD1_RXQ; q++) {
+		unsigned int i = boot->rx_next[q];
+		struct mtk_md1_gpd *gpd = &boot->dma->rx[q][i];
+		const struct mtk_md1_ccci_header *hdr;
+		u16 len, channel;
+		bool control = false;
+
+		if (READ_ONCE(gpd->flags) & MTK_MD1_GPD_HWO)
+			continue;
+		/* Read the data only after the engine gave it up. */
+		dma_rmb();
+		len = le16_to_cpu(gpd->len);
+		hdr = (const void *)boot->dma->rxbuf[q][i];
+		channel = len >= sizeof(*hdr) && len <= MTK_MD1_BUF ?
+			  le16_to_cpu(hdr->channel) : U16_MAX;
+		if (!q && channel == MTK_CCCI_CONTROL_RX) {
+			control = true;
+			dev_info(md->dev, "rx control: len %u seq %#x data %#x %#x reserved %#x\n",
+				 len, le16_to_cpu(hdr->seq),
+				 le32_to_cpu(hdr->data[0]),
+				 le32_to_cpu(hdr->data[1]),
+				 le32_to_cpu(hdr->reserved));
+			memcpy(out, hdr, len);
+			*out_len = len;
+		} else if (channel == MTK_CCCI_FS_RX) {
+			mtk_md1_fs_rx(md, hdr, len);
+		} else if (channel == MTK_CCCI_RPC_RX) {
+			/* Parse a copy: the buffer is modem-writable. */
+			memcpy(boot->rpc, hdr, len);
+			mtk_md1_rpc(md, boot->rpc, len);
+		} else {
+			dev_info(md->dev, "rx queue %u channel %u len %u (not served)\n",
+				 q, channel, len);
+		}
+		mtk_md1_rx_arm(gpd);
+		if (!(readl(boot->win[MTK_MD1_WIN_AO] + MTK_CLDMA_SO_STATUS) &
+		      BIT(q)))
+			writel(BIT(q), boot->win[MTK_MD1_WIN_PDN] +
+			       MTK_CLDMA_SO_RESUME_CMD);
+		boot->rx_next[q] = (i + 1) % MTK_MD1_RXD;
+		if (control)
+			return 1;
+		ret = 0;
+	}
+	return ret;
+}
+
+/* Serve the modem until a control-channel message arrives. */
 static int mtk_md1_wait_control(struct mtk_md1 *md, u8 *out, size_t *out_len,
 				unsigned int timeout_ms)
 {
-	struct mtk_md1_boot *boot = md->boot;
 	unsigned long end = jiffies + msecs_to_jiffies(timeout_ms);
+	unsigned long cap = jiffies + msecs_to_jiffies(MTK_MD1_HS_CAP_MS);
+	int ret;
 
 	do {
-		bool idle = true;
-		unsigned int q;
-
-		for (q = 0; q < MTK_MD1_RXQ; q++) {
-			unsigned int i = boot->rx_next[q];
-			struct mtk_md1_gpd *gpd = &boot->dma->rx[q][i];
-			const struct mtk_md1_ccci_header *hdr;
-			u16 len, channel;
-			bool control;
-
-			if (READ_ONCE(gpd->flags) & MTK_MD1_GPD_HWO)
-				continue;
-			/* Read the data only after the engine gave it up. */
-			dma_rmb();
-			idle = false;
-			len = le16_to_cpu(gpd->len);
-			hdr = (const void *)boot->dma->rxbuf[q][i];
-			channel = len >= sizeof(*hdr) ?
-				  le16_to_cpu(hdr->channel) : U16_MAX;
-			control = !q && channel == MTK_CCCI_CONTROL_RX &&
-				  len <= MTK_MD1_BUF;
-			if (control) {
-				dev_info(md->dev, "rx control: len %u seq %#x data %#x %#x reserved %#x\n",
-					 len, le16_to_cpu(hdr->seq),
-					 le32_to_cpu(hdr->data[0]),
-					 le32_to_cpu(hdr->data[1]),
-					 le32_to_cpu(hdr->reserved));
-				memcpy(out, hdr, len);
-				*out_len = len;
-			} else {
-				dev_info(md->dev, "rx queue %u channel %u len %u (not served)\n",
-					 q, channel, len);
-			}
-			mtk_md1_rx_arm(gpd);
-			if (!(readl(boot->win[MTK_MD1_WIN_AO] + MTK_CLDMA_SO_STATUS) &
-			      BIT(q)))
-				writel(BIT(q), boot->win[MTK_MD1_WIN_PDN] +
-				       MTK_CLDMA_SO_RESUME_CMD);
-			boot->rx_next[q] = (i + 1) % MTK_MD1_RXD;
-			if (control)
-				return 0;
-		}
-		if (idle)
+		ret = mtk_md1_poll(md, out, out_len);
+		if (ret == 1)
+			return 0;
+		if (ret)
 			usleep_range(1000, 2000);
 		else
 			cond_resched();
+		if (xchg(&md->boot->fs_activity, false) &&
+		    time_before(jiffies, cap))
+			end = jiffies + msecs_to_jiffies(timeout_ms);
 	} while (time_before(jiffies, end));
 
 	return -ETIMEDOUT;
+}
+
+/*
+ * After handshake 2 the modem keeps calling the file and RPC services.
+ * ponytail: polled like the handshakes; interrupts come with the data path.
+ */
+static int mtk_md1_rx_thread(void *data)
+{
+	struct mtk_md1 *md = data;
+	const struct mtk_md1_ccci_header *hdr = (const void *)md->boot->ctrl;
+	size_t len;
+	int ret;
+
+	while (!kthread_should_stop()) {
+		ret = mtk_md1_poll(md, md->boot->ctrl, &len);
+		if (ret == 1 &&
+		    le32_to_cpu(hdr->data[1]) == MTK_CCCI_MSG_EXCEPTION)
+			dev_err(md->dev, "the modem reports an exception\n");
+		if (ret == -EAGAIN)
+			usleep_range(2000, 5000);
+		else
+			cond_resched();
+	}
+	return 0;
 }
 
 static int mtk_md1_boot_hs1(struct mtk_md1 *md)
@@ -2636,7 +3083,7 @@ static int mtk_md1_boot_hs1(struct mtk_md1 *md)
 		return -ENOMEM;
 	hdr = (const void *)msg;
 	do {
-		ret = tries-- ? mtk_md1_wait_control(md, msg, &len, 10000) :
+		ret = tries-- ? mtk_md1_wait_control(md, msg, &len, MTK_MD1_HS_MS) :
 				-ETIMEDOUT;
 		if (ret)
 			goto out;
@@ -2669,35 +3116,19 @@ out:
 static int mtk_md1_send_query(struct mtk_md1 *md,
 			      const struct mtk_md1_ap_query *query)
 {
-	struct mtk_md1_boot *boot = md->boot;
-	struct mtk_md1_dma *dma = boot->dma;
-	struct mtk_md1_ccci_header hdr = {
-		.data[1] = cpu_to_le32(sizeof(hdr) + sizeof(*query)),
-		.channel = cpu_to_le16(MTK_CCCI_CONTROL_TX),
-		.seq = cpu_to_le16(MTK_CCCI_SEQ_ASSERT),
-		.reserved = cpu_to_le32(MTK_CCCI_HS_MAGIC),
+	struct {
+		struct mtk_md1_ccci_header hdr;
+		struct mtk_md1_ap_query query;
+	} pkt = {
+		.hdr = {
+			.data[1] = cpu_to_le32(sizeof(pkt)),
+			.channel = cpu_to_le16(MTK_CCCI_CONTROL_TX),
+			.reserved = cpu_to_le32(MTK_CCCI_HS_MAGIC),
+		},
+		.query = *query,
 	};
-	unsigned int i;
 
-	memcpy(dma->txbuf, &hdr, sizeof(hdr));
-	memcpy(dma->txbuf + sizeof(hdr), query, sizeof(*query));
-	dma->tx.len = cpu_to_le16(sizeof(hdr) + sizeof(*query));
-	dma->tx.tail = cpu_to_le16(1 << 8);
-	/* Buffer and length are visible before ownership moves. */
-	dma_wmb();
-	dma->tx.flags = MTK_MD1_GPD_TX_INIT | MTK_MD1_GPD_HWO;
-	/* Ownership is visible before the engine is started. */
-	wmb();
-	writel(BIT(0), boot->win[MTK_MD1_WIN_PDN] + MTK_CLDMA_UL_START_CMD);
-	readl(boot->win[MTK_MD1_WIN_PDN] + MTK_CLDMA_UL_START_CMD);
-
-	for (i = 0; i < 100; i++) {
-		if (!(READ_ONCE(dma->tx.flags) & MTK_MD1_GPD_HWO))
-			return 0;
-		usleep_range(1000, 2000);
-	}
-	dev_err(md->dev, "HS2 message was not sent\n");
-	return -ETIMEDOUT;
+	return mtk_md1_send(md, &pkt.hdr, sizeof(pkt));
 }
 
 static int mtk_md1_boot_hs2(struct mtk_md1 *md)
@@ -2776,12 +3207,8 @@ static int mtk_md1_boot_hs2(struct mtk_md1 *md)
 		goto out;
 
 	do {
-		/*
-		 * The modem may want its file server before it reports ready.
-		 * Without one, a timeout here with "not served" lines is the
-		 * expected result.
-		 */
-		ret = tries-- ? mtk_md1_wait_control(md, msg, &len, 10000) :
+		/* RPC is answered and FS requests are queued in the meantime. */
+		ret = tries-- ? mtk_md1_wait_control(md, msg, &len, MTK_MD1_HS_MS) :
 				-ETIMEDOUT;
 		if (ret)
 			goto out;
@@ -2791,6 +3218,7 @@ static int mtk_md1_boot_hs2(struct mtk_md1 *md)
 		}
 	} while (le32_to_cpu(hdr->data[1]) != MTK_CCCI_MSG_HS ||
 		 le32_to_cpu(hdr->reserved) == MTK_CCCI_HS_MAGIC);
+	WRITE_ONCE(boot->ready, true);
 out:
 	kfree(msg);
 	return ret;
@@ -2807,6 +3235,17 @@ static int mtk_md1_boot_unwind(struct mtk_md1 *md)
 	unsigned int i;
 	int ret = 0;
 
+	if (boot->rx_thread) {
+		kthread_stop(boot->rx_thread);
+		boot->rx_thread = NULL;
+	}
+	/* A writer inside mtk_md1_send() finishes before the engine stops. */
+	mutex_lock(&boot->tx_lock);
+	boot->tx_up = false;
+	mutex_unlock(&boot->tx_lock);
+	skb_queue_purge(&boot->fs_rx);
+	set_bit(MTK_MD1_FS_RESET, &boot->fs_flags);
+	wake_up_interruptible(&boot->fs_wait);
 	if (boot->cldma_on)
 		ret = mtk_md1_cldma_stop(md);
 	if (boot->pll_mapped) {
@@ -2891,6 +3330,8 @@ static int mtk_md1_rproc_start(struct rproc *rproc)
 		goto unlock;
 	}
 	boot->active = true;
+	boot->ready = false;
+	boot->fs_activity = false;
 	md->undo_count = 0;
 	memset(md->mpu_undo, 0, sizeof(md->mpu_undo));
 
@@ -2908,6 +3349,17 @@ static int mtk_md1_rproc_start(struct rproc *rproc)
 		}
 		dev_info(md->dev, "stage %d (%s): ok\n", stage,
 			 mtk_md1_stage_names[stage]);
+	}
+	if (last == MTK_MD1_BOOT_HS2) {
+		struct task_struct *task;
+
+		task = kthread_run(mtk_md1_rx_thread, md, "mt6797-md1-rx");
+		if (IS_ERR(task)) {
+			ret = PTR_ERR(task);
+			mtk_md1_boot_unwind(md);
+			goto unlock;
+		}
+		boot->rx_thread = task;
 	}
 	dev_info(md->dev, "holding after stage %d; stop the remoteproc to undo\n",
 		 last);
@@ -2935,6 +3387,14 @@ static const struct rproc_ops mtk_md1_rproc_ops = {
 	.stop = mtk_md1_rproc_stop,
 };
 
+static void mtk_md1_fs_deregister(void *data)
+{
+	struct mtk_md1_boot *boot = data;
+
+	misc_deregister(&boot->fs);
+	skb_queue_purge(&boot->fs_rx);
+}
+
 static int mtk_md1_boot_register(struct mtk_md1 *md, const char *firmware)
 {
 	struct mtk_md1_boot *boot;
@@ -2949,6 +3409,27 @@ static int mtk_md1_boot_register(struct mtk_md1 *md, const char *firmware)
 	for (i = 0; i < ARRAY_SIZE(boot->clks); i++)
 		boot->clks[i].id = mtk_md1_clock_names[i];
 	ret = devm_clk_bulk_get(md->dev, ARRAY_SIZE(boot->clks), boot->clks);
+	if (ret)
+		return ret;
+
+	boot->ctrl = devm_kmalloc(md->dev, MTK_MD1_BUF, GFP_KERNEL);
+	boot->rpc = devm_kmalloc(md->dev, MTK_MD1_BUF, GFP_KERNEL);
+	if (!boot->ctrl || !boot->rpc)
+		return -ENOMEM;
+	ret = devm_mutex_init(md->dev, &boot->tx_lock);
+	if (ret)
+		return ret;
+	skb_queue_head_init(&boot->fs_rx);
+	init_waitqueue_head(&boot->fs_wait);
+	boot->fs.minor = MISC_DYNAMIC_MINOR;
+	boot->fs.name = "mt6797-md1-fs";
+	boot->fs.fops = &mtk_md1_fs_fops;
+	boot->fs.parent = md->dev;
+	boot->fs.mode = 0600;
+	ret = misc_register(&boot->fs);
+	if (ret)
+		return ret;
+	ret = devm_add_action_or_reset(md->dev, mtk_md1_fs_deregister, boot);
 	if (ret)
 		return ret;
 
@@ -2977,6 +3458,57 @@ static void mtk_md1_shutdown(struct platform_device *pdev)
 
 	if (md->boot->active)
 		rproc_shutdown(md->rproc);
+}
+
+/* The stock tree's MD1_SIMn_HOT_PLUG_EINT nodes, as child nodes. */
+static int mtk_md1_parse_sims(struct mtk_md1 *md)
+{
+	static const struct {
+		const char *name;
+		unsigned int attr;
+	} props[] = {
+		{ "debounce-delay-ms", MTK_MD1_SIM_DEBOUNCE_MS },
+		{ "mediatek,socket-type", MTK_MD1_SIM_SOCKET_TYPE },
+		{ "mediatek,dedicated-eint", MTK_MD1_SIM_DEDICATED },
+		{ "mediatek,source-pin", MTK_MD1_SIM_SOURCE_PIN },
+	};
+
+	for_each_available_child_of_node_scoped(md->dev->of_node, child) {
+		struct mtk_md1_sim *sim;
+		u32 reg, eint[2], value;
+		unsigned int i;
+
+		if (!of_node_name_eq(child, "sim"))
+			continue;
+		if (of_property_read_u32(child, "reg", &reg) || !reg ||
+		    reg > MTK_MD1_SIMS)
+			return dev_err_probe(md->dev, -EINVAL,
+					     "bad SIM node reg\n");
+		sim = &md->sim[reg - 1];
+		sim->present = true;
+		for (i = 0; i < ARRAY_SIZE(props); i++) {
+			if (of_property_read_u32(child, props[i].name, &value))
+				continue;
+			sim->value[props[i].attr] = value;
+			sim->valid |= BIT(props[i].attr);
+		}
+		if (of_property_read_u32_array(child, "mediatek,eint", eint, 2))
+			continue;
+		sim->value[MTK_MD1_SIM_EINT_NUMBER] = eint[0];
+		/* vendor port_rpc.c:233-247, on the IRQ_TYPE_* flags. */
+		if (eint[1] == 1 || eint[1] == 2 || eint[1] == 4 ||
+		    eint[1] == 8) {
+			sim->value[MTK_MD1_SIM_POLARITY] = !!(eint[1] & 0x5);
+			sim->value[MTK_MD1_SIM_SENSITIVITY] = !!(eint[1] & 0x3);
+		} else {
+			sim->value[MTK_MD1_SIM_POLARITY] = -1;
+			sim->value[MTK_MD1_SIM_SENSITIVITY] = -1;
+		}
+		sim->valid |= BIT(MTK_MD1_SIM_EINT_NUMBER) |
+			      BIT(MTK_MD1_SIM_POLARITY) |
+			      BIT(MTK_MD1_SIM_SENSITIVITY);
+	}
+	return 0;
 }
 
 static int mtk_md1_probe(struct platform_device *pdev)
@@ -3016,6 +3548,9 @@ static int mtk_md1_probe(struct platform_device *pdev)
 	if (ret)
 		return ret;
 	ret = mtk_md1_parse_reservations(md);
+	if (ret)
+		return ret;
+	ret = mtk_md1_parse_sims(md);
 	if (ret)
 		return ret;
 
@@ -3058,6 +3593,8 @@ static struct platform_driver mtk_md1_driver = {
 	.driver = {
 		.name = "mt6797-md1",
 		.of_match_table = mtk_md1_of_match,
+		/* The FS device may be open: only rmmod, which waits. */
+		.suppress_bind_attrs = true,
 		.pm = pm_sleep_ptr(&mtk_md1_pm_ops),
 	},
 };
@@ -4165,7 +4702,51 @@ static void mtk_md1_runtime_data_test(struct kunit *test)
 			mtk_md1_build_runtime(feature, &params, out));
 }
 
+static size_t mtk_md1_test_rpc(u8 *req, u32 op, u32 type)
+{
+	static const char name[] = "MD1_SIM1_HOT_PLUG_EINT";
+	__le32 value = cpu_to_le32(type);
+	size_t off = sizeof(struct mtk_md1_ccci_header) + 8;
+
+	memset(req, 0, sizeof(struct mtk_md1_ccci_header));
+	put_unaligned_le32(op, req + sizeof(struct mtk_md1_ccci_header));
+	put_unaligned_le32(3, req + sizeof(struct mtk_md1_ccci_header) + 4);
+	mtk_md1_rpc_put(req, &off, name, sizeof(name));
+	mtk_md1_rpc_put(req, &off, &value, sizeof(value));
+	mtk_md1_rpc_put(req, &off, &value, sizeof(value));
+	return off;
+}
+
+static void mtk_md1_rpc_test(struct kunit *test)
+{
+	struct mtk_md1_sim sim[MTK_MD1_SIMS] = {
+		{ .present = true, .valid = BIT(MTK_MD1_SIM_DEBOUNCE_MS),
+		  .value[MTK_MD1_SIM_DEBOUNCE_MS] = 100 },
+	};
+	u8 *req = kunit_kzalloc(test, 128, GFP_KERNEL);
+	u8 out[MTK_CCCI_RPC_REPLY_MAX];
+	size_t len;
+
+	KUNIT_ASSERT_NOT_NULL(test, req);
+	len = mtk_md1_test_rpc(req, MTK_CCCI_RPC_EINT, MTK_MD1_SIM_DEBOUNCE_MS);
+	KUNIT_EXPECT_EQ(test, 68, len);
+	KUNIT_EXPECT_EQ(test, 40, mtk_md1_rpc_reply(sim, req, len, out));
+	KUNIT_EXPECT_EQ(test, 0xffff4005U, get_unaligned_le32(out + 16));
+	KUNIT_EXPECT_EQ(test, 0, get_unaligned_le32(out + 28));
+	KUNIT_EXPECT_EQ(test, 100, get_unaligned_le32(out + 36));
+	KUNIT_EXPECT_EQ(test, -EINVAL,
+			mtk_md1_rpc_reply(sim, req, len - 8, out));
+	KUNIT_EXPECT_EQ(test, -EINVAL, mtk_md1_rpc_reply(sim, req, 23, out));
+	put_unaligned_le32(0xffffffff, req + 24);
+	KUNIT_EXPECT_EQ(test, -EINVAL,
+			mtk_md1_rpc_reply(sim, req, len, out));
+	len = mtk_md1_test_rpc(req, 0x2001, 0);
+	KUNIT_EXPECT_EQ(test, 32, mtk_md1_rpc_reply(sim, req, len, out));
+	KUNIT_EXPECT_EQ(test, 0xffffffffU, get_unaligned_le32(out + 28));
+}
+
 static struct kunit_case mtk_md1_test_cases[] = {
+	KUNIT_CASE(mtk_md1_rpc_test),
 	KUNIT_CASE(mtk_md1_mpu_register_test),
 	KUNIT_CASE(mtk_md1_header_attr_test),
 	KUNIT_CASE(mtk_md1_runtime_data_test),
