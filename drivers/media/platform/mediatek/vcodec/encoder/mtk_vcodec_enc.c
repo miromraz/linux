@@ -176,6 +176,12 @@ static int vidioc_enum_framesizes(struct file *file, void *fh,
 	else
 		fsize->stepwise = mtk_venc_hd_framesizes;
 
+	/* The backend crops the macroblock-aligned picture in 4:2:0 units. */
+	if (ctx->dev->venc_pdata->no_firmware) {
+		fsize->stepwise.step_width = 2;
+		fsize->stepwise.step_height = 2;
+	}
+
 	return 0;
 }
 
