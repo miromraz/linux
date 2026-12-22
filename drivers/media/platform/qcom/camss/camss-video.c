@@ -247,13 +247,32 @@ static int video_prepare_streaming(struct vb2_queue *q)
 	return ret;
 }
 
+/* video node -> VFE -> CSID -> CSIPHY -> sensor, with room to spare */
+#define CAMSS_PIPE_MAX_SUBDEVS 8
+
+static void video_stop_subdevs(struct camss_video *video,
+			       struct v4l2_subdev **sds, unsigned int num)
+{
+	unsigned int i;
+	int ret;
+
+	for (i = 0; i < num; i++) {
+		ret = v4l2_subdev_call(sds[i], video, s_stream, 0);
+		if (ret && ret != -ENOIOCTLCMD)
+			dev_err(video->camss->dev,
+				"Video pipeline stop failed: %d\n", ret);
+	}
+}
+
 static int video_start_streaming(struct vb2_queue *q, unsigned int count)
 {
 	struct camss_video *video = vb2_get_drv_priv(q);
 	struct video_device *vdev = &video->vdev;
 	struct media_entity *entity;
 	struct media_pad *pad;
+	struct v4l2_subdev *started[CAMSS_PIPE_MAX_SUBDEVS];
 	struct v4l2_subdev *subdev;
+	unsigned int num = 0;
 	int ret;
 
 	ret = video_device_pipeline_alloc_start(vdev);
@@ -283,6 +302,9 @@ static int video_start_streaming(struct vb2_queue *q, unsigned int count)
 		if (ret < 0 && ret != -ENOIOCTLCMD)
 			goto error;
 
+		if (!WARN_ON(num == ARRAY_SIZE(started)))
+			started[num++] = subdev;
+
 		/*
 		 * Stop at the first external subdev: it starts its own
 		 * upstream, so walking further would start it twice.
@@ -294,6 +316,13 @@ static int video_start_streaming(struct vb2_queue *q, unsigned int count)
 	return 0;
 
 error:
+	/*
+	 * Leaving the upstream part running would keep the VFE stream count
+	 * raised: the next start would not enable the VFE interrupts again and
+	 * no camera on that VFE would deliver a frame until a reboot.
+	 */
+	video_stop_subdevs(video, started, num);
+
 	video_device_pipeline_stop(vdev);
 
 flush_buffers:
@@ -306,13 +335,14 @@ static void video_stop_streaming(struct vb2_queue *q)
 {
 	struct camss_video *video = vb2_get_drv_priv(q);
 	struct video_device *vdev = &video->vdev;
+	struct v4l2_subdev *sds[CAMSS_PIPE_MAX_SUBDEVS];
 	struct media_entity *entity;
 	struct media_pad *pad;
 	struct v4l2_subdev *subdev;
-	int ret;
+	unsigned int num = 0;
 
 	entity = &vdev->entity;
-	while (1) {
+	while (num < ARRAY_SIZE(sds)) {
 		pad = &entity->pads[0];
 		if (!(pad->flags & MEDIA_PAD_FL_SINK))
 			break;
@@ -323,18 +353,7 @@ static void video_stop_streaming(struct vb2_queue *q)
 
 		entity = pad->entity;
 		subdev = media_entity_to_v4l2_subdev(entity);
-
-		ret = v4l2_subdev_call(subdev, video, s_stream, 0);
-		if (ret)
-			dev_err(video->camss->dev,
-				"Video pipeline stop failed: %d\n", ret);
-		/*
-		 * Keep walking and always reach flush_buffers() below even on
-		 * error: returning early would leak the queued buffers back
-		 * into the driver's output lists, so the next stream-on would
-		 * program a stale/freed buffer address into the write master
-		 * and fault the IFE SMMU context bank.
-		 */
+		sds[num++] = subdev;
 
 		/*
 		 * Stop at the first external subdev: it stops its own
@@ -343,6 +362,12 @@ static void video_stop_streaming(struct vb2_queue *q)
 		if (!camss_is_own_subdev(video->camss, subdev))
 			break;
 	}
+
+	/*
+	 * A failing subdev must not keep the others running or the queued
+	 * buffers from being flushed below.
+	 */
+	video_stop_subdevs(video, sds, num);
 
 	video_device_pipeline_stop(vdev);
 
