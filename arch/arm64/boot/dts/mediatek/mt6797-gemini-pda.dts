@@ -1137,15 +1137,19 @@
 	pinctrl-1 = <&mmc0_pins_default>;
 	bus-width = <8>;
 	/*
-	 * HS200 at 192 MHz, 1.8 V I/O (vqmmc is the fixed 1.8 V VIO18 rail).
+	 * HS400 at 192 MHz DDR, 1.8 V I/O (vqmmc is the fixed 1.8 V VIO18 rail).
 	 * MT6797 has no RX enhance, so multi-block reads need an internal
 	 * data latch delay: with the default 0 every multi-block read fails
 	 * CRC once the FIFO fills and the clock stops; 2 and 4 both work.
+	 * The data strobe delay DLY1 is tuned at run time, DLY3 is the fixed
+	 * value of the vendor kernel.
 	 */
 	max-frequency = <200000000>;
 	cap-mmc-highspeed;
 	mmc-hs200-1_8v;
+	mmc-hs400-1_8v;
 	mediatek,latch-ck = <2>;
+	mediatek,hs400-ds-dly3 = <20>;
 	vmmc-supply = <&mt6351_vemc_reg>;
 	vqmmc-supply = <&mt6351_vio18_reg>;
 	non-removable;
@@ -1330,6 +1334,7 @@
 
 		pins-ds {
 			pinmux = <MT6797_GPIO124__FUNC_MSDC0_DSL>;
+			bias-pull-down = <MTK_PUPD_SET_R1R0_01>;
 		};
 
 		pins-rst {
