@@ -401,7 +401,6 @@ static u32 vcorefs_hpm_sel(struct vcorefs *vc)
 	return (vcorefs_hpm_uv(vc) - 600000) / 6250;
 }
 
-
 /*
  * The boot chain leaves the MT6351 VCORE buck without the settings the
  * vendor kernel applies on every boot (power/mt6797/pmic_initial_setting.c,
