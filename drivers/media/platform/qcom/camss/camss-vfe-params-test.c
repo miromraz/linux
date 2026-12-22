@@ -1065,6 +1065,7 @@ static void params_test_baf_live(struct kunit *test)
 		{ false, true, 750, false },
 		{ true, true, 750, true },
 	};
+	const bool live = vfe170_baf_live;
 	unsigned int i;
 	u8 bank = 1;	/* the gamma of params_test_live_begin() */
 
@@ -1099,7 +1100,7 @@ static void params_test_baf_live(struct kunit *test)
 				rows[i].ok ? VB2_BUF_STATE_DONE : VB2_BUF_STATE_ERROR);
 		KUNIT_EXPECT_EQ(test, t->faults, 0);
 	}
-	vfe170_baf_live = true;
+	vfe170_baf_live = live;
 }
 
 static void params_test_lsc_fields_and_coverage(struct kunit *test)
