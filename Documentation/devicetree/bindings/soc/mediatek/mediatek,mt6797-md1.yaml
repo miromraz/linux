@@ -91,6 +91,54 @@ properties:
   vmodem-supply:
     description: MT6351 VMODEM buck supply, enabled last and disabled first.
 
+  "#address-cells":
+    const: 1
+
+  "#size-cells":
+    const: 0
+
+patternProperties:
+  "^sim@[1-4]$":
+    type: object
+    description:
+      Card-detect wiring of one SIM slot. The modem firmware asks the
+      application processor for these values while it starts.
+
+    properties:
+      reg:
+        minimum: 1
+        maximum: 4
+        description: SIM slot number.
+
+      mediatek,eint:
+        $ref: /schemas/types.yaml#/definitions/uint32-array
+        items:
+          - description: External interrupt line of the card-detect signal.
+          - description: Trigger type, as in the IRQ_TYPE_* flags.
+        description:
+          Not an interrupt of the application processor. The modem drives
+          this external interrupt line itself.
+
+      debounce-delay-ms: true
+
+      mediatek,socket-type:
+        $ref: /schemas/types.yaml#/definitions/uint32
+        description: Socket type as the modem firmware defines it.
+
+      mediatek,dedicated-eint:
+        $ref: /schemas/types.yaml#/definitions/uint32
+        enum: [0, 1]
+        description: Whether the slot has a dedicated external interrupt.
+
+      mediatek,source-pin:
+        $ref: /schemas/types.yaml#/definitions/uint32
+        description: Source pin number as the modem firmware defines it.
+
+    required:
+      - reg
+
+    additionalProperties: false
+
 additionalProperties: false
 
 required:
@@ -154,6 +202,16 @@ examples:
             vsram-md-supply = <&mt6351_vsram_md_reg>;
             vmd1-supply = <&mt6351_vmd1_reg>;
             vmodem-supply = <&mt6351_vmodem_reg>;
-            status = "disabled";
+            #address-cells = <1>;
+            #size-cells = <0>;
+
+            sim@1 {
+                reg = <1>;
+                mediatek,eint = <0 IRQ_TYPE_LEVEL_HIGH>;
+                debounce-delay-ms = <100>;
+                mediatek,socket-type = <0>;
+                mediatek,dedicated-eint = <0>;
+                mediatek,source-pin = <1>;
+            };
         };
     };
