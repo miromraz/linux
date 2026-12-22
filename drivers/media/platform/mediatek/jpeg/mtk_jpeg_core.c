@@ -279,6 +279,19 @@ static int mtk_jpeg_try_fmt_mplane(struct v4l2_pix_format_mplane *pix_mp,
 		pfmt->sizeimage = round_up(pfmt->sizeimage, 128);
 		if (pfmt->sizeimage == 0)
 			pfmt->sizeimage = MTK_JPEG_DEFAULT_SIZEIMAGE;
+
+		/*
+		 * The encoder stops at the end of the buffer. Leave two bytes
+		 * per pixel, like the largest raw format, and the EXIF area.
+		 */
+		if (fmt->flags & MTK_JPEG_FMT_FLAG_CAPTURE) {
+			u64 size = 2ULL * pix_mp->width * pix_mp->height +
+				   MTK_JPEG_MAX_EXIF_SIZE;
+
+			size = min(round_up(size, 128),
+				   round_down(U32_MAX, 128));
+			pfmt->sizeimage = max(pfmt->sizeimage, size);
+		}
 		return 0;
 	}
 
