@@ -1261,6 +1261,18 @@
 		status = "disabled";
 	};
 
+	btif_dma: dma-controller@11000a00 {
+		compatible = "mediatek,mt6797-uart-dma", "mediatek,mt6577-uart-dma";
+		reg = <0 0x11000a00 0 0x80>,
+		      <0 0x11000a80 0 0x80>;
+		interrupts = <GIC_SPI 116 IRQ_TYPE_LEVEL_LOW>,
+			     <GIC_SPI 117 IRQ_TYPE_LEVEL_LOW>;
+		clocks = <&infrasys CLK_INFRA_AP_DMA>;
+		clock-names = "apdma";
+		#dma-cells = <1>;
+		status = "disabled";
+	};
+
 	auxadc: adc@11001000 {
 		compatible = "mediatek,mt6797-auxadc",
 			     "mediatek,mt8173-auxadc";
@@ -1387,6 +1399,17 @@
 		#thermal-sensor-cells = <0>;
 		nvmem-cells = <&thermal_calibration>;
 		nvmem-cell-names = "calibration-data";
+	};
+
+	btif: serial@1100c000 {
+		compatible = "mediatek,mt6797-btif", "mediatek,mtk-btif";
+		reg = <0 0x1100c000 0 0x1000>;
+		interrupts = <GIC_SPI 130 IRQ_TYPE_LEVEL_LOW>;
+		clocks = <&infrasys CLK_INFRA_BTIF>;
+		clock-names = "main";
+		reg-shift = <2>;
+		reg-io-width = <4>;
+		status = "disabled";
 	};
 
 	i2c9: i2c@1100d000 {
