@@ -1455,6 +1455,37 @@ static void vfe_pix_release_frames(struct vfe_device *vfe, struct vfe_pix_ring *
  * offered: an exporter's CPU access can wait on fences without bound, and
  * this worker must always finish for STREAMOFF to complete.
  */
+/*
+ * A stream start can complete frames whose writes never reach memory (SM7125,
+ * C1): the write masters report done and the zeroed staging buffer stays
+ * untouched in whole or in part. The CST cannot produce Cb = Cr = 0 from any
+ * RGB input, so such a pair is unwritten memory. Sample an 8x8 grid of pairs,
+ * away from the stride padding.
+ * ponytail: a loss between the samples, or one that leaves an older frame in a
+ * reused staging buffer, passes; poisoning every buffer would catch it.
+ */
+static bool vfe_pix_frame_lost(struct vfe_line *line, const u8 *cpu)
+{
+	const struct v4l2_pix_format_mplane *pix =
+		&line->video_out.active_fmt.fmt.pix_mp;
+	u32 bpl = pix->plane_fmt[0].bytesperline;
+	const u8 *c = cpu + line->output.pix.c_offset;
+	unsigned int i, j;
+
+	for (i = 0; i < 8; i++) {
+		u32 y = pix->height / 2 * (2 * i + 1) / 16;
+
+		for (j = 0; j < 8; j++) {
+			u32 x = (pix->width * (2 * j + 1) / 16) & ~1;
+
+			if (!c[y * bpl + x] && !c[y * bpl + x + 1])
+				return true;
+		}
+	}
+
+	return false;
+}
+
 static int vfe_pix_copy(struct vfe_device *vfe, struct vfe_pix_ring *ring,
 			struct vfe_pix_frame *f, struct camss_buffer *buf)
 {
@@ -1466,6 +1497,13 @@ static int vfe_pix_copy(struct vfe_device *vfe, struct vfe_pix_ring *ring,
 		return -ENOMEM;
 
 	memcpy(dst, f->cpu, ring->size);
+
+	if (vfe_pix_frame_lost(ring->line, f->cpu)) {
+		dev_err_ratelimited(vfe->camss->dev,
+				    "VFE%u PIX: lost frame %u, image did not reach memory\n",
+				    vfe->id, f->token.sequence);
+		return -EIO;
+	}
 
 	return 0;
 }
