@@ -105,6 +105,7 @@ config MTK_MJC_KUNIT_TEST
 
 config MTK_MT6797_MD1
 	tristate "MediaTek MT6797 MD1 modem staged boot"
+	depends on HAVE_ARM_SMCCC
 	depends on OF && REGULATOR && REMOTEPROC
 	select MFD_SYSCON
 	select FW_LOADER

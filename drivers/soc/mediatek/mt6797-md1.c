@@ -1505,6 +1505,27 @@ rollback:
 	return ret;
 }
 
+static int mtk_md1_get_apmixed(struct mtk_md1 *md)
+{
+	struct device_node *np;
+	struct regmap *map;
+
+	if (md->apmixed)
+		return 0;
+
+	np = of_find_compatible_node(NULL, NULL, "mediatek,mt6797-apmixedsys");
+	if (!np)
+		return -ENODEV;
+	/* A clock controller, not a syscon. */
+	map = device_node_to_regmap(np);
+	of_node_put(np);
+	if (IS_ERR(map))
+		return PTR_ERR(map);
+	md->apmixed = map;
+
+	return 0;
+}
+
 static int mtk_md1_run_power_cycle(struct mtk_md1 *md)
 {
 	int ret;
@@ -1520,14 +1541,10 @@ static int mtk_md1_run_power_cycle(struct mtk_md1 *md)
 	ret = mtk_md1_check_initial_off(md);
 	if (ret)
 		goto unlock;
-	if (mtk_md1_pll && !md->apmixed) {
-		md->apmixed = syscon_regmap_lookup_by_compatible(
-						"mediatek,mt6797-apmixedsys");
-		if (IS_ERR(md->apmixed)) {
-			ret = PTR_ERR(md->apmixed);
-			md->apmixed = NULL;
+	if (mtk_md1_pll) {
+		ret = mtk_md1_get_apmixed(md);
+		if (ret)
 			goto unlock;
-		}
 	}
 
 	ret = mtk_md1_stage_c(md);
@@ -2329,21 +2346,9 @@ static int mtk_md1_boot_power(struct mtk_md1 *md)
 	mtk_md1_reset_ccif(boot);
 	mtk_md1_reset_cldma(md);
 
-	if (!md->apmixed) {
-		struct device_node *np;
-		struct regmap *map;
-
-		np = of_find_compatible_node(NULL, NULL,
-					     "mediatek,mt6797-apmixedsys");
-		if (!np)
-			return -ENODEV;
-		/* a clock controller, not a "syscon" */
-		map = device_node_to_regmap(np);
-		of_node_put(np);
-		if (IS_ERR(map))
-			return PTR_ERR(map);
-		md->apmixed = map;
-	}
+	ret = mtk_md1_get_apmixed(md);
+	if (ret)
+		return ret;
 
 	for (i = 0; i < ARRAY_SIZE(rail); i++) {
 		ret = regulator_get_voltage(md->rails[rail[i]].consumer);
