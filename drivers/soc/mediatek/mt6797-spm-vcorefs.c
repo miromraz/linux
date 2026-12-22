@@ -100,8 +100,6 @@
 #define SPM_WFI_EN_FIRST		0x540
 #define SPM_WFI_EN_LAST			0x56c
 #define SPM_SW_FLAG			0x600
-#define  FLAG_DIS_VCORE_DVS		BIT(3)
-#define  FLAG_DIS_VCORE_DFS		BIT(4)
 #define  FLAG_RUN_COMMON_SCENARIO	BIT(10)
 /* R0_SC_DPY_VREF_CH0_EN, _DLL_EN, _2ND_DLL_EN, _DLL_CK_CH0_EN */
 #define  R0_STOCK			(BIT(27) | GENMASK(31, 29))
@@ -171,7 +169,7 @@ enum { MODE_OFF, MODE_READ, MODE_VERIFY, MODE_RUN_FIXED, MODE_RUN };
 static int mode;
 module_param(mode, int, 0444);
 MODULE_PARM_DESC(mode,
-		 "0: off (default), 1: read out state, 2: also load and verify the program, 3: run it with switching disabled, 4: run and allow switching");
+		 "0: off (default), 1: read out state, 2: also load and verify the program, 3: run it, raise to the top level and stay, 4: also allow switching");
 
 /*
  * The program is chosen by the top DRAM rate, not by the operating point
@@ -355,8 +353,10 @@ static int vcorefs_show(struct seq_file *s, void *unused)
 		seq_printf(s, "dvfs_slot%u %#x %#x\n", i,
 			   readl(vc->pwrap + PWRAP_DVFS_ADR(i)),
 			   readl(vc->pwrap + PWRAP_DVFS_WDATA(i)));
-	seq_printf(s, "mode %d running %d failed %d\n", mode, vc->running,
-		   vc->failed);
+	seq_printf(s, "src2_mask %#x sw_flag %#x\n",
+		   spm_rd(vc, SPM_SRC2_MASK), spm_rd(vc, SPM_SW_FLAG));
+	seq_printf(s, "mode %d running %d failed %d hpm %d\n", mode, vc->running,
+		   vc->failed, vc->hpm);
 	return 0;
 }
 DEFINE_SHOW_ATTRIBUTE(vcorefs);
@@ -480,6 +480,19 @@ static int vcorefs_fill_slots(struct vcorefs *vc)
 			return -EIO;
 		}
 	return 0;
+}
+
+/* Has the program's HPM switch really happened? */
+static int vcorefs_check_top(struct vcorefs *vc)
+{
+	unsigned int rate = vcorefs_dram_rate(vc, false);
+	int sel = vcorefs_vcore_sel(vc);
+
+	if (sel < 0)
+		return sel;
+	dev_info(vc->spm.dev, "DRAM %u MT/s, VCORE %u uV\n", rate,
+		 VCORE_UV(sel));
+	return rate == vc->grade->rate && sel == vcorefs_hpm_sel(vc) ? 0 : -EIO;
 }
 
 /* vcorefs.c:300-316: tell the program the request is coming */
@@ -617,12 +630,8 @@ unlock:
  */
 static int vcorefs_start(struct vcorefs *vc)
 {
-	u32 flags = FLAG_RUN_COMMON_SCENARIO;
 	u32 con1, con0, val, shuffle, i;
 	int ret;
-
-	if (mode != MODE_RUN)
-		flags |= FLAG_DIS_VCORE_DVS | FLAG_DIS_VCORE_DFS;
 
 	ret = vcorefs_prepare_pmic(vc);
 	if (ret)
@@ -739,7 +748,7 @@ static int vcorefs_start(struct vcorefs *vc)
 	spm_wr(vc, SPM_MAS_PAUSE_MASK_B, ~0);
 	spm_wr(vc, SPM_MAS_PAUSE2_MASK_B, ~0);
 	spm_wr(vc, SPM_PCM_REG_DATA_INI, 0);
-	spm_wr(vc, SPM_SW_FLAG, flags);
+	spm_wr(vc, SPM_SW_FLAG, FLAG_RUN_COMMON_SCENARIO);
 	spm_wr(vc, SPM_SW_RSV(0), 0);
 	spm_wr(vc, SPM_PCM_PWR_IO_EN, PCM_PWRIO_EN_R0 | PCM_PWRIO_EN_R7);
 	con0 = SPM_REGWR_CFG_KEY | PCM_CK_EN | EN_IM_SLEEP_DVS;
@@ -753,8 +762,10 @@ static int vcorefs_start(struct vcorefs *vc)
 	if (ret)
 		dev_err(vc->spm.dev,
 			"program started but REG1 is %#x: state unknown\n", val);
-	else if (mode == MODE_RUN)
+	else
 		ret = vcorefs_request(vc, true);
+	if (!ret)
+		ret = vcorefs_check_top(vc);
 	if (ret)
 		vcorefs_fail(vc, "start", ret);
 	goto unlock;
