@@ -660,6 +660,10 @@ static void mtk_vcodec_dec_fill_vp9_level(struct v4l2_ctrl_config *cfg,
 	case MTK_VDEC_MT8186:
 		cfg->max = V4L2_MPEG_VIDEO_VP9_LEVEL_4_1;
 		break;
+	case MTK_VDEC_MT6797:
+		/* 3840x2160 needs level 5.0. */
+		cfg->max = V4L2_MPEG_VIDEO_VP9_LEVEL_5_0;
+		break;
 	default:
 		cfg->max = V4L2_MPEG_VIDEO_VP9_LEVEL_4_0;
 		break;
@@ -827,12 +831,6 @@ static void mtk_vcodec_add_formats(unsigned int fourcc,
 				VCODEC_DEC_4K_CODED_WIDTH;
 			mtk_video_formats[count_formats].frmsize.max_height =
 				VCODEC_DEC_4K_CODED_HEIGHT;
-		}
-		/* The proven MT6797 VP9 backend is bounded to 1088 rows. */
-		if (dev->chip_name == MTK_VDEC_MT6797 &&
-		    fourcc == V4L2_PIX_FMT_VP9_FRAME) {
-			mtk_video_formats[count_formats].frmsize.max_width = MTK_VDEC_MAX_W;
-			mtk_video_formats[count_formats].frmsize.max_height = MTK_VDEC_MAX_H;
 		}
 		break;
 	case V4L2_PIX_FMT_MM21:
