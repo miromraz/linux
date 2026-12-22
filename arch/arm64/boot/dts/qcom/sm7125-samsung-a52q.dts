@@ -267,7 +267,7 @@
 		#address-cells = <1>;
 		#size-cells = <0>;
 
-		ois@62 {
+		ois: ois@62 {
 			compatible = "samsung,ois-mcu";
 			reg = <0x62>;
 			vdd-supply = <&vreg_cam_l7>;
@@ -1081,6 +1081,7 @@
 		reg = <0x0c>;
 		vdd-supply = <&vreg_cam_l7>;
 		vio-supply = <&vreg_cam_l3>;
+		samsung,ois-mcu = <&ois>;
 	};
 
 	eeprom@50 {
