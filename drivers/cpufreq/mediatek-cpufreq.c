@@ -40,6 +40,11 @@ struct mtk_cpufreq_platform_data {
 	 * failing the whole driver; elsewhere a missing supply stays an error.
 	 */
 	bool clusters_may_lack_supply;
+	/*
+	 * First value of the "date_code" nvmem cell that selects the second
+	 * set of OPP voltages; only read for CPU nodes which have the cell.
+	 */
+	u8 date_code_split;
 };
 
 /*
@@ -454,12 +459,17 @@ static struct device *of_get_cci(struct device *cpu_dev)
  * use it as the opp-supported-hw version so the OPP core keeps only the
  * entries that match this part. The cell value is used directly as a bit
  * index, so the DT encodes the per-bin grouping in opp-supported-hw.
+ *
+ * A CPU node may add a "date_code" cell where the voltages also depend on
+ * the manufacturing date. opp-supported-hw then holds two words per entry:
+ * the speed bin mask and the date mask, BIT(0) before date_code_split and
+ * BIT(1) from it on.
  */
 static int mtk_cpu_opp_set_supported_hw(struct mtk_cpu_dvfs_info *info)
 {
 	struct device *cpu_dev = info->cpu_dev;
 	struct dev_pm_opp_config config = {};
-	unsigned int supported_hw;
+	unsigned int supported_hw[2], count = 1;
 	u8 bin;
 	int ret;
 
@@ -469,9 +479,20 @@ static int mtk_cpu_opp_set_supported_hw(struct mtk_cpu_dvfs_info *info)
 	if (ret)
 		return ret;
 
-	supported_hw = BIT(bin);
-	config.supported_hw = &supported_hw;
-	config.supported_hw_count = 1;
+	supported_hw[0] = BIT(bin);
+
+	if (info->soc_data->date_code_split) {
+		ret = nvmem_cell_read_u8(cpu_dev, "date_code", &bin);
+		if (!ret) {
+			bin = bin >= info->soc_data->date_code_split;
+			supported_hw[count++] = BIT(bin);
+		} else if (ret != -ENOENT) {
+			return ret;
+		}
+	}
+
+	config.supported_hw = supported_hw;
+	config.supported_hw_count = count;
 
 	ret = dev_pm_opp_set_config(cpu_dev, &config);
 	if (ret < 0)
@@ -923,6 +944,8 @@ static const struct mtk_cpufreq_platform_data mt6797_platform_data = {
 	.ccifreq_supported = false,
 	.firmware_pll = true,
 	.clusters_may_lack_supply = true,
+	/* Vendor _mt_cpufreq_get_cpu_date_code(): devinfo 61[7:4] >= 7. */
+	.date_code_split = 7,
 };
 
 static const struct mtk_cpufreq_platform_data mt7622_platform_data = {
