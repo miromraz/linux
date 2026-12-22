@@ -42,6 +42,8 @@
 #define  PCM_FSM_STA_MASK		GENMASK(22, 0)
 #define  PCM_FSM_IM_STATE		GENMASK(9, 7)
 #define  PCM_FSM_PCM_KICK		BIT(21)
+/* PCM_FSM_STA after a PCM reset, include/spm_v2/mt_spm_internal.h:39 */
+#define PCM_FSM_STA_DEF			0x48490
 
 /* IM_STATE "ready" bit, named FSM_IM_REDY in mt6797/mt_cpufreq_hybrid.c:432 */
 #define PCM_FSM_IM_READY		4
