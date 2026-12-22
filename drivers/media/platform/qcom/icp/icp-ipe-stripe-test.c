@@ -4,6 +4,8 @@
 #include <kunit/test.h>
 #include <linux/unaligned.h>
 
+#include "icp-ipe.h"
+
 struct ipe_native_geometry {
 	u32 width;
 	u32 height;
@@ -438,6 +440,87 @@ static void ipe_stripe_tf_native(struct kunit *test)
 	}
 }
 
+struct ipe_anr_lnr_geometry {
+	bool bypass;
+	u32 width;
+	u32 height;
+	u16 stripes;
+	u32 pixels;
+	const char *sha256;
+};
+
+/* Whole original-library buffers. The LNR geometry is synthetic test data. */
+static const struct ipe_anr_lnr_geometry ipe_anr_lnr_native[] = {
+	{ false, 2016, 1136, 7, 2508288,
+	  "9fdf051897d9a1ddad22bc752bbdbcd31db03b0bb497fb0f57c5255bb57c9981" },
+	{ false, 2016, 1512, 7, 3338496,
+	  "831a5c7800d0a14b7c1705a400a6af0c012fe4c095ca0488e47ec85cd808e16c" },
+	{ false, 3264, 2448, 11, 8773632,
+	  "fc8f6f2ba6bf103a0ef17892a0d397285f269f8e64e9e0df39c57e5207445147" },
+	{ true, 2016, 1136, 7, 2426496,
+	  "a860bd8c6d1813ab2c44da1eb5c9632b8783ee28c3c47d1ba27e8bafce986e65" },
+	{ true, 2016, 1512, 7, 3229632,
+	  "7bf2e87df4e1889323bd2e2ff4765dc9de0b6aa104be8f3b91bf5478f6db0be8" },
+	{ true, 3264, 2448, 11, 8479872,
+	  "2330ccc763643509f499599bffc1a2be800db76b6308f23ef6b16763a03b41f8" },
+};
+
+static void ipe_stripe_anr_lnr(struct kunit *test)
+{
+	struct icp_ipe_iq *iq = kunit_kzalloc(test, sizeof(*iq), GFP_KERNEL);
+	unsigned int i, j, on;
+
+	KUNIT_ASSERT_NOT_NULL(test, iq);
+	iq->anr.params[5] = -123456;
+	iq->anr.params[6] = 17;
+	iq->anr.params[7] = -234567;
+	for (i = 0; i < 2 * ARRAY_SIZE(ipe_anr_lnr_native); i++) {
+		const struct ipe_anr_lnr_geometry *native = &ipe_anr_lnr_native[i / 2];
+		struct icp_ipe_stripe_params params;
+		struct icp_ipe_stripe_info info, check;
+		struct ipe_striping *data;
+		u8 digest[SHA256_DIGEST_SIZE];
+		char hex[2 * SHA256_DIGEST_SIZE + 1];
+
+		/* The geometry of an ANR that is off must not reach the stripes. */
+		on = i % 2;
+		iq->anr_enable = on;
+		iq->anr.params[3] = native->bypass;
+		icp_ipe_iq_stripe_params(iq, &params);
+		KUNIT_ASSERT_EQ(test, icp_ipe_stripe_generate_params(NULL, 0, native->width,
+								     native->height, &params,
+								     &info), -ENOSPC);
+		data = kunit_kzalloc(test, info.bytes, GFP_KERNEL);
+		KUNIT_ASSERT_NOT_NULL(test, data);
+		KUNIT_ASSERT_EQ(test, icp_ipe_stripe_generate_params(data, info.bytes,
+								     native->width,
+								     native->height, &params,
+								     &info), 0);
+		KUNIT_EXPECT_EQ(test, icp_ipe_stripe_validate_params(data, info.bytes,
+								     native->width,
+								     native->height, &params,
+								     &check), 0);
+		for (j = 0; j < info.stripes; j++) {
+			const struct ipe_stripe *stripe = &data->stripes[j];
+			u32 start = le16_to_cpu(stripe->pixels[0].first);
+			s32 x = on ? -123456 + (start ? (start + 6) / 2 * 17 : 0) : 0;
+
+			KUNIT_EXPECT_EQ(test, (s32)le32_to_cpu(stripe->horizontal.anr.log_start),
+					x);
+			KUNIT_EXPECT_EQ(test, (s32)le32_to_cpu(stripe->anr.x.log_start), x);
+			KUNIT_EXPECT_EQ(test, (s32)le32_to_cpu(stripe->anr.y.log_start),
+					on ? -234567 : 0);
+		}
+		if (!on)
+			continue;
+		KUNIT_EXPECT_EQ(test, info.stripes, native->stripes);
+		KUNIT_EXPECT_EQ(test, info.work_pixels, native->pixels);
+		sha256((const u8 *)data, info.bytes, digest);
+		snprintf(hex, sizeof(hex), "%*phN", (int)sizeof(digest), digest);
+		KUNIT_EXPECT_STREQ(test, hex, native->sha256);
+	}
+}
+
 static void ipe_stripe_asf_flags(struct kunit *test)
 {
 	struct icp_ipe_stripe_info info;
@@ -502,6 +585,7 @@ static struct kunit_case ipe_stripe_cases[] = {
 	KUNIT_CASE(ipe_stripe_output_partition),
 	KUNIT_CASE(ipe_stripe_asf_native),
 	KUNIT_CASE(ipe_stripe_tf_native),
+	KUNIT_CASE(ipe_stripe_anr_lnr),
 	KUNIT_CASE(ipe_stripe_asf_flags),
 	KUNIT_CASE(ipe_stripe_failure_preserves_output),
 	KUNIT_CASE(ipe_stripe_rejects_noncanonical),
