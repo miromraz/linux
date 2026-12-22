@@ -381,7 +381,9 @@ static inline void tile_region(struct img_region *r, s32 l, s32 rt, s32 t,
 /*
  * Lines of the WROT working buffer for a tile of the given width, as in the
  * vendor's MML driver. For 90 and 270 degrees WROT gathers that many lines
- * before it writes a block. With 0 it stops once its buffer is full.
+ * before it writes a block, and with 0 it stops once its buffer is full. For
+ * the other angles 0 makes it overwrite luma lines that are not yet written
+ * out, at some widths.
  */
 static u32 tile_wrot_lines(bool rgb, u32 w)
 {
@@ -427,7 +429,7 @@ int mdp_tile_gen_config(const struct img_ipi_frameparam *param,
 	s32 src_w = crop->width, src_h = crop->height;
 	s32 dst_w = ob->format.width, dst_h = ob->format.height;
 	s32 pw, ph, wc, rcx, rcy, xs;
-	u32 rot = out->rotation, prof, i, n = 0;
+	u32 rot = out->rotation, prof, w, i, n = 0;
 	bool flip = out->flags & IMG_CTRL_FLAG_HFLIP;
 	u32 sp0, sp1, dp0, dp1;
 
@@ -587,9 +589,8 @@ int mdp_tile_gen_config(const struct img_ipi_frameparam *param,
 		ws->src = tile_wh(xa.w_is, xa.w_ie, ya.w_is, ya.w_ie);
 		ws->clip = tile_wh(xa.w_os, xa.w_oe, ya.w_os, ya.w_oe);
 		ws->clip_ofst = xa.wbias | ya.wbias << 16;
-		ws->main_buf = (u32)(xa.w_oe - xa.w_os + 1) << 16;
-		if (rot == 90 || rot == 270)
-			ws->main_buf |= tile_wrot_lines(df.rgb, xa.w_oe - xa.w_os + 1) << 8;
+		w = xa.w_oe - xa.w_os + 1;
+		ws->main_buf = w << 16 | tile_wrot_lines(df.rgb, w) << 8;
 		switch (rot) {
 		case 0:
 			row = ya.w_os;
