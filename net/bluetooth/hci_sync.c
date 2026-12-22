@@ -2962,6 +2962,12 @@ static size_t adv_instance_list_copy(struct hci_dev *hdev, u8 *ids)
 	return n;
 }
 
+/* TEMPORARY, not for upstream: leave sets the kernel does not know about
+ * (raw HCI socket users such as find-my/beacon.py) running in suspend.
+ */
+static bool keep_foreign_adv;
+module_param(keep_foreign_adv, bool, 0644);
+
 static bool adv_keep_in_suspend(struct hci_dev *hdev, u8 instance)
 {
 	struct adv_info *adv;
@@ -3007,7 +3013,8 @@ static int hci_suspend_advertising_sync(struct hci_dev *hdev)
 	}
 
 	/* Nothing to keep: disable all sets, including unknown ones */
-	if (!any)
+	if (!any && !(keep_foreign_adv &&
+		      hci_test_quirk(hdev, HCI_QUIRK_ADV_IN_SUSPEND)))
 		return hci_disable_advertising_sync(hdev);
 
 	if (hci_dev_test_flag(hdev, HCI_LE_ADV_0)) {
