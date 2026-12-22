@@ -680,28 +680,6 @@ static int vdec_pm_put(struct venus_inst *inst, bool autosuspend)
 	return ret < 0 ? ret : 0;
 }
 
-static int vdec_pm_get_put(struct venus_inst *inst)
-{
-	struct venus_core *core = inst->core;
-	struct device *dev = core->dev_dec;
-	int ret = 0;
-
-	mutex_lock(&core->pm_lock);
-
-	if (pm_runtime_suspended(dev)) {
-		ret = pm_runtime_resume_and_get(dev);
-		if (ret < 0)
-			goto error;
-
-		ret = pm_runtime_put_autosuspend(dev);
-	}
-
-error:
-	mutex_unlock(&core->pm_lock);
-
-	return ret < 0 ? ret : 0;
-}
-
 static void vdec_pm_touch(struct venus_inst *inst)
 {
 	pm_runtime_mark_last_busy(inst->core->dev_dec);
@@ -1294,8 +1272,9 @@ static void vdec_requeue_work(struct work_struct *work)
 					       requeue_work);
 	struct vb2_buffer *vb = &buf->vbuf.vb.vb2_buf;
 	struct venus_inst *inst = vb2_get_drv_priv(vb->vb2_queue);
+	int pm_ret;
 
-	vdec_pm_get_put(inst);
+	pm_ret = vdec_pm_get(inst);
 
 	mutex_lock(&inst->lock);
 	if (inst->streamon_cap &&
@@ -1305,6 +1284,9 @@ static void vdec_requeue_work(struct work_struct *work)
 	else
 		v4l2_m2m_buf_done(&buf->vbuf.vb, VB2_BUF_STATE_ERROR);
 	mutex_unlock(&inst->lock);
+
+	if (!pm_ret)
+		vdec_pm_put(inst, true);
 }
 
 /* Wait for the requeue works of a capture queue (vb2 queue lock held). */
@@ -1374,8 +1356,9 @@ static void vdec_stop_streaming(struct vb2_queue *q)
 {
 	struct venus_inst *inst = vb2_get_drv_priv(q);
 	int ret = -EINVAL;
+	int pm_ret;
 
-	vdec_pm_get_put(inst);
+	pm_ret = vdec_pm_get(inst);
 
 	mutex_lock(&inst->lock);
 
@@ -1397,6 +1380,9 @@ static void vdec_stop_streaming(struct vb2_queue *q)
 		dev_err(inst->core->dev_dec, "dec: failed to stop streaming: %d\n", ret);
 
 	mutex_unlock(&inst->lock);
+
+	if (!pm_ret)
+		vdec_pm_put(inst, true);
 
 	/*
 	 * A buffer the firmware returned with DROP_FRAME during the flush is
@@ -1478,8 +1464,9 @@ static void vdec_vb2_buf_queue(struct vb2_buffer *vb)
 	struct venus_inst *inst = vb2_get_drv_priv(vb->vb2_queue);
 	struct vb2_v4l2_buffer *vbuf = to_vb2_v4l2_buffer(vb);
 	static const struct v4l2_event eos = { .type = V4L2_EVENT_EOS };
+	int pm_ret;
 
-	vdec_pm_get_put(inst);
+	pm_ret = vdec_pm_get(inst);
 
 	mutex_lock(&inst->lock);
 
@@ -1492,12 +1479,15 @@ static void vdec_vb2_buf_queue(struct vb2_buffer *vb)
 		v4l2_m2m_buf_done(vbuf, VB2_BUF_STATE_DONE);
 		v4l2_event_queue_fh(&inst->fh, &eos);
 		inst->next_buf_last = false;
-		mutex_unlock(&inst->lock);
-		return;
+		goto unlock;
 	}
 
 	venus_helper_vb2_buf_queue(vb);
+unlock:
 	mutex_unlock(&inst->lock);
+
+	if (!pm_ret)
+		vdec_pm_put(inst, true);
 }
 
 static const struct vb2_ops vdec_vb2_ops = {
