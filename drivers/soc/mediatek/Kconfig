@@ -103,16 +103,15 @@ config MTK_MJC_KUNIT_TEST
 	  Exercise program validation, DMA address resolution and GCE emission.
 
 config MTK_MT6797_MD1
-	tristate "MediaTek MT6797 MD1 resource and power foundation"
-	depends on OF && REGULATOR
+	tristate "MediaTek MT6797 MD1 modem staged boot"
+	depends on OF && REGULATOR && REMOTEPROC
 	select MFD_SYSCON
 	select FW_LOADER
 	help
-	  Resource parsing and a bounded, explicitly opt-in MD1 rails/MTCMOS
-	  power cycle. No firmware is executed, no modem boot vector is released,
-	  and no AT or packet-data interface is created. The MT6797 DT node is
-	  disabled by default and probe performs no hardware writes unless the
-	  power_cycle module parameter is set. If unsure, say N.
+	  Boot the MT6797 on-die modem (MD1) as far as the CCCI handshake, one
+	  stage at a time, as a remoteproc.  Nothing runs unless the stage
+	  module parameter is set and the remoteproc is started by hand.  There
+	  is no AT or packet-data interface yet.  If unsure, say N.
 
 config MTK_MT6797_MD1_KUNIT_TEST
 	bool "KUnit tests for the MT6797 MD1 image parsers" if !KUNIT_ALL_TESTS
