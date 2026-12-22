@@ -133,6 +133,11 @@ static const struct resource mt6351_accdet_resources[] = {
 	DEFINE_RES_IRQ_NAMED(MT6351_IRQ_ACCDET_EINT, "accdet_eint"),
 };
 
+static const struct resource mt6351_lbat_resources[] = {
+	DEFINE_RES_IRQ_NAMED(MT6351_IRQ_BAT_L, "bat-low"),
+	DEFINE_RES_IRQ_NAMED(MT6351_IRQ_BAT_H, "bat-high"),
+};
+
 static const struct resource mt6351_keys_resources[] = {
 	DEFINE_RES_IRQ_NAMED(MT6351_IRQ_PWRKEY, "powerkey"),
 	DEFINE_RES_IRQ_NAMED(MT6351_IRQ_HOMEKEY, "homekey"),
@@ -192,6 +197,7 @@ static const struct mfd_cell mt6351_devs[] = {
 		    "mediatek,mt6351-accdet"),
 	MFD_CELL_OF("mt6351-efuse", NULL, NULL, 0, 0, "mediatek,mt6351-efuse"),
 	MFD_CELL_OF("mt6351-fuel-gauge", NULL, NULL, 0, 0, "mediatek,mt6351-fuel-gauge"),
+	MFD_CELL_OF("mt6351-lbat", mt6351_lbat_resources, NULL, 0, 0, "mediatek,mt6351-lbat"),
 };
 
 static const struct mfd_cell mt6358_devs[] = {
