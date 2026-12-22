@@ -810,14 +810,17 @@ static void vcorefs_find_dummy_read(struct vcorefs *vc)
 		"reserve-memory-dram_r1_dummy_read",
 	};
 	struct device_node *parent = of_find_node_by_path("/reserved-memory");
-	struct resource res;
 	unsigned int i;
 
 	for (i = 0; i < ARRAY_SIZE(names); i++) {
 		struct device_node *np = of_get_child_by_name(parent, names[i]);
+		struct reserved_mem *rmem = NULL;
 
-		if (np && !of_address_to_resource(np, 0, &res))
-			vc->dummy_read[i] = res.start;
+		/* the nodes have no "reg": the kernel picked the address */
+		if (np)
+			rmem = of_reserved_mem_lookup(np);
+		if (rmem)
+			vc->dummy_read[i] = rmem->base;
 		of_node_put(np);
 	}
 	of_node_put(parent);
