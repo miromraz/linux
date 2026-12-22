@@ -35,6 +35,8 @@
 #include <linux/pm_runtime.h>
 #include <linux/regulator/consumer.h>
 
+#include <media/samsung-ois-mcu.h>
+
 /* Registers (16-bit address, big-endian on the wire; values little-endian
  * within a multi-byte field). Only what cam_ois_init()/set_ois_mode() touch.
  */
@@ -86,8 +88,10 @@ struct ois_mcu {
 	struct nvmem_cell *cal_mark_cell;
 	struct nvmem_cell *xygg_cell;
 	struct device_link *sensor_link;
-	struct mutex lock;	/* mode vs. runtime resume */
+	struct mutex lock;	/* mode and AF position vs. runtime resume */
 	u8 mode;		/* OIS_REG_MODE value applied after init */
+	u8 af_position;		/* OIS_REG_AF_INIT_X value after the next servo start */
+	bool servo_on;		/* ois_set_mode() enabled the servo successfully */
 	struct dentry *debugfs_mode;
 };
 
@@ -187,6 +191,7 @@ err_vdd:
 
 static void ois_power_off(struct ois_mcu *ois)
 {
+	ois->servo_on = false;
 	gpiod_set_value_cansleep(ois->reset_gpio, 1); /* hold in reset */
 	regulator_disable(ois->vio);
 	regulator_disable(ois->vdd);
@@ -310,8 +315,45 @@ static int ois_set_mode(struct ois_mcu *ois, u8 mode)
 
 	if (ret)
 		return ret;
-	return ois_write8(ois, OIS_REG_CTRL, 0x01); /* servo on */
+	ret = ois_write8(ois, OIS_REG_CTRL, 0x01); /* servo on */
+	if (!ret)
+		ois->servo_on = true;
+	return ret;
 }
+
+int samsung_ois_mcu_set_af_position(struct i2c_client *client, u16 position)
+{
+	struct ois_mcu *ois;
+	struct device *dev;
+	u8 af_position;
+	int ret = 0;
+
+	if (!client)
+		return -EINVAL;
+
+	if (position > 1023)
+		return -EINVAL;
+
+	ois = i2c_get_clientdata(client);
+	if (!ois)
+		return -ENODEV;
+	dev = &client->dev;
+	/* Stock uses (reg_data >> 7) >> 1: one quarter of the DAC code. */
+	af_position = position >> 2;
+
+	mutex_lock(&ois->lock);
+	ois->af_position = af_position;
+	if (ois->servo_on && pm_runtime_get_if_active(dev) > 0) {
+		ret = ois_write8(ois, OIS_REG_AF_INIT_X, af_position);
+		pm_runtime_put(dev);
+	}
+	mutex_unlock(&ois->lock);
+
+	if (ret)
+		dev_warn(dev, "updating OIS AF position failed: %d\n", ret);
+	return ret;
+}
+EXPORT_SYMBOL_GPL(samsung_ois_mcu_set_af_position);
 
 static int ois_runtime_resume(struct device *dev)
 {
@@ -326,19 +368,23 @@ static int ois_runtime_resume(struct device *dev)
 	if (ret)
 		goto err;
 
-	/* Center, as the vendor OIS thread does on open, then select a mode. */
+	/* Serialize centering, final mode and the stored AF position. */
+	mutex_lock(&ois->lock);
 	ret = ois_set_mode(ois, OIS_MODE_CENTERING);
 	if (ret)
-		goto err;
+		goto err_locked;
 	usleep_range(20000, 21000);
 
-	mutex_lock(&ois->lock);
 	ret = ois_set_mode(ois, ois->mode);
+	if (!ret && ois->af_position != 0x80)
+		ret = ois_write8(ois, OIS_REG_AF_INIT_X, ois->af_position);
 	mutex_unlock(&ois->lock);
 	if (ret)
 		goto err;
-
 	return 0;
+
+err_locked:
+	mutex_unlock(&ois->lock);
 err:
 	/*
 	 * Reset also stops a servo enabled before a later init failure.
@@ -354,6 +400,7 @@ static int ois_runtime_suspend(struct device *dev)
 	struct ois_mcu *ois = dev_get_drvdata(dev);
 	int ret;
 
+	ois->servo_on = false;
 	ret = ois_write8(ois, OIS_REG_CTRL, 0x00); /* servo off */
 	if (ret)
 		dev_warn(dev, "stopping OIS servo failed: %d\n", ret);
@@ -464,7 +511,7 @@ static int ois_probe(struct i2c_client *client)
 
 	ois->client = client;
 	ois->mode = OIS_MODE_STILL;
-	i2c_set_clientdata(client, ois);
+	ois->af_position = 0x80;
 	ret = devm_mutex_init(dev, &ois->lock);
 	if (ret)
 		return ret;
@@ -504,6 +551,8 @@ static int ois_probe(struct i2c_client *client)
 	ois->debugfs_mode = debugfs_create_file_unsafe("ois_mode", 0600,
 						       client->debugfs, ois,
 						       &ois_mode_fops);
+	/* Publish only after initialization so lens probe can defer safely. */
+	i2c_set_clientdata(client, ois);
 
 	return 0;
 }

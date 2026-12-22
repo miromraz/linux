@@ -28,6 +28,12 @@ properties:
   vio-supply:
     description: I/O pull-up supply
 
+  samsung,ois-mcu:
+    $ref: /schemas/types.yaml#/definitions/phandle
+    description:
+      Optional Samsung OIS MCU to update after an AK7374 focus-position write.
+      This property is valid only for asahi-kasei,ak7374.
+
 required:
   - compatible
   - reg

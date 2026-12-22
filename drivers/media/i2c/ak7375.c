@@ -5,8 +5,10 @@
 #include <linux/delay.h>
 #include <linux/i2c.h>
 #include <linux/module.h>
+#include <linux/of.h>
 #include <linux/pm_runtime.h>
 #include <linux/regulator/consumer.h>
+#include <media/samsung-ois-mcu.h>
 #include <media/v4l2-ctrls.h>
 #include <media/v4l2-device.h>
 
@@ -90,6 +92,7 @@ struct ak7375_device {
 	struct v4l2_ctrl_handler ctrls_vcm;
 	struct v4l2_subdev sd;
 	struct v4l2_ctrl *focus;
+	struct i2c_client *ois;
 	struct regulator_bulk_data supplies[ARRAY_SIZE(ak7375_supply_names)];
 
 	/* active or standby mode */
@@ -133,9 +136,18 @@ static int ak7375_set_ctrl(struct v4l2_ctrl *ctrl)
 	struct ak7375_device *dev_vcm = to_ak7375_vcm(ctrl);
 	const struct ak73xx_chipdef *cdef = dev_vcm->cdef;
 
-	if (ctrl->id == V4L2_CID_FOCUS_ABSOLUTE)
-		return ak7375_i2c_write(dev_vcm, cdef->reg_position,
-					ctrl->val << cdef->shift_pos, 2);
+	if (ctrl->id == V4L2_CID_FOCUS_ABSOLUTE) {
+		int ret;
+
+		ret = ak7375_i2c_write(dev_vcm, cdef->reg_position,
+				       ctrl->val << cdef->shift_pos, 2);
+		if (ret || !dev_vcm->ois)
+			return ret;
+
+		/* Do not turn successful lens movement into an OIS error. */
+		(void)samsung_ois_mcu_set_af_position(dev_vcm->ois, ctrl->val);
+		return 0;
+	}
 
 	return -EINVAL;
 }
@@ -168,6 +180,33 @@ static void ak7375_subdev_cleanup(struct ak7375_device *ak7375_dev)
 	v4l2_async_unregister_subdev(&ak7375_dev->sd);
 	v4l2_ctrl_handler_free(&ak7375_dev->ctrls_vcm);
 	media_entity_cleanup(&ak7375_dev->sd.entity);
+}
+
+static int ak7375_link_ois(struct ak7375_device *dev_vcm)
+{
+	struct device *dev = dev_vcm->sd.dev;
+	struct device_node *np;
+
+	if (dev_vcm->cdef != &ak7374_cdef)
+		return 0;
+
+	np = of_parse_phandle(dev->of_node, "samsung,ois-mcu", 0);
+	if (!np)
+		return 0;
+
+	dev_vcm->ois = of_find_i2c_device_by_node(np);
+	of_node_put(np);
+	if (!dev_vcm->ois)
+		return -EPROBE_DEFER;
+
+	/* The driver publishes its state only after probe has completed. */
+	if (!i2c_get_clientdata(dev_vcm->ois)) {
+		put_device(&dev_vcm->ois->dev);
+		dev_vcm->ois = NULL;
+		return -EPROBE_DEFER;
+	}
+
+	return 0;
 }
 
 static int ak7375_init_controls(struct ak7375_device *dev_vcm)
@@ -229,11 +268,19 @@ static int ak7375_probe(struct i2c_client *client)
 	if (ret < 0)
 		goto err_cleanup;
 
+	ret = ak7375_link_ois(ak7375_dev);
+	if (ret)
+		goto err_subdev_cleanup;
+
 	pm_runtime_set_active(&client->dev);
 	pm_runtime_enable(&client->dev);
 	pm_runtime_idle(&client->dev);
 
 	return 0;
+
+err_subdev_cleanup:
+	ak7375_subdev_cleanup(ak7375_dev);
+	return ret;
 
 err_cleanup:
 	v4l2_ctrl_handler_free(&ak7375_dev->ctrls_vcm);
@@ -248,6 +295,8 @@ static void ak7375_remove(struct i2c_client *client)
 	struct ak7375_device *ak7375_dev = sd_to_ak7375_vcm(sd);
 
 	ak7375_subdev_cleanup(ak7375_dev);
+	if (ak7375_dev->ois)
+		put_device(&ak7375_dev->ois->dev);
 	pm_runtime_disable(&client->dev);
 	pm_runtime_set_suspended(&client->dev);
 }

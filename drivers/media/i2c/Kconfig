@@ -1009,6 +1009,7 @@ config VIDEO_AD5820
 
 config VIDEO_AK7375
 	tristate "AK7375 lens voice coil support"
+	depends on VIDEO_SAMSUNG_OIS_MCU || VIDEO_SAMSUNG_OIS_MCU=n
 	help
 	  This is a driver for the AK7375 camera lens voice coil.
 	  AK7375 is a 12 bit DAC with 120mA output current sink
