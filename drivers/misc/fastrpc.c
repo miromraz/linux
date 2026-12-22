@@ -314,6 +314,7 @@ struct fastrpc_soc_data {
 struct fastrpc_channel_ctx {
 	int domain_id;
 	int sesscount;
+	u32 client_seq;
 	int vmcount;
 	struct qcom_scm_vmperm vmperms[FASTRPC_MAX_VMIDS];
 	struct rpmsg_device *rpdev;
@@ -1808,8 +1809,14 @@ static struct fastrpc_session_ctx *fastrpc_session_alloc(
 		if (!cctx->session[i].used && cctx->session[i].valid) {
 			cctx->session[i].used = true;
 			session = &cctx->session[i];
-			/* any non-zero ID will work, session_idx + 1 is the simplest one */
-			fl->client_id = i + 1;
+			/*
+			 * Never hand the DSP the ID of a process it has just
+			 * released: old firmware may still be tearing it down.
+			 * The vendor driver sends the never-recycled tgid.
+			 * Zero is reserved for the kernel.
+			 */
+			cctx->client_seq = cctx->client_seq % INT_MAX + 1;
+			fl->client_id = cctx->client_seq;
 			break;
 		}
 	}
