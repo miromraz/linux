@@ -17521,6 +17521,13 @@ S:	Maintained
 F:	Documentation/devicetree/bindings/remoteproc/mediatek,mt6797-md1.yaml
 F:	drivers/net/wwan/mt6797_md1/
 
+MEDIATEK MT6797 VCORE AND DRAM SCALING DRIVER
+M:	miromraz <mraz.miro@seznam.cz>
+L:	linux-pm@vger.kernel.org
+L:	linux-mediatek@lists.infradead.org (moderated for non-subscribers)
+S:	Maintained
+F:	Documentation/devicetree/bindings/soc/mediatek/mediatek,mt6797-vcorefs.yaml
+
 MEDIATEK MT76 WIRELESS LAN DRIVER
 M:	Felix Fietkau <nbd@nbd.name>
 M:	Lorenzo Bianconi <lorenzo@kernel.org>
