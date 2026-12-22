@@ -67,6 +67,20 @@ config MTK_MT6797_SPM
 	  of the MediaTek MT6797. It loads and validates the SPM PCM
 	  firmware. It does not implement any low-power state yet.
 
+config MTK_MT6797_VCOREFS
+	bool "MediaTek MT6797 VCORE and DRAM frequency scaling"
+	depends on MTK_MT6797_SPM && PM_DEVFREQ && MFD_MT6397
+	select CRYPTO_LIB_SHA256
+	select DEVFREQ_GOV_SIMPLE_ONDEMAND
+	select DEVFREQ_GOV_USERSPACE
+	select PM_OPP
+	help
+	  Scale the DRAM frequency and the VCORE voltage of the MT6797 with a
+	  vendor program run by the SPM, driven by the memory controller's
+	  bandwidth monitor. It needs that firmware. By default it raises the
+	  DRAM to its top rate and stays there; the mt6797-spm "mode" module
+	  parameter changes that or turns it off. If unsure, say N.
+
 config MTK_MJC
 	tristate "MediaTek MT6797 MJC execution core"
 	depends on OF && MTK_CMDQ && MTK_IOMMU && COMMON_CLK_MT6797_MJCSYS
