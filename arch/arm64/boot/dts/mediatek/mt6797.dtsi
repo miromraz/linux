@@ -1970,12 +1970,14 @@
 			 <&infrasys CLK_INFRA_MD2MD_CCIF_2>,
 			 <&infrasys CLK_INFRA_MD2MD_CCIF_3>,
 			 <&infrasys CLK_INFRA_MD2MD_CCIF_4>,
-			 <&infrasys CLK_INFRA_MD2MD_CCIF_5>;
+			 <&infrasys CLK_INFRA_MD2MD_CCIF_5>,
+			 <&infrasys CLK_INFRA_CLDMA>;
 		clock-names = "infra-ccif-ap", "infra-ccif-md",
 			      "infra-ap-c2k-ccif-0", "infra-ap-c2k-ccif-1",
 			      "infra-md2md-ccif-0", "infra-md2md-ccif-1",
 			      "infra-md2md-ccif-2", "infra-md2md-ccif-3",
-			      "infra-md2md-ccif-4", "infra-md2md-ccif-5";
+			      "infra-md2md-ccif-4", "infra-md2md-ccif-5",
+			      "infra-cldma";
 		mediatek,infracfg = <&infrasys>;
 		mediatek,spm = <&mt6797_spm_syscon>;
 		memory-region = <&ccci_md1_memory>, <&ccci_shared_memory>;
