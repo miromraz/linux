@@ -509,8 +509,9 @@ static int vp8_replay_header(struct vdec_vp8_hal_inst *inst,
 			return err;
 		if (update_data) {
 			val = vp8_literal(inst, 1);
-			err = vp8_expect(inst, "segment_abs_delta", val,
-					 !!(seg->flags & V4L2_VP8_SEGMENT_FLAG_DELTA_VALUE_MODE));
+			/* 1 for absolute values, the opposite of the control flag */
+			err = vp8_expect(inst, "segment_feature_mode", val,
+					 !(seg->flags & V4L2_VP8_SEGMENT_FLAG_DELTA_VALUE_MODE));
 			if (err)
 				return err;
 			for (i = 0; i < 4; i++) {
