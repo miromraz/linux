@@ -868,8 +868,6 @@ static void vp8_write_frame(struct vdec_vp8_hal_inst *inst,
 	/* VP8_ParseFrameHeader and VP8_DecStart picture registers. */
 	hal_write(inst, VDEC_TOP, TOP_PIC_SIZE_MBS,
 		  (h_mbs - 1) << 16 | (w_mbs - 1));
-	hal_write(inst, VDEC_HWD, HWD_FRAME,
-		  (!key) | ((inst->first_part_end & 0x7ffff) << 8));
 	val = inst->clamping | seg_enabled << 4 |
 	      (seg_enabled &&
 	       (hdr->segment.flags & V4L2_VP8_SEGMENT_FLAG_UPDATE_MAP)) << 8 |
@@ -1074,6 +1072,12 @@ static int vp8_decode_frame(struct vdec_vp8_hal_inst *inst,
 	for (i = 0; i < (key ? 10 : 3); i++)
 		vp8_raw_bits(inst, 0, 8);
 	vp8_bool_init(inst, 0);
+	/*
+	 * Needed before the header replay: on a key frame the coefficient
+	 * probability update starts from the default table, not from the SRAM.
+	 */
+	hal_write(inst, VDEC_HWD, HWD_FRAME,
+		  (!key) | ((inst->first_part_end & 0x7ffff) << 8));
 	err = vp8_replay_header(inst, hdr);
 	if (err)
 		goto out;
