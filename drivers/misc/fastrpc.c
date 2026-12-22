@@ -1515,8 +1515,8 @@ wait:
 	err = fastrpc_wait_for_completion(ctx, kernel);
 	if (err == -ETIMEDOUT)
 		dev_warn(fl->sctx->dev,
-			 "fastrpc_invoke: TIMEOUT ctxid=0x%llx handle=0x%x nscalars=%d\n",
-			 ctx->ctxid, handle, ctx->nscalars);
+			 "fastrpc_invoke: TIMEOUT ctxid=0x%llx handle=0x%x sc=0x%x client=%d\n",
+			 ctx->ctxid, handle, sc, fl->client_id);
 	else if (err == -ERESTARTSYS)
 		dev_dbg(fl->sctx->dev,
 			"fastrpc_invoke: INTERRUPTED ctxid=0x%llx handle=0x%x nscalars=%d\n",
@@ -1852,6 +1852,10 @@ static int fastrpc_device_release(struct inode *inode, struct file *file)
 	int release_err;
 
 	release_err = fastrpc_release_current_dsp_process(fl);
+	/* never-created processes fail here too, so only report real ones */
+	if (release_err && fl->init_mem)
+		dev_warn(fl->sctx->dev, "DSP process %d release failed: %d\n",
+			 fl->client_id, release_err);
 
 	/*
 	 * Drop the invoker ref unconditionally: no retry can arrive once the
