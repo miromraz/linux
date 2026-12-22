@@ -56,7 +56,7 @@
  */
 #define S5K3L6XX_PIXEL_RATE	477866667LL
 
-#define S5K3L6XX_DEFAULT_MCLK	24000000U
+#define S5K3L6XX_MCLK_FREQ	19200000U
 
 /*
  * a52q vendor tables, decoded from com.samsung.sensormodule.2_0_lsi_s5k3l6.bin.
@@ -535,10 +535,11 @@ static int s5k3l6xx_parse_dt(struct s5k3l6xx *s, struct device *dev)
 		return dev_err_probe(dev, PTR_ERR(s->clk), "no mclk\n");
 
 	if (of_property_read_u32(dev->of_node, "clock-frequency", &s->mclk_freq))
-		s->mclk_freq = S5K3L6XX_DEFAULT_MCLK;
-	if (s->mclk_freq < 6000000 || s->mclk_freq > 32000000)
-		return dev_err_probe(dev, -EINVAL, "mclk %u out of range\n",
-				     s->mclk_freq);
+		s->mclk_freq = clk_get_rate(s->clk);
+	if (s->mclk_freq != S5K3L6XX_MCLK_FREQ)
+		return dev_err_probe(dev, -EINVAL,
+				     "mclk %u is unsupported (expected %u)\n",
+				     s->mclk_freq, S5K3L6XX_MCLK_FREQ);
 
 	s->reset_gpio = devm_gpiod_get(dev, "rstn", GPIOD_OUT_LOW);
 	if (IS_ERR(s->reset_gpio))

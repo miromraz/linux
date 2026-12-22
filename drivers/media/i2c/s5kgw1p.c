@@ -448,15 +448,15 @@ static int s5kgw1p_set_fmt(struct v4l2_subdev *sd,
 		goto out;
 	}
 	s->mode = mode;
-	v4l2_ctrl_s_ctrl(s->link_freq, mode->link_freq_index);
-	v4l2_ctrl_s_ctrl_int64(s->pixel_rate, mode->pixel_rate);
-	v4l2_ctrl_modify_range(s->hblank, mode->llp - mode->width,
-			       mode->llp - mode->width, 1,
-			       mode->llp - mode->width);
-	v4l2_ctrl_modify_range(s->vblank, mode->fll - mode->height,
-			       0xffff - mode->height, 1,
-			       mode->fll_def - mode->height);
-	v4l2_ctrl_s_ctrl(s->vblank, mode->fll_def - mode->height);
+	__v4l2_ctrl_s_ctrl(s->link_freq, mode->link_freq_index);
+	__v4l2_ctrl_s_ctrl_int64(s->pixel_rate, mode->pixel_rate);
+	__v4l2_ctrl_modify_range(s->hblank, mode->llp - mode->width,
+				 mode->llp - mode->width, 1,
+				 mode->llp - mode->width);
+	__v4l2_ctrl_modify_range(s->vblank, mode->fll - mode->height,
+				 0xffff - mode->height, 1,
+				 mode->fll_def - mode->height);
+	__v4l2_ctrl_s_ctrl(s->vblank, mode->fll_def - mode->height);
 out:
 	mutex_unlock(&s->lock);
 	return ret;
@@ -532,6 +532,7 @@ static int s5kgw1p_init_ctrls(struct s5kgw1p *s)
 	int ret;
 
 	v4l2_ctrl_handler_init(h, 13);
+	h->lock = &s->lock;
 
 	s->link_freq = v4l2_ctrl_new_int_menu(h, NULL, V4L2_CID_LINK_FREQ,
 					 ARRAY_SIZE(s5kgw1p_link_freq_menu) - 1,

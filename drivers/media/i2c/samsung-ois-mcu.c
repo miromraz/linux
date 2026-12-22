@@ -326,7 +326,7 @@ static int ois_runtime_resume(struct device *dev)
 	if (ret)
 		goto err;
 
-	/* Center, as the vendor OIS thread does on open, then movie mode. */
+	/* Center, as the vendor OIS thread does on open, then select a mode. */
 	ret = ois_set_mode(ois, OIS_MODE_CENTERING);
 	if (ret)
 		goto err;
@@ -463,7 +463,7 @@ static int ois_probe(struct i2c_client *client)
 		return -ENOMEM;
 
 	ois->client = client;
-	ois->mode = OIS_MODE_MOVIE;
+	ois->mode = OIS_MODE_STILL;
 	i2c_set_clientdata(client, ois);
 	ret = devm_mutex_init(dev, &ois->lock);
 	if (ret)

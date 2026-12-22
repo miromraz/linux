@@ -24,6 +24,7 @@
 
 #define IMX616_REG_CHIP_ID	CCI_REG16(0x0016)
 #define IMX616_CHIP_ID		0x0616
+#define IMX616_ID_RETRIES	4
 #define IMX616_REG_MODE_SELECT	CCI_REG8(0x0100)
 #define IMX616_REG_EXPOSURE	CCI_REG16(0x0202)	/* coarse integration time */
 #define IMX616_REG_ANALOG_GAIN	CCI_REG16(0x0204)
@@ -641,12 +642,28 @@ static int imx616_probe(struct i2c_client *c)
 	if (ret)
 		return ret;
 
-	cci_read(s->regmap, IMX616_REG_CHIP_ID, &id, &ret);
-	if (ret || id != IMX616_CHIP_ID) {
-		dev_err(dev, "chip id 0x%04llx (expected 0x%04x) ret %d\n",
-			id, IMX616_CHIP_ID, ret);
-		ret = ret ? ret : -ENODEV;
-		goto err_power;
+	/*
+	 * Match the S5KGW1P recovery on this board: retry the chip-ID read
+	 * with a power cycle between attempts, up to four times.
+	 */
+	for (i = 0; ; i++) {
+		ret = 0;
+		cci_read(s->regmap, IMX616_REG_CHIP_ID, &id, &ret);
+		if (!ret && id == IMX616_CHIP_ID)
+			break;
+		if (i >= IMX616_ID_RETRIES) {
+			dev_err(dev, "chip id 0x%04llx (expected 0x%04x) ret %d\n",
+				id, IMX616_CHIP_ID, ret);
+			ret = ret ? ret : -ENODEV;
+			goto err_power;
+		}
+		dev_dbg(dev, "chip id read failed (0x%04llx ret %d), retrying\n",
+			id, ret);
+		imx616_power_off(dev);
+		usleep_range(5000, 6000);
+		ret = imx616_power_on(dev);
+		if (ret)
+			return ret;
 	}
 	dev_info(dev, "Sony IMX616 detected, chip id 0x%04llx\n", id);
 

@@ -164,7 +164,7 @@ struct gc5035_mode {
 	u32 hts_def;
 	u32 vts_def;
 	u32 exp_def;
-	struct v4l2_rect crop;		/* in the 2600x1944 pixel array */
+	struct v4l2_rect crop;		/* in the 2608x1960 pixel array */
 	const struct gc5035_regval *reg_list;
 	size_t num_regs;
 };
@@ -593,6 +593,19 @@ static const struct gc5035_regval gc5035_2592x1944_regs[] = {
 	{0x3e, 0x91},
 };
 
+/* Galaxy A52 4G/a52q stock full-resolution mode overrides. */
+static const struct gc5035_regval gc5035_2576x1932_regs[] = {
+	{0xfe, 0x00},
+	{0x06, 0xd8},		/* line length 2912 */
+	{0x9d, 0x14},
+	{0x7c, 0x80},
+	{0xfe, 0x01},
+	{0x92, 0x0e},
+	{0x94, 0x10},
+	{0x96, 0x8c},
+	{0x98, 0x10},
+};
+
 /*
  * Xclk 24Mhz
  * Pclk 87.6Mhz
@@ -835,6 +848,10 @@ static const struct gc5035_regval gc5035_1280x720_regs[] = {
  * the Galaxy A52 5G stock sensor module for this window: 175.2 MHz /
  * (2912 x 2004) = 30.02 fps. The previous 2920 x 2008 gave 29.88 fps.
  */
+static const struct v4l2_rect gc5035_native_size = {
+	0, 0, 2608, 1960
+};
+
 static const struct gc5035_mode gc5035_modes[] = {
 	{
 		.width = 2600,
@@ -843,9 +860,20 @@ static const struct gc5035_mode gc5035_modes[] = {
 		.exp_def = 0x258,
 		.hts_def = 2912,
 		.vts_def = 2004,
-		.crop = { 0, 0, 2600, 1944 },
+		.crop = { 3, 8, 2600, 1944 },
 		.reg_list = gc5035_2592x1944_regs,
 		.num_regs = ARRAY_SIZE(gc5035_2592x1944_regs),
+	},
+	{
+		.width = 2576,
+		.height = 1932,
+		.max_fps = 30,
+		.exp_def = 0x708,
+		.hts_def = 2912,
+		.vts_def = 2004,
+		.crop = { 16, 14, 2576, 1932 },
+		.reg_list = gc5035_2576x1932_regs,
+		.num_regs = ARRAY_SIZE(gc5035_2576x1932_regs),
 	},
 	{
 		.width = 1296,
@@ -854,7 +882,7 @@ static const struct gc5035_mode gc5035_modes[] = {
 		.exp_def = 0x258,
 		.hts_def = 2912,
 		.vts_def = 2004,
-		.crop = { 4, 0, 2592, 1944 },
+		.crop = { 6, 8, 2592, 1944 },
 		.reg_list = gc5035_1296x972_regs,
 		.num_regs = ARRAY_SIZE(gc5035_1296x972_regs),
 	},
@@ -866,7 +894,7 @@ static const struct gc5035_mode gc5035_modes[] = {
 		.hts_def = 2912,
 		.vts_def = 2004,
 		/* binned window starts at (11, 10) */
-		.crop = { 26, 20, 2560, 1440 },
+		.crop = { 22, 20, 2560, 1440 },
 		.reg_list = gc5035_1280x720_regs,
 		.num_regs = ARRAY_SIZE(gc5035_1280x720_regs),
 	},
@@ -1271,7 +1299,7 @@ static int gc5035_set_fmt(struct v4l2_subdev *sd,
 {
 	struct gc5035 *gc5035 = to_gc5035(sd);
 	const struct gc5035_mode *mode;
-	s64 h_blank, vblank_def;
+	s64 h_blank, vblank_def, exposure_max;
 
 	mode = v4l2_find_nearest_size(gc5035_modes,
 				      ARRAY_SIZE(gc5035_modes), width,
@@ -1287,6 +1315,13 @@ static int gc5035_set_fmt(struct v4l2_subdev *sd,
 	if (fmt->which == V4L2_SUBDEV_FORMAT_TRY) {
 		*v4l2_subdev_state_get_format(sd_state, fmt->pad) = fmt->format;
 	} else {
+		if (gc5035->cur_mode != mode) {
+			exposure_max = mode->vts_def - GC5035_EXPOSURE_MARGIN;
+			__v4l2_ctrl_modify_range(gc5035->exposure,
+						 GC5035_EXPOSURE_MIN, exposure_max,
+						 GC5035_EXPOSURE_STEP, mode->exp_def);
+			__v4l2_ctrl_s_ctrl(gc5035->exposure, mode->exp_def);
+		}
 		gc5035->cur_mode = mode;
 		h_blank = mode->hts_def - mode->width;
 		__v4l2_ctrl_modify_range(gc5035->hblank, h_blank,
@@ -1376,11 +1411,10 @@ static int gc5035_get_selection(struct v4l2_subdev *sd,
 		return 0;
 	case V4L2_SEL_TGT_NATIVE_SIZE:
 	case V4L2_SEL_TGT_CROP_BOUNDS:
-		sel->r = gc5035_modes[0].crop;
+		sel->r = gc5035_native_size;
 		return 0;
 	case V4L2_SEL_TGT_CROP_DEFAULT:
-		/* the active area: the full mode without its 4-column borders */
-		sel->r = (struct v4l2_rect){ 4, 0, 2592, 1944 };
+		sel->r = gc5035_modes[0].crop;
 		return 0;
 	default:
 		return -EINVAL;
@@ -1410,7 +1444,7 @@ static int __gc5035_start_stream(struct gc5035 *gc5035)
 	if (ret)
 		return ret;
 
-	gc5035_write_reg(gc5035, GC5035_PAGE_REG, 0);
+	ret = gc5035_write_reg(gc5035, GC5035_PAGE_REG, 0);
 	if (ret)
 		return ret;
 

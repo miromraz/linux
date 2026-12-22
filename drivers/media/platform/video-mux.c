@@ -330,12 +330,17 @@ static void video_mux_notify_unbind(struct v4l2_async_notifier *notifier,
 				    struct v4l2_async_connection *asd)
 {
 	struct video_mux *vmux = notifier_to_video_mux(notifier);
+	struct media_device *mdev = vmux->subdev.entity.graph_obj.mdev;
 	struct media_pad *pad;
 
 	/*
 	 * Unregistering the source removes its links without calling
 	 * .link_setup(), so release the mux here if that source is selected.
+	 * Link setup and removal are serialized by graph_mutex, not by the
+	 * async notifier's list_lock. Follow link_setup()'s locking order.
 	 */
+	if (mdev)
+		mutex_lock(&mdev->graph_mutex);
 	mutex_lock(&vmux->lock);
 	if (vmux->active >= 0) {
 		pad = media_pad_remote_pad_first(&vmux->pads[vmux->active]);
@@ -346,6 +351,8 @@ static void video_mux_notify_unbind(struct v4l2_async_notifier *notifier,
 		}
 	}
 	mutex_unlock(&vmux->lock);
+	if (mdev)
+		mutex_unlock(&mdev->graph_mutex);
 }
 
 static const struct v4l2_async_notifier_operations video_mux_notify_ops = {

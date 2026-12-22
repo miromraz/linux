@@ -862,7 +862,7 @@
 			cam_s5kgw1p_ep: endpoint {
 				bus-type = <MEDIA_BUS_TYPE_CSI2_CPHY>;
 				data-lanes = <1 2 3>;
-				link-frequencies = /bits/ 64 <1000000000>;
+				link-frequencies = /bits/ 64 <1001600000 960000000 1664000000>;
 				remote-endpoint = <&csiphy0_ep>;
 			};
 		};
