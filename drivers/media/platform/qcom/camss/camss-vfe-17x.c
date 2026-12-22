@@ -1950,8 +1950,11 @@ static int vfe_pix_enable(struct vfe_line *line)
 		line->stats.baf = params->baf;
 		line->stats.baf_on = params->mask & VFE_PARAMS_BAF;
 		vfe_bhist_config(vfe, w, h);
-		if (line->stats.baf_on)
-			vfe_baf_program(vfe, &line->stats.baf, w, h);
+		if (line->stats.baf_on) {
+			vfe_baf_frame(vfe, w, h);
+			vfe_baf_registers(vfe, &line->stats.baf, 0);
+			vfe_baf_upload(vfe, &line->stats.baf, 0);
+		}
 		vfe_pix_ring_start(vfe, &st->ring[VFE_PIX_RING_STATS], &vfe_bhist_ops,
 				   &line->stats.pending, stats_frame, vfe_stats_dma_size());
 		writel_relaxed(BIT(VFE_STATS_WM) | (vfe_stats_has_bg() ? BIT(VFE_BG_WM) : 0) |
@@ -2055,6 +2058,8 @@ void vfe170_params_upload(struct vfe_line *line, const struct vfe_pix_params *co
 		vfe_pix_abf_lut(to_vfe(line), config, (bank >> VFE_BANK_ABF) & 1);
 	if (config->mask & VFE_PARAMS_GTM)
 		vfe_pix_gtm_lut(to_vfe(line), config, (bank >> VFE_BANK_GTM) & 1);
+	if (config->mask & VFE_PARAMS_BAF)
+		vfe_baf_upload(to_vfe(line), &config->baf, (bank >> VFE_BANK_BAF) & 1);
 	/* Its named banks were checked against ownership by the caller. */
 	if (config->mask & VFE_PARAMS_IQ)
 		vfe_pix_iq_upload(to_vfe(line), &config->iq);
@@ -2193,6 +2198,8 @@ int vfe170_params_commit(struct vfe_line *line, const struct vfe_pix_params *con
 	}
 	if (config->mask & VFE_PARAMS_GAMMA)
 		writel_relaxed(bank & 1 ? 7 : 0, vfe->base + VFE_RGB_LUT_CFG);
+	if (config->mask & VFE_PARAMS_BAF)
+		vfe_baf_registers(vfe, &config->baf, (bank >> VFE_BANK_BAF) & 1);
 	if (config->mask & VFE_PARAMS_IQ)
 		vfe_pix_iq_registers(vfe, &config->iq);
 	vfe_reg_update(vfe, line->id);
