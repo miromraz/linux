@@ -58,7 +58,6 @@ struct mt6351_lbat_policy {
 
 struct mt6351_lbat {
 	struct device *dev;
-	struct device *hwmon;
 	struct regmap *regmap;
 	struct iio_channel *vbat;
 	struct notifier_block policy_nb;
@@ -128,11 +127,13 @@ static void mt6351_lbat_set(struct mt6351_lbat *lbat, bool throttled)
 						mt6351_lbat_limit(lbat, cpu));
 	mt6351_lbat_arm(lbat);
 
-	dev_warn_ratelimited(lbat->dev, "battery voltage %s, CPUs %s\n",
-			     throttled ? "low" : "recovered",
-			     throttled ? "throttled" : "released");
-	if (lbat->hwmon)
-		hwmon_notify_event(lbat->hwmon, hwmon_in, hwmon_in_min_alarm, 0);
+	/*
+	 * No hwmon event: a weak battery under load gets here 20 times a
+	 * second, and each event would cost user space CPU time.
+	 */
+	dev_dbg(lbat->dev, "battery voltage %s, CPUs %s\n",
+		throttled ? "low" : "recovered",
+		throttled ? "throttled" : "released");
 }
 
 static irqreturn_t mt6351_lbat_low_irq(int irq, void *data)
@@ -304,6 +305,7 @@ static int mt6351_lbat_probe(struct platform_device *pdev)
 {
 	struct device *dev = &pdev->dev;
 	struct mt6351_lbat *lbat;
+	struct device *hwmon;
 	unsigned int cpu;
 	int ret;
 
@@ -369,14 +371,12 @@ static int mt6351_lbat_probe(struct platform_device *pdev)
 		cpufreq_cpu_put(policy);
 	}
 
-	lbat->hwmon = devm_hwmon_device_register_with_info(dev, "mt6351_lbat",
-							   lbat,
-							   &mt6351_lbat_chip_info,
-							   NULL);
-	if (IS_ERR(lbat->hwmon))
-		return PTR_ERR(lbat->hwmon);
+	hwmon = devm_hwmon_device_register_with_info(dev, "mt6351_lbat", lbat,
+						     &mt6351_lbat_chip_info,
+						     NULL);
+	if (IS_ERR(hwmon))
+		return PTR_ERR(hwmon);
 
-	/* After the hwmon device, so that they are freed before it goes away. */
 	ret = mt6351_lbat_request_irq(pdev, "bat-low", mt6351_lbat_low_irq);
 	if (ret)
 		return ret;
