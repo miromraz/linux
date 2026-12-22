@@ -84,6 +84,8 @@
 #define  VCOREFS_WAKE_SRC		(BIT(0) | BIT(3) | BIT(10))
 #define SPM_PCM_REG0_DATA		0x100
 #define SPM_PCM_REG6_DATA		0x118
+/* word address the program is at, mt_spm_internal.c:1157 ("r15") */
+#define SPM_PCM_REG15_DATA		0x13c
 #define  PCM_DVFS_IN_PROGRESS		BIT(22)
 #define  PCM_VCORE_STA			GENMASK(24, 23)
 #define  VCORE_STA_HPM			3
@@ -542,16 +544,68 @@ static int vcorefs_request(struct vcorefs *vc, bool hpm)
 			!(val & PCM_DVFS_IN_PROGRESS), DVFS_TIMEOUT_US);
 }
 
+/*
+ * Say where the program is waiting. MMIO only: after a failed switch the PMIC
+ * wrapper can take seconds per read and the machine may not live long.
+ * Names and offsets: mt_spm_reg_mt6797.h.
+ */
+static void vcorefs_dump(struct vcorefs *vc)
+{
+	static const struct {
+		const char *name;
+		u16 reg;
+	} regs[] = {
+		{ "fsm", SPM_PCM_FSM_STA },	{ "event_sta", 0x14c },
+		{ "irq_sta", SPM_IRQ_STA },	{ "wake_sta", 0x15c },
+		{ "wake_ext_sta", 0x160 },	{ "subsys_idle_sta", 0x170 },
+		{ "cpu_idle_sta", 0x174 },	{ "src_rdy_sta", 0x1d0 },
+		{ "src_req", SPM_SRC_REQ },	{ "src_mask", SPM_SRC_MASK },
+		{ "src2_mask", SPM_SRC2_MASK },	{ "dvfs_con", SPM_DVFS_CON },
+		{ "ap_sema", 0x428 },		{ "spm_sema", 0x42c },
+		{ "md_dvfs_con", 0x43c },	{ "cpu_dvfs_req", 0x448 },
+		{ "sw_rsv1", SPM_SW_RSV(1) },	{ "sw_rsv5", SPM_SW_RSV(5) },
+		{ "rsv_sta", 0x624 },
+	};
+	struct device *dev = vc->spm.dev;
+	u32 r[16], infra7c = 0, infra_a4 = 0;
+	unsigned int i;
+
+	for (i = 0; i < ARRAY_SIZE(r); i++)
+		r[i] = spm_rd(vc, SPM_PCM_REG0_DATA + 4 * i);
+	dev_err(dev, "PC %#x (REG15) REG6 %#x\n", r[15], r[6]);
+	for (i = 0; i < ARRAY_SIZE(r); i += 4)
+		dev_err(dev, "REG%u..%u %#x %#x %#x %#x\n", i, i + 3, r[i],
+			r[i + 1], r[i + 2], r[i + 3]);
+	for (i = 0; i < ARRAY_SIZE(regs); i++)
+		dev_err(dev, "%s %#x\n", regs[i].name, spm_rd(vc, regs[i].reg));
+
+	/* registers the program writes on the way, meaning not documented */
+	regmap_read(vc->spm.infracfg, 0x07c, &infra7c);
+	regmap_read(vc->spm.infracfg, 0x0a4, &infra_a4);
+	dev_err(dev, "infra_07c %#x infra_0a4 %#x\n", infra7c, infra_a4);
+	dev_err(dev, "dramc_028 %#x dramc_16c %#x shuffle %#x\n",
+		readl(vc->dramc + DRAMC_SHU), readl(vc->dramc + 0x16c),
+		readl(vc->ddrphy + DDRPHY_SHUFFLE));
+}
+
 /* Give up on scaling and leave the program asked for the highest level. */
 static void vcorefs_fail(struct vcorefs *vc, const char *what, int err)
 {
 	u32 val;
 
-	if (!vc->failed)
+	if (!vc->failed) {
 		dev_err(vc->spm.dev,
-			"%s failed (%d), REG6 %#x: staying at HPM, scaling off\n",
-			what, err, spm_rd(vc, SPM_PCM_REG6_DATA));
+			"%s failed (%d): staying at HPM, scaling off\n", what,
+			err);
+		vcorefs_dump(vc);
+	}
 	vc->failed = true;
+	/*
+	 * A program waiting for a halt source goes on once the source is
+	 * masked, and releases what it holds (mt_spm_internal.c,
+	 * __check_dvfs_halt_source()).
+	 */
+	spm_rmw(vc, SPM_SRC2_MASK, DVFS_HALT_MASK_B, 0);
 	vcorefs_handshake(vc);
 	spm_rmw(vc, SPM_SRC_REQ, 0, SPM_DVFS_REQ);
 	/* raise AXI again only once VCORE is known to be back */
@@ -559,6 +613,9 @@ static void vcorefs_fail(struct vcorefs *vc, const char *what, int err)
 		      FIELD_GET(PCM_VCORE_STA, val) == VCORE_STA_HPM,
 		      DVFS_TIMEOUT_US))
 		clk_set_parent(vc->clks[CLK_AXI].clk, vc->axi_boot);
+	dev_err(vc->spm.dev, "left at PC %#x REG6 %#x\n",
+		spm_rd(vc, SPM_PCM_REG15_DATA),
+		spm_rd(vc, SPM_PCM_REG6_DATA));
 	vc->hpm = true;
 }
 
