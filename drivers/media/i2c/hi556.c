@@ -6,6 +6,7 @@
 #include <linux/delay.h>
 #include <linux/gpio/consumer.h>
 #include <linux/i2c.h>
+#include <linux/kref.h>
 #include <linux/module.h>
 #include <linux/pm_runtime.h>
 #include <linux/regulator/consumer.h>
@@ -646,6 +647,8 @@ static const char * const hi556_supply_names[] = {
 };
 
 struct hi556 {
+	/* Held by the driver binding and by each registration of the subdev */
+	struct kref ref;
 	struct device *dev;
 
 	struct v4l2_subdev sd;
@@ -1297,8 +1300,40 @@ static const struct media_entity_operations hi556_subdev_entity_ops = {
 	.link_validate = v4l2_subdev_link_validate,
 };
 
+static void hi556_free(struct kref *ref)
+{
+	struct hi556 *hi556 = container_of(ref, struct hi556, ref);
+
+	media_entity_cleanup(&hi556->sd.entity);
+	v4l2_ctrl_handler_free(&hi556->ctrl_handler);
+	mutex_destroy(&hi556->mutex);
+	kfree(hi556);
+}
+
+static void hi556_put(void *data)
+{
+	struct hi556 *hi556 = data;
+
+	kref_put(&hi556->ref, hi556_free);
+}
+
+static int hi556_registered(struct v4l2_subdev *sd)
+{
+	kref_get(&to_hi556(sd)->ref);
+
+	return 0;
+}
+
+/* Called once the subdev is unregistered and its node is closed. */
+static void hi556_release(struct v4l2_subdev *sd)
+{
+	hi556_put(to_hi556(sd));
+}
+
 static const struct v4l2_subdev_internal_ops hi556_internal_ops = {
 	.open = hi556_open,
+	.registered = hi556_registered,
+	.release = hi556_release,
 };
 
 static int hi556_check_hwcfg(struct device *dev, u32 link_freq_index)
@@ -1363,10 +1398,7 @@ static void hi556_remove(struct i2c_client *client)
 	struct hi556 *hi556 = to_hi556(sd);
 
 	v4l2_async_unregister_subdev(sd);
-	media_entity_cleanup(&sd->entity);
-	v4l2_ctrl_handler_free(sd->ctrl_handler);
 	pm_runtime_disable(hi556->dev);
-	mutex_destroy(&hi556->mutex);
 }
 
 static int hi556_suspend(struct device *dev)
@@ -1429,9 +1461,15 @@ static int hi556_probe(struct i2c_client *client)
 	bool full_power;
 	int i, ret;
 
-	hi556 = devm_kzalloc_obj(&client->dev, *hi556);
+	hi556 = kzalloc_obj(*hi556);
 	if (!hi556)
 		return -ENOMEM;
+
+	kref_init(&hi556->ref);
+	mutex_init(&hi556->mutex);
+	ret = devm_add_action_or_reset(&client->dev, hi556_put, hi556);
+	if (ret)
+		return ret;
 
 	hi556->dev = &client->dev;
 
@@ -1493,12 +1531,11 @@ static int hi556_probe(struct i2c_client *client)
 		}
 	}
 
-	mutex_init(&hi556->mutex);
 	hi556->cur_mode = &supported_modes[0];
 	ret = hi556_init_controls(hi556);
 	if (ret) {
 		dev_err(hi556->dev, "failed to init controls: %d\n", ret);
-		goto probe_error_v4l2_ctrl_handler_free;
+		goto probe_error_power_off;
 	}
 
 	hi556->sd.internal_ops = &hi556_internal_ops;
@@ -1510,14 +1547,14 @@ static int hi556_probe(struct i2c_client *client)
 	ret = media_entity_pads_init(&hi556->sd.entity, 1, &hi556->pad);
 	if (ret) {
 		dev_err(hi556->dev, "failed to init entity pads: %d\n", ret);
-		goto probe_error_v4l2_ctrl_handler_free;
+		goto probe_error_power_off;
 	}
 
 	ret = v4l2_async_register_subdev_sensor(&hi556->sd);
 	if (ret < 0) {
 		dev_err(hi556->dev, "failed to register V4L2 subdev: %d\n",
 			ret);
-		goto probe_error_media_entity_cleanup;
+		goto probe_error_power_off;
 	}
 
 	/* Set the device's state to active if it's in D0 state. */
@@ -1527,13 +1564,6 @@ static int hi556_probe(struct i2c_client *client)
 	pm_runtime_idle(hi556->dev);
 
 	return 0;
-
-probe_error_media_entity_cleanup:
-	media_entity_cleanup(&hi556->sd.entity);
-
-probe_error_v4l2_ctrl_handler_free:
-	v4l2_ctrl_handler_free(hi556->sd.ctrl_handler);
-	mutex_destroy(&hi556->mutex);
 
 probe_error_power_off:
 	if (full_power)
