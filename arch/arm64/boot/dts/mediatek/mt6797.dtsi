@@ -3077,6 +3077,16 @@
 		status = "disabled";
 	};
 
+	btcvsd: audio-controller@18000000 {
+		compatible = "mediatek,mtk-btcvsd-snd";
+		reg = <0 0x18000000 0 0x1000>,
+		      <0 0x18080000 0 0x8000>;
+		interrupts = <GIC_SPI 286 IRQ_TYPE_LEVEL_LOW>;
+		mediatek,infracfg = <&infrasys>;
+		mediatek,offset = <0xf00 0x800 0xfd0 0xfd4 0xfd8>;
+		status = "disabled";
+	};
+
 	/*
 	 * Connectivity (Wi-Fi/BT combo, CONSYS). The CONSYS MCU control
 	 * block, the BTIF STP transport (serial@1100c000) and its AP-DMA
