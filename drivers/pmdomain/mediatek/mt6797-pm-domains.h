@@ -91,7 +91,11 @@ static const struct scpsys_domain_data scpsys_domain_data_mt6797[] = {
 		.pwr_sta2nd_offs = MT6797_SPM_PWR_STATUS_2ND,
 		.sram_pdn_bits = 0,
 		.sram_pdn_ack_bits = 0,
-		.caps = MTK_SCPD_KEEP_DEFAULT_OFF,
+		/*
+		 * The GPU rail is an off-SoC I2C buck that is not guaranteed
+		 * to be on at boot. Without it the MFG power-on ack times out.
+		 */
+		.caps = MTK_SCPD_DOMAIN_SUPPLY | MTK_SCPD_KEEP_DEFAULT_OFF,
 	},
 	[MT6797_POWER_DOMAIN_MFG] = {
 		.name = "mfg",
