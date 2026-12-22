@@ -1602,6 +1602,17 @@ config SENSORS_MINISFORUM_UM780XTX
 	  This driver can also be built as a module. If so, the module
 	  will be called minisforum-um780xtx.
 
+config SENSORS_MT6351_LBAT
+	tristate "MediaTek MT6351 low battery CPU throttling"
+	depends on MFD_MT6397 && CPU_FREQ && IIO
+	help
+	  Limit the CPUs to their lowest frequency while the low battery
+	  comparator of the MT6351 PMIC reports that the battery voltage is
+	  too low for the system to stay up under load.
+
+	  This driver can also be built as a module. If so, the module
+	  will be called mt6351-lbat.
+
 config SENSORS_MR75203
 	tristate "Moortec Semiconductor MR75203 PVT Controller"
 	select REGMAP_MMIO

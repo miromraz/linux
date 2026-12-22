@@ -217,6 +217,7 @@ Hardware Monitoring Kernel Drivers
    mpq8646
    mpq8785
    msi_mystic_light
+   mt6351-lbat
    nct6683
    nct6775
    nct7363
