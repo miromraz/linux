@@ -854,6 +854,8 @@ static int vb2ops_venc_start_streaming(struct vb2_queue *q, unsigned int count)
 	int ret;
 	int i;
 
+	ctx->sequence[V4L2_TYPE_IS_OUTPUT(q->type) ? MTK_Q_DATA_SRC : MTK_Q_DATA_DST] = 0;
+
 	/* Once state turn into MTK_STATE_ABORT, we need stop_streaming
 	  * to clear it
 	  */
@@ -1011,6 +1013,7 @@ static int mtk_venc_encode_header(void *priv)
 		mtk_v4l2_venc_dbg(1, ctx, "No dst buffer");
 		return -EINVAL;
 	}
+	dst_buf->sequence = ctx->sequence[MTK_Q_DATA_DST]++;
 
 	bs_buf.va = vb2_plane_vaddr(&dst_buf->vb2_buf, 0);
 	bs_buf.dma_addr = vb2_dma_contig_plane_dma_addr(&dst_buf->vb2_buf, 0);
@@ -1135,6 +1138,7 @@ static void mtk_venc_worker(struct work_struct *work)
 		v4l2_m2m_job_finish(ctx->dev->m2m_dev_enc, ctx->m2m_ctx);
 		return;
 	}
+	dst_buf->sequence = ctx->sequence[MTK_Q_DATA_DST]++;
 
 	src_buf = v4l2_m2m_src_buf_remove(ctx->m2m_ctx);
 
@@ -1151,6 +1155,7 @@ static void mtk_venc_worker(struct work_struct *work)
 		v4l2_m2m_job_finish(ctx->dev->m2m_dev_enc, ctx->m2m_ctx);
 		return;
 	}
+	src_buf->sequence = ctx->sequence[MTK_Q_DATA_SRC]++;
 
 	for (i = 0; i < src_buf->vb2_buf.num_planes ; i++) {
 		frm_buf.fb_addr[i].dma_addr =
