@@ -615,6 +615,13 @@
 	firmware-name = "qcom/sm7125/a52q/cdsp.mbn";
 
 	status = "okay";
+
+	glink-edge {
+		fastrpc {
+			/* as downstream: 64 receive buffers of 100 bytes */
+			qcom,intents = <0x64 64>;
+		};
+	};
 };
 
 /* SMP2P sleepstate entries on the ADSP edge, consumed by smp2p-sleepstate. */
