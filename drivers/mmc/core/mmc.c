@@ -1014,18 +1014,12 @@ static void mmc_set_bus_speed(struct mmc_card *card)
 	mmc_set_clock(card->host, max_dtr);
 }
 
-/* Distinguish a rejected bus width from a failed data transfer. */
-static bool mmc_bus_width_transfer_error(int err)
-{
-	return err && err != -EINVAL && err != -EBADMSG && err != -ENOTSUPP;
-}
-
 /*
  * Select the bus width among 4-bit and 8-bit(SDR).
  * If the bus width is changed successfully, return the selected width value.
  * Zero is returned instead of error value if the wide width is not supported.
  */
-static int mmc_select_bus_width(struct mmc_card *card, bool restore_8bit)
+static int mmc_select_bus_width(struct mmc_card *card)
 {
 	static unsigned ext_csd_bits[] = {
 		EXT_CSD_BUS_WIDTH_8,
@@ -1065,12 +1059,8 @@ static int mmc_select_bus_width(struct mmc_card *card, bool restore_8bit)
 				 EXT_CSD_BUS_WIDTH,
 				 ext_csd_bits[idx],
 				 card->ext_csd.generic_cmd6_time);
-		if (err) {
-			/* A required 8-bit restore must not silently degrade. */
-			if (restore_8bit)
-				break;
+		if (err)
 			continue;
-		}
 
 		bus_width = bus_widths[idx];
 		mmc_set_bus_width(host, bus_width);
@@ -1089,17 +1079,10 @@ static int mmc_select_bus_width(struct mmc_card *card, bool restore_8bit)
 			err = bus_width;
 			break;
 		} else {
-			if (restore_8bit && mmc_bus_width_transfer_error(err))
-				break;
 			pr_warn("%s: switch to bus width %d failed\n",
 				mmc_hostname(host), 1 << bus_width);
 		}
 	}
-
-	if (restore_8bit && mmc_bus_width_transfer_error(err))
-		pr_warn("%s: 8-bit bus restore failed for non-removable HS200/HS400: ios=%u-bit/%u Hz/timing=%u, error=%d\n",
-			mmc_hostname(host), 1 << host->ios.bus_width,
-			host->ios.clock, host->ios.timing, err);
 
 	return err;
 }
@@ -1394,7 +1377,7 @@ static void mmc_select_driver_type(struct mmc_card *card)
 		mmc_set_driver_type(card->host, drv_type);
 }
 
-static int mmc_select_hs400es(struct mmc_card *card, bool restore_8bit)
+static int mmc_select_hs400es(struct mmc_card *card)
 {
 	struct mmc_host *host = card->host;
 	int err = -EINVAL;
@@ -1410,7 +1393,7 @@ static int mmc_select_hs400es(struct mmc_card *card, bool restore_8bit)
 	if (err)
 		goto out_err;
 
-	err = mmc_select_bus_width(card, restore_8bit);
+	err = mmc_select_bus_width(card);
 	if (err != MMC_BUS_WIDTH_8) {
 		pr_err("%s: switch to 8bit bus width failed, err:%d\n",
 			mmc_hostname(host), err);
@@ -1494,7 +1477,7 @@ out_err:
  * 2. switch to HS200 mode
  * 3. set the clock to > 52Mhz and <=200MHz
  */
-static int mmc_select_hs200(struct mmc_card *card, bool restore_8bit)
+static int mmc_select_hs200(struct mmc_card *card)
 {
 	struct mmc_host *host = card->host;
 	unsigned int old_timing, old_signal_voltage, old_clock;
@@ -1518,7 +1501,7 @@ static int mmc_select_hs200(struct mmc_card *card, bool restore_8bit)
 	 * Set the bus width(4 or 8) with host's support and
 	 * switch to HS200 mode if bus width is set successfully.
 	 */
-	err = mmc_select_bus_width(card, restore_8bit);
+	err = mmc_select_bus_width(card);
 	if (err > 0) {
 		val = EXT_CSD_TIMING_HS200 |
 		      card->drive_strength << EXT_CSD_DRV_STR_SHIFT;
@@ -1571,7 +1554,7 @@ err:
 /*
  * Activate High Speed, HS200 or HS400ES mode if supported.
  */
-static int mmc_select_timing(struct mmc_card *card, bool restore_8bit)
+static int mmc_select_timing(struct mmc_card *card)
 {
 	int err = 0;
 
@@ -1579,12 +1562,12 @@ static int mmc_select_timing(struct mmc_card *card, bool restore_8bit)
 		goto bus_speed;
 
 	if (card->mmc_avail_type & EXT_CSD_CARD_TYPE_HS400ES) {
-		err = mmc_select_hs400es(card, restore_8bit);
+		err = mmc_select_hs400es(card);
 		goto out;
 	}
 
 	if (card->mmc_avail_type & EXT_CSD_CARD_TYPE_HS200) {
-		err = mmc_select_hs200(card, restore_8bit);
+		err = mmc_select_hs200(card);
 		if (err == -EBADMSG)
 			card->mmc_avail_type &= ~EXT_CSD_CARD_TYPE_HS200;
 		else
@@ -1634,13 +1617,9 @@ static int mmc_hs200_tuning(struct mmc_card *card)
  * we're trying to reinitialise.
  */
 static int mmc_init_card(struct mmc_host *host, u32 ocr,
-	struct mmc_card *oldcard, const struct mmc_ios *old_ios)
+	struct mmc_card *oldcard)
 {
 	struct mmc_card *card;
-	bool restore_8bit = old_ios && !mmc_card_is_removable(host) &&
-		old_ios->bus_width == MMC_BUS_WIDTH_8 &&
-		(old_ios->timing == MMC_TIMING_MMC_HS200 ||
-		 old_ios->timing == MMC_TIMING_MMC_HS400);
 	int err;
 	u32 cid[4];
 	u32 rocr;
@@ -1850,7 +1829,7 @@ static int mmc_init_card(struct mmc_host *host, u32 ocr,
 	/*
 	 * Select timing interface
 	 */
-	err = mmc_select_timing(card, restore_8bit);
+	err = mmc_select_timing(card);
 	if (err)
 		goto free_card;
 
@@ -1873,7 +1852,7 @@ static int mmc_init_card(struct mmc_host *host, u32 ocr,
 		}
 	} else {
 		/* Select the desired bus width optionally */
-		err = mmc_select_bus_width(card, false);
+		err = mmc_select_bus_width(card);
 		if (err > 0 && mmc_card_hs(card)) {
 			err = mmc_select_hs_ddr(card);
 			if (err)
@@ -2187,9 +2166,6 @@ static int _mmc_suspend(struct mmc_host *host, enum mmc_poweroff_type pm_type)
 		err = mmc_deselect_cards(host);
 
 	if (!err) {
-		/* mmc_power_off() resets host->ios to legacy 1-bit mode. */
-		host->card->suspended_bus_width = host->ios.bus_width;
-		host->card->suspended_timing = host->ios.timing;
 		mmc_power_off(host);
 		mmc_card_set_suspended(host->card);
 	}
@@ -2234,7 +2210,6 @@ static int mmc_suspend(struct mmc_host *host)
  */
 static int _mmc_resume(struct mmc_host *host)
 {
-	struct mmc_ios old_ios;
 	int err = 0;
 
 	mmc_claim_host(host);
@@ -2242,10 +2217,8 @@ static int _mmc_resume(struct mmc_host *host)
 	if (!mmc_card_suspended(host->card))
 		goto out;
 
-	old_ios.bus_width = host->card->suspended_bus_width;
-	old_ios.timing = host->card->suspended_timing;
 	mmc_power_up(host, host->card->ocr);
-	err = mmc_init_card(host, host->card->ocr, host->card, &old_ios);
+	err = mmc_init_card(host, host->card->ocr, host->card);
 	mmc_card_clr_suspended(host->card);
 
 out:
@@ -2335,7 +2308,6 @@ static bool mmc_card_can_reset(struct mmc_card *card)
 static int _mmc_hw_reset(struct mmc_host *host)
 {
 	struct mmc_card *card = host->card;
-	struct mmc_ios old_ios = host->ios;
 
 	/*
 	 * In the case of recovery, we can't expect flushing the cache to work
@@ -2355,7 +2327,7 @@ static int _mmc_hw_reset(struct mmc_host *host)
 		mmc_power_cycle(host, card->ocr);
 		mmc_pwrseq_reset(host);
 	}
-	return mmc_init_card(host, card->ocr, card, &old_ios);
+	return mmc_init_card(host, card->ocr, card);
 }
 
 /**
@@ -2466,7 +2438,7 @@ int mmc_attach_mmc(struct mmc_host *host)
 	/*
 	 * Detect and init the card.
 	 */
-	err = mmc_init_card(host, rocr, NULL, NULL);
+	err = mmc_init_card(host, rocr, NULL);
 	if (err)
 		goto err;
 

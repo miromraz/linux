@@ -355,8 +355,6 @@
 #define REQ_STOP_EIO BIT(3)
 #define REQ_STOP_TMO BIT(4)
 #define REQ_CMD_BUSY BIT(5)
-#define REQ_DAT_TMO  BIT(6)
-#define REQ_DAT_CRC  BIT(7)
 
 #define MSDC_PREPARE_FLAG BIT(0)
 #define MSDC_ASYNC_FLAG BIT(1)
@@ -1312,17 +1310,13 @@ static void msdc_recheck_sdio_irq(struct msdc_host *host)
 	}
 }
 
-static void msdc_track_cmd_data(struct msdc_host *host, struct mmc_request *mrq)
+static void msdc_track_cmd_data(struct msdc_host *host, struct mmc_command *cmd)
 {
-	struct mmc_command *cmd = mrq->cmd;
-
 	if (host->error &&
 	    ((!mmc_op_tuning(cmd->opcode) && !host->hs400_tuning) ||
 	     cmd->error == -ETIMEDOUT))
-		dev_warn(host->dev,
-			 "%s: cmd=%d arg=%08X; cmd_error=%d; data_error=%d; host->error=0x%08X\n",
-			 __func__, cmd->opcode, cmd->arg, cmd->error,
-			 mrq->data ? mrq->data->error : 0, host->error);
+		dev_warn(host->dev, "%s: cmd=%d arg=%08X; host->error=0x%08X\n",
+			 __func__, cmd->opcode, cmd->arg, host->error);
 }
 
 static void msdc_request_done(struct msdc_host *host, struct mmc_request *mrq)
@@ -1362,7 +1356,7 @@ static void msdc_request_done(struct msdc_host *host, struct mmc_request *mrq)
 	host->mrq = NULL;
 	spin_unlock_irqrestore(&host->lock, flags);
 
-	msdc_track_cmd_data(host, mrq);
+	msdc_track_cmd_data(host, mrq->cmd);
 	if (mrq->data)
 		msdc_unprepare_data(host, mrq->data);
 	if (host->error)
@@ -1642,13 +1636,10 @@ static void msdc_data_xfer_done(struct msdc_host *host, u32 events,
 			host->error |= REQ_DAT_ERR;
 			data->bytes_xfered = 0;
 
-			if (events & MSDC_INT_DATTMO) {
+			if (events & MSDC_INT_DATTMO)
 				data->error = -ETIMEDOUT;
-				host->error |= REQ_DAT_TMO;
-			} else if (events & MSDC_INT_DATCRCERR) {
+			else if (events & MSDC_INT_DATCRCERR)
 				data->error = -EILSEQ;
-				host->error |= REQ_DAT_CRC;
-			}
 
 			dev_dbg(host->dev, "%s: cmd=%d; blocks=%d",
 				__func__, mrq->cmd->opcode, data->blocks);
