@@ -9027,6 +9027,9 @@ static u32 get_supported_adv_flags(struct hci_dev *hdev)
 
 		if (le_coded_capable(hdev))
 			flags |= MGMT_ADV_FLAG_SEC_CODED;
+
+		if (hci_test_quirk(hdev, HCI_QUIRK_ADV_IN_SUSPEND))
+			flags |= MGMT_ADV_FLAG_KEEP_IN_SUSPEND;
 	}
 
 	return flags;
@@ -9194,6 +9197,11 @@ static bool requested_adv_flags_are_valid(struct hci_dev *hdev, u32 adv_flags)
 	 */
 	supported_flags = get_supported_adv_flags(hdev);
 	phy_flags = adv_flags & MGMT_ADV_FLAG_SEC_MASK;
+	/* Nobody is there to serve a connection while the host is asleep */
+	if ((adv_flags & MGMT_ADV_FLAG_KEEP_IN_SUSPEND) &&
+	    (adv_flags & MGMT_ADV_FLAG_CONNECTABLE))
+		return false;
+
 	if (adv_flags & ~supported_flags ||
 	    ((phy_flags && (phy_flags ^ (phy_flags & -phy_flags)))))
 		return false;

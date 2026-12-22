@@ -375,6 +375,14 @@ enum {
 	 */
 	HCI_QUIRK_BROKEN_READ_PAGE_SCAN_TYPE,
 
+	/* When this quirk is set, the controller stays powered during system
+	 * suspend, so advertising sets can be left running for instances that
+	 * ask for it with MGMT_ADV_FLAG_KEEP_IN_SUSPEND.
+	 *
+	 * This quirk must be set before hci_register_dev is called.
+	 */
+	HCI_QUIRK_ADV_IN_SUSPEND,
+
 	__HCI_NUM_QUIRKS,
 };
 
