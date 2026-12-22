@@ -26,12 +26,14 @@ properties:
       - description: DRAM controller of channel A
       - description: DRAM PHY of channel A
       - description: External memory interface, with its bus monitor
+      - description: CPU DVFS processor, for its hardware semaphores
 
   reg-names:
     items:
       - const: dramc
       - const: ddrphy
       - const: emi
+      - const: dvfsp
 
   clocks:
     items:
@@ -40,6 +42,7 @@ properties:
       - description: AXI bus mux
       - description: AXI parent used at the low level
       - description: System PLL tap feeding the low level parent
+      - description: Second CPU DVFS processor, used by the SPM program
 
   clock-names:
     items:
@@ -48,6 +51,7 @@ properties:
       - const: axi
       - const: axi-low
       - const: axi-low-parent
+      - const: dvfsp2
 
   memory-region:
     maxItems: 1
@@ -96,15 +100,17 @@ examples:
             compatible = "mediatek,mt6797-vcorefs";
             reg = <0 0x10004000 0 0x1000>,
                   <0 0x1000f000 0 0x1000>,
-                  <0 0x10203000 0 0x1000>;
-            reg-names = "dramc", "ddrphy", "emi";
+                  <0 0x10203000 0 0x1000>,
+                  <0 0x11015000 0 0x1000>;
+            reg-names = "dramc", "ddrphy", "emi", "dvfsp";
             clocks = <&infrasys CLK_INFRA_DRAMC_CONF>,
                      <&infrasys CLK_INFRA_DRAMC_B_CONF>,
                      <&topckgen CLK_TOP_MUX_AXI>,
                      <&topckgen CLK_TOP_MUX_ULPOSC_AXI_CK_MUX>,
-                     <&topckgen CLK_TOP_SYSPLL1_D4>;
+                     <&topckgen CLK_TOP_SYSPLL1_D4>,
+                     <&infrasys CLK_INFRA_DVFS_SPM1>;
             clock-names = "dramc-a", "dramc-b", "axi", "axi-low",
-                          "axi-low-parent";
+                          "axi-low-parent", "dvfsp2";
             memory-region = <&spm_pcm_memory>;
             mediatek,scpsys = <&mt6797_spm_syscon>;
             mediatek,infracfg = <&infrasys>;
