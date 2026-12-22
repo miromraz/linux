@@ -892,6 +892,12 @@ static int mtk_pcm_btcvsd_open(struct snd_soc_component *component,
 	snd_soc_set_runtime_hwparams(substream, &mtk_btcvsd_hardware);
 
 	if (substream->stream == SNDRV_PCM_STREAM_PLAYBACK) {
+		ret = snd_pcm_hw_constraint_step(substream->runtime, 0,
+						 SNDRV_PCM_HW_PARAM_BUFFER_BYTES,
+						 BTCVSD_TX_PACKET_SIZE);
+		if (ret < 0)
+			return ret;
+
 		ret = mtk_btcvsd_snd_tx_init(bt);
 		bt->tx->substream = substream;
 	} else {
@@ -919,16 +925,6 @@ static int mtk_pcm_btcvsd_hw_params(struct snd_soc_component *component,
 				    struct snd_pcm_substream *substream,
 				    struct snd_pcm_hw_params *hw_params)
 {
-	struct mtk_btcvsd_snd *bt = snd_soc_component_get_drvdata(component);
-
-	if (substream->stream == SNDRV_PCM_STREAM_PLAYBACK &&
-	    params_buffer_bytes(hw_params) % bt->tx->packet_size != 0) {
-		dev_warn(bt->dev, "%s(), error, buffer size %d not valid\n",
-			 __func__,
-			 params_buffer_bytes(hw_params));
-		return -EINVAL;
-	}
-
 	substream->runtime->dma_bytes = params_buffer_bytes(hw_params);
 	return 0;
 }
