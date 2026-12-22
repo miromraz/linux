@@ -603,6 +603,40 @@ end:
 	return v4l2_m2m_qbuf(file, fh->m2m_ctx, buf);
 }
 
+static int mtk_jpeg_encoder_cmd(struct file *file, void *priv,
+				struct v4l2_encoder_cmd *cmd)
+{
+	struct mtk_jpeg_dev *jpeg = video_drvdata(file);
+	struct v4l2_fh *fh = file_to_v4l2_fh(file);
+	unsigned long flags;
+	int ret;
+
+	spin_lock_irqsave(&jpeg->hw_lock, flags);
+	ret = v4l2_m2m_ioctl_encoder_cmd(file, priv, cmd);
+	spin_unlock_irqrestore(&jpeg->hw_lock, flags);
+	if (!ret && cmd->cmd == V4L2_ENC_CMD_START)
+		vb2_clear_last_buffer_dequeued(v4l2_m2m_get_dst_vq(fh->m2m_ctx));
+
+	return ret;
+}
+
+static int mtk_jpeg_decoder_cmd(struct file *file, void *priv,
+				struct v4l2_decoder_cmd *cmd)
+{
+	struct mtk_jpeg_dev *jpeg = video_drvdata(file);
+	struct v4l2_fh *fh = file_to_v4l2_fh(file);
+	unsigned long flags;
+	int ret;
+
+	spin_lock_irqsave(&jpeg->hw_lock, flags);
+	ret = v4l2_m2m_ioctl_decoder_cmd(file, priv, cmd);
+	spin_unlock_irqrestore(&jpeg->hw_lock, flags);
+	if (!ret && cmd->cmd == V4L2_DEC_CMD_START)
+		vb2_clear_last_buffer_dequeued(v4l2_m2m_get_dst_vq(fh->m2m_ctx));
+
+	return ret;
+}
+
 static const struct v4l2_ioctl_ops mtk_jpeg_enc_ioctl_ops = {
 	.vidioc_querycap                = mtk_jpeg_querycap,
 	.vidioc_enum_fmt_vid_cap	= mtk_jpeg_enum_fmt_vid_cap,
@@ -629,7 +663,7 @@ static const struct v4l2_ioctl_ops mtk_jpeg_enc_ioctl_ops = {
 
 	.vidioc_unsubscribe_event	= v4l2_event_unsubscribe,
 
-	.vidioc_encoder_cmd		= v4l2_m2m_ioctl_encoder_cmd,
+	.vidioc_encoder_cmd		= mtk_jpeg_encoder_cmd,
 	.vidioc_try_encoder_cmd		= v4l2_m2m_ioctl_try_encoder_cmd,
 };
 
@@ -658,7 +692,7 @@ static const struct v4l2_ioctl_ops mtk_jpeg_dec_ioctl_ops = {
 
 	.vidioc_unsubscribe_event	= v4l2_event_unsubscribe,
 
-	.vidioc_decoder_cmd = v4l2_m2m_ioctl_decoder_cmd,
+	.vidioc_decoder_cmd = mtk_jpeg_decoder_cmd,
 	.vidioc_try_decoder_cmd = v4l2_m2m_ioctl_try_decoder_cmd,
 };
 
@@ -774,6 +808,63 @@ static void mtk_jpeg_set_queue_data(struct mtk_jpeg_ctx *ctx,
 		 param->dec_w, param->dec_h);
 }
 
+/*
+ * Return a CAPTURE buffer that is queued after the drain is complete.
+ *
+ * Multi-core hardware takes the buffers off the queues when it starts a frame,
+ * so there an empty OUTPUT queue does not mean that the drain is complete.
+ */
+static bool mtk_jpeg_buf_is_last(struct mtk_jpeg_ctx *ctx, struct vb2_buffer *vb)
+{
+	struct vb2_v4l2_buffer *vbuf = to_vb2_v4l2_buffer(vb);
+
+	if (ctx->jpeg->variant->multi_core ||
+	    !V4L2_TYPE_IS_CAPTURE(vb->type) ||
+	    !vb2_is_streaming(vb->vb2_queue) ||
+	    !v4l2_m2m_dst_buf_is_last(ctx->fh.m2m_ctx))
+		return false;
+
+	vbuf->field = V4L2_FIELD_NONE;
+	v4l2_m2m_last_buffer_done(ctx->fh.m2m_ctx, vbuf);
+	return true;
+}
+
+/* Update the drain state when a queue stops. */
+static void mtk_jpeg_stop_drain(struct mtk_jpeg_ctx *ctx, struct vb2_queue *q)
+{
+	struct v4l2_m2m_ctx *m2m_ctx = ctx->fh.m2m_ctx;
+
+	/* No drain survives when both queues are stopped. */
+	if (V4L2_TYPE_IS_OUTPUT(q->type) &&
+	    !vb2_is_streaming(v4l2_m2m_get_dst_vq(m2m_ctx)))
+		v4l2_m2m_clear_state(m2m_ctx);
+	else if (V4L2_TYPE_IS_CAPTURE(q->type) || !ctx->jpeg->variant->multi_core)
+		v4l2_m2m_update_stop_streaming_state(m2m_ctx, q);
+}
+
+/* Return the buffers of a finished job and complete a pending drain. */
+static void mtk_jpeg_bufs_done(struct mtk_jpeg_ctx *ctx,
+			       enum vb2_buffer_state state)
+{
+	struct v4l2_m2m_ctx *m2m_ctx = ctx->fh.m2m_ctx;
+	struct vb2_v4l2_buffer *src_buf, *dst_buf;
+	unsigned long flags;
+
+	/* A STOP command must find the frame in the queues or returned. */
+	spin_lock_irqsave(&ctx->jpeg->hw_lock, flags);
+	src_buf = v4l2_m2m_src_buf_remove(m2m_ctx);
+	dst_buf = v4l2_m2m_dst_buf_remove(m2m_ctx);
+
+	if (v4l2_m2m_is_last_draining_src_buf(m2m_ctx, src_buf)) {
+		dst_buf->flags |= V4L2_BUF_FLAG_LAST;
+		v4l2_m2m_mark_stopped(m2m_ctx);
+	}
+
+	v4l2_m2m_buf_done(src_buf, state);
+	v4l2_m2m_buf_done(dst_buf, state);
+	spin_unlock_irqrestore(&ctx->jpeg->hw_lock, flags);
+}
+
 static void mtk_jpeg_enc_buf_queue(struct vb2_buffer *vb)
 {
 	struct mtk_jpeg_ctx *ctx = vb2_get_drv_priv(vb->vb2_queue);
@@ -782,7 +873,8 @@ static void mtk_jpeg_enc_buf_queue(struct vb2_buffer *vb)
 	v4l2_dbg(2, debug, &jpeg->v4l2_dev, "(%d) buf_q id=%d, vb=%p\n",
 		 vb->vb2_queue->type, vb->index, vb);
 
-	v4l2_m2m_buf_queue(ctx->fh.m2m_ctx, to_vb2_v4l2_buffer(vb));
+	if (!mtk_jpeg_buf_is_last(ctx, vb))
+		v4l2_m2m_buf_queue(ctx->fh.m2m_ctx, to_vb2_v4l2_buffer(vb));
 }
 
 static void mtk_jpeg_dec_buf_queue(struct vb2_buffer *vb)
@@ -795,6 +887,9 @@ static void mtk_jpeg_dec_buf_queue(struct vb2_buffer *vb)
 
 	v4l2_dbg(2, debug, &jpeg->v4l2_dev, "(%d) buf_q id=%d, vb=%p\n",
 		 vb->vb2_queue->type, vb->index, vb);
+
+	if (mtk_jpeg_buf_is_last(ctx, vb))
+		return;
 
 	if (vb->vb2_queue->type != V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE)
 		goto end;
@@ -849,12 +944,15 @@ static void mtk_jpeg_enc_stop_streaming(struct vb2_queue *q)
 
 	while ((vb = mtk_jpeg_buf_remove(ctx, q->type)))
 		v4l2_m2m_buf_done(vb, VB2_BUF_STATE_ERROR);
+
+	mtk_jpeg_stop_drain(ctx, q);
 }
 
 static void mtk_jpeg_dec_stop_streaming(struct vb2_queue *q)
 {
 	struct mtk_jpeg_ctx *ctx = vb2_get_drv_priv(q);
 	struct vb2_v4l2_buffer *vb;
+	bool source_change = false;
 
 	/*
 	 * STREAMOFF is an acknowledgment for source change event.
@@ -875,12 +973,17 @@ static void mtk_jpeg_dec_stop_streaming(struct vb2_queue *q)
 			}
 		}
 		ctx->state = MTK_JPEG_RUNNING;
+		source_change = true;
 	} else if (V4L2_TYPE_IS_OUTPUT(q->type)) {
 		ctx->state = MTK_JPEG_INIT;
 	}
 
 	while ((vb = mtk_jpeg_buf_remove(ctx, q->type)))
 		v4l2_m2m_buf_done(vb, VB2_BUF_STATE_ERROR);
+
+	/* A drain continues with the new resolution. */
+	if (!source_change)
+		mtk_jpeg_stop_drain(ctx, q);
 }
 
 static const struct vb2_ops mtk_jpeg_dec_qops = {
@@ -941,7 +1044,6 @@ static void mtk_jpeg_enc_device_run(void *priv)
 	struct mtk_jpeg_ctx *ctx = priv;
 	struct mtk_jpeg_dev *jpeg = ctx->jpeg;
 	struct vb2_v4l2_buffer *src_buf, *dst_buf;
-	enum vb2_buffer_state buf_state = VB2_BUF_STATE_ERROR;
 	unsigned long flags;
 	int ret;
 
@@ -972,10 +1074,7 @@ static void mtk_jpeg_enc_device_run(void *priv)
 	return;
 
 enc_end:
-	v4l2_m2m_src_buf_remove(ctx->fh.m2m_ctx);
-	v4l2_m2m_dst_buf_remove(ctx->fh.m2m_ctx);
-	v4l2_m2m_buf_done(src_buf, buf_state);
-	v4l2_m2m_buf_done(dst_buf, buf_state);
+	mtk_jpeg_bufs_done(ctx, VB2_BUF_STATE_ERROR);
 	v4l2_m2m_job_finish(jpeg->m2m_dev, ctx->fh.m2m_ctx);
 }
 
@@ -1000,7 +1099,6 @@ static void mtk_jpeg_dec_device_run(void *priv)
 	struct mtk_jpeg_ctx *ctx = priv;
 	struct mtk_jpeg_dev *jpeg = ctx->jpeg;
 	struct vb2_v4l2_buffer *src_buf, *dst_buf;
-	enum vb2_buffer_state buf_state = VB2_BUF_STATE_ERROR;
 	unsigned long flags;
 	struct mtk_jpeg_src_buf *jpeg_src_buf;
 	struct mtk_jpeg_bs bs;
@@ -1050,10 +1148,7 @@ static void mtk_jpeg_dec_device_run(void *priv)
 	return;
 
 dec_end:
-	v4l2_m2m_src_buf_remove(ctx->fh.m2m_ctx);
-	v4l2_m2m_dst_buf_remove(ctx->fh.m2m_ctx);
-	v4l2_m2m_buf_done(src_buf, buf_state);
-	v4l2_m2m_buf_done(dst_buf, buf_state);
+	mtk_jpeg_bufs_done(ctx, VB2_BUF_STATE_ERROR);
 	v4l2_m2m_job_finish(jpeg->m2m_dev, ctx->fh.m2m_ctx);
 }
 
@@ -1257,18 +1352,13 @@ static void mtk_jpeg_job_timeout_work(struct work_struct *work)
 	struct mtk_jpeg_dev *jpeg = container_of(work, struct mtk_jpeg_dev,
 						 job_timeout_work.work);
 	struct mtk_jpeg_ctx *ctx;
-	struct vb2_v4l2_buffer *src_buf, *dst_buf;
 
 	ctx = v4l2_m2m_get_curr_priv(jpeg->m2m_dev);
-	src_buf = v4l2_m2m_src_buf_remove(ctx->fh.m2m_ctx);
-	dst_buf = v4l2_m2m_dst_buf_remove(ctx->fh.m2m_ctx);
-
 	jpeg->variant->hw_reset(jpeg->reg_base);
 
 	pm_runtime_put(jpeg->dev);
 
-	v4l2_m2m_buf_done(src_buf, VB2_BUF_STATE_ERROR);
-	v4l2_m2m_buf_done(dst_buf, VB2_BUF_STATE_ERROR);
+	mtk_jpeg_bufs_done(ctx, VB2_BUF_STATE_ERROR);
 	v4l2_m2m_job_finish(jpeg->m2m_dev, ctx->fh.m2m_ctx);
 }
 
@@ -1582,7 +1672,7 @@ static int mtk_jpegdec_set_hw_param(struct mtk_jpeg_ctx *ctx,
 static irqreturn_t mtk_jpeg_enc_done(struct mtk_jpeg_dev *jpeg)
 {
 	struct mtk_jpeg_ctx *ctx;
-	struct vb2_v4l2_buffer *src_buf, *dst_buf;
+	struct vb2_v4l2_buffer *dst_buf;
 	enum vb2_buffer_state buf_state = VB2_BUF_STATE_ERROR;
 	u32 result_size;
 
@@ -1592,8 +1682,7 @@ static irqreturn_t mtk_jpeg_enc_done(struct mtk_jpeg_dev *jpeg)
 		return IRQ_HANDLED;
 	}
 
-	src_buf = v4l2_m2m_src_buf_remove(ctx->fh.m2m_ctx);
-	dst_buf = v4l2_m2m_dst_buf_remove(ctx->fh.m2m_ctx);
+	dst_buf = v4l2_m2m_next_dst_buf(ctx->fh.m2m_ctx);
 
 	result_size = mtk_jpeg_enc_get_file_size(jpeg->reg_base,
 						 jpeg->variant->support_34bit);
@@ -1601,8 +1690,7 @@ static irqreturn_t mtk_jpeg_enc_done(struct mtk_jpeg_dev *jpeg)
 
 	buf_state = VB2_BUF_STATE_DONE;
 
-	v4l2_m2m_buf_done(src_buf, buf_state);
-	v4l2_m2m_buf_done(dst_buf, buf_state);
+	mtk_jpeg_bufs_done(ctx, buf_state);
 	v4l2_m2m_job_finish(jpeg->m2m_dev, ctx->fh.m2m_ctx);
 	pm_runtime_put(jpeg->dev);
 	return IRQ_HANDLED;
@@ -1873,8 +1961,8 @@ static irqreturn_t mtk_jpeg_dec_irq(int irq, void *priv)
 		return IRQ_HANDLED;
 	}
 
-	src_buf = v4l2_m2m_src_buf_remove(ctx->fh.m2m_ctx);
-	dst_buf = v4l2_m2m_dst_buf_remove(ctx->fh.m2m_ctx);
+	src_buf = v4l2_m2m_next_src_buf(ctx->fh.m2m_ctx);
+	dst_buf = v4l2_m2m_next_dst_buf(ctx->fh.m2m_ctx);
 	jpeg_src_buf = mtk_jpeg_vb2_to_srcbuf(&src_buf->vb2_buf);
 
 	if (dec_irq_ret >= MTK_JPEG_DEC_RESULT_UNDERFLOW)
@@ -1892,8 +1980,7 @@ static irqreturn_t mtk_jpeg_dec_irq(int irq, void *priv)
 	buf_state = VB2_BUF_STATE_DONE;
 
 dec_end:
-	v4l2_m2m_buf_done(src_buf, buf_state);
-	v4l2_m2m_buf_done(dst_buf, buf_state);
+	mtk_jpeg_bufs_done(ctx, buf_state);
 	v4l2_m2m_job_finish(jpeg->m2m_dev, ctx->fh.m2m_ctx);
 	pm_runtime_put(jpeg->dev);
 	return IRQ_HANDLED;
