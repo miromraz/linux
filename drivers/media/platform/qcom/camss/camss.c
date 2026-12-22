@@ -30,6 +30,15 @@
 
 #include "camss.h"
 
+bool camss_csid_halt_first = true;
+module_param_named(csid_halt_first, camss_csid_halt_first, bool, 0644);
+MODULE_PARM_DESC(csid_halt_first,
+		 "Halt CSID at a frame boundary before stopping the VFE (N: old order)");
+
+unsigned int camss_stop_drain_ms = 100;
+module_param_named(stop_drain_ms, camss_stop_drain_ms, uint, 0644);
+MODULE_PARM_DESC(stop_drain_ms, "Wait after the CSID halt, ms");
+
 #define CAMSS_CLOCK_MARGIN_NUMERATOR 105
 #define CAMSS_CLOCK_MARGIN_DENOMINATOR 100
 

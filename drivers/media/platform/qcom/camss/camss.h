@@ -197,4 +197,7 @@ void camss_buf_done(struct camss *camss, int hw_id, int port_id);
 void camss_reg_update(struct camss *camss, int hw_id,
 		      int port_id, bool is_clear);
 
+extern bool camss_csid_halt_first;
+extern unsigned int camss_stop_drain_ms;
+
 #endif /* QC_MSM_CAMSS_H */
