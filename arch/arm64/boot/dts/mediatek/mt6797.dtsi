@@ -296,8 +296,8 @@
 			clocks = <&mcumixed CLK_MCU_ARMPLLDIV_B>, <&clk26m>;
 			clock-names = "cpu", "intermediate";
 			operating-points-v2 = <&cluster2_opp>;
-			nvmem-cells = <&cpu_speed_bin>;
-			nvmem-cell-names = "speed_grade";
+			nvmem-cells = <&cpu_speed_bin>, <&cpu_date_code>;
+			nvmem-cell-names = "speed_grade", "date_code";
 			#cooling-cells = <2>;
 		};
 
@@ -318,8 +318,8 @@
 			clocks = <&mcumixed CLK_MCU_ARMPLLDIV_B>, <&clk26m>;
 			clock-names = "cpu", "intermediate";
 			operating-points-v2 = <&cluster2_opp>;
-			nvmem-cells = <&cpu_speed_bin>;
-			nvmem-cell-names = "speed_grade";
+			nvmem-cells = <&cpu_speed_bin>, <&cpu_date_code>;
+			nvmem-cell-names = "speed_grade", "date_code";
 			#cooling-cells = <2>;
 		};
 
@@ -849,15 +849,15 @@
 	};
 
 	/*
-	 * Cortex-A72 ("big") cluster OPPs from the vendor per-bin iDVFS tables
-	 * (mt_cpufreq.c, legacy VPROC2 columns; B_FY and B_SB are the per-bin
-	 * columns and opp-supported-hw selects the efuse bin). The B SRAM rail
-	 * is SMC-fixed at 1.10 V -- there is no Vsram tracking on the B cluster
-	 * yet -- so Vproc is capped below it, as for the Cortex-A53 clusters:
-	 * the top OPPs sit at 1.07 V (FY/M) and 1.08 V (SB), a 20-30 mV margin
-	 * that grows at lower OPPs. opp-supported-hw groups the efuse func codes
-	 * per bin (FY/M shared = 0x7fad, SB = 0x0052), matching the Cortex-A53
-	 * tables.
+	 * Cortex-A72 ("big") cluster OPPs from the vendor per-bin tables
+	 * (mt_cpufreq.c, VPROC2 columns). The voltages depend on the speed bin
+	 * and on the date code, so each opp-supported-hw entry is a pair: the
+	 * efuse func codes (FY = 0x7f29, SB = 0x0052, M = 0x0084, L = 0x8000,
+	 * as in the Cortex-A53 tables) and the date codes (before 7 = 0x1,
+	 * from 7 on = 0x2). The vendor gives func code 4 (0x0010) of the newer
+	 * date its own top two entries. The cluster's SRAM rail stays at the
+	 * 1.10 V of its power-on sequence, so Vproc is capped below it: at most
+	 * 1.09 V.
 	 *
 	 * The vendor Vproc values below the board buck-B 1.00 V floor are kept
 	 * as the honest energy-model input and written as <target target
@@ -867,9 +867,9 @@
 	 * delivered Vproc up to its 1.00 V floor at runtime; the voltage is not
 	 * pinned here.
 	 *
-	 * The lowest OPP, 338 MHz, is index 15 of the vendor FY and SB columns.
-	 * The firmware PLL call programs it with the /4 post divider (it uses /4
-	 * at or below 500 MHz), so the PLL VCO runs at 1352 MHz, as it does for
+	 * The lowest OPPs, 338 and 304 MHz, are index 15 of the vendor columns.
+	 * The firmware PLL call programs them with the /4 post divider (it uses
+	 * /4 at or below 500 MHz), so the PLL VCO of 338 MHz runs at 1352 MHz, as it does for
 	 * the 676 MHz OPP on /2. The vendor kernel instead keeps the PLL at
 	 * 676 MHz and halves it in the ARMPLLDIV clock divider, which the MCUMIXED
 	 * clock driver does not model.
@@ -878,103 +878,286 @@
 		compatible = "operating-points-v2";
 		opp-shared;
 
-		/* FY / M bins (shared) */
-		opp-1781000000 {
-			opp-hz = /bits/ 64 <1781000000>;
-			opp-microvolt = <1070000>;
-			opp-supported-hw = <0x7fad>;
-		};
-		opp-1677000000 {
-			opp-hz = /bits/ 64 <1677000000>;
-			opp-microvolt = <1050000>;
-			opp-supported-hw = <0x7fad>;
-		};
-		opp-1495000000 {
-			opp-hz = /bits/ 64 <1495000000>;
-			opp-microvolt = <1000000>;
-			opp-supported-hw = <0x7fad>;
-		};
-		opp-1378000000 {
-			opp-hz = /bits/ 64 <1378000000>;
-			opp-microvolt = <980000 980000 1090000>;
-			opp-supported-hw = <0x7fad>;
-		};
-		opp-1248000000 {
-			opp-hz = /bits/ 64 <1248000000>;
-			opp-microvolt = <950000 950000 1090000>;
-			opp-supported-hw = <0x7fad>;
-		};
-		opp-1131000000 {
-			opp-hz = /bits/ 64 <1131000000>;
-			opp-microvolt = <930000 930000 1090000>;
-			opp-supported-hw = <0x7fad>;
-		};
-		opp-1001000000 {
-			opp-hz = /bits/ 64 <1001000000>;
-			opp-microvolt = <900000 900000 1090000>;
-			opp-supported-hw = <0x7fad>;
-		};
-		opp-845000000 {
-			opp-hz = /bits/ 64 <845000000>;
-			opp-microvolt = <880000 880000 1090000>;
-			opp-supported-hw = <0x7fad>;
-		};
-		opp-676000000 {
-			opp-hz = /bits/ 64 <676000000>;
-			opp-microvolt = <850000 850000 1090000>;
-			opp-supported-hw = <0x7fad>;
-		};
-		opp-338000000 {
-			opp-hz = /bits/ 64 <338000000>;
-			opp-microvolt = <800000 800000 1090000>;
-			opp-supported-hw = <0x7fad>;
-		};
-
-		/* SB bin */
 		opp-1885000000-1 {
 			opp-hz = /bits/ 64 <1885000000>;
 			opp-microvolt = <1080000>;
-			opp-supported-hw = <0x0052>;
+			opp-supported-hw = <0x0042 0x2>,
+					   <0x0010 0x2>;
+		};
+		opp-1781000000-1 {
+			opp-hz = /bits/ 64 <1781000000>;
+			opp-microvolt = <1070000>;
+			opp-supported-hw = <0x7f29 0x2>;
+		};
+		opp-1781000000-2 {
+			opp-hz = /bits/ 64 <1781000000>;
+			opp-microvolt = <1080000>;
+			opp-supported-hw = <0x0052 0x1>;
+		};
+		opp-1690000000-1 {
+			opp-hz = /bits/ 64 <1690000000>;
+			opp-microvolt = <1070000>;
+			opp-supported-hw = <0x7f29 0x1>;
 		};
 		opp-1677000000-1 {
 			opp-hz = /bits/ 64 <1677000000>;
 			opp-microvolt = <1040000>;
-			opp-supported-hw = <0x0052>;
+			opp-supported-hw = <0x0042 0x2>,
+					   <0x0010 0x2>;
+		};
+		opp-1677000000-2 {
+			opp-hz = /bits/ 64 <1677000000>;
+			opp-microvolt = <1050000>;
+			opp-supported-hw = <0x7f29 0x2>;
+		};
+		opp-1599000000-1 {
+			opp-hz = /bits/ 64 <1599000000>;
+			opp-microvolt = <1040000>;
+			opp-supported-hw = <0x0052 0x1>;
+		};
+		opp-1599000000-2 {
+			opp-hz = /bits/ 64 <1599000000>;
+			opp-microvolt = <1050000>;
+			opp-supported-hw = <0x7f29 0x1>;
+		};
+		opp-1586000000-1 {
+			opp-hz = /bits/ 64 <1586000000>;
+			opp-microvolt = <1070000>;
+			opp-supported-hw = <0x0084 0x2>;
 		};
 		opp-1495000000-1 {
 			opp-hz = /bits/ 64 <1495000000>;
 			opp-microvolt = <1000000>;
-			opp-supported-hw = <0x0052>;
+			opp-supported-hw = <0x7f29 0x2>,
+					   <0x0042 0x2>,
+					   <0x0010 0x2>;
+		};
+		opp-1495000000-2 {
+			opp-hz = /bits/ 64 <1495000000>;
+			opp-microvolt = <1050000>;
+			opp-supported-hw = <0x0084 0x2>;
+		};
+		opp-1495000000-3 {
+			opp-hz = /bits/ 64 <1495000000>;
+			opp-microvolt = <1070000>;
+			opp-supported-hw = <0x0084 0x1>;
+		};
+		opp-1404000000-1 {
+			opp-hz = /bits/ 64 <1404000000>;
+			opp-microvolt = <1000000>;
+			opp-supported-hw = <0x7f29 0x1>,
+					   <0x0052 0x1>;
+		};
+		opp-1404000000-2 {
+			opp-hz = /bits/ 64 <1404000000>;
+			opp-microvolt = <1040000>;
+			opp-supported-hw = <0x0084 0x1>;
 		};
 		opp-1378000000-1 {
 			opp-hz = /bits/ 64 <1378000000>;
 			opp-microvolt = <980000 980000 1090000>;
-			opp-supported-hw = <0x0052>;
+			opp-supported-hw = <0x7f29 0x2>,
+					   <0x0042 0x2>,
+					   <0x0010 0x2>;
+		};
+		opp-1339000000-1 {
+			opp-hz = /bits/ 64 <1339000000>;
+			opp-microvolt = <1000000>;
+			opp-supported-hw = <0x0084 0x2>;
+		};
+		opp-1339000000-2 {
+			opp-hz = /bits/ 64 <1339000000>;
+			opp-microvolt = <1070000>;
+			opp-supported-hw = <0x8000 0x3>;
+		};
+		opp-1287000000-1 {
+			opp-hz = /bits/ 64 <1287000000>;
+			opp-microvolt = <980000 980000 1090000>;
+			opp-supported-hw = <0x7f29 0x1>,
+					   <0x0052 0x1>;
+		};
+		opp-1274000000-1 {
+			opp-hz = /bits/ 64 <1274000000>;
+			opp-microvolt = <1000000>;
+			opp-supported-hw = <0x0084 0x1>;
+		};
+		opp-1261000000-1 {
+			opp-hz = /bits/ 64 <1261000000>;
+			opp-microvolt = <1050000>;
+			opp-supported-hw = <0x8000 0x3>;
+		};
+		opp-1248000000-1 {
+			opp-hz = /bits/ 64 <1248000000>;
+			opp-microvolt = <950000 950000 1090000>;
+			opp-supported-hw = <0x7f29 0x2>;
+		};
+		opp-1222000000-1 {
+			opp-hz = /bits/ 64 <1222000000>;
+			opp-microvolt = <980000 980000 1090000>;
+			opp-supported-hw = <0x0084 0x2>;
+		};
+		opp-1170000000-1 {
+			opp-hz = /bits/ 64 <1170000000>;
+			opp-microvolt = <950000 950000 1090000>;
+			opp-supported-hw = <0x7f29 0x1>;
+		};
+		opp-1170000000-2 {
+			opp-hz = /bits/ 64 <1170000000>;
+			opp-microvolt = <980000 980000 1090000>;
+			opp-supported-hw = <0x0084 0x1>;
 		};
 		opp-1131000000-1 {
 			opp-hz = /bits/ 64 <1131000000>;
 			opp-microvolt = <930000 930000 1090000>;
-			opp-supported-hw = <0x0052>;
+			opp-supported-hw = <0x7f29 0x2>,
+					   <0x0042 0x2>,
+					   <0x0010 0x2>;
+		};
+		opp-1118000000-1 {
+			opp-hz = /bits/ 64 <1118000000>;
+			opp-microvolt = <950000 950000 1090000>;
+			opp-supported-hw = <0x0084 0x2>;
+		};
+		opp-1092000000-1 {
+			opp-hz = /bits/ 64 <1092000000>;
+			opp-microvolt = <1000000>;
+			opp-supported-hw = <0x8000 0x3>;
+		};
+		opp-1066000000-1 {
+			opp-hz = /bits/ 64 <1066000000>;
+			opp-microvolt = <950000 950000 1090000>;
+			opp-supported-hw = <0x0084 0x1>;
+		};
+		opp-1053000000-1 {
+			opp-hz = /bits/ 64 <1053000000>;
+			opp-microvolt = <930000 930000 1090000>;
+			opp-supported-hw = <0x7f29 0x1>,
+					   <0x0052 0x1>;
 		};
 		opp-1001000000-1 {
 			opp-hz = /bits/ 64 <1001000000>;
 			opp-microvolt = <900000 900000 1090000>;
-			opp-supported-hw = <0x0052>;
+			opp-supported-hw = <0x7f29 0x2>,
+					   <0x0042 0x2>,
+					   <0x0010 0x2>;
+		};
+		opp-1001000000-2 {
+			opp-hz = /bits/ 64 <1001000000>;
+			opp-microvolt = <930000 930000 1090000>;
+			opp-supported-hw = <0x0084 0x2>;
+		};
+		opp-962000000-1 {
+			opp-hz = /bits/ 64 <962000000>;
+			opp-microvolt = <930000 930000 1090000>;
+			opp-supported-hw = <0x0084 0x1>;
+		};
+		opp-949000000-1 {
+			opp-hz = /bits/ 64 <949000000>;
+			opp-microvolt = <980000 980000 1090000>;
+			opp-supported-hw = <0x8000 0x3>;
+		};
+		opp-936000000-1 {
+			opp-hz = /bits/ 64 <936000000>;
+			opp-microvolt = <900000 900000 1090000>;
+			opp-supported-hw = <0x7f29 0x1>,
+					   <0x0052 0x1>;
+		};
+		opp-897000000-1 {
+			opp-hz = /bits/ 64 <897000000>;
+			opp-microvolt = <900000 900000 1090000>;
+			opp-supported-hw = <0x0084 0x2>;
+		};
+		opp-897000000-2 {
+			opp-hz = /bits/ 64 <897000000>;
+			opp-microvolt = <950000 950000 1090000>;
+			opp-supported-hw = <0x8000 0x3>;
+		};
+		opp-858000000-1 {
+			opp-hz = /bits/ 64 <858000000>;
+			opp-microvolt = <900000 900000 1090000>;
+			opp-supported-hw = <0x0084 0x1>;
 		};
 		opp-845000000-1 {
 			opp-hz = /bits/ 64 <845000000>;
 			opp-microvolt = <880000 880000 1090000>;
-			opp-supported-hw = <0x0052>;
+			opp-supported-hw = <0x7f29 0x2>,
+					   <0x0042 0x2>,
+					   <0x0010 0x2>;
+		};
+		opp-793000000-1 {
+			opp-hz = /bits/ 64 <793000000>;
+			opp-microvolt = <880000 880000 1090000>;
+			opp-supported-hw = <0x7f29 0x1>,
+					   <0x0052 0x1>;
+		};
+		opp-793000000-2 {
+			opp-hz = /bits/ 64 <793000000>;
+			opp-microvolt = <930000 930000 1090000>;
+			opp-supported-hw = <0x8000 0x3>;
+		};
+		opp-741000000-1 {
+			opp-hz = /bits/ 64 <741000000>;
+			opp-microvolt = <880000 880000 1090000>;
+			opp-supported-hw = <0x0084 0x2>;
+		};
+		opp-715000000-1 {
+			opp-hz = /bits/ 64 <715000000>;
+			opp-microvolt = <880000 880000 1090000>;
+			opp-supported-hw = <0x0084 0x1>;
+		};
+		opp-702000000-1 {
+			opp-hz = /bits/ 64 <702000000>;
+			opp-microvolt = <900000 900000 1090000>;
+			opp-supported-hw = <0x8000 0x3>;
 		};
 		opp-676000000-1 {
 			opp-hz = /bits/ 64 <676000000>;
 			opp-microvolt = <850000 850000 1090000>;
-			opp-supported-hw = <0x0052>;
+			opp-supported-hw = <0x7f29 0x2>,
+					   <0x0042 0x2>,
+					   <0x0010 0x2>;
+		};
+		opp-650000000-1 {
+			opp-hz = /bits/ 64 <650000000>;
+			opp-microvolt = <850000 850000 1090000>;
+			opp-supported-hw = <0x7f29 0x1>,
+					   <0x0052 0x1>;
+		};
+		opp-598000000-1 {
+			opp-hz = /bits/ 64 <598000000>;
+			opp-microvolt = <850000 850000 1090000>;
+			opp-supported-hw = <0x0084 0x2>;
+		};
+		opp-598000000-2 {
+			opp-hz = /bits/ 64 <598000000>;
+			opp-microvolt = <880000 880000 1090000>;
+			opp-supported-hw = <0x8000 0x3>;
+		};
+		opp-572000000-1 {
+			opp-hz = /bits/ 64 <572000000>;
+			opp-microvolt = <850000 850000 1090000>;
+			opp-supported-hw = <0x0084 0x1>;
+		};
+		opp-507000000-1 {
+			opp-hz = /bits/ 64 <507000000>;
+			opp-microvolt = <850000 850000 1090000>;
+			opp-supported-hw = <0x8000 0x3>;
 		};
 		opp-338000000-1 {
 			opp-hz = /bits/ 64 <338000000>;
 			opp-microvolt = <800000 800000 1090000>;
-			opp-supported-hw = <0x0052>;
+			opp-supported-hw = <0x7f29 0x1>,
+					   <0x7f29 0x2>,
+					   <0x0052 0x1>,
+					   <0x0042 0x2>,
+					   <0x0010 0x2>;
+		};
+		opp-304200000-1 {
+			opp-hz = /bits/ 64 <304200000>;
+			opp-microvolt = <800000 800000 1090000>;
+			opp-supported-hw = <0x0084 0x1>,
+					   <0x0084 0x2>,
+					   <0x8000 0x3>;
 		};
 	};
 
@@ -1555,6 +1738,12 @@
 		cpu_speed_bin: speed-bin@71c {
 			reg = <0x71c 0x1>;
 			bits = <0 4>;
+		};
+
+		/* Date code, devinfo word 61[7:4]; selects A72 voltages. */
+		cpu_date_code: date-code@98c {
+			reg = <0x98c 0x1>;
+			bits = <4 4>;
 		};
 
 		/*
