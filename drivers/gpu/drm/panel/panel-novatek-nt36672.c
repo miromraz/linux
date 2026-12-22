@@ -323,12 +323,19 @@ static const struct drm_display_mode nt36672_gemini_mode = {
 	/*
 	 * The vendor kernel runs the four lanes at 880 Mbps, which is a
 	 * 146.667 MHz pixel clock at 24 bpp.
+	 *
+	 * The touch controller in the same chip scans during the horizontal
+	 * blanking, and its firmware crashes when that is shortened. The
+	 * vendor writes its porches of 42 pixels to the DSI host in full, the
+	 * low-power transitions make the line longer and the panel runs at
+	 * 54 Hz. The horizontal porches here include that time: 72 and 78
+	 * pixels, from which the DSI host takes it off again.
 	 */
 	.clock = 146667,
 	.hdisplay = 1080,
-	.hsync_start = 1080 + 42,
-	.hsync_end = 1080 + 42 + 10,
-	.htotal = 1080 + 42 + 10 + 42,
+	.hsync_start = 1080 + 72,
+	.hsync_end = 1080 + 72 + 10,
+	.htotal = 1080 + 72 + 10 + 78,
 	.vdisplay = 2160,
 	.vsync_start = 2160 + 10,
 	.vsync_end = 2160 + 10 + 3,
@@ -396,12 +403,7 @@ static int nt36672_probe(struct mipi_dsi_device *dsi)
 
 	dsi->lanes = 4;
 	dsi->format = MIPI_DSI_FMT_RGB888;
-	/*
-	 * The touch controller in the same chip scans during the horizontal
-	 * blanking. Its firmware crashes when the porches are shortened.
-	 */
 	dsi->mode_flags = MIPI_DSI_MODE_VIDEO | MIPI_DSI_MODE_VIDEO_BURST |
-			  MIPI_DSI_MODE_VIDEO_FULL_PORCH |
 			  MIPI_DSI_MODE_LPM | MIPI_DSI_CLOCK_NON_CONTINUOUS;
 
 	ret = drm_of_get_panel_orientation(dev->of_node, &nt->orientation);
