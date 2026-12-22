@@ -45,8 +45,8 @@ properties:
       - const: md-wdt
 
   clocks:
-    minItems: 10
-    maxItems: 10
+    minItems: 11
+    maxItems: 11
 
   clock-names:
     items:
@@ -60,6 +60,7 @@ properties:
       - const: infra-md2md-ccif-3
       - const: infra-md2md-ccif-4
       - const: infra-md2md-ccif-5
+      - const: infra-cldma
 
   mediatek,infracfg:
     $ref: /schemas/types.yaml#/definitions/phandle
@@ -74,7 +75,8 @@ properties:
     maxItems: 2
     description:
       Modem image memory, followed by the memory shared between the
-      application processor and the modem.
+      application processor and the modem. Left out when the bootloader adds
+      its own reservations to the device tree.
 
   firmware-name:
     maxItems: 1
@@ -139,12 +141,14 @@ examples:
                      <&infrasys CLK_INFRA_MD2MD_CCIF_2>,
                      <&infrasys CLK_INFRA_MD2MD_CCIF_3>,
                      <&infrasys CLK_INFRA_MD2MD_CCIF_4>,
-                     <&infrasys CLK_INFRA_MD2MD_CCIF_5>;
+                     <&infrasys CLK_INFRA_MD2MD_CCIF_5>,
+                     <&infrasys CLK_INFRA_CLDMA>;
             clock-names = "infra-ccif-ap", "infra-ccif-md",
                           "infra-ap-c2k-ccif-0", "infra-ap-c2k-ccif-1",
                           "infra-md2md-ccif-0", "infra-md2md-ccif-1",
                           "infra-md2md-ccif-2", "infra-md2md-ccif-3",
-                          "infra-md2md-ccif-4", "infra-md2md-ccif-5";
+                          "infra-md2md-ccif-4", "infra-md2md-ccif-5",
+                          "infra-cldma";
             mediatek,infracfg = <&infrasys>;
             mediatek,spm = <&mt6797_spm_syscon>;
             vsram-md-supply = <&mt6351_vsram_md_reg>;
