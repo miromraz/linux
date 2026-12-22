@@ -44,6 +44,7 @@ struct icp_session_test_context {
 };
 
 static bool icp_session_test_frame(struct icp_session_test_context *ctx, u32 iova);
+static bool icp_session_test_bps_frame(struct icp_session_test_context *ctx, u32 iova);
 
 static int icp_session_test_alloc(struct icp_a5 *icp, struct icp_config_buffer *buffer)
 {
@@ -149,7 +150,8 @@ static int icp_session_test_responder(void *data)
 			put_unaligned_le64(cookie1, reply + 8);
 		} else if (type == ICP_HFI_CMD_IPEBPS_CREATE_HANDLE) {
 			async = true;
-			if (words != 7 || le32_to_cpu(command[2]) != ICP_HFI_HANDLE_IPE_RT)
+			if (words != 7 || (le32_to_cpu(command[2]) != ICP_HFI_HANDLE_IPE_RT &&
+					   le32_to_cpu(command[2]) != ICP_HFI_HANDLE_BPS))
 				goto bad_command;
 			opcode = 0;
 			cookie1 = get_unaligned_le64((u8 *)command + 12);
@@ -182,6 +184,20 @@ static int icp_session_test_responder(void *data)
 				bytes = 72;
 				reply_type = ICP_HFI_MSG_IPEBPS_ASYNC_INDIRECT_ACK;
 				put_unaligned_le32(0xabadcafe, reply + 60);
+			} else if (opcode == ICP_HFI_OP_BPS_CONFIG_IO) {
+				if (words != 10 || type != ICP_HFI_CMD_IPEBPS_ASYNC_INDIRECT ||
+				    le32_to_cpu(command[9]) < ICP_IMAGE_IOVA)
+					goto bad_command;
+				bytes = 48;
+				reply_type = ICP_HFI_MSG_IPEBPS_ASYNC_INDIRECT_ACK;
+				put_unaligned_le32(160416, reply + 36);
+			} else if (opcode == ICP_HFI_OP_BPS_FRAME_PROCESS) {
+				if (words != 10 || type != ICP_HFI_CMD_IPEBPS_ASYNC_INDIRECT ||
+				    !icp_session_test_bps_frame(ctx, le32_to_cpu(command[9])))
+					goto bad_command;
+				ctx->frames++;
+				bytes = 56;
+				reply_type = ICP_HFI_MSG_IPEBPS_ASYNC_INDIRECT_ACK;
 			} else {
 				if (type != ICP_HFI_CMD_IPEBPS_ASYNC_DIRECT)
 					goto bad_command;
@@ -207,12 +223,14 @@ static int icp_session_test_responder(void *data)
 						ctx->unmap_size[ctx->unmaps++] = le32_to_cpu(command[13]);
 					}
 					bytes = 44;
-				} else if (opcode == ICP_HFI_OP_IPE_ABORT) {
+				} else if (opcode == ICP_HFI_OP_IPE_ABORT ||
+					   opcode == ICP_HFI_OP_BPS_ABORT) {
 					if (words != 13 || command[9] || command[10] ||
 					    command[11] || command[12])
 						goto bad_command;
 					bytes = 48;
-				} else if (opcode == ICP_HFI_OP_IPE_DESTROY) {
+				} else if (opcode == ICP_HFI_OP_IPE_DESTROY ||
+					   opcode == ICP_HFI_OP_BPS_DESTROY) {
 					if (words != 11 || command[9] || command[10])
 						goto bad_command;
 					bytes = 48;
@@ -295,6 +313,7 @@ static void icp_session_test_exit(void *data)
 		session->frame_submitted = false;
 		icp_ipe_job_release(session->job);
 		session->job = NULL;
+		icp_bps_release(session);
 		icp_session_test_release(icp, &session->config);
 		icp_session_free(session);
 	}
@@ -1915,6 +1934,163 @@ static void icp_ipe_rate_levels(struct kunit *test)
 	}
 }
 
+static bool icp_session_test_bps_frame(struct icp_session_test_context *ctx, u32 iova)
+{
+	unsigned int i;
+
+	for (i = 0; i < ARRAY_SIZE(ctx->work); i++)
+		if (ctx->work[i].cpu && ctx->work[i].dma == iova - ICP_BPS_FRAME_AT &&
+		    ctx->work[i].size >= ICP_BPS_FW_SIZE)
+			return le32_to_cpup(ctx->work[i].cpu + ICP_BPS_FRAME_AT) >=
+			       ICP_IMAGE_IOVA;
+	return false;
+}
+
+struct icp_bps_test {
+	struct icp_session_test_context *ctx;
+	struct icp_ipe_session *session;
+	struct icp_process_test_image image[ICP_BPS_NUM_IMAGES];
+	struct dma_buf *buf[ICP_BPS_NUM_IMAGES];
+};
+
+/* A configured BPS session and five fake images; NULL: fake DMA is unavailable. */
+static struct icp_bps_test *icp_bps_test_init(struct kunit *test)
+{
+	struct icp_bps_test *t = kunit_kzalloc(test, sizeof(*t), GFP_KERNEL);
+	struct icp_bps_template *tmpl = kunit_kzalloc(test, sizeof(*tmpl), GFP_KERNEL);
+	unsigned int i;
+
+	KUNIT_ASSERT_NOT_NULL(test, t);
+	KUNIT_ASSERT_NOT_NULL(test, tmpl);
+	t->ctx = icp_process_test_init(test);
+	if (!t->ctx)
+		return NULL;
+	for (i = 0; i < ICP_BPS_NUM_IMAGES; i++) {
+		DEFINE_DMA_BUF_EXPORT_INFO(export);
+
+		t->image[i].iova = ICP_IMAGE_IOVA + SZ_128M + i * SZ_32M;
+		t->image[i].size = PAGE_ALIGN(icp_bps_image_size[i]);
+		export.ops = &icp_process_test_image_ops;
+		export.size = t->image[i].size;
+		export.flags = O_RDWR;
+		export.priv = &t->image[i];
+		t->buf[i] = dma_buf_export(&export);
+		KUNIT_ASSERT_FALSE(test, IS_ERR(t->buf[i]));
+	}
+	KUNIT_ASSERT_EQ(test, icp_initialize(&t->ctx->icp), 0);
+	KUNIT_ASSERT_EQ(test, icp_bps_session_create(t->ctx->icp.dev, tmpl, &t->session), 0);
+	return t;
+}
+
+/* Drop the caller's references: only a session's imports remain. */
+static void icp_bps_test_close(struct icp_bps_test *t)
+{
+	unsigned int i;
+
+	for (i = 0; i < ICP_BPS_NUM_IMAGES; i++)
+		dma_buf_put(t->buf[i]);
+	flush_delayed_fput();
+}
+
+static void icp_bps_roundtrip(struct kunit *test)
+{
+	struct icp_bps_test *t = icp_bps_test_init(test);
+	struct icp_bps_params *p = kunit_kzalloc(test, sizeof(*p), GFP_KERNEL);
+	struct icp_ipe_process_status status = {};
+	struct icp_session_test_context *ctx;
+	struct dma_buf *twice[ICP_BPS_NUM_IMAGES];
+	struct icp_ipe_requirements requirements;
+	unsigned int i;
+
+	if (!t)
+		return;
+	ctx = t->ctx;
+	KUNIT_ASSERT_NOT_NULL(test, p);
+	KUNIT_EXPECT_EQ(test, ctx->maps, 4); /* CONFIG_IO and three work buffers. */
+	/* Neither engine's calls take the other's session. */
+	KUNIT_EXPECT_EQ(test, icp_ipe_session_configure(t->session, &icp_session_test_config,
+							&requirements), -EINVAL);
+	KUNIT_EXPECT_EQ(test, icp_ipe_session_process(t->session, t->buf[0], t->buf[1],
+						      1, &status), -EINVAL);
+	memcpy(twice, t->buf, sizeof(twice));
+	twice[1] = twice[0];
+	KUNIT_EXPECT_EQ(test, icp_bps_session_process(t->session, twice, p, 1, &status),
+			-EINVAL);
+	for (i = 0; i < 2; i++) {
+		KUNIT_ASSERT_EQ(test, icp_bps_session_process(t->session, t->buf, p, i + 1,
+							      &status), 0);
+		KUNIT_EXPECT_TRUE(test, status.frame_completed);
+		KUNIT_EXPECT_FALSE(test, status.dma_retained);
+		KUNIT_EXPECT_FALSE(test, status.dma_uncertain);
+	}
+	KUNIT_EXPECT_EQ(test, ctx->frames, 2);
+	KUNIT_EXPECT_EQ(test, ctx->maps, 4 + 2 * ICP_BPS_NUM_IMAGES);
+	KUNIT_EXPECT_EQ(test, ctx->unmaps, 2 * ICP_BPS_NUM_IMAGES);
+	for (i = 0; i < ICP_BPS_NUM_IMAGES; i++) {
+		KUNIT_EXPECT_EQ(test, t->image[i].mapped, 2);
+		KUNIT_EXPECT_EQ(test, t->image[i].unmapped, 2);
+	}
+	KUNIT_EXPECT_EQ(test, icp_ipe_session_destroy(t->session), 0);
+	KUNIT_EXPECT_EQ(test, ctx->unmaps, ctx->maps);
+	KUNIT_EXPECT_EQ(test, ctx->work_frees, 3);
+	KUNIT_EXPECT_EQ(test, ctx->releases, 1);
+	KUNIT_EXPECT_TRUE(test, list_empty(&ctx->icp.sessions));
+	icp_bps_test_close(t);
+	for (i = 0; i < ICP_BPS_NUM_IMAGES; i++)
+		KUNIT_EXPECT_EQ(test, t->image[i].released, 1);
+	KUNIT_EXPECT_EQ(test, ctx->responder_error, 0);
+}
+
+static void icp_bps_failure_retains(struct kunit *test, enum icp_session_test_failure failure,
+				    int expected)
+{
+	struct icp_bps_test *t = icp_bps_test_init(test);
+	struct icp_bps_params *p = kunit_kzalloc(test, sizeof(*p), GFP_KERNEL);
+	struct icp_ipe_process_status status = {};
+	struct icp_session_test_context *ctx;
+	unsigned int i;
+
+	if (!t)
+		return;
+	ctx = t->ctx;
+	KUNIT_ASSERT_NOT_NULL(test, p);
+	ctx->fail_opcode = ICP_HFI_OP_BPS_FRAME_PROCESS;
+	ctx->failure = failure;
+	KUNIT_EXPECT_EQ(test, icp_bps_session_process(t->session, t->buf, p, 1, &status),
+			expected);
+	KUNIT_EXPECT_FALSE(test, status.frame_completed);
+	KUNIT_EXPECT_TRUE(test, status.dma_retained);
+	KUNIT_EXPECT_TRUE(test, status.dma_uncertain);
+	KUNIT_EXPECT_TRUE(test, ctx->icp.wedged);
+	icp_bps_test_close(t);
+	KUNIT_EXPECT_EQ(test, icp_ipe_session_destroy(t->session), expected);
+	mutex_lock(&ctx->icp.session_lock);
+	KUNIT_EXPECT_EQ(test, icp_retire_sessions(&ctx->icp), -EBUSY);
+	KUNIT_EXPECT_EQ(test, ctx->work_frees, 0);
+	for (i = 0; i < ICP_BPS_NUM_IMAGES; i++)
+		KUNIT_EXPECT_EQ(test, t->image[i].released, 0);
+	/* Test-only independent engine STOP; no DMA or AXI was emulated. */
+	t->session->frame_submitted = false;
+	KUNIT_EXPECT_EQ(test, icp_retire_sessions(&ctx->icp), 0);
+	mutex_unlock(&ctx->icp.session_lock);
+	flush_delayed_fput();
+	KUNIT_EXPECT_EQ(test, ctx->work_frees, 3);
+	for (i = 0; i < ICP_BPS_NUM_IMAGES; i++)
+		KUNIT_EXPECT_EQ(test, t->image[i].released, 1);
+	KUNIT_EXPECT_TRUE(test, list_empty(&ctx->icp.sessions));
+	KUNIT_EXPECT_EQ(test, ctx->responder_error, 0);
+}
+
+static void icp_bps_nested_error_quarantines(struct kunit *test)
+{
+	icp_bps_failure_retains(test, ICP_TEST_PAYLOAD_ERROR, -EREMOTEIO);
+}
+
+static void icp_bps_timeout_quarantines(struct kunit *test)
+{
+	icp_bps_failure_retains(test, ICP_TEST_TIMEOUT, -ETIMEDOUT);
+}
+
 static struct kunit_case icp_dispatch_cases[] = {
 	KUNIT_CASE(icp_ipe_rate_levels),
 	KUNIT_CASE(icp_halt_wfi_withdraws_after_disable),
@@ -1961,6 +2137,9 @@ static struct kunit_case icp_dispatch_cases[] = {
 	KUNIT_CASE(icp_process_tf_first_history_reset),
 	KUNIT_CASE(icp_process_nested_error_quarantines),
 	KUNIT_CASE(icp_process_timeout_quarantines),
+	KUNIT_CASE(icp_bps_roundtrip),
+	KUNIT_CASE(icp_bps_nested_error_quarantines),
+	KUNIT_CASE(icp_bps_timeout_quarantines),
 	KUNIT_CASE(icp_process_full_ring_does_not_publish_frame),
 	KUNIT_CASE(icp_process_completed_frame_unmap_failure),
 	KUNIT_CASE(icp_cold_domains_follow_genpd_state),

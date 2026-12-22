@@ -159,6 +159,7 @@ struct icp_bps_buffers {
 };
 
 int icp_bps_template_check(const void *data, size_t size);
+int icp_bps_params_check(const struct icp_bps_params *params);
 void icp_bps_config_io(__le32 cfg[ICP_BPS_CONFIG_IO_WORDS]);
 int icp_bps_build(const struct icp_bps_template *tmpl,
 		  const struct icp_bps_params *params,

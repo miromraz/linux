@@ -154,7 +154,7 @@ static bool bps_gamma_valid(const u16 *t)
 	return t[64] <= 1024;
 }
 
-static int bps_params_check(const struct icp_bps_params *p)
+int icp_bps_params_check(const struct icp_bps_params *p)
 {
 	const struct icp_bps_demosaic *d = &p->demosaic;
 
@@ -365,7 +365,7 @@ int icp_bps_build(const struct icp_bps_template *tmpl,
 	if (!tmpl || !params || !addrs || !out || !out->fw || !out->cdm ||
 	    !out->lut)
 		return -EINVAL;
-	ret = bps_params_check(params);
+	ret = icp_bps_params_check(params);
 	if (ret)
 		return ret;
 	ret = bps_addrs_check(addrs);

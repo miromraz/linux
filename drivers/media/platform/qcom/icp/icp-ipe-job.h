@@ -50,6 +50,15 @@ struct icp_ipe_import_cache {
 
 void icp_ipe_import_cache_release(struct icp_ipe_import_cache *cache);
 
+/*
+ * One import of at least minimum bytes into a zeroed *image, after waiting for
+ * its fences until deadline (jiffies). Put it, even after a failure.
+ */
+int icp_ipe_job_import_map(struct device *dev, struct dma_buf *dmabuf,
+			   enum dma_data_direction direction, size_t minimum,
+			   unsigned long deadline, struct icp_ipe_job_import *image);
+void icp_ipe_job_import_put(struct icp_ipe_job_import *image);
+
 /* Page-aligned extents owned by the job, for the private firmware MEM_MAP. */
 struct icp_ipe_job_region {
 	u32 iova;

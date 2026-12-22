@@ -39,6 +39,7 @@
 #include "icp-ipe-hw.h"
 #include "icp-ipe-job.h"
 #include "icp-ipe-m2m.h"
+#include "icp-bps.h"
 #include "icp.h"
 
 /* Stock A5 address space (same on SM7150 and SM7125), independent of the host DMA domain. */
@@ -116,6 +117,7 @@ struct icp_soc {
 	unsigned long ipe_rates[4];
 	u32 pc_cores;				/* IPE_BPS_PC property core mask */
 	bool camnoc;				/* separate CAMNOC vote */
+	bool bps_m2m;				/* has a BPS still template */
 };
 
 static const char * const icp_sm7150_clocks[] = {
@@ -167,6 +169,7 @@ static const struct icp_soc icp_sm7125 = {
 	.ipe_rates = { 360000000, 432000000, 540000000, 600000000 },
 	.pc_cores = ICP_HFI_PC_BPS | ICP_HFI_PC_IPE0,
 	.camnoc = true,
+	.bps_m2m = true,
 };
 
 struct icp_a5;
@@ -192,6 +195,8 @@ struct icp_ipe_session {
 	struct icp_ipe_buffer tf_reference[2];
 	struct icp_ipe_tf_history tf_history;
 	struct icp_ipe_job *job;
+	struct icp_bps_mem *bps;	/* set: a BPS session, see icp-bps.c */
+	bool is_bps;
 	/* Kept image imports; released with the job's owner, see icp-ipe-job.h. */
 	struct icp_ipe_import_cache imports;
 	unsigned int job_mapped;
@@ -249,6 +254,7 @@ struct icp_a5 {
 	atomic_t fault;
 	struct list_head quarantine;
 	struct icp_ipe_m2m *m2m;
+	struct icp_bps_m2m *bps_m2m;
 #ifdef CONFIG_VIDEO_QCOM_ICP_REPLAY
 	struct dentry *replay_dir;
 	u32 *replay_rc;		/* set: the awaited ACK is a replay one */
@@ -261,6 +267,9 @@ static DEFINE_MUTEX(icp_quarantine_lock);
 
 static void icp_release(struct kref *reference);
 static int icp_halt(struct icp_a5 *icp);
+static void icp_bps_release(struct icp_ipe_session *session);
+static int icp_bps_images_unmap(struct icp_ipe_session *session);
+static int icp_bps_work_unmap(struct icp_ipe_session *session);
 
 static void icp_session_free(struct icp_ipe_session *session)
 {
@@ -857,15 +866,17 @@ static int icp_session_command(struct icp_ipe_session *session, u32 opcode,
 	struct icp_a5 *icp = session->icp;
 	__le32 packet[14];
 	u32 command_type, reply_type;
+	bool indirect;
 	u64 cookie;
 	int ret;
 
 	ret = icp_session_cookie(icp, &cookie);
 	if (ret)
 		return ret;
-	command_type = opcode == ICP_HFI_OP_IPE_CONFIG_IO ?
+	indirect = opcode == ICP_HFI_OP_IPE_CONFIG_IO || opcode == ICP_HFI_OP_BPS_CONFIG_IO;
+	command_type = indirect ?
 		ICP_HFI_CMD_IPEBPS_ASYNC_INDIRECT : ICP_HFI_CMD_IPEBPS_ASYNC_DIRECT;
-	reply_type = opcode == ICP_HFI_OP_IPE_CONFIG_IO ?
+	reply_type = indirect ?
 		ICP_HFI_MSG_IPEBPS_ASYNC_INDIRECT_ACK : ICP_HFI_MSG_IPEBPS_ASYNC_DIRECT_ACK;
 	ret = icp_hfi_async_pack(packet, sizeof(packet), command_type, opcode,
 				 session->cookie, cookie, session->handle, payload, size);
@@ -970,6 +981,7 @@ static int icp_retire_sessions(struct icp_a5 *icp)
 		session->job_mapped = 0;
 		icp_ipe_import_cache_release(&session->imports);
 		icp_session_tf_free(session);
+		icp_bps_release(session);
 		ret = icp->buffer_ops->release(icp, &session->config);
 		if (ret) {
 			dev_warn(icp->dev, "retaining ICP configuration after release failure: %d\n", ret);
@@ -998,12 +1010,12 @@ static void icp_drop_session_pm(struct icp_a5 *icp)
 }
 
 static int icp_session_create(struct device *provider, const atomic_t *cancelled,
-			      struct icp_ipe_session **out)
+			      u32 handle_type, struct icp_ipe_session **out)
 {
 	struct icp_hfi_create_handle create = {
 		.size = cpu_to_le32(sizeof(create)),
 		.type = cpu_to_le32(ICP_HFI_CMD_IPEBPS_CREATE_HANDLE),
-		.handle_type = cpu_to_le32(ICP_HFI_HANDLE_IPE_RT),
+		.handle_type = cpu_to_le32(handle_type),
 	};
 	struct icp_hfi_session_result result;
 	struct icp_ipe_session *session, *other;
@@ -1042,6 +1054,7 @@ static int icp_session_create(struct device *provider, const atomic_t *cancelled
 	}
 	kref_get(&icp->reference);
 	session->icp = icp;
+	session->is_bps = handle_type == ICP_HFI_HANDLE_BPS;
 	session->pm_held = true;
 	list_add_tail(&session->list, &icp->sessions);
 	icp->active_sessions++;
@@ -1090,14 +1103,14 @@ free:
 
 int icp_ipe_session_create(struct device *provider, struct icp_ipe_session **out)
 {
-	return icp_session_create(provider, NULL, out);
+	return icp_session_create(provider, NULL, ICP_HFI_HANDLE_IPE_RT, out);
 }
 
 #if IS_ENABLED(CONFIG_VIDEO_QCOM_ICP_HW_TEST)
 int icp_hw_test_session_create(struct device *provider, const atomic_t *cancelled,
 			       struct icp_ipe_session **out)
 {
-	return icp_session_create(provider, cancelled, out);
+	return icp_session_create(provider, cancelled, ICP_HFI_HANDLE_IPE_RT, out);
 }
 #endif
 
@@ -1124,6 +1137,8 @@ int icp_ipe_session_configure(struct icp_ipe_session *session,
 		ret = -ENODEV;
 	else if (icp->system_suspending)
 		ret = -EBUSY;
+	else if (!ret && session->is_bps)
+		ret = -EINVAL;
 	else if (!ret && (session->configured || session->config.cpu))
 		ret = -EBUSY;
 	if (ret)
@@ -1205,7 +1220,7 @@ int icp_ipe_session_process_keep(struct icp_ipe_session *session, struct dma_buf
 		ret = -ENODEV;
 	else if (icp->system_suspending || session->job)
 		ret = -EBUSY;
-	else if (!session->configured)
+	else if (!session->configured || session->is_bps)
 		ret = -EINVAL;
 	else if (!icp->hfi_ready)
 		ret = -EHOSTDOWN;
@@ -1357,15 +1372,21 @@ int icp_ipe_session_destroy(struct icp_ipe_session *session)
 	device_lock(dev);
 	mutex_lock(&icp->session_lock);
 	if (!icp->removing && !session->dead) {
-		ret = icp_session_command(session, ICP_HFI_OP_IPE_ABORT,
-					   abort, sizeof(abort), NULL);
+		ret = icp_session_command(session, session->is_bps ?
+					  ICP_HFI_OP_BPS_ABORT : ICP_HFI_OP_IPE_ABORT,
+					  abort, sizeof(abort), NULL);
 		if (!ret && session->job)
 			ret = icp_session_job_map(session, false);
+		if (!ret && session->bps)
+			ret = icp_bps_images_unmap(session);
+		if (!ret && session->bps)
+			ret = icp_bps_work_unmap(session);
 		if (!ret && session->firmware_mapped)
 			ret = icp_session_map(session, false);
 		if (!ret)
-			ret = icp_session_command(session, ICP_HFI_OP_IPE_DESTROY,
-						   &destroy, sizeof(destroy), NULL);
+			ret = icp_session_command(session, session->is_bps ?
+						  ICP_HFI_OP_BPS_DESTROY : ICP_HFI_OP_IPE_DESTROY,
+						  &destroy, sizeof(destroy), NULL);
 		if (!ret)
 			ret = icp->buffer_ops->release(icp, &session->config);
 		if (!ret) {
@@ -1373,6 +1394,7 @@ int icp_ipe_session_destroy(struct icp_ipe_session *session)
 			session->job = NULL;
 			icp_ipe_import_cache_release(&session->imports);
 			icp_session_tf_free(session);
+			icp_bps_release(session);
 		}
 		if (ret)
 			icp_fail(icp, ret);
@@ -1387,7 +1409,7 @@ int icp_ipe_session_destroy(struct icp_ipe_session *session)
 	session->pm_held = false;
 	if (!session->dead)
 		icp->active_sessions--;
-	retired = !ret && !session->config.cpu && !session->job;
+	retired = !ret && !session->config.cpu && !session->job && !session->bps;
 	if (retired)
 		icp_session_free(session);
 	mutex_unlock(&icp->session_lock);
@@ -1402,6 +1424,8 @@ int icp_ipe_session_destroy(struct icp_ipe_session *session)
 	module_put(THIS_MODULE);
 	return ret;
 }
+
+#include "icp-bps.c"
 
 /*
  * Called only from the powered, exclusively owned boot path, before halt.
@@ -2016,6 +2040,11 @@ static int icp_probe(struct platform_device *pdev)
 	icp->m2m = icp_ipe_m2m_register(icp->dev);
 	if (IS_ERR(icp->m2m))
 		dev_warn(icp->dev, "no IPE mem2mem device: %pe\n", icp->m2m);
+	if (icp->soc->bps_m2m) {
+		icp->bps_m2m = icp_bps_m2m_register(icp->dev);
+		if (IS_ERR(icp->bps_m2m))
+			dev_warn(icp->dev, "no BPS mem2mem device: %pe\n", icp->bps_m2m);
+	}
 	icp_replay_register(icp);
 	return 0;
 free:
@@ -2032,6 +2061,7 @@ static void icp_remove(struct platform_device *pdev)
 		return;
 	icp_replay_unregister(icp);
 	icp_ipe_m2m_unregister(icp->m2m);
+	icp_bps_m2m_unregister(icp->bps_m2m);
 	icp_hw_test_cancel(&pdev->dev);
 	mutex_lock(&icp->session_lock);
 	icp->removing = true;

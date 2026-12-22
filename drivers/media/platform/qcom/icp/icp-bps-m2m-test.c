@@ -1,0 +1,167 @@
+// SPDX-License-Identifier: GPL-2.0-only
+/*
+ * Formats and controls of the BPS node on a bare handler, without a video
+ * device, and the firmware replies of a BPS session.
+ */
+#include <kunit/test.h>
+#include <linux/unaligned.h>
+
+#include "icp-hfi.h"
+
+static struct icp_bps_ctx *bps_m2m_ctx(struct kunit *test)
+{
+	struct icp_bps_ctx *ctx = kunit_kzalloc(test, sizeof(*ctx), GFP_KERNEL);
+
+	KUNIT_ASSERT_NOT_NULL(test, ctx);
+	KUNIT_ASSERT_EQ(test, icp_bps_setup_ctrls(ctx), 0);
+	return ctx;
+}
+
+static int bps_m2m_set(struct icp_bps_ctx *ctx, u32 id, const void *p)
+{
+	return v4l2_ctrl_s_ctrl_compound(v4l2_ctrl_find(&ctx->ctrls, id),
+					 V4L2_CTRL_TYPE_U16, p);
+}
+
+static void bps_m2m_formats(struct kunit *test)
+{
+	struct v4l2_format *f = kunit_kzalloc(test, sizeof(*f), GFP_KERNEL);
+	struct icp_bps_ctx ctx = { .colorspace = V4L2_COLORSPACE_RAW };
+	static const u32 sizes[] = { 24054048, 2092800, 150528, 10752 };
+	unsigned int i;
+
+	KUNIT_ASSERT_NOT_NULL(test, f);
+	f->type = V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE;
+	f->fmt.pix_mp.width = 640;
+	f->fmt.pix_mp.plane_fmt[0].bytesperline = 9999;
+	icp_bps_fill_format(&ctx, f);
+	KUNIT_EXPECT_EQ(test, f->fmt.pix_mp.width, 4624);
+	KUNIT_EXPECT_EQ(test, f->fmt.pix_mp.height, 3468);
+	KUNIT_EXPECT_EQ(test, f->fmt.pix_mp.pixelformat, V4L2_PIX_FMT_SGRBG10P);
+	KUNIT_EXPECT_EQ(test, f->fmt.pix_mp.num_planes, 1);
+	KUNIT_EXPECT_EQ(test, f->fmt.pix_mp.plane_fmt[0].bytesperline, 5792);
+	KUNIT_EXPECT_EQ(test, f->fmt.pix_mp.plane_fmt[0].sizeimage, 5792 * 3468);
+	f->type = V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE;
+	icp_bps_fill_format(&ctx, f);
+	KUNIT_EXPECT_EQ(test, f->fmt.pix_mp.pixelformat, V4L2_PIX_FMT_QCOM_BPS_PYR);
+	KUNIT_ASSERT_EQ(test, f->fmt.pix_mp.num_planes, 4);
+	for (i = 0; i < 4; i++)
+		KUNIT_EXPECT_EQ(test, f->fmt.pix_mp.plane_fmt[i].sizeimage, sizes[i]);
+
+	f->type = V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE;
+	f->fmt.pix_mp.colorspace = 0xffffffff;
+	f->fmt.pix_mp.xfer_func = 0xff;
+	KUNIT_EXPECT_EQ(test, icp_bps_try_fmt_out(NULL, NULL, f), 0);
+	KUNIT_EXPECT_EQ(test, f->fmt.pix_mp.colorspace, V4L2_COLORSPACE_RAW);
+	KUNIT_EXPECT_EQ(test, f->fmt.pix_mp.xfer_func, V4L2_XFER_FUNC_DEFAULT);
+}
+
+static void bps_m2m_ctrl_defaults(struct kunit *test)
+{
+	struct icp_bps_ctx *ctx = bps_m2m_ctx(test);
+	unsigned int i;
+
+	/* Nothing applies until asked: the job is the template's. */
+	KUNIT_EXPECT_EQ(test, ctx->params.valid, 0);
+	/* Every default passes the range check, so it can be written back. */
+	for (i = 0; i < ARRAY_SIZE(icp_bps_ctrls); i++) {
+		struct v4l2_ctrl *c = v4l2_ctrl_find(&ctx->ctrls, icp_bps_ctrls[i].id);
+
+		KUNIT_ASSERT_NOT_NULL(test, c);
+		KUNIT_EXPECT_EQ(test, c->elems * sizeof(u16), icp_bps_ctrls[i].size);
+		KUNIT_EXPECT_EQ(test, bps_m2m_set(ctx, c->id, c->p_cur.p), 0);
+	}
+	v4l2_ctrl_handler_free(&ctx->ctrls);
+}
+
+static void bps_m2m_ctrl_values(struct kunit *test)
+{
+	struct icp_bps_ctx *ctx = bps_m2m_ctx(test);
+	struct v4l2_ctrl *blocks = v4l2_ctrl_find(&ctx->ctrls,
+						  V4L2_CID_QCOM_ICP_BPS_BLOCKS);
+	struct qcom_icp_bps_wb wb = { .r = 2000, .g = 1024, .b = 1500 };
+	struct qcom_icp_bps_demosaic dm = { .lambda_g = 256 };
+	struct qcom_icp_bps_cc cc = { .q_factor = 4 };
+
+	KUNIT_EXPECT_EQ(test, bps_m2m_set(ctx, V4L2_CID_QCOM_ICP_BPS_WB, &wb), 0);
+	KUNIT_EXPECT_EQ(test, ctx->params.wb.r, 2000);
+	KUNIT_EXPECT_EQ(test, ctx->params.wb.b, 1500);
+	KUNIT_EXPECT_EQ(test, ctx->params.valid, 0);
+	KUNIT_EXPECT_EQ(test, v4l2_ctrl_s_ctrl(blocks, QCOM_ICP_BPS_BLOCK_WB), 0);
+	KUNIT_EXPECT_EQ(test, ctx->params.valid, ICP_BPS_SET_WB);
+	KUNIT_EXPECT_EQ(test, icp_bps_params_check(&ctx->params), 0);
+
+	/* A bad value is refused and the old one stays. */
+	wb.g = 0;
+	KUNIT_EXPECT_EQ(test, bps_m2m_set(ctx, V4L2_CID_QCOM_ICP_BPS_WB, &wb), -ERANGE);
+	KUNIT_EXPECT_EQ(test, ctx->params.wb.g, 1024);
+	KUNIT_EXPECT_EQ(test, bps_m2m_set(ctx, V4L2_CID_QCOM_ICP_BPS_DEMOSAIC, &dm),
+			-ERANGE);
+	KUNIT_EXPECT_EQ(test, bps_m2m_set(ctx, V4L2_CID_QCOM_ICP_BPS_CC, &cc), -ERANGE);
+	/* Bit 7 is not a block. */
+	KUNIT_EXPECT_EQ(test, v4l2_ctrl_s_ctrl(blocks, BIT(7)), 0);
+	KUNIT_EXPECT_EQ(test, ctx->params.valid, 0);
+	v4l2_ctrl_handler_free(&ctx->ctrls);
+}
+
+/* An ASYNC_ACK of 32 bytes and two payload words. */
+static void bps_m2m_reply(u8 *p, u32 type, u32 opcode, u32 err, u32 rc, u32 value)
+{
+	memset(p, 0, 40);
+	put_unaligned_le32(40, p);
+	put_unaligned_le32(type, p + 4);
+	put_unaligned_le32(opcode, p + 8);
+	put_unaligned_le64(11, p + 12);
+	put_unaligned_le64(12, p + 20);
+	put_unaligned_le32(err, p + 28);
+	put_unaligned_le32(rc, p + 32);
+	put_unaligned_le32(value, p + 36);
+}
+
+static void bps_m2m_replies(struct kunit *test)
+{
+	const u32 ind = ICP_HFI_MSG_IPEBPS_ASYNC_INDIRECT_ACK;
+	struct icp_hfi_session_result r = {};
+	u8 p[40];
+
+	bps_m2m_reply(p, ind, ICP_HFI_OP_BPS_CONFIG_IO, 0, 0, 160416);
+	KUNIT_EXPECT_EQ(test,
+			icp_hfi_match_session_response(p, 40, ind, ICP_HFI_OP_BPS_CONFIG_IO,
+						       11, 12, &r), 0);
+	KUNIT_EXPECT_EQ(test, r.cdm_size, 160416);
+	KUNIT_EXPECT_EQ(test,
+			icp_hfi_match_session_response(p, 40, ind, ICP_HFI_OP_BPS_CONFIG_IO,
+						       11, 13, &r), -EAGAIN);
+	KUNIT_EXPECT_EQ(test,
+			icp_hfi_match_session_response(p, 36, ind, ICP_HFI_OP_BPS_CONFIG_IO,
+						       11, 12, &r), -EPROTO);
+	bps_m2m_reply(p, ind, ICP_HFI_OP_BPS_FRAME_PROCESS, 0, 5, 0);
+	KUNIT_EXPECT_EQ(test,
+			icp_hfi_match_session_response(p, 40, ind, ICP_HFI_OP_BPS_FRAME_PROCESS,
+						       11, 12, &r), -EREMOTEIO);
+	bps_m2m_reply(p, ind, ICP_HFI_OP_BPS_FRAME_PROCESS, 1, 0, 0);
+	KUNIT_EXPECT_EQ(test,
+			icp_hfi_match_session_response(p, 40, ind, ICP_HFI_OP_BPS_FRAME_PROCESS,
+						       11, 12, &r), -EREMOTEIO);
+	bps_m2m_reply(p, ICP_HFI_MSG_IPEBPS_ASYNC_DIRECT_ACK, ICP_HFI_OP_BPS_ABORT,
+		      ICP_HFI_ERR_ABORTED, 0, 0);
+	KUNIT_EXPECT_EQ(test,
+			icp_hfi_match_session_response(p, 40,
+						       ICP_HFI_MSG_IPEBPS_ASYNC_DIRECT_ACK,
+						       ICP_HFI_OP_BPS_ABORT, 11, 12, &r), 0);
+}
+
+static struct kunit_case bps_m2m_cases[] = {
+	KUNIT_CASE(bps_m2m_formats),
+	KUNIT_CASE(bps_m2m_ctrl_defaults),
+	KUNIT_CASE(bps_m2m_ctrl_values),
+	KUNIT_CASE(bps_m2m_replies),
+	{}
+};
+
+static struct kunit_suite bps_m2m_suite = {
+	.name = "qcom-icp-bps-m2m",
+	.test_cases = bps_m2m_cases,
+};
+
+kunit_test_suite(bps_m2m_suite);

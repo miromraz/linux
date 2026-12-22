@@ -149,7 +149,7 @@ static int icp_ipe_job_range(u64 iova, size_t size)
 	return 0;
 }
 
-static void icp_ipe_job_import_put(struct icp_ipe_job_import *image)
+void icp_ipe_job_import_put(struct icp_ipe_job_import *image)
 {
 	if (image->sgt)
 		dma_buf_unmap_attachment_unlocked(image->attachment, image->sgt,
@@ -176,9 +176,9 @@ static int icp_ipe_job_wait(struct dma_buf *dmabuf, enum dma_data_direction dire
 	return remaining > 0 ? 0 : remaining ?: -ETIMEDOUT;
 }
 
-static int icp_ipe_job_import_map(struct device *dev, struct dma_buf *dmabuf,
-				 enum dma_data_direction direction, size_t minimum,
-				 unsigned long deadline, struct icp_ipe_job_import *image)
+int icp_ipe_job_import_map(struct device *dev, struct dma_buf *dmabuf,
+			   enum dma_data_direction direction, size_t minimum,
+			   unsigned long deadline, struct icp_ipe_job_import *image)
 {
 	struct dma_buf_attachment *attachment;
 	struct sg_table *sgt;
