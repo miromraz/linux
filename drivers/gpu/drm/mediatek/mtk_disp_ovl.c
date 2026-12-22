@@ -846,7 +846,9 @@ static const struct mtk_disp_ovl_data mt6797_ovl_driver_data = {
 	.fmt_rgb565_is_0 = true,
 	.smi_id_en = true,
 	.rdma_bw_setup = true,
-	.blend_modes = BIT(DRM_MODE_BLEND_COVERAGE),
+	.blend_modes = BIT(DRM_MODE_BLEND_PREMULTI) |
+		       BIT(DRM_MODE_BLEND_COVERAGE) |
+		       BIT(DRM_MODE_BLEND_PIXEL_NONE),
 	.formats = mt8173_formats,
 	.num_formats = ARRAY_SIZE(mt8173_formats),
 };
@@ -858,7 +860,9 @@ static const struct mtk_disp_ovl_data mt6797_ovl_2l_driver_data = {
 	.fmt_rgb565_is_0 = true,
 	.smi_id_en = true,
 	.rdma_bw_setup = true,
-	.blend_modes = BIT(DRM_MODE_BLEND_COVERAGE),
+	.blend_modes = BIT(DRM_MODE_BLEND_PREMULTI) |
+		       BIT(DRM_MODE_BLEND_COVERAGE) |
+		       BIT(DRM_MODE_BLEND_PIXEL_NONE),
 	.formats = mt8173_formats,
 	.num_formats = ARRAY_SIZE(mt8173_formats),
 };
