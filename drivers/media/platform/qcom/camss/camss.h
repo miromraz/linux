@@ -141,6 +141,7 @@ struct camss {
 	struct device *genpd;
 	struct device_link *genpd_link;
 	struct icc_path *icc_path[ICC_SC7180_COUNT];
+	void __iomem *c1_camnoc;
 	const struct camss_resources *res;
 	bool legacy_phy;
 };
@@ -201,5 +202,11 @@ void camss_reg_update(struct camss *camss, int hw_id,
 
 extern bool camss_csid_halt_first;
 extern unsigned int camss_stop_drain_ms;
+
+/* TEMPORARY C1 diagnostic knobs */
+extern bool camss_c1_stock_cpas;
+extern bool camss_c1_ife_600;
+extern bool camss_c1_csiphy_stock;
+void camss_c1_write_cpas(struct camss *camss);
 
 #endif /* QC_MSM_CAMSS_H */
