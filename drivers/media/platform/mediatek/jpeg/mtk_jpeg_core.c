@@ -1045,12 +1045,20 @@ static void mtk_jpeg_set_dec_src(struct mtk_jpeg_ctx *ctx,
 				 struct vb2_buffer *src_buf,
 				 struct mtk_jpeg_bs *bs)
 {
-	bs->str_addr = vb2_dma_contig_plane_dma_addr(src_buf, 0);
-	bs->end_addr = bs->str_addr +
-		       round_up(vb2_get_plane_payload(src_buf, 0), 16);
-	bs->size = round_up(vb2_plane_size(src_buf, 0), 128);
-}
+	u32 payload = vb2_get_plane_payload(src_buf, 0);
 
+	bs->str_addr = vb2_dma_contig_plane_dma_addr(src_buf, 0);
+	/*
+	 * The decoder stalls at the breakpoint and raises an overflow after
+	 * "size" bytes, which should be slightly more than the file. It reads
+	 * in units of 128 bytes and only honours a breakpoint on such a
+	 * boundary. Both must end the read of a truncated file inside the
+	 * buffer.
+	 */
+	bs->end_addr = bs->str_addr + round_up(payload, 128);
+	bs->size = min(round_up(payload, 128) + 128,
+		       round_up(vb2_plane_size(src_buf, 0), 128));
+}
 static int mtk_jpeg_set_dec_dst(struct mtk_jpeg_ctx *ctx,
 				struct mtk_jpeg_dec_param *param,
 				struct vb2_buffer *dst_buf,
