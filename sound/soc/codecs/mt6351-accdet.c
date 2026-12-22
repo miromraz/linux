@@ -220,9 +220,13 @@ static void mt6351_accdet_check_button(struct mt6351_accdet *priv,
 static void mt6351_accdet_check_jack(struct mt6351_accdet *priv)
 {
 	unsigned int val, ab;
-	int v;
+	int v, ret;
 
-	regmap_read(priv->regmap, MT6351_ACCDET_CON14, &val);
+	ret = regmap_read(priv->regmap, MT6351_ACCDET_CON14, &val);
+	if (ret) {
+		dev_err_ratelimited(priv->dev, "failed to read state: %d\n", ret);
+		return;
+	}
 	ab = (val >> ACCDET_STATE_AB_SHIFT) & ACCDET_STATE_AB_MASK;
 
 	switch (ab) {
@@ -340,7 +344,12 @@ static irqreturn_t mt6351_accdet_irq(int irq, void *data)
 	int ret;
 
 	mutex_lock(&priv->res_lock);
-	regmap_read(priv->regmap, MT6351_ACCDET_CON12, &sts);
+	ret = regmap_read(priv->regmap, MT6351_ACCDET_CON12, &sts);
+	if (ret) {
+		dev_err_ratelimited(priv->dev, "failed to read status: %d\n",
+				    ret);
+		goto out;
+	}
 
 	if ((sts & ACCDET_IRQ_STATUS) && !(sts & ACCDET_EINT_IRQ_STATUS)) {
 		/* clear the accessory interrupt, preserving the polarity bit */
@@ -362,31 +371,37 @@ static irqreturn_t mt6351_accdet_irq(int irq, void *data)
 		mt6351_accdet_handle_eint(priv);
 	}
 
+out:
 	mutex_unlock(&priv->res_lock);
 
 	return IRQ_HANDLED;
 }
 
-static void mt6351_accdet_init(struct mt6351_accdet *priv)
+static int mt6351_accdet_init(struct mt6351_accdet *priv)
 {
 	struct mt6351_accdet_data *d = &priv->data;
+	const struct reg_sequence regs[] = {
+		/* enable the ACCDET clock and reset the block */
+		{ MT6351_TOP_CKPDN_CON2_CLR, ACCDET_CK_PDN },
+		{ MT6351_TOP_RST_CON0_SET, ACCDET_RST },
+		{ MT6351_TOP_RST_CON0_CLR, ACCDET_RST },
+		/* PWM width/threshold are programmed as (value - 1) */
+		{ MT6351_ACCDET_CON3, d->deb.pwm_width - 1 },
+		{ MT6351_ACCDET_CON4, d->deb.pwm_thresh - 1 },
+		{ MT6351_ACCDET_CON2, ACCDET_SWCTRL_EN },
+		{ MT6351_ACCDET_CON5,
+		  d->deb.fall_delay << 15 | d->deb.rise_delay },
+		{ MT6351_ACCDET_CON6, d->deb.debounce0 },
+		{ MT6351_ACCDET_CON7, d->deb.debounce1 },
+		{ MT6351_ACCDET_CON9, d->deb.debounce3 },
+		{ MT6351_ACCDET_CON10, ACCDET_DEBOUNCE4_VAL },
+	};
+	struct regmap *map = priv->regmap;
+	int ret;
 
-	/* enable the ACCDET clock and reset the block */
-	regmap_write(priv->regmap, MT6351_TOP_CKPDN_CON2_CLR, ACCDET_CK_PDN);
-	regmap_write(priv->regmap, MT6351_TOP_RST_CON0_SET, ACCDET_RST);
-	regmap_write(priv->regmap, MT6351_TOP_RST_CON0_CLR, ACCDET_RST);
-
-	/* PWM width/threshold are programmed as (value - 1) */
-	regmap_write(priv->regmap, MT6351_ACCDET_CON3, d->deb.pwm_width - 1);
-	regmap_write(priv->regmap, MT6351_ACCDET_CON4, d->deb.pwm_thresh - 1);
-	regmap_write(priv->regmap, MT6351_ACCDET_CON2, ACCDET_SWCTRL_EN);
-	regmap_write(priv->regmap, MT6351_ACCDET_CON5,
-		     d->deb.fall_delay << 15 | d->deb.rise_delay);
-
-	regmap_write(priv->regmap, MT6351_ACCDET_CON6, d->deb.debounce0);
-	regmap_write(priv->regmap, MT6351_ACCDET_CON7, d->deb.debounce1);
-	regmap_write(priv->regmap, MT6351_ACCDET_CON9, d->deb.debounce3);
-	regmap_write(priv->regmap, MT6351_ACCDET_CON10, ACCDET_DEBOUNCE4_VAL);
+	ret = regmap_multi_reg_write(map, regs, ARRAY_SIZE(regs));
+	if (ret)
+		return ret;
 
 	/*
 	 * Make sure both interrupt-clear bits are released.  The accessory and
@@ -394,53 +409,57 @@ static void mt6351_accdet_init(struct mt6351_accdet *priv)
 	 * when the threaded handlers are requested, so do not poke INT_CON0
 	 * here.
 	 */
-	regmap_update_bits(priv->regmap, MT6351_ACCDET_CON12,
-			   ACCDET_IRQ_CLR | ACCDET_EINT_IRQ_CLR, 0);
+	ret = regmap_update_bits(map, MT6351_ACCDET_CON12,
+				 ACCDET_IRQ_CLR | ACCDET_EINT_IRQ_CLR, 0);
 
 	/* analog setup: pull-low, micbias reference, internal EINT connection */
-	regmap_update_bits(priv->regmap, MT6351_AUDENC_ANA_CON11,
-			   ACCDET_ANA_PULLLOW, ACCDET_ANA_PULLLOW);
-	regmap_update_bits(priv->regmap, MT6351_AUDENC_ANA_CON10,
-			   ACCDET_MICBIAS_VREF_MASK | ACCDET_MICBIAS_LOWPEN,
-			   d->mic_vol << ACCDET_MICBIAS_VREF_SHIFT |
-			   ACCDET_MICBIAS_LOWPEN);
-	regmap_write(priv->regmap, MT6351_ACCDET_CON0, ACCDET_CON0_RSV_VAL);
-	regmap_update_bits(priv->regmap, MT6351_AUDENC_ANA_CON11,
-			   ACCDET_EINT_CON_EN, ACCDET_EINT_CON_EN);
+	ret = ret ?: regmap_update_bits(map, MT6351_AUDENC_ANA_CON11,
+					ACCDET_ANA_PULLLOW, ACCDET_ANA_PULLLOW);
+	ret = ret ?: regmap_update_bits(map, MT6351_AUDENC_ANA_CON10,
+					ACCDET_MICBIAS_VREF_MASK |
+					ACCDET_MICBIAS_LOWPEN,
+					d->mic_vol << ACCDET_MICBIAS_VREF_SHIFT |
+					ACCDET_MICBIAS_LOWPEN);
+	ret = ret ?: regmap_write(map, MT6351_ACCDET_CON0, ACCDET_CON0_RSV_VAL);
+	ret = ret ?: regmap_update_bits(map, MT6351_AUDENC_ANA_CON11,
+					ACCDET_EINT_CON_EN, ACCDET_EINT_CON_EN);
 
-	if (d->mic_mode == MT6351_ACCDET_MODE_LOW_COST) {
-		regmap_update_bits(priv->regmap, MT6351_AUDENC_ANA_CON11,
-				   ACCDET_ANA_MODE26, ACCDET_ANA_MODE26);
-	} else if (d->mic_mode == MT6351_ACCDET_MODE_LOW_COST_BIAS) {
-		regmap_update_bits(priv->regmap, MT6351_AUDENC_ANA_CON11,
-				   ACCDET_ANA_MODE26, ACCDET_ANA_MODE26);
-		regmap_update_bits(priv->regmap, MT6351_AUDENC_ANA_CON10,
-				   ACCDET_MICBIAS_MODE6, ACCDET_MICBIAS_MODE6);
-	}
+	if (d->mic_mode == MT6351_ACCDET_MODE_LOW_COST ||
+	    d->mic_mode == MT6351_ACCDET_MODE_LOW_COST_BIAS)
+		ret = ret ?: regmap_update_bits(map, MT6351_AUDENC_ANA_CON11,
+						ACCDET_ANA_MODE26,
+						ACCDET_ANA_MODE26);
+	if (d->mic_mode == MT6351_ACCDET_MODE_LOW_COST_BIAS)
+		ret = ret ?: regmap_update_bits(map, MT6351_AUDENC_ANA_CON10,
+						ACCDET_MICBIAS_MODE6,
+						ACCDET_MICBIAS_MODE6);
 
 	/* start in the unplugged state: only the EINT path runs */
-	regmap_update_bits(priv->regmap, MT6351_ACCDET_CON15,
-			   ACCDET_EINT_DEB_MASK, ACCDET_EINT_DEB_IN);
-	regmap_update_bits(priv->regmap, MT6351_ACCDET_CON15,
-			   ACCDET_EINT_PWM_THRESH, ACCDET_EINT_PWM_THRESH);
-	regmap_update_bits(priv->regmap, MT6351_ACCDET_CON2,
-			   ACCDET_SWCTRL_EN, 0);
-	regmap_update_bits(priv->regmap, MT6351_ACCDET_CON2,
-			   ACCDET_EINT_PWM_EN, ACCDET_EINT_PWM_EN);
-	regmap_update_bits(priv->regmap, MT6351_ACCDET_CON1,
-			   ACCDET_EINT_EN, ACCDET_EINT_EN);
+	ret = ret ?: regmap_update_bits(map, MT6351_ACCDET_CON15,
+					ACCDET_EINT_DEB_MASK,
+					ACCDET_EINT_DEB_IN);
+	ret = ret ?: regmap_update_bits(map, MT6351_ACCDET_CON15,
+					ACCDET_EINT_PWM_THRESH,
+					ACCDET_EINT_PWM_THRESH);
+	ret = ret ?: regmap_update_bits(map, MT6351_ACCDET_CON2,
+					ACCDET_SWCTRL_EN, 0);
+	ret = ret ?: regmap_update_bits(map, MT6351_ACCDET_CON2,
+					ACCDET_EINT_PWM_EN, ACCDET_EINT_PWM_EN);
+	ret = ret ?: regmap_update_bits(map, MT6351_ACCDET_CON1,
+					ACCDET_EINT_EN, ACCDET_EINT_EN);
 
 	/* prime the EINT polarity so it fires on the first plug-in */
-	regmap_update_bits(priv->regmap, MT6351_ACCDET_CON12,
-			   ACCDET_EINT_IRQ_POL,
-			   d->eint_pol ? ACCDET_EINT_IRQ_POL : 0);
+	ret = ret ?: regmap_update_bits(map, MT6351_ACCDET_CON12,
+					ACCDET_EINT_IRQ_POL,
+					d->eint_pol ? ACCDET_EINT_IRQ_POL : 0);
 
 	/*
 	 * Route the accessory sense of the ACCDET comparator to AUXADC
 	 * channel 5 so the voltage read for button decoding reflects it.
 	 */
-	regmap_update_bits(priv->regmap, MT6351_AUXADC_ACCDET_AUTO,
-			   ACCDET_AUXADC_AUTO_SET, ACCDET_AUXADC_AUTO_SET);
+	return ret ?: regmap_update_bits(map, MT6351_AUXADC_ACCDET_AUTO,
+					 ACCDET_AUXADC_AUTO_SET,
+					 ACCDET_AUXADC_AUTO_SET);
 }
 
 /*
@@ -642,7 +661,10 @@ static int mt6351_accdet_probe(struct platform_device *pdev)
 	 * interrupt before unmasking, so a plug left in across a rebind does
 	 * not desync the software plug state.
 	 */
-	mt6351_accdet_init(priv);
+	ret = mt6351_accdet_init(priv);
+	if (ret)
+		return dev_err_probe(&pdev->dev, ret,
+				     "failed to initialise the block\n");
 
 	ret = devm_request_threaded_irq(&pdev->dev, accdet_irq, NULL,
 					mt6351_accdet_irq, IRQF_ONESHOT,
