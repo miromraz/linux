@@ -14,3 +14,57 @@
 &cpu5 { compatible = "qcom,kryo465"; };
 &cpu6 { compatible = "qcom,kryo465"; };
 &cpu7 { compatible = "qcom,kryo465"; };
+
+/*
+ * The Adreno 618 on SM7125 (atoll) is fused to GPU speed-bin 159, which the
+ * driver maps to opp-supported-hw bit 3 (0x08). Add the 750 MHz top OPP this
+ * bin tops out at and extend the shared lower OPPs to it. 750 MHz is above
+ * the 650 MHz limit of NOM_L1, so it runs at TURBO like 800 MHz. The 800/825
+ * MHz OPPs stay sc7180-only (no bit 3 set).
+ */
+&gpu_opp_table {
+	opp-750000000 {
+		opp-hz = /bits/ 64 <750000000>;
+		opp-level = <RPMH_REGULATOR_LEVEL_TURBO>;
+		opp-peak-kBps = <7216000>;
+		opp-supported-hw = <0x08>;
+	};
+
+	opp-650000000 {
+		opp-supported-hw = <0x0f>;
+	};
+
+	opp-565000000 {
+		opp-supported-hw = <0x0f>;
+	};
+
+	opp-430000000 {
+		opp-supported-hw = <0x0f>;
+	};
+
+	opp-355000000 {
+		opp-supported-hw = <0x0f>;
+	};
+
+	opp-267000000 {
+		opp-supported-hw = <0x0f>;
+	};
+
+	opp-180000000 {
+		opp-supported-hw = <0x0f>;
+	};
+};
+
+&soc {
+	/*
+	 * TZ configures the RNG (vendor qrng@793000 has qcom,no-qrng-config),
+	 * so Linux only reads it. GCC_PRNG_AHB_CLK is its interface clock,
+	 * as in the vendor atoll DT.
+	 */
+	rng@793000 {
+		compatible = "qcom,sm7125-trng", "qcom,trng";
+		reg = <0x0 0x00793000 0x0 0x1000>;
+		clocks = <&gcc GCC_PRNG_AHB_CLK>;
+		clock-names = "core";
+	};
+};

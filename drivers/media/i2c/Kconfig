@@ -110,6 +110,19 @@ config VIDEO_GC2145
 	  To compile this driver as a module, choose M here: the
 	  module will be called gc2145.
 
+config VIDEO_GC5035
+	tristate "Galaxycore GC5035 sensor support"
+	depends on I2C && VIDEO_DEV
+	select MEDIA_CONTROLLER
+	select V4L2_FWNODE
+	select VIDEO_V4L2_SUBDEV_API
+	help
+	  This is a Video4Linux2 sensor driver for the Galaxycore
+	  GC5035 imaging sensor.
+
+	  To compile this driver as a module, choose M here: the
+	  module will be called gc5035.
+
 config VIDEO_HI556
 	tristate "Hynix Hi-556 sensor support"
 	help
@@ -320,6 +333,17 @@ config VIDEO_IMX576
 
           To compile this driver as a module, choose M here: the
           module will be called imx576.
+
+config VIDEO_IMX616
+	tristate "Sony IMX616 sensor support"
+	depends on OF
+	select V4L2_CCI_I2C
+	help
+	  This is a Video4Linux2 sensor driver for the Sony
+	  IMX616 camera.
+
+	  To compile this driver as a module, choose M here: the
+	  module will be called imx616.
 
 config VIDEO_IMX678
 	tristate "Sony IMX678 sensor support"
@@ -836,6 +860,17 @@ config VIDEO_S5C73M3
 	  This is a V4L2 sensor driver for Samsung S5C73M3
 	  8 Mpixel camera.
 
+config VIDEO_S5K3L6XX
+	tristate "Samsung S5K3L6XX sensor support"
+	depends on OF
+	select V4L2_CCI_I2C
+	help
+	  This is a V4L2 sensor driver for Samsung S5K3L6XX 13MP raw
+	  camera sensor.
+
+	  To compile this driver as a module, choose M here: the
+	  module will be called s5k3l6xx.
+
 config VIDEO_S5K3M5
 	tristate "Samsung S5K3M5 sensor support"
 	select V4L2_CCI_I2C
@@ -857,6 +892,17 @@ config VIDEO_S5K6A3
 	help
 	  This is a V4L2 sensor driver for Samsung S5K6A3 raw
 	  camera sensor.
+
+config VIDEO_S5KGW1P
+	tristate "Samsung S5KGW1P sensor support"
+	depends on OF
+	select V4L2_CCI_I2C
+	help
+	  This is a V4L2 sensor driver for Samsung S5KGW1P 64MP raw
+	  camera sensor.
+
+	  To compile this driver as a module, choose M here: the
+	  module will be called s5kgw1p.
 
 config VIDEO_S5KJN1
 	tristate "Samsung S5KJN1 sensor support"
@@ -1001,6 +1047,15 @@ config VIDEO_DW9807_VCM
 	  DW9807 is a 10 bit DAC with 100mA output current sink
 	  capability. This is designed for linear control of
 	  voice coil motors, controlled via I2C serial interface.
+
+config VIDEO_SAMSUNG_OIS_MCU
+	tristate "Samsung OIS MCU support"
+	depends on OF
+	help
+	  This is a driver for the Samsung camera optical image stabilisation
+	  (OIS) MCU, an STM32G microcontroller running Samsung OIS firmware
+	  controlled via I2C. It stabilises a main camera module and is powered
+	  through runtime PM as a supplier of the image sensor it serves.
 
 endif
 

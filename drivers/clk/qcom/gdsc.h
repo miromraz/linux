@@ -46,6 +46,7 @@ struct gdsc {
 	unsigned int			en_rest_wait_val;
 	unsigned int			en_few_wait_val;
 	unsigned int			clk_dis_wait_val;
+	bool				hwmode_restore;
 	const u8			pwrsts;
 /* Powerdomain allowable state bitfields */
 #define PWRSTS_OFF		BIT(0)

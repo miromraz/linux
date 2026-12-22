@@ -240,6 +240,30 @@ config BATTERY_S2MU005
 
 	  This driver, if built as a module, will be called s2mu005-fuel-gauge.
 
+config BATTERY_SM5714
+	tristate "Silicon Mitus SM5714 fuel gauge driver"
+	depends on I2C
+	help
+	  Say Y here to enable support for the fuel gauge block of the Silicon
+	  Mitus SM5714 combo PMIC, found on some Samsung phones. It reports
+	  battery voltage, current, temperature and state of charge.
+
+	  This driver can also be built as a module. If so, the module will be
+	  called sm5714-fg.
+
+config CHARGER_SM5714
+	tristate "Silicon Mitus SM5714 charger driver"
+	depends on I2C
+	depends on LEDS_CLASS_FLASH
+	help
+	  Say Y here to enable support for the charger block of the Silicon
+	  Mitus SM5714 combo PMIC, found on some Samsung phones. It controls
+	  battery charging, provides the USB OTG VBUS boost regulator and
+	  drives the camera flash LED (torch and flash).
+
+	  This driver can also be built as a module. If so, the module will be
+	  called sm5714-charger.
+
 config BATTERY_COLLIE
 	tristate "Sharp SL-5500 (collie) battery"
 	depends on SA1100_COLLIE && MCP_UCB1200
@@ -838,6 +862,19 @@ config CHARGER_BQ25980
 	help
 	  Say Y to enable support for the TI BQ25980, BQ25975 and BQ25960
 	  series of fast battery chargers.
+
+config CHARGER_PCA9468
+	tristate "NXP PCA9468 direct charger driver"
+	depends on I2C && IIO
+	select REGMAP_I2C
+	help
+	  Say Y to enable support for the NXP PCA9468 2:1 switched-capacitor
+	  direct charger. It drives a USB PD PPS adapter through the power
+	  supply of a TCPM USB-C port and suspends the main charger while
+	  direct charging runs.
+
+	  To compile this driver as a module, choose M here: the module will
+	  be called pca9468_charger.
 
 config CHARGER_BQ25630
 	tristate "TI BQ25630 battery charger driver"

@@ -19,9 +19,7 @@
 #include "camss.h"
 
 #define CAMSS_FRAME_MIN_WIDTH		1
-#define CAMSS_FRAME_MAX_WIDTH		8191
 #define CAMSS_FRAME_MIN_HEIGHT		1
-#define CAMSS_FRAME_MAX_HEIGHT_RDI	8191
 #define CAMSS_FRAME_MAX_HEIGHT_PIX	4096
 
 /* -----------------------------------------------------------------------------
@@ -284,6 +282,13 @@ static int video_start_streaming(struct vb2_queue *q, unsigned int count)
 		ret = v4l2_subdev_call(subdev, video, s_stream, 1);
 		if (ret < 0 && ret != -ENOIOCTLCMD)
 			goto error;
+
+		/*
+		 * Stop at the first external subdev: it starts its own
+		 * upstream, so walking further would start it twice.
+		 */
+		if (!camss_is_own_subdev(video->camss, subdev))
+			break;
 	}
 
 	return 0;
@@ -320,11 +325,23 @@ static void video_stop_streaming(struct vb2_queue *q)
 		subdev = media_entity_to_v4l2_subdev(entity);
 
 		ret = v4l2_subdev_call(subdev, video, s_stream, 0);
+		if (ret)
+			dev_err(video->camss->dev,
+				"Video pipeline stop failed: %d\n", ret);
+		/*
+		 * Keep walking and always reach flush_buffers() below even on
+		 * error: returning early would leak the queued buffers back
+		 * into the driver's output lists, so the next stream-on would
+		 * program a stale/freed buffer address into the write master
+		 * and fault the IFE SMMU context bank.
+		 */
 
-		if (ret) {
-			dev_err(video->camss->dev, "Video pipeline stop failed: %d\n", ret);
-			return;
-		}
+		/*
+		 * Stop at the first external subdev: it stops its own
+		 * upstream, so walking further would stop it twice.
+		 */
+		if (!camss_is_own_subdev(video->camss, subdev))
+			break;
 	}
 
 	video_device_pipeline_stop(vdev);
@@ -441,10 +458,10 @@ static int video_enum_framesizes(struct file *file, void *fh,
 
 	fsize->type = V4L2_FRMSIZE_TYPE_CONTINUOUS;
 	fsize->stepwise.min_width = CAMSS_FRAME_MIN_WIDTH;
-	fsize->stepwise.max_width = CAMSS_FRAME_MAX_WIDTH;
+	fsize->stepwise.max_width = camss_frame_max_size(video->camss);
 	fsize->stepwise.min_height = CAMSS_FRAME_MIN_HEIGHT;
 	fsize->stepwise.max_height = (video->line_based) ?
-		CAMSS_FRAME_MAX_HEIGHT_PIX : CAMSS_FRAME_MAX_HEIGHT_RDI;
+		CAMSS_FRAME_MAX_HEIGHT_PIX : camss_frame_max_size(video->camss);
 	fsize->stepwise.step_width = 1;
 	fsize->stepwise.step_height = 1;
 
@@ -501,8 +518,10 @@ static int __video_try_fmt(struct camss_video *video, struct v4l2_format *f)
 	memset(pix_mp, 0, sizeof(*pix_mp));
 
 	pix_mp->pixelformat = fi->pixelformat;
-	pix_mp->width = clamp_t(u32, width, 1, CAMSS_FRAME_MAX_WIDTH);
-	pix_mp->height = clamp_t(u32, height, 1, CAMSS_FRAME_MAX_HEIGHT_RDI);
+	pix_mp->width = clamp_t(u32, width, 1,
+				camss_frame_max_size(video->camss));
+	pix_mp->height = clamp_t(u32, height, 1,
+				 camss_frame_max_size(video->camss));
 	pix_mp->num_planes = fi->planes;
 	for (i = 0; i < pix_mp->num_planes; i++) {
 		bpl = pix_mp->width / fi->hsub[i].numerator *
@@ -705,6 +724,11 @@ int msm_video_register(struct camss_video *video, struct v4l2_device *v4l2_dev,
 	q->io_modes = VB2_DMABUF | VB2_MMAP | VB2_READ;
 	q->timestamp_flags = V4L2_BUF_FLAG_TIMESTAMP_MONOTONIC;
 	q->buf_struct_size = sizeof(struct camss_buffer);
+	/*
+	 * The VFE write master needs a buffer address before it is armed, so
+	 * only start streaming once at least one buffer has been queued.
+	 */
+	q->min_queued_buffers = 1;
 	q->dev = video->camss->dev;
 	q->lock = &video->q_lock;
 	ret = vb2_queue_init(q);

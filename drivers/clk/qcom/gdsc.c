@@ -321,6 +321,15 @@ static int gdsc_enable(struct generic_pm_domain *domain)
 	if (sc->flags & RETAIN_FF_ENABLE)
 		gdsc_retain_ff_on(sc);
 
+	/* Give the consumer back the HW mode gdsc_disable() took away */
+	if (sc->hwmode_restore) {
+		sc->hwmode_restore = false;
+		ret = gdsc_hwctrl(sc, true);
+		if (ret)
+			return ret;
+		udelay(1);
+	}
+
 	/* Turn on HW trigger mode if supported */
 	if (sc->flags & HW_CTRL) {
 		ret = gdsc_hwctrl(sc, true);
@@ -366,6 +375,33 @@ static int gdsc_disable(struct generic_pm_domain *domain)
 			return ret;
 	}
 
+	/*
+	 * A consumer may drop its last reference to an HW_CTRL_TRIGGER GDSC
+	 * while the GDSC is still in HW mode, e.g. when genpd powers the
+	 * domain off in suspend_noirq with a video session open. The SW
+	 * collapse request has no effect in HW mode, and the next
+	 * gdsc_enable() then polls a GDSC that the hardware keeps off and
+	 * times out ("status stuck at 'off'"). Return it to SW mode first,
+	 * and restore HW mode when the GDSC is enabled again.
+	 */
+	if (sc->flags & HW_CTRL_TRIGGER) {
+		u32 val;
+
+		ret = regmap_read(sc->regmap, sc->gdscr, &val);
+		if (ret)
+			return ret;
+		if (val & HW_CONTROL_MASK) {
+			ret = gdsc_hwctrl(sc, false);
+			if (ret)
+				return ret;
+			udelay(1);
+			ret = gdsc_poll_status(sc, GDSC_ON);
+			if (ret)
+				return ret;
+			sc->hwmode_restore = true;
+		}
+	}
+
 	if (sc->pwrsts & PWRSTS_OFF)
 		gdsc_clear_mem_on(sc);
 
@@ -380,8 +416,14 @@ static int gdsc_disable(struct generic_pm_domain *domain)
 		return 0;
 
 	ret = gdsc_toggle_logic(sc, GDSC_OFF, domain->synced_poweroff);
-	if (ret)
+	if (ret) {
+		/* The domain stays on: give the consumer its HW mode back */
+		if (sc->hwmode_restore) {
+			sc->hwmode_restore = false;
+			gdsc_hwctrl(sc, true);
+		}
 		return ret;
+	}
 
 	if (sc->flags & CLAMP_IO)
 		gdsc_assert_clamp_io(sc);

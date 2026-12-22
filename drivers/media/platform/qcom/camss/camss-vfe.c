@@ -344,6 +344,7 @@ static u32 vfe_src_pad_code(struct vfe_line *line, u32 sink_code,
 	case CAMSS_2290:
 	case CAMSS_6150:
 	case CAMSS_6350:
+	case CAMSS_7180:
 	case CAMSS_7280:
 	case CAMSS_8x96:
 	case CAMSS_8250:
@@ -552,6 +553,36 @@ int vfe_enable_output_v2(struct vfe_line *line)
 		output->gen2.active_num++;
 		ops->vfe_wm_update(vfe, output->wm_idx[0],
 				   output->buf[i]->addr[0], line);
+		ops->reg_update(vfe, line->id);
+	}
+
+	/*
+	 * vfe_wm_start() armed the write master, but its image address is only
+	 * programmed by vfe_wm_update() once a buffer is pulled from the
+	 * pending list. If none was available, disarm the WM again instead of
+	 * leaving it enabled pointing at address 0 - that would fault the IFE
+	 * SMMU context bank on the first frame and wedge all further capture.
+	 */
+	if (!output->gen2.active_num) {
+		ops->vfe_wm_stop(vfe, output->wm_idx[0]);
+		output->state = VFE_OUTPUT_RESERVED;
+		spin_unlock_irqrestore(&vfe->output_lock, flags);
+		return -ENOBUFS;
+	}
+
+	/*
+	 * The write master double-buffers its image address into an internal
+	 * ping/pong pair and consumes one slot per frame. The loop above
+	 * programs one slot per queued buffer, so if only a single buffer was
+	 * available the second slot is left at its reset value of 0. The
+	 * hardware would then DMA a frame to IOVA 0, fault the IFE SMMU context
+	 * bank (TF, WNR) and wedge all further capture. Point the spare slot at
+	 * the same buffer so the master never targets address 0, mirroring the
+	 * gen1 path (vfe_output_init_addrs(): pong_addr = ping_addr).
+	 */
+	if (output->gen2.active_num == 1) {
+		ops->vfe_wm_update(vfe, output->wm_idx[0],
+				   output->buf[0]->addr[0], line);
 		ops->reg_update(vfe, line->id);
 	}
 
@@ -1198,6 +1229,16 @@ int vfe_flush_buffers(struct camss_video *vid,
 		output->last_buffer = NULL;
 	}
 
+	/*
+	 * Fully reset the output state so no stale buffer pointer or active
+	 * count survives into the next stream-on (e.g. after an abnormal
+	 * teardown), which would otherwise be programmed into the write
+	 * master as a freed/zero DMA address.
+	 */
+	output->buf[0] = NULL;
+	output->buf[1] = NULL;
+	output->gen2.active_num = 0;
+
 	spin_unlock_irqrestore(&vfe->output_lock, flags);
 
 	return 0;
@@ -1347,8 +1388,10 @@ static void vfe_try_format(struct vfe_line *line,
 		if (i >= line->nformats)
 			fmt->code = MEDIA_BUS_FMT_UYVY8_1X16;
 
-		fmt->width = clamp_t(u32, fmt->width, 1, 8191);
-		fmt->height = clamp_t(u32, fmt->height, 1, 8191);
+		fmt->width = clamp_t(u32, fmt->width, 1,
+				     camss_frame_max_size(to_vfe(line)->camss));
+		fmt->height = clamp_t(u32, fmt->height, 1,
+				      camss_frame_max_size(to_vfe(line)->camss));
 
 		fmt->field = V4L2_FIELD_NONE;
 		fmt->colorspace = V4L2_COLORSPACE_SRGB;
@@ -2002,6 +2045,7 @@ static int vfe_bpl_align_rdi(struct vfe_device *vfe)
 	switch (vfe->camss->res->version) {
 	case CAMSS_6150:
 	case CAMSS_6350:
+	case CAMSS_7180:
 	case CAMSS_7280:
 	case CAMSS_8250:
 	case CAMSS_8280XP:

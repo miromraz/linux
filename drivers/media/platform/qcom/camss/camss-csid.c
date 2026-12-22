@@ -540,14 +540,16 @@ static int csid_set_clock_rates(struct csid_device *csid)
 {
 	struct device *dev = csid->camss->dev;
 	const struct csid_format_info *fmt;
+	const bool cphy = (csid->phy.phy_sel == CSID_PHY_SEL_CPHY);
+
 	s64 link_freq;
 	int i, j;
 	int ret;
 
 	fmt = csid_get_fmt_entry(csid->res->formats->formats, csid->res->formats->nformats,
 				 csid->fmt[MSM_CSIPHY_PAD_SINK].code);
-	link_freq = camss_get_link_freq(&csid->subdev.entity, fmt->bpp,
-					csid->phy.lane_cnt);
+
+	link_freq = camss_get_link_freq(&csid->subdev.entity, fmt->bpp, csid->phy.lane_cnt, cphy);
 	if (link_freq < 0)
 		link_freq = 0;
 
@@ -590,6 +592,21 @@ static int csid_set_clock_rates(struct csid_device *csid)
 				dev_err(dev, "clk set rate failed: %d\n", ret);
 				return ret;
 			}
+		} else if (strstr(clock->name, "cphy_rx")) {
+			/*
+			 * Same source as the CSIPHY clock (cphy_rx_clk_src), so
+			 * the same rule; the lowest rate would undo what the
+			 * CSIPHY asked for and stall links above 1.05 Gsym/s.
+			 */
+			u64 min_rate = link_freq / (cphy ? 7 : 4);
+
+			camss_add_clock_margin(&min_rate);
+
+			for (j = 0; j < clock->nfreqs - 1; j++)
+				if (min_rate < clock->freq[j])
+					break;
+
+			clk_set_rate(clock->clk, clock->freq[j]);
 		} else if (clock->nfreqs) {
 			clk_set_rate(clock->clk, clock->freq[0]);
 		}
@@ -763,6 +780,8 @@ static int csid_set_stream(struct v4l2_subdev *sd, int enable)
 	int ret;
 
 	if (enable) {
+		struct media_pad *remote;
+
 		if (csid->testgen.nmodes != CSID_PAYLOAD_MODE_DISABLED) {
 			ret = v4l2_ctrl_handler_setup(&csid->ctrls);
 			if (ret < 0) {
@@ -772,9 +791,25 @@ static int csid_set_stream(struct v4l2_subdev *sd, int enable)
 			}
 		}
 
-		if (!csid->testgen.enabled &&
-		    !media_pad_remote_pad_first(&csid->pads[MSM_CSID_PAD_SINK]))
+		remote = media_pad_remote_pad_first(&csid->pads[MSM_CSID_PAD_SINK]);
+		if (!csid->testgen.enabled && !remote)
 			return -ENOLINK;
+
+		if (remote && !csid->tpg_linked) {
+			struct csiphy_device *csiphy =
+				v4l2_get_subdevdata(media_entity_to_v4l2_subdev(remote->entity));
+
+			/*
+			 * link_setup() cached the CSIPHY port's lane count. A
+			 * board MIPI mux can select a sensor with fewer lanes,
+			 * so re-evaluate against the active sensor; the DT lane
+			 * map's extra entries are unused once the count drops.
+			 */
+			if (csiphy->cfg.csi2)
+				csid->phy.lane_cnt =
+					camss_get_num_lanes(&csid->subdev.entity,
+							    csiphy->cfg.csi2->lane_cfg.num_data);
+		}
 	}
 
 	if (csid->phy.need_vc_update) {
@@ -834,8 +869,10 @@ static void csid_try_format(struct csid_device *csid,
 		if (i >= csid->res->formats->nformats)
 			fmt->code = MEDIA_BUS_FMT_UYVY8_1X16;
 
-		fmt->width = clamp_t(u32, fmt->width, 1, 8191);
-		fmt->height = clamp_t(u32, fmt->height, 1, 8191);
+		fmt->width = clamp_t(u32, fmt->width, 1,
+				     camss_frame_max_size(csid->camss));
+		fmt->height = clamp_t(u32, fmt->height, 1,
+				      camss_frame_max_size(csid->camss));
 
 		fmt->field = V4L2_FIELD_NONE;
 		fmt->colorspace = V4L2_COLORSPACE_SRGB;
@@ -1289,6 +1326,11 @@ static int csid_link_setup(struct media_entity *entity,
 
 			lane_cfg = &csiphy->cfg.csi2->lane_cfg;
 			csid->phy.lane_cnt = lane_cfg->num_data;
+			if (lane_cfg->phy_cfg == V4L2_MBUS_CSI2_CPHY)
+				csid->phy.phy_sel = CSID_PHY_SEL_CPHY;
+			else
+				csid->phy.phy_sel = CSID_PHY_SEL_DPHY;
+
 			csid->phy.lane_assign = csid_get_lane_assign(lane_cfg, lane_cfg->num_data);
 			csid->tpg_linked = false;
 		}

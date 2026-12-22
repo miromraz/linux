@@ -84,6 +84,7 @@ enum camss_version {
 	CAMSS_2290,
 	CAMSS_6150,
 	CAMSS_6350,
+	CAMSS_7180,
 	CAMSS_7280,
 	CAMSS_8x16,
 	CAMSS_8x39,
@@ -102,6 +103,7 @@ enum camss_version {
 enum icc_count {
 	ICC_DEFAULT_COUNT = 0,
 	ICC_SM8250_COUNT = 4,
+	ICC_SC7180_COUNT = 7,
 };
 
 struct camss_resources {
@@ -138,7 +140,7 @@ struct camss {
 	int genpd_num;
 	struct device *genpd;
 	struct device_link *genpd_link;
-	struct icc_path *icc_path[ICC_SM8250_COUNT];
+	struct icc_path *icc_path[ICC_SC7180_COUNT];
 	const struct camss_resources *res;
 	bool legacy_phy;
 };
@@ -171,13 +173,25 @@ int camss_enable_clocks(int nclocks, struct camss_clock *clock,
 			struct device *dev);
 void camss_disable_clocks(int nclocks, struct camss_clock *clock);
 struct media_pad *camss_find_sensor_pad(struct media_entity *entity);
+unsigned int camss_get_num_lanes(struct media_entity *entity,
+				 unsigned int max_lanes);
 s64 camss_get_link_freq(struct media_entity *entity, unsigned int bpp,
-			unsigned int lanes);
+			unsigned int lanes, const bool cphy);
 int camss_get_pixel_clock(struct media_entity *entity, u64 *pixel_clock);
 int camss_pm_domain_on(struct camss *camss, int id);
 void camss_pm_domain_off(struct camss *camss, int id);
+/*
+ * Largest frame width or height. The Titan 170 RDI paths have no size limit
+ * (the write masters run frame based); 16383 covers the 9248x6936 sensors.
+ */
+static inline u32 camss_frame_max_size(const struct camss *camss)
+{
+	return camss->res->version == CAMSS_7180 ? 16383 : 8191;
+}
+
 int camss_vfe_get(struct camss *camss, int id);
 void camss_vfe_put(struct camss *camss, int id);
+bool camss_is_own_subdev(struct camss *camss, struct v4l2_subdev *sd);
 void camss_delete(struct camss *camss);
 void camss_buf_done(struct camss *camss, int hw_id, int port_id);
 void camss_reg_update(struct camss *camss, int hw_id,
