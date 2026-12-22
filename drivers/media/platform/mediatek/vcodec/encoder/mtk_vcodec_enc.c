@@ -313,12 +313,18 @@ static void vidioc_try_fmt_cap(struct mtk_vcodec_enc_ctx *ctx,
  * the dimensions is unsupported
  */
 /*
- * NV12 in one buffer, for MT6797. The encoder fetches the source in units of
- * 128 bytes, so it can read up to one unit past the last line.
+ * NV12 in one buffer, for MT6797. The encoder reads whole macroblock rows in
+ * units of 128 bytes. What it reads behind luma is chroma, so only chroma
+ * needs room behind it and the picture height needs no padding.
  */
-static u32 mtk_venc_nv12_size(u32 width, u32 height)
+static void mtk_venc_fill_nv12(struct v4l2_plane_pix_format *plane,
+			       u32 width, u32 height)
 {
-	return width * height * 3 / 2 + ALIGN(width, 128) - width;
+	u32 stride = ALIGN(width, 16);
+
+	plane->bytesperline = stride;
+	plane->sizeimage = stride * height + stride * ALIGN(height, 16) / 2 +
+			   ALIGN(stride, 128) - stride;
 }
 
 static int vidioc_try_fmt_out(struct mtk_vcodec_enc_ctx *ctx, struct v4l2_format *f,
@@ -340,6 +346,16 @@ static int vidioc_try_fmt_out(struct mtk_vcodec_enc_ctx *ctx, struct v4l2_format
 
 	pix_fmt_mp->height = clamp(pix_fmt_mp->height, MTK_VENC_MIN_H, max_height);
 	pix_fmt_mp->width = clamp(pix_fmt_mp->width, MTK_VENC_MIN_W, max_width);
+	pix_fmt_mp->num_planes = fmt->num_planes;
+	pix_fmt_mp->flags = 0;
+
+	if (pix_fmt_mp->num_planes == 1) {
+		pix_fmt_mp->width = ALIGN(pix_fmt_mp->width, 2);
+		pix_fmt_mp->height = ALIGN(pix_fmt_mp->height, 2);
+		mtk_venc_fill_nv12(&pix_fmt_mp->plane_fmt[0],
+				   pix_fmt_mp->width, pix_fmt_mp->height);
+		return 0;
+	}
 
 	/* find next closer width align 16, height align 32, size align
 	 * 64 rectangle
@@ -365,16 +381,12 @@ static int vidioc_try_fmt_out(struct mtk_vcodec_enc_ctx *ctx, struct v4l2_format
 			  pix_fmt_mp->plane_fmt[0].sizeimage,
 			  pix_fmt_mp->plane_fmt[1].sizeimage);
 
-	pix_fmt_mp->num_planes = fmt->num_planes;
 	pix_fmt_mp->plane_fmt[0].sizeimage =
 			pix_fmt_mp->width * pix_fmt_mp->height +
 			((ALIGN(pix_fmt_mp->width, 16) * 2) * 16);
 	pix_fmt_mp->plane_fmt[0].bytesperline = pix_fmt_mp->width;
 
-	if (pix_fmt_mp->num_planes == 1) {
-		pix_fmt_mp->plane_fmt[0].sizeimage =
-			mtk_venc_nv12_size(pix_fmt_mp->width, pix_fmt_mp->height);
-	} else if (pix_fmt_mp->num_planes == 2) {
+	if (pix_fmt_mp->num_planes == 2) {
 		pix_fmt_mp->plane_fmt[1].sizeimage =
 			(pix_fmt_mp->width * pix_fmt_mp->height) / 2 +
 			(ALIGN(pix_fmt_mp->width, 16) * 16);
@@ -391,8 +403,6 @@ static int vidioc_try_fmt_out(struct mtk_vcodec_enc_ctx *ctx, struct v4l2_format
 			pix_fmt_mp->plane_fmt[2].bytesperline =
 			pix_fmt_mp->width / 2;
 	}
-
-	pix_fmt_mp->flags = 0;
 
 	return 0;
 }
@@ -1345,9 +1355,15 @@ void mtk_vcodec_enc_set_default_params(struct mtk_vcodec_enc_ctx *ctx)
 		(q_data->coded_width * q_data->coded_height) / 2 +
 		(ALIGN(q_data->coded_width, 16) * 16);
 	q_data->bytesperline[1] = q_data->coded_width;
-	if (q_data->fmt->num_planes == 1)
-		q_data->sizeimage[0] = mtk_venc_nv12_size(q_data->coded_width,
-							  q_data->coded_height);
+	if (q_data->fmt->num_planes == 1) {
+		struct v4l2_plane_pix_format plane;
+
+		q_data->coded_height = DFT_CFG_HEIGHT;
+		mtk_venc_fill_nv12(&plane, q_data->coded_width,
+				   q_data->coded_height);
+		q_data->bytesperline[0] = plane.bytesperline;
+		q_data->sizeimage[0] = plane.sizeimage;
+	}
 
 	q_data = &ctx->q_data[MTK_Q_DATA_DST];
 	memset(q_data, 0, sizeof(struct mtk_q_data));

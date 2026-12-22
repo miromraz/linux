@@ -682,13 +682,13 @@ static int h264_hal_set_enc(struct venc_h264_hal *inst,
 	inst->mbw = DIV_ROUND_UP(prm->width, 16);
 	inst->mbh = DIV_ROUND_UP(prm->height, 16);
 	/* The hardware takes the source pitch from the picture width. */
-	if (prm->buf_width != inst->mbw * 16 || prm->buf_height < prm->height) {
+	if (ALIGN(prm->buf_width, 16) != inst->mbw * 16 || prm->buf_height < prm->height) {
 		mtk_venc_err(inst->ctx, "unsupported buffer %ux%u for %ux%u",
 			     prm->buf_width, prm->buf_height, prm->width,
 			     prm->height);
 		return -EINVAL;
 	}
-	inst->chroma_offset = prm->buf_width * prm->buf_height;
+	inst->chroma_offset = inst->mbw * 16 * prm->buf_height;
 
 	/* Main is encoded as Constrained Baseline, which Main decoders accept. */
 	inst->profile_idc =
