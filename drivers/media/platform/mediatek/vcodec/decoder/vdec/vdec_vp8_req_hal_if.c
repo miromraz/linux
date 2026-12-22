@@ -134,7 +134,6 @@
 #define HWD_CTX_DATA			0x10c
 #define HWD_BOOL_INIT0			0x110
 #define HWD_BOOL_INIT1			0x114
-#define HWD_BOOL_READY			BIT(16)
 #define HWD_MV_SIMPLE_SIGN		0x120
 #define HWD_BITS_RESET			0x144
 #define HWD_COEF_UPDATE			0x148
@@ -317,21 +316,13 @@ static u32 vp8_literal(struct vdec_vp8_hal_inst *inst, unsigned int n)
 	return hal_read(inst, VDEC_HWD, HWD_LITERAL(n));
 }
 
-static int vp8_bool_init(struct vdec_vp8_hal_inst *inst, unsigned int ch)
+/*
+ * A read loads the bool decoder from the shifter and drops a byte from it, so
+ * it must be done exactly once. The value is the shifter window, not a status.
+ */
+static void vp8_bool_init(struct vdec_vp8_hal_inst *inst, unsigned int ch)
 {
-	u32 off = ch ? HWD_BOOL_INIT1 : HWD_BOOL_INIT0;
-	u32 val;
-
-	/* A read arms the VP8 bool decoder, as in the vendor HAL. */
-	val = hal_read(inst, VDEC_HWD, off);
-	if (val & HWD_BOOL_READY)
-		return 0;
-	if (readl_poll_timeout(hal_reg(inst, VDEC_HWD, off), val,
-			       val & HWD_BOOL_READY, 0, 1000)) {
-		mtk_vdec_err(inst->ctx, "bool decoder %u not ready", ch);
-		return -ETIMEDOUT;
-	}
-	return 0;
+	hal_read(inst, VDEC_HWD, ch ? HWD_BOOL_INIT1 : HWD_BOOL_INIT0);
 }
 
 static int vp8_expect(struct vdec_vp8_hal_inst *inst, const char *field,
@@ -711,7 +702,8 @@ static int vp8_setup_partitions(struct vdec_vp8_hal_inst *inst,
 
 	hal_write(inst, VDEC_HWD, HWD_BITS_RESET, 0x100);
 	hal_write(inst, VDEC_HWD, HWD_BITS_RESET, 0);
-	return vp8_bool_init(inst, 1);
+	vp8_bool_init(inst, 1);
+	return 0;
 }
 
 static u32 vp8_dc_quant(unsigned int q, s32 delta)
@@ -1080,9 +1072,7 @@ static int vp8_decode_frame(struct vdec_vp8_hal_inst *inst,
 	/* Skip the uncompressed frame tag before arming partition zero. */
 	for (i = 0; i < (key ? 10 : 3); i++)
 		vp8_raw_bits(inst, 0, 8);
-	err = vp8_bool_init(inst, 0);
-	if (err)
-		goto out;
+	vp8_bool_init(inst, 0);
 	err = vp8_replay_header(inst, hdr);
 	if (err)
 		goto out;
