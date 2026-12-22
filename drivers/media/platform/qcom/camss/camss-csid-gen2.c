@@ -413,7 +413,7 @@ static void csid_configure_stream(struct csid_device *csid, u8 enable)
 			 * Stop: only request the halt. Clearing RDI_CFG0_ENABLE
 			 * here would cut the frame in flight.
 			 */
-			if (!enable) {
+			if (!enable && camss_csid_halt_first) {
 				if (csid_port_is_ipp(csid, i))
 					__csid_ctrl_ipp(csid, 0);
 				else
