@@ -336,10 +336,14 @@ properties:
     maxItems: 3
 
   nvmem-cells:
-    maxItems: 1
+    minItems: 1
+    maxItems: 2
 
   nvmem-cell-names:
-    const: speed_grade
+    minItems: 1
+    items:
+      - const: speed_grade
+      - const: date_code
 
   performance-domains:
     maxItems: 1
