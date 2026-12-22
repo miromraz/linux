@@ -97,6 +97,8 @@
 #define ACCDET_MICBIAS_VREF_MASK	(0x07 << 4)
 #define ACCDET_MICBIAS_VREF_SHIFT	4
 #define ACCDET_MICBIAS_LOWPEN		BIT(7)
+/* set while the codec powers the bias for a capture */
+#define ACCDET_MICBIAS_PWR_ON		BIT(0)
 #define ACCDET_MICBIAS_MODE6		0x0104
 /* MT6351_AUDENC_ANA_CON11: accessory analog detection control */
 #define ACCDET_ANA_PULLLOW		0x0f
@@ -286,21 +288,38 @@ static void mt6351_accdet_disable(struct mt6351_accdet *priv)
 	regmap_write(priv->regmap, MT6351_ACCDET_CON2, ACCDET_EINT_PWM_EN);
 }
 
+/*
+ * The EINT is level triggered and only fires on one polarity, so arm it for
+ * the transition away from the present state, with a short debounce while
+ * plugged so that a plug-out is seen quickly. Which level means "plugged"
+ * comes from mediatek,eint-level-pol (0 = active low, the board default).
+ */
+static int mt6351_accdet_arm_eint(struct mt6351_accdet *priv)
+{
+	bool high = priv->data.eint_pol ? !priv->plugged : priv->plugged;
+	int ret;
+
+	ret = regmap_update_bits(priv->regmap, MT6351_ACCDET_CON15,
+				 ACCDET_EINT_DEB_MASK,
+				 priv->plugged ? ACCDET_EINT_DEB_OUT :
+						 ACCDET_EINT_DEB_IN);
+
+	return ret ?: regmap_update_bits(priv->regmap, MT6351_ACCDET_CON12,
+					 ACCDET_EINT_IRQ_POL,
+					 high ? ACCDET_EINT_IRQ_POL : 0);
+}
+
+static int mt6351_accdet_init(struct mt6351_accdet *priv);
+
 static void mt6351_accdet_handle_eint(struct mt6351_accdet *priv)
 {
 	unsigned int val;
 	int ret;
 
-	/*
-	 * The EINT is level triggered and only fires on one polarity, so flip
-	 * it to catch the opposite transition next.  Which level means
-	 * "plugged" comes from mediatek,eint-level-pol (0 = active low,
-	 * the board default).
-	 */
-	regmap_update_bits(priv->regmap, MT6351_ACCDET_CON12,
-			   ACCDET_EINT_IRQ_POL,
-			   (priv->data.eint_pol ? priv->plugged : !priv->plugged) ?
-			   ACCDET_EINT_IRQ_POL : 0);
+	priv->plugged = !priv->plugged;
+	ret = mt6351_accdet_arm_eint(priv);
+	if (ret)
+		dev_err(priv->dev, "failed to arm the EINT: %d\n", ret);
 
 	/* clear the EINT interrupt, preserving the polarity bit */
 	regmap_update_bits(priv->regmap, MT6351_ACCDET_CON12,
@@ -313,28 +332,28 @@ static void mt6351_accdet_handle_eint(struct mt6351_accdet *priv)
 	regmap_update_bits(priv->regmap, MT6351_ACCDET_CON12,
 			   ACCDET_EINT_IRQ_CLR, 0);
 
-	if (!priv->plugged) {
-		priv->plugged = true;
-		/* short EINT debounce so a plug-out is seen quickly */
-		regmap_update_bits(priv->regmap, MT6351_ACCDET_CON15,
-				   ACCDET_EINT_DEB_MASK, ACCDET_EINT_DEB_OUT);
-		mt6351_accdet_enable(priv);
-	} else {
-		priv->plugged = false;
-		regmap_update_bits(priv->regmap, MT6351_ACCDET_CON15,
-				   ACCDET_EINT_DEB_MASK, ACCDET_EINT_DEB_IN);
+	if (priv->plugged) {
 		/*
-		 * Restore the plug-in (AB=11) debounce the vendor re-applies on
-		 * every plug-out; otherwise it stays at the x30 value written
-		 * when a headset was detected and later insertions are slow.
+		 * Reset and reprogram the block for every plug, as the vendor
+		 * driver does, so that no comparator state is left over from
+		 * the previous accessory.
 		 */
-		regmap_write(priv->regmap, MT6351_ACCDET_CON9,
-			     priv->data.deb.debounce3);
+		ret = mt6351_accdet_init(priv);
+		if (ret)
+			dev_err(priv->dev, "failed to reset the block: %d\n",
+				ret);
+		mt6351_accdet_enable(priv);
+		/*
+		 * The comparators only interrupt for a microphone; report the
+		 * plug now and upgrade to a headset from there.
+		 */
+		priv->jack_type = SND_JACK_HEADPHONE;
+	} else {
 		mt6351_accdet_disable(priv);
 		priv->jack_type = 0;
-		priv->btn_type = 0;
-		mt6351_accdet_jack_report(priv);
 	}
+	priv->btn_type = 0;
+	mt6351_accdet_jack_report(priv);
 }
 
 static irqreturn_t mt6351_accdet_irq(int irq, void *data)
@@ -397,6 +416,7 @@ static int mt6351_accdet_init(struct mt6351_accdet *priv)
 		{ MT6351_ACCDET_CON10, ACCDET_DEBOUNCE4_VAL },
 	};
 	struct regmap *map = priv->regmap;
+	unsigned int bias;
 	int ret;
 
 	ret = regmap_multi_reg_write(map, regs, ARRAY_SIZE(regs));
@@ -415,11 +435,16 @@ static int mt6351_accdet_init(struct mt6351_accdet *priv)
 	/* analog setup: pull-low, micbias reference, internal EINT connection */
 	ret = ret ?: regmap_update_bits(map, MT6351_AUDENC_ANA_CON11,
 					ACCDET_ANA_PULLLOW, ACCDET_ANA_PULLLOW);
-	ret = ret ?: regmap_update_bits(map, MT6351_AUDENC_ANA_CON10,
-					ACCDET_MICBIAS_VREF_MASK |
-					ACCDET_MICBIAS_LOWPEN,
-					d->mic_vol << ACCDET_MICBIAS_VREF_SHIFT |
-					ACCDET_MICBIAS_LOWPEN);
+	/* A capture powering the bias keeps it out of low power mode. */
+	ret = ret ?: regmap_read(map, MT6351_AUDENC_ANA_CON10, &bias);
+	if (ret)
+		return ret;
+	ret = regmap_update_bits(map, MT6351_AUDENC_ANA_CON10,
+				 ACCDET_MICBIAS_VREF_MASK |
+				 ACCDET_MICBIAS_LOWPEN,
+				 d->mic_vol << ACCDET_MICBIAS_VREF_SHIFT |
+				 (bias & ACCDET_MICBIAS_PWR_ON ?
+				  0 : ACCDET_MICBIAS_LOWPEN));
 	ret = ret ?: regmap_write(map, MT6351_ACCDET_CON0, ACCDET_CON0_RSV_VAL);
 	ret = ret ?: regmap_update_bits(map, MT6351_AUDENC_ANA_CON11,
 					ACCDET_EINT_CON_EN, ACCDET_EINT_CON_EN);
@@ -434,10 +459,7 @@ static int mt6351_accdet_init(struct mt6351_accdet *priv)
 						ACCDET_MICBIAS_MODE6,
 						ACCDET_MICBIAS_MODE6);
 
-	/* start in the unplugged state: only the EINT path runs */
-	ret = ret ?: regmap_update_bits(map, MT6351_ACCDET_CON15,
-					ACCDET_EINT_DEB_MASK,
-					ACCDET_EINT_DEB_IN);
+	/* only the EINT path runs until a plug enables the rest */
 	ret = ret ?: regmap_update_bits(map, MT6351_ACCDET_CON15,
 					ACCDET_EINT_PWM_THRESH,
 					ACCDET_EINT_PWM_THRESH);
@@ -448,10 +470,7 @@ static int mt6351_accdet_init(struct mt6351_accdet *priv)
 	ret = ret ?: regmap_update_bits(map, MT6351_ACCDET_CON1,
 					ACCDET_EINT_EN, ACCDET_EINT_EN);
 
-	/* prime the EINT polarity so it fires on the first plug-in */
-	ret = ret ?: regmap_update_bits(map, MT6351_ACCDET_CON12,
-					ACCDET_EINT_IRQ_POL,
-					d->eint_pol ? ACCDET_EINT_IRQ_POL : 0);
+	ret = ret ?: mt6351_accdet_arm_eint(priv);
 
 	/*
 	 * Route the accessory sense of the ACCDET comparator to AUXADC
