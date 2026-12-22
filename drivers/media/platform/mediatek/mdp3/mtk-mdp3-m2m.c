@@ -294,16 +294,8 @@ static int mdp_m2m_g_fmt_mplane(struct file *file, void *fh,
 				struct v4l2_format *f)
 {
 	struct mdp_m2m_ctx *ctx = file_to_ctx(file);
-	struct mdp_frame *frame;
-	struct v4l2_pix_format_mplane *pix_mp;
 
-	frame = ctx_get_frame(ctx, f->type);
-	*f = frame->format;
-	pix_mp = &f->fmt.pix_mp;
-	pix_mp->colorspace = ctx->curr_param.colorspace;
-	pix_mp->xfer_func = ctx->curr_param.xfer_func;
-	pix_mp->ycbcr_enc = ctx->curr_param.ycbcr_enc;
-	pix_mp->quantization = ctx->curr_param.quant;
+	*f = ctx_get_frame(ctx, f->type)->format;
 
 	return 0;
 }
@@ -341,6 +333,13 @@ static int mdp_m2m_s_fmt_mplane(struct file *file, void *fh,
 		ctx->curr_param.ycbcr_enc = f->fmt.pix_mp.ycbcr_enc;
 		ctx->curr_param.quant = f->fmt.pix_mp.quantization;
 		ctx->curr_param.xfer_func = f->fmt.pix_mp.xfer_func;
+
+		/* CAPTURE takes over the colorimetry */
+		mdp_try_fmt_mplane(ctx->mdp_dev, &capture->format,
+				   &ctx->curr_param, ctx->id);
+		capture->ycbcr_prof =
+			mdp_map_ycbcr_prof_mplane(&capture->format,
+						  capture->mdp_fmt->mdp_color);
 	} else {
 		capture->compose.left = 0;
 		capture->compose.top = 0;
