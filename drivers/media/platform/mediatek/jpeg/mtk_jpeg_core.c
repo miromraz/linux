@@ -1666,7 +1666,7 @@ static int mtk_jpegdec_set_hw_param(struct mtk_jpeg_ctx *ctx,
 	return 0;
 }
 
-static irqreturn_t mtk_jpeg_enc_done(struct mtk_jpeg_dev *jpeg)
+static irqreturn_t mtk_jpeg_enc_done(struct mtk_jpeg_dev *jpeg, u32 irq_status)
 {
 	struct mtk_jpeg_ctx *ctx;
 	struct vb2_v4l2_buffer *dst_buf;
@@ -1681,11 +1681,15 @@ static irqreturn_t mtk_jpeg_enc_done(struct mtk_jpeg_dev *jpeg)
 
 	dst_buf = v4l2_m2m_next_dst_buf(ctx->fh.m2m_ctx);
 
-	result_size = mtk_jpeg_enc_get_file_size(jpeg->reg_base,
-						 jpeg->variant->support_34bit);
-	vb2_set_plane_payload(&dst_buf->vb2_buf, 0, result_size);
-
-	buf_state = VB2_BUF_STATE_DONE;
+	if (irq_status & JPEG_ENC_INT_STATUS_STALL) {
+		/* The buffer is full and the engine waits for more space. */
+		mtk_jpeg_enc_reset(jpeg->reg_base);
+	} else {
+		result_size = mtk_jpeg_enc_get_file_size(jpeg->reg_base,
+							 jpeg->variant->support_34bit);
+		vb2_set_plane_payload(&dst_buf->vb2_buf, 0, result_size);
+		buf_state = VB2_BUF_STATE_DONE;
+	}
 
 	mtk_jpeg_bufs_done(ctx, buf_state);
 	v4l2_m2m_job_finish(jpeg->m2m_dev, ctx->fh.m2m_ctx);
@@ -1925,12 +1929,12 @@ static irqreturn_t mtk_jpeg_enc_irq(int irq, void *priv)
 	if (irq_status)
 		writel(0, jpeg->reg_base + JPEG_ENC_INT_STS);
 
-	if (!(irq_status & JPEG_ENC_INT_STATUS_DONE))
+	if (!(irq_status & (JPEG_ENC_INT_STATUS_DONE | JPEG_ENC_INT_STATUS_STALL)))
 		return irq_status ? IRQ_HANDLED : ret;
 
 	cancel_delayed_work(&jpeg->job_timeout_work);
 
-	ret = mtk_jpeg_enc_done(jpeg);
+	ret = mtk_jpeg_enc_done(jpeg, irq_status);
 	return ret;
 }
 
