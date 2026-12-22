@@ -49,26 +49,32 @@ enum mdp_ycbcr_profile mdp_map_ycbcr_prof_mplane(struct v4l2_format *f,
 						 u32 mdp_color)
 {
 	struct v4l2_pix_format_mplane *pix_mp = &f->fmt.pix_mp;
+	u32 enc = pix_mp->ycbcr_enc, quant = pix_mp->quantization;
+	bool full;
 
 	if (MDP_COLOR_IS_RGB(mdp_color))
 		return MDP_YCBCR_PROFILE_FULL_BT601;
 
-	switch (pix_mp->colorspace) {
-	case V4L2_COLORSPACE_JPEG:
-		return MDP_YCBCR_PROFILE_JPEG;
-	case V4L2_COLORSPACE_REC709:
-	case V4L2_COLORSPACE_DCI_P3:
-		if (pix_mp->quantization == V4L2_QUANTIZATION_FULL_RANGE)
-			return MDP_YCBCR_PROFILE_FULL_BT709;
-		return MDP_YCBCR_PROFILE_BT709;
-	case V4L2_COLORSPACE_BT2020:
-		if (pix_mp->quantization == V4L2_QUANTIZATION_FULL_RANGE)
-			return MDP_YCBCR_PROFILE_FULL_BT2020;
-		return MDP_YCBCR_PROFILE_BT2020;
+	if (enc == V4L2_YCBCR_ENC_DEFAULT)
+		enc = V4L2_MAP_YCBCR_ENC_DEFAULT(pix_mp->colorspace);
+	if (quant == V4L2_QUANTIZATION_DEFAULT)
+		quant = V4L2_MAP_QUANTIZATION_DEFAULT(false, pix_mp->colorspace,
+						      enc);
+	full = quant == V4L2_QUANTIZATION_FULL_RANGE;
+
+	switch (enc) {
+	case V4L2_YCBCR_ENC_709:
+	case V4L2_YCBCR_ENC_XV709:
+	case V4L2_YCBCR_ENC_SMPTE240M:	/* nearly the same coefficients */
+		return full ? MDP_YCBCR_PROFILE_FULL_BT709 :
+			      MDP_YCBCR_PROFILE_BT709;
+	case V4L2_YCBCR_ENC_BT2020:
+	case V4L2_YCBCR_ENC_BT2020_CONST_LUM:
+		return full ? MDP_YCBCR_PROFILE_FULL_BT2020 :
+			      MDP_YCBCR_PROFILE_BT2020;
 	default:
-		if (pix_mp->quantization == V4L2_QUANTIZATION_FULL_RANGE)
-			return MDP_YCBCR_PROFILE_FULL_BT601;
-		return MDP_YCBCR_PROFILE_BT601;
+		return full ? MDP_YCBCR_PROFILE_FULL_BT601 :
+			      MDP_YCBCR_PROFILE_BT601;
 	}
 }
 
