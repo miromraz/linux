@@ -106,14 +106,15 @@ config MTK_MJC_KUNIT_TEST
 config MTK_MT6797_MD1
 	tristate "MediaTek MT6797 MD1 modem staged boot"
 	depends on HAVE_ARM_SMCCC
-	depends on OF && REGULATOR && REMOTEPROC
+	depends on OF && REGULATOR && REMOTEPROC && NET
 	select MFD_SYSCON
 	select FW_LOADER
 	help
 	  Boot the MT6797 on-die modem (MD1) as far as the CCCI handshake, one
 	  stage at a time, as a remoteproc.  Nothing runs unless the stage
-	  module parameter is set and the remoteproc is started by hand.  There
-	  is no AT or packet-data interface yet.  If unsure, say N.
+	  module parameter is set and the remoteproc is started by hand.  The
+	  modem's file service channel is exposed to user space.  There is no
+	  AT or packet-data interface yet.  If unsure, say N.
 
 config MTK_MT6797_MD1_KUNIT_TEST
 	bool "KUnit tests for the MT6797 MD1 image parsers" if !KUNIT_ALL_TESTS
