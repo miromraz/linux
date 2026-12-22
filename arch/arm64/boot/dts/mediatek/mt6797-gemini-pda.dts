@@ -1130,7 +1130,28 @@
 	vsram-md-supply = <&mt6351_vsram_md_reg>;
 	vmd1-supply = <&mt6351_vmd1_reg>;
 	vmodem-supply = <&mt6351_vmodem_reg>;
+	#address-cells = <1>;
+	#size-cells = <0>;
 	status = "okay";
+
+	/* Card detect wiring, values of the stock device tree. */
+	sim@1 {
+		reg = <1>;
+		mediatek,eint = <0 IRQ_TYPE_LEVEL_HIGH>;
+		debounce-delay-ms = <100>;
+		mediatek,socket-type = <0>;
+		mediatek,dedicated-eint = <0>;
+		mediatek,source-pin = <1>;
+	};
+
+	sim@2 {
+		reg = <2>;
+		mediatek,eint = <1 IRQ_TYPE_LEVEL_HIGH>;
+		debounce-delay-ms = <100>;
+		mediatek,socket-type = <0>;
+		mediatek,dedicated-eint = <0>;
+		mediatek,source-pin = <0>;
+	};
 };
 
 &mfg_async {
