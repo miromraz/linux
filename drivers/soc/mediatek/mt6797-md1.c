@@ -102,7 +102,7 @@ static const char * const mtk_md1_clock_names[] = {
 #define MTK_MD1_SPM_BASE		0x10006000
 #define MTK_MD1_MDBSI_CON		0x404
 /*
- * vendor spm_v2/mt_clkbuf_ctl.c spm_clk_buf_ctrl(): buffer i of 1..3 is bit
+ * vendor base/power/mt6797/mt_clkbuf_ctl.c spm_clk_buf_ctrl(): buffer i of 1..3 is bit
  * i - 1, and the modem-on table is { on, off, on, on }.  Bit 0 is the
  * connectivity buffer, so leave it as found and set only the modem's two.
  */
