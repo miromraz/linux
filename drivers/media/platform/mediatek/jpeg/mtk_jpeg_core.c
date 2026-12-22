@@ -838,6 +838,13 @@ static struct vb2_v4l2_buffer *mtk_jpeg_buf_remove(struct mtk_jpeg_ctx *ctx,
 		return v4l2_m2m_dst_buf_remove(ctx->fh.m2m_ctx);
 }
 
+static int mtk_jpeg_buf_out_validate(struct vb2_buffer *vb)
+{
+	to_vb2_v4l2_buffer(vb)->field = V4L2_FIELD_NONE;
+
+	return 0;
+}
+
 static void mtk_jpeg_enc_stop_streaming(struct vb2_queue *q)
 {
 	struct mtk_jpeg_ctx *ctx = vb2_get_drv_priv(q);
@@ -875,6 +882,7 @@ static void mtk_jpeg_dec_stop_streaming(struct vb2_queue *q)
 
 static const struct vb2_ops mtk_jpeg_dec_qops = {
 	.queue_setup        = mtk_jpeg_queue_setup,
+	.buf_out_validate   = mtk_jpeg_buf_out_validate,
 	.buf_prepare        = mtk_jpeg_buf_prepare,
 	.buf_queue          = mtk_jpeg_dec_buf_queue,
 	.stop_streaming     = mtk_jpeg_dec_stop_streaming,
@@ -882,6 +890,7 @@ static const struct vb2_ops mtk_jpeg_dec_qops = {
 
 static const struct vb2_ops mtk_jpeg_enc_qops = {
 	.queue_setup        = mtk_jpeg_queue_setup,
+	.buf_out_validate   = mtk_jpeg_buf_out_validate,
 	.buf_prepare        = mtk_jpeg_buf_prepare,
 	.buf_queue          = mtk_jpeg_enc_buf_queue,
 	.stop_streaming     = mtk_jpeg_enc_stop_streaming,
