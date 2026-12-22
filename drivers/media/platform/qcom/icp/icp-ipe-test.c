@@ -108,7 +108,7 @@ static void ipe_config_reject(struct kunit *test)
 	config.width = 4626;
 	KUNIT_EXPECT_EQ(test, icp_ipe_config_build(wire, &config, 0), -EINVAL);
 	config.width = 2016;
-	/* The stride is 32-byte aligned, from the width up to ALIGN(width, 64). */
+	/* The stride is 16-byte aligned, from the width up to ALIGN(width, 64). */
 	for (i = 0; i < ARRAY_SIZE(bad_stride); i++) {
 		config.stride = bad_stride[i];
 		KUNIT_EXPECT_EQ(test, icp_ipe_config_build(wire, &config, 0), -EINVAL);
@@ -118,6 +118,10 @@ static void ipe_config_reject(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, icp_ipe_config_build(wire, &config, 0), 0);
 	KUNIT_EXPECT_EQ(test, get_unaligned_le32((u8 *)wire + 52), 2016);
 	KUNIT_EXPECT_EQ(test, icp_ipe_config_build(NULL, &config, 0), -EINVAL);
+	/* The stock still path runs the IPE at stride 4624, as the BPS writes it. */
+	config = (struct icp_ipe_config){ 4624, 3468, 4624 };
+	KUNIT_EXPECT_EQ(test, icp_ipe_config_build(wire, &config, 0), 0);
+	KUNIT_EXPECT_EQ(test, get_unaligned_le32((u8 *)wire + 52), 4624);
 }
 
 static void ipe_frame_layout(struct kunit *test)

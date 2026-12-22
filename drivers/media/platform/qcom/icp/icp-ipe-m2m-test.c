@@ -184,6 +184,14 @@ static void ipe_m2m_format_sizes(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, pix.bytesperline, 2016);
 	KUNIT_EXPECT_EQ(test, pix.sizeimage, 2016 * 1136 * 3 / 2);
 	KUNIT_EXPECT_EQ(test, pix.pixelformat, V4L2_PIX_FMT_NV12);
+
+	/* A BPS capture buffer is imported at its own stride. */
+	pix.width = 4624;
+	pix.height = 3468;
+	pix.bytesperline = 4624;
+	icp_m2m_prepare_format(&pix);
+	KUNIT_EXPECT_EQ(test, pix.bytesperline, 4624);
+	KUNIT_EXPECT_EQ(test, pix.sizeimage, 4624 * 3468 * 3 / 2);
 }
 
 static void ipe_m2m_tf_payloads(struct kunit *test)
