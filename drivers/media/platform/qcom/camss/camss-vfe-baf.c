@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0
 /* Bounded Titan170 BF v2.4 statistics; single stripe and one primary ROI. */
+#include <kunit/static_stub.h>
 #include <linux/bitfield.h>
 #include <linux/errno.h>
 #include <linux/io.h>
@@ -187,6 +188,13 @@ int vfe_baf_check(const struct vfe_baf_config *config, u32 width, u32 height)
 	return 0;
 }
 
+void vfe_baf_dmi_select(struct vfe_device *vfe, u32 ram)
+{
+	KUNIT_STATIC_STUB_REDIRECT(vfe_baf_dmi_select, vfe, ram);
+	writel_relaxed(VFE_DMI_AUTO_INC_EN | ram, vfe->base + VFE_DMI_CFG);
+	writel_relaxed(0, vfe->base + VFE_DMI_ADDR);
+}
+
 static void vfe_baf_dmi64(struct vfe_device *vfe, u64 value)
 {
 	vfe_dmi64_write(vfe, lower_32_bits(value), upper_32_bits(value));
@@ -238,16 +246,12 @@ void vfe_baf_upload(struct vfe_device *vfe, const struct vfe_baf_config *config,
 		  (u64)config->width << 14 | config->height;
 	unsigned int i;
 
-	writel_relaxed(VFE_DMI_AUTO_INC_EN | VFE_DMI_BAF_ROI(bank),
-		       vfe->base + VFE_DMI_CFG);
-	writel_relaxed(0, vfe->base + VFE_DMI_ADDR);
+	vfe_baf_dmi_select(vfe, VFE_DMI_BAF_ROI(bank));
 	vfe_baf_dmi64(vfe, config->frame_tag);
 	vfe_baf_dmi64(vfe, roi);
 	vfe_baf_dmi64(vfe, 0);
 	if (config->gamma_enabled) {
-		writel_relaxed(VFE_DMI_AUTO_INC_EN | VFE_DMI_BAF_GAMMA(bank),
-			       vfe->base + VFE_DMI_CFG);
-		writel_relaxed(0, vfe->base + VFE_DMI_ADDR);
+		vfe_baf_dmi_select(vfe, VFE_DMI_BAF_GAMMA(bank));
 		for (i = 0; i < VFE_BAF_GAMMA_WORDS; i++)
 			writel_relaxed(config->gamma[i], vfe->base + VFE_DMI_DATA_LO);
 	}

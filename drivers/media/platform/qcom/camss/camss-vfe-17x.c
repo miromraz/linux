@@ -655,6 +655,7 @@ static void vfe_pix_rgb_lut(struct vfe_device *vfe, const u32 gamma[3][64], u8 b
  */
 void vfe_dmi64_write(struct vfe_device *vfe, u32 lo, u32 hi)
 {
+	KUNIT_STATIC_STUB_REDIRECT(vfe_dmi64_write, vfe, lo, hi);
 	writel(hi, vfe->base + VFE_DMI_DATA_HI);
 	writel(lo, vfe->base + VFE_DMI_DATA_LO);
 }

@@ -36,6 +36,8 @@ void vfe_baf_frame(struct vfe_device *vfe, u32 width, u32 height);
 /* The window and gamma tables of a bank, and the registers that select it. */
 void vfe_baf_upload(struct vfe_device *vfe, const struct vfe_baf_config *config, u8 bank);
 void vfe_baf_registers(struct vfe_device *vfe, const struct vfe_baf_config *config, u8 bank);
+/* Start writing the table \a ram at its first entry. */
+void vfe_baf_dmi_select(struct vfe_device *vfe, u32 ram);
 /* Auto-incremented DMI64 entry, HI then LO (camss-vfe-17x.c). */
 void vfe_dmi64_write(struct vfe_device *vfe, u32 lo, u32 hi);
 int vfe_baf_serialize(struct camss_stats_baf *dst, const void *raw,
