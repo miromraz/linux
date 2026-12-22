@@ -26,7 +26,7 @@ static int bps_m2m_set(struct icp_bps_ctx *ctx, u32 id, const void *p)
 static void bps_m2m_formats(struct kunit *test)
 {
 	struct v4l2_format *f = kunit_kzalloc(test, sizeof(*f), GFP_KERNEL);
-	struct icp_bps_ctx ctx = { .colorspace = V4L2_COLORSPACE_RAW };
+	struct icp_bps_color color = { .colorspace = V4L2_COLORSPACE_RAW };
 	static const u32 sizes[] = { 24054048, 2092800, 150528, 10752 };
 	unsigned int i;
 
@@ -34,7 +34,7 @@ static void bps_m2m_formats(struct kunit *test)
 	f->type = V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE;
 	f->fmt.pix_mp.width = 640;
 	f->fmt.pix_mp.plane_fmt[0].bytesperline = 9999;
-	icp_bps_fill_format(&ctx, f);
+	icp_bps_fill_format(&color, f);
 	KUNIT_EXPECT_EQ(test, f->fmt.pix_mp.width, 4624);
 	KUNIT_EXPECT_EQ(test, f->fmt.pix_mp.height, 3468);
 	KUNIT_EXPECT_EQ(test, f->fmt.pix_mp.pixelformat, V4L2_PIX_FMT_SGRBG10P);
@@ -42,7 +42,7 @@ static void bps_m2m_formats(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, f->fmt.pix_mp.plane_fmt[0].bytesperline, 5792);
 	KUNIT_EXPECT_EQ(test, f->fmt.pix_mp.plane_fmt[0].sizeimage, 5792 * 3468);
 	f->type = V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE;
-	icp_bps_fill_format(&ctx, f);
+	icp_bps_fill_format(&color, f);
 	KUNIT_EXPECT_EQ(test, f->fmt.pix_mp.pixelformat, V4L2_PIX_FMT_QCOM_BPS_PYR);
 	KUNIT_ASSERT_EQ(test, f->fmt.pix_mp.num_planes, 4);
 	for (i = 0; i < 4; i++)
@@ -74,6 +74,25 @@ static void bps_m2m_ctrl_defaults(struct kunit *test)
 	v4l2_ctrl_handler_free(&ctx->ctrls);
 }
 
+/* A block with fields wider than the U16 carrier. */
+static void bps_m2m_ctrl_wide(struct kunit *test)
+{
+	struct icp_bps_ctx *ctx = bps_m2m_ctx(test);
+	struct qcom_icp_bps_gtm *gtm = kunit_kzalloc(test, sizeof(*gtm), GFP_KERNEL);
+
+	KUNIT_ASSERT_NOT_NULL(test, gtm);
+	gtm->base[63] = 0x3ffff;
+	gtm->slope[0] = -1;
+	KUNIT_EXPECT_EQ(test, bps_m2m_set(ctx, V4L2_CID_QCOM_ICP_BPS_GTM, gtm), 0);
+	KUNIT_EXPECT_EQ(test, ctx->params.gtm.base[63], 0x3ffff);
+	KUNIT_EXPECT_EQ(test, ctx->params.gtm.slope[0], -1);
+	gtm->base[0] = 0x40000;
+	KUNIT_EXPECT_EQ(test, bps_m2m_set(ctx, V4L2_CID_QCOM_ICP_BPS_GTM, gtm),
+			-ERANGE);
+	KUNIT_EXPECT_EQ(test, ctx->params.gtm.base[0], 0);
+	v4l2_ctrl_handler_free(&ctx->ctrls);
+}
+
 static void bps_m2m_ctrl_values(struct kunit *test)
 {
 	struct icp_bps_ctx *ctx = bps_m2m_ctx(test);
@@ -98,8 +117,8 @@ static void bps_m2m_ctrl_values(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, bps_m2m_set(ctx, V4L2_CID_QCOM_ICP_BPS_DEMOSAIC, &dm),
 			-ERANGE);
 	KUNIT_EXPECT_EQ(test, bps_m2m_set(ctx, V4L2_CID_QCOM_ICP_BPS_CC, &cc), -ERANGE);
-	/* Bit 7 is not a block. */
-	KUNIT_EXPECT_EQ(test, v4l2_ctrl_s_ctrl(blocks, BIT(7)), 0);
+	/* Bit 14 is not a block. */
+	KUNIT_EXPECT_EQ(test, v4l2_ctrl_s_ctrl(blocks, BIT(14)), 0);
 	KUNIT_EXPECT_EQ(test, ctx->params.valid, 0);
 	v4l2_ctrl_handler_free(&ctx->ctrls);
 }
@@ -155,6 +174,7 @@ static struct kunit_case bps_m2m_cases[] = {
 	KUNIT_CASE(bps_m2m_formats),
 	KUNIT_CASE(bps_m2m_ctrl_defaults),
 	KUNIT_CASE(bps_m2m_ctrl_values),
+	KUNIT_CASE(bps_m2m_ctrl_wide),
 	KUNIT_CASE(bps_m2m_replies),
 	{}
 };

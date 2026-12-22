@@ -34,8 +34,16 @@ static_assert(sizeof(struct qcom_icp_bps_cc) == sizeof(struct icp_bps_cc));
 static_assert(sizeof(struct qcom_icp_bps_cst) == sizeof(struct icp_bps_cst));
 static_assert(sizeof(struct qcom_icp_bps_lin) == sizeof(struct icp_bps_lin));
 static_assert(sizeof(struct qcom_icp_bps_gamma) == sizeof(struct icp_bps_gamma));
+static_assert(sizeof(struct qcom_icp_bps_lsc) == sizeof(struct icp_bps_lsc));
+static_assert(sizeof(struct qcom_icp_bps_bls) == sizeof(struct icp_bps_bls));
+static_assert(sizeof(struct qcom_icp_bps_gtm) == sizeof(struct icp_bps_gtm));
+static_assert(sizeof(struct qcom_icp_bps_abf) == sizeof(struct icp_bps_abf));
+static_assert(sizeof(struct qcom_icp_bps_pdpc) == sizeof(struct icp_bps_pdpc));
+static_assert(sizeof(struct qcom_icp_bps_gic) == sizeof(struct icp_bps_gic));
+static_assert(sizeof(struct qcom_icp_bps_hnr) == sizeof(struct icp_bps_hnr));
 static_assert(QCOM_ICP_BPS_BLOCK_WB == ICP_BPS_SET_WB);
 static_assert(QCOM_ICP_BPS_BLOCK_GAMMA == ICP_BPS_SET_GAMMA);
+static_assert(QCOM_ICP_BPS_BLOCK_HNR == ICP_BPS_SET_HNR);
 
 /*
  * One row per block control; a new block needs only a row here. def is the
@@ -62,6 +70,13 @@ static const struct icp_bps_ctrl {
 	BPS_CTRL(CST, "Colour Transform", cst, ICP_BPS_SET_CST, 0),
 	BPS_CTRL(LIN, "Linearization", lin, ICP_BPS_SET_LIN, 0),
 	BPS_CTRL(GAMMA, "Gamma", gamma, ICP_BPS_SET_GAMMA, 0),
+	BPS_CTRL(LSC, "Lens Shading", lsc, ICP_BPS_SET_LSC, 1024),
+	BPS_CTRL(BLS, "Black Level", bls, ICP_BPS_SET_BLS, 0),
+	BPS_CTRL(GTM, "Global Tone Map", gtm, ICP_BPS_SET_GTM, 0),
+	BPS_CTRL(ABF, "Bayer Filter", abf, ICP_BPS_SET_ABF, 0),
+	BPS_CTRL(PDPC, "Defective Pixels", pdpc, ICP_BPS_SET_PDPC, 0),
+	BPS_CTRL(GIC, "Green Imbalance", gic, ICP_BPS_SET_GIC, 0),
+	BPS_CTRL(HNR, "Noise Reduction", hnr, ICP_BPS_SET_HNR, 0),
 };
 
 struct icp_bps_plane {
@@ -89,12 +104,16 @@ struct icp_bps_m2m {
 	struct mutex lock;
 };
 
+/* The colorimetry userspace gave the output queue, passed through. */
+struct icp_bps_color {
+	u32 colorspace, ycbcr_enc, quantization, xfer_func;
+};
+
 struct icp_bps_ctx {
 	struct v4l2_fh fh;
 	struct icp_bps_m2m *m2m;
 	struct v4l2_ctrl_handler ctrls;
-	/* The colorimetry userspace gave the output queue, passed through. */
-	u32 colorspace, ycbcr_enc, quantization, xfer_func;
+	struct icp_bps_color color;
 	struct icp_ipe_session *session;
 	struct icp_bps_template *tmpl;
 	u32 sequence;
@@ -114,7 +133,8 @@ static struct icp_bps_ctx *icp_bps_file2ctx(struct file *file)
 }
 
 /* The mode is fixed; only the colorimetry comes from the caller. */
-static void icp_bps_fill_format(const struct icp_bps_ctx *ctx, struct v4l2_format *f)
+static void icp_bps_fill_format(const struct icp_bps_color *color,
+				struct v4l2_format *f)
 {
 	bool out = V4L2_TYPE_IS_OUTPUT(f->type);
 	const struct icp_bps_plane *planes = out ? &icp_bps_out_plane : icp_bps_cap_planes;
@@ -126,10 +146,10 @@ static void icp_bps_fill_format(const struct icp_bps_ctx *ctx, struct v4l2_forma
 	pix->height = ICP_BPS_HEIGHT;
 	pix->pixelformat = out ? V4L2_PIX_FMT_SGRBG10P : V4L2_PIX_FMT_QCOM_BPS_PYR;
 	pix->field = V4L2_FIELD_NONE;
-	pix->colorspace = ctx->colorspace;
-	pix->ycbcr_enc = ctx->ycbcr_enc;
-	pix->quantization = ctx->quantization;
-	pix->xfer_func = ctx->xfer_func;
+	pix->colorspace = color->colorspace;
+	pix->ycbcr_enc = color->ycbcr_enc;
+	pix->quantization = color->quantization;
+	pix->xfer_func = color->xfer_func;
 	pix->num_planes = out ? 1 : ICP_BPS_CAP_PLANES;
 	for (i = 0; i < pix->num_planes; i++) {
 		pix->plane_fmt[i].bytesperline = planes[i].bytesperline;
@@ -176,14 +196,14 @@ static int icp_bps_enum_framesizes(struct file *file, void *priv,
 /* g_fmt and try_fmt of both queues, s_fmt of the capture queue. */
 static int icp_bps_g_fmt(struct file *file, void *priv, struct v4l2_format *f)
 {
-	icp_bps_fill_format(icp_bps_file2ctx(file), f);
+	icp_bps_fill_format(&icp_bps_file2ctx(file)->color, f);
 	return 0;
 }
 
 static int icp_bps_try_fmt_out(struct file *file, void *priv, struct v4l2_format *f)
 {
 	const struct v4l2_pix_format_mplane *pix = &f->fmt.pix_mp;
-	struct icp_bps_ctx tmp = {
+	struct icp_bps_color tmp = {
 		.colorspace = pix->colorspace,
 		.ycbcr_enc = pix->ycbcr_enc,
 		.quantization = pix->quantization,
@@ -222,10 +242,10 @@ static int icp_bps_s_fmt_out(struct file *file, void *priv, struct v4l2_format *
 					V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE)))
 		return -EBUSY;
 	icp_bps_try_fmt_out(file, priv, f);
-	ctx->colorspace = f->fmt.pix_mp.colorspace;
-	ctx->ycbcr_enc = f->fmt.pix_mp.ycbcr_enc;
-	ctx->quantization = f->fmt.pix_mp.quantization;
-	ctx->xfer_func = f->fmt.pix_mp.xfer_func;
+	ctx->color.colorspace = f->fmt.pix_mp.colorspace;
+	ctx->color.ycbcr_enc = f->fmt.pix_mp.ycbcr_enc;
+	ctx->color.quantization = f->fmt.pix_mp.quantization;
+	ctx->color.xfer_func = f->fmt.pix_mp.xfer_func;
 	return 0;
 }
 
@@ -583,7 +603,7 @@ static int icp_bps_open(struct file *file)
 	if (!ctx)
 		return -ENOMEM;
 	ctx->m2m = m2m;
-	ctx->colorspace = V4L2_COLORSPACE_RAW;
+	ctx->color.colorspace = V4L2_COLORSPACE_RAW;
 	v4l2_fh_init(&ctx->fh, video_devdata(file));
 	ret = icp_bps_setup_ctrls(ctx);
 	if (ret)
