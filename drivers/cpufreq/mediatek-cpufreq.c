@@ -763,6 +763,14 @@ static int mtk_cpufreq_init(struct cpufreq_policy *policy)
 	policy->clk = info->cpu_clk;
 	policy->suspend_freq = dev_pm_opp_get_suspend_opp_freq(info->cpu_dev) / 1000;
 
+	/*
+	 * Without a value schedutil may ask for a new frequency every
+	 * millisecond, about as long as one switch over an I2C regulator takes.
+	 */
+	policy->cpuinfo.transition_latency =
+		dev_pm_opp_get_max_transition_latency(info->cpu_dev) ?:
+		CPUFREQ_DEFAULT_TRANSITION_LATENCY_NS;
+
 	if (info->soc_data->firmware_pll) {
 		/*
 		 * .set_target() takes clk_get_parent(cpu_clk) as the cluster
