@@ -128,6 +128,7 @@ struct cam_buffer {
 	struct vb2_v4l2_buffer vb;
 	struct list_head list;
 	u32 written;		/* ports that wrote this buffer */
+	bool error;
 };
 
 struct mt6797_cam;
@@ -362,6 +363,7 @@ static void cam_program(struct mt6797_cam *cam, struct cam_node *node)
 	list_move_tail(&buf->list, &node->hw);
 	node->hw_count++;
 	buf->written = 0;
+	buf->error = false;
 	buf->vb.sequence = cam->next_sequence;
 
 	/* The address first: it must be in place when the count goes up. */
@@ -685,7 +687,8 @@ static void cam_buffer_done(struct mt6797_cam *cam, struct cam_node *node,
 	} else {
 		vb2_set_plane_payload(&buf->vb.vb2_buf, 0, node->pix.sizeimage);
 	}
-	vb2_buffer_done(&buf->vb.vb2_buf, VB2_BUF_STATE_DONE);
+	vb2_buffer_done(&buf->vb.vb2_buf, buf->error ? VB2_BUF_STATE_ERROR :
+						       VB2_BUF_STATE_DONE);
 }
 
 /*
@@ -790,6 +793,7 @@ static void cam_sof(struct mt6797_cam *cam)
 /* Called with buf_lock held. */
 static void cam_error(struct mt6797_cam *cam, u32 status)
 {
+	struct cam_buffer *buf;
 	unsigned int n;
 
 	dev_err_ratelimited(cam->dev,
@@ -798,6 +802,14 @@ static void cam_error(struct mt6797_cam *cam, u32 status)
 			    readl(cam->base + CAM_IMGO_ERR_STAT + 4),
 			    readl(cam->base + CAM_IMGO_ERR_STAT + 8),
 			    readl(cam->uni + UNI_FLKO_ERR_STAT));
+
+	/* The oldest buffer of each node is the one being written. */
+	for (n = 0; n < CAM_NUM_NODES; n++) {
+		buf = list_first_entry_or_null(&cam->nodes[n].hw,
+					       struct cam_buffer, list);
+		if (buf)
+			buf->error = true;
+	}
 
 	if (++cam->errors < CAM_MAX_ERRORS)
 		return;
