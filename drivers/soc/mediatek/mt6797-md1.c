@@ -1689,6 +1689,8 @@ struct mtk_md1_ccci_header {
 #define MTK_CCCI_MD_PATTERN	0x49434343
 #define MTK_CCCI_AP_PATTERN	0x43434349
 #define MTK_CCCI_FEATURES	64
+/* Control messages to accept while waiting for a handshake one. */
+#define MTK_MD1_HS_MSGS		32
 
 #define MTK_CCCI_NOT_EXIST	0
 #define MTK_CCCI_NOT_SUPPORT	1
@@ -2613,6 +2615,7 @@ static int mtk_md1_boot_hs1(struct mtk_md1 *md)
 	const struct mtk_md1_ccci_header *hdr;
 	struct mtk_md1_md_query *query = &md->boot->query;
 	u8 *msg = kmalloc(MTK_MD1_BUF, GFP_KERNEL);
+	unsigned int tries = MTK_MD1_HS_MSGS;
 	size_t len;
 	int ret;
 
@@ -2620,7 +2623,8 @@ static int mtk_md1_boot_hs1(struct mtk_md1 *md)
 		return -ENOMEM;
 	hdr = (const void *)msg;
 	do {
-		ret = mtk_md1_wait_control(md, msg, &len, 10000);
+		ret = tries-- ? mtk_md1_wait_control(md, msg, &len, 10000) :
+				-ETIMEDOUT;
 		if (ret)
 			goto out;
 		if (le32_to_cpu(hdr->data[1]) == MTK_CCCI_MSG_EXCEPTION) {
@@ -2713,6 +2717,7 @@ static int mtk_md1_boot_hs2(struct mtk_md1 *md)
 	u32 attr = mtk_md1_header_attr(&md->image, 2);
 	struct mtk_md1_mpu_outcome outcome;
 	const struct mtk_md1_ccci_header *hdr;
+	unsigned int tries = MTK_MD1_HS_MSGS;
 	unsigned int i;
 	size_t len;
 	u8 *msg;
@@ -2763,7 +2768,8 @@ static int mtk_md1_boot_hs2(struct mtk_md1 *md)
 		 * Without one, a timeout here with "not served" lines is the
 		 * expected result.
 		 */
-		ret = mtk_md1_wait_control(md, msg, &len, 10000);
+		ret = tries-- ? mtk_md1_wait_control(md, msg, &len, 10000) :
+				-ETIMEDOUT;
 		if (ret)
 			goto out;
 		if (le32_to_cpu(hdr->data[1]) == MTK_CCCI_MSG_EXCEPTION) {
@@ -2830,7 +2836,8 @@ static int mtk_md1_boot_unwind(struct mtk_md1 *md)
 		clk_bulk_disable_unprepare(ARRAY_SIZE(boot->clks), boot->clks);
 		boot->clocks_on = false;
 	}
-	for (i = 0; i < MTK_MD1_WIN_COUNT; i++) {
+	/* A retried stop still needs the windows while CLDMA runs. */
+	for (i = 0; i < MTK_MD1_WIN_COUNT && !boot->cldma_on; i++) {
 		if (boot->win[i])
 			iounmap(boot->win[i]);
 		boot->win[i] = NULL;
