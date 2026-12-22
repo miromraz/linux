@@ -371,6 +371,10 @@ struct fastrpc_user {
 	struct kref refcount;
 };
 
+static bool legacy_mmap = true;
+module_param(legacy_mmap, bool, 0644);
+MODULE_PARM_DESC(legacy_mmap, "retry an unsupported INIT_MEM_MAP as INIT_MMAP");
+
 /* Extract SMMU PA from consolidated IOVA */
 static inline dma_addr_t fastrpc_ipa_to_dma_addr(struct fastrpc_channel_ctx *cctx, dma_addr_t iova)
 {
@@ -1839,6 +1843,8 @@ static int fastrpc_release_current_dsp_process(struct fastrpc_user *fl)
 	args[0].length = sizeof(client_id);
 	args[0].fd = -1;
 	sc = FASTRPC_SCALARS(FASTRPC_RMID_INIT_RELEASE, 1, 0);
+	dev_dbg(fl->sctx->dev, "release client %d pd %d process %d\n",
+		client_id, fl->pd, !!fl->init_mem);
 
 	return fastrpc_internal_invoke(fl, true, FASTRPC_INIT_HANDLE,
 				       sc, &args[0]);
@@ -2434,8 +2440,11 @@ static int fastrpc_req_mem_map(struct fastrpc_user *fl, char __user *argp)
 
 	sc = FASTRPC_SCALARS(FASTRPC_RMID_INIT_MEM_MAP, 3, 1);
 	err = fastrpc_internal_invoke(fl, true, FASTRPC_INIT_HANDLE, sc, &args[0]);
-	if (err == FASTRPC_DSP_EUNSUPPORTED && !req.offset)
+	if (err == FASTRPC_DSP_EUNSUPPORTED && !req.offset && READ_ONCE(legacy_mmap)) {
 		err = fastrpc_mem_map_legacy(fl, map, &req, &pages, &rsp_msg);
+		dev_dbg(dev, "legacy mmap flags 0x%x len %llu: %d\n",
+			req.flags, map->len, err);
+	}
 	if (err) {
 		dev_err(dev, "mem mmap error, fd %d, vaddr %llx, size %lld\n",
 			req.fd, req.vaddrin, map->len);
