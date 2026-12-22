@@ -790,18 +790,26 @@ static void cam_sof(struct mt6797_cam *cam)
 	}
 }
 
+/* Reading the error registers clears them. */
+static void cam_read_dma_errors(struct mt6797_cam *cam, u32 *err)
+{
+	err[0] = readl(cam->base + CAM_IMGO_ERR_STAT);
+	err[1] = readl(cam->base + CAM_IMGO_ERR_STAT + 4);
+	err[2] = readl(cam->base + CAM_IMGO_ERR_STAT + 8);
+	err[3] = readl(cam->uni + UNI_FLKO_ERR_STAT);
+}
+
 /* Called with buf_lock held. */
 static void cam_error(struct mt6797_cam *cam, u32 status)
 {
 	struct cam_buffer *buf;
 	unsigned int n;
+	u32 err[4];
 
+	cam_read_dma_errors(cam, err);
 	dev_err_ratelimited(cam->dev,
 			    "status %08x, dma error imgo %08x rrzo %08x aao %08x flko %08x\n",
-			    status, readl(cam->base + CAM_IMGO_ERR_STAT),
-			    readl(cam->base + CAM_IMGO_ERR_STAT + 4),
-			    readl(cam->base + CAM_IMGO_ERR_STAT + 8),
-			    readl(cam->uni + UNI_FLKO_ERR_STAT));
+			    status, err[0], err[1], err[2], err[3]);
 
 	/* The oldest buffer of each node is the one being written. */
 	for (n = 0; n < CAM_NUM_NODES; n++) {
@@ -849,6 +857,13 @@ static irqreturn_t cam_irq(int irq, void *data)
 			mt6797_cam_params_pass1_done(cam->params);
 			/* Error interrupts wait for a clean first frame. */
 			if (!cam->errors_on) {
+				u32 err[4];
+
+				/* Later reports must not show these again. */
+				cam_read_dma_errors(cam, err);
+				dev_dbg(cam->dev,
+					"first frame: dma error imgo %08x rrzo %08x aao %08x flko %08x\n",
+					err[0], err[1], err[2], err[3]);
 				cam_update(cam->base, CAM_INT_EN, 0,
 					   CAM_INT_ERRORS);
 				cam->errors_on = true;
