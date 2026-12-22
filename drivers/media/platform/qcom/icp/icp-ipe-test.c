@@ -910,8 +910,11 @@ static struct icp_ipe_iq *ipe_test_anr(struct kunit *test)
 	iq->anr_enable = true;
 	iq->anr.params[0] = 1;
 	/* Words 1-4 are the module bypasses: zero, the still configuration. */
-	for (i = 5; i < ICP_IPE_ANR_PARAMS; i++)
-		iq->anr.params[i] = 0x11111111 * i;
+	for (i = 5; i < 11; i++)
+		iq->anr.params[i] = 0x111 * i;
+	iq->anr.params[11] = 5;
+	iq->anr.params[12] = 1;
+	iq->anr.params[13] = 0xdddddddd;
 	for (i = 0; i < ICP_IPE_ANR_REGS; i++)
 		iq->anr.reg[i] = icp_ipe_anr_reg_mask[i] & 0x55555555;
 	return iq;
@@ -919,6 +922,15 @@ static struct icp_ipe_iq *ipe_test_anr(struct kunit *test)
 
 static void ipe_anr_ranges(struct kunit *test)
 {
+	static const struct {
+		u8 word;
+		s32 min, max;
+	} geometry[] = {
+		{ 5, -0x800000, 0x800000 - 1 }, { 6, -0x10000, 0x10000 - 1 },
+		{ 7, -0x800000, 0x800000 - 1 }, { 8, -0x800000, 0x800000 - 1 },
+		{ 9, -0x10000, 0x10000 - 1 }, { 10, -0x10000, 0x10000 - 1 },
+		{ 11, 0, 7 }, { 12, 0, 1 },
+	};
 	struct icp_ipe_iq *iq = ipe_test_anr(test);
 	unsigned int i;
 
@@ -936,6 +948,23 @@ static void ipe_anr_ranges(struct kunit *test)
 		iq->anr.reg[i] = icp_ipe_anr_reg_mask[i];
 		KUNIT_EXPECT_EQ(test, icp_ipe_iq_validate(iq), 0);
 		iq->anr.reg[i] = saved;
+	}
+	/* The lens noise reduction geometry goes into the stripe arithmetic. */
+	for (i = 0; i < ARRAY_SIZE(geometry); i++) {
+		u32 *word = &iq->anr.params[geometry[i].word];
+		u32 saved = *word;
+
+		*word = geometry[i].min;
+		KUNIT_EXPECT_EQ(test, icp_ipe_iq_validate(iq), 0);
+		*word = geometry[i].max;
+		KUNIT_EXPECT_EQ(test, icp_ipe_iq_validate(iq), 0);
+		*word = geometry[i].min - 1;
+		KUNIT_EXPECT_EQ(test, icp_ipe_iq_validate(iq), -ERANGE);
+		*word = geometry[i].max + 1;
+		KUNIT_EXPECT_EQ(test, icp_ipe_iq_validate(iq), -ERANGE);
+		*word = S32_MAX;
+		KUNIT_EXPECT_EQ(test, icp_ipe_iq_validate(iq), -ERANGE);
+		*word = saved;
 	}
 	/* Preview bypasses RNF and filter 2 together, with narrower stripes. */
 	KUNIT_EXPECT_EQ(test, icp_ipe_iq_stripe_asf(iq), ICP_IPE_STRIPE_ANR);

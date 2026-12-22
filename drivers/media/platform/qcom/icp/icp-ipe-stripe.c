@@ -546,6 +546,7 @@ int icp_ipe_stripe_generate_params(void *data, size_t capacity, u32 width, u32 h
 	struct ipe_pass *pass;
 	u32 count, maximum, margin, fetch_margin;
 	unsigned int i, j;
+	s64 lnr_end;
 
 	if (!info || !params)
 		return -EINVAL;
@@ -555,6 +556,12 @@ int icp_ipe_stripe_generate_params(void *data, size_t capacity, u32 width, u32 h
 		return -EOPNOTSUPP;
 	if (params->flags & ~ICP_IPE_STRIPE_MASK)
 		return -EINVAL;
+	/* The ANR radius is a field of 24 signed bits, along the whole line. */
+	lnr_end = params->anr_lnr_start[0] + (s64)(width / 2) * params->anr_lnr_scale;
+	if (params->anr_lnr_start[0] != sign_extend32(params->anr_lnr_start[0], 23) ||
+	    params->anr_lnr_start[1] != sign_extend32(params->anr_lnr_start[1], 23) ||
+	    lnr_end != sign_extend64(lnr_end, 23))
+		return -ERANGE;
 	margin = ipe_stripe_margin(params->flags);
 	if (params->flags & ICP_IPE_STRIPE_TF)
 		margin += params->flags & ICP_IPE_STRIPE_TF_GHOST_DISABLE ?
