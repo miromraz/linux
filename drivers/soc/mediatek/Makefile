@@ -6,6 +6,7 @@ obj-$(CONFIG_MTK_INFRACFG) += mtk-infracfg.o
 obj-$(CONFIG_MTK_MT6797_CPU_HOTPLUG) += mt6797-cpu-hotplug.o
 obj-$(CONFIG_MTK_MT6797_SPM) += mt6797-spm.o
 mt6797-spm-y := mt6797-spm-core.o mt6797-spm-pcm.o
+mt6797-spm-$(CONFIG_MTK_MT6797_VCOREFS) += mt6797-spm-vcorefs.o
 obj-$(CONFIG_MTK_PMIC_WRAP) += mtk-pmic-wrap.o
 obj-$(CONFIG_MTK_REGULATOR_COUPLER) += mtk-regulator-coupler.o
 obj-$(CONFIG_MTK_MMSYS) += mtk-mmsys.o

@@ -17527,6 +17527,8 @@ L:	linux-pm@vger.kernel.org
 L:	linux-mediatek@lists.infradead.org (moderated for non-subscribers)
 S:	Maintained
 F:	Documentation/devicetree/bindings/soc/mediatek/mediatek,mt6797-vcorefs.yaml
+F:	drivers/soc/mediatek/mt6797-spm-vcorefs.c
+F:	drivers/soc/mediatek/mt6797-spm.h
 
 MEDIATEK MT76 WIRELESS LAN DRIVER
 M:	Felix Fietkau <nbd@nbd.name>
