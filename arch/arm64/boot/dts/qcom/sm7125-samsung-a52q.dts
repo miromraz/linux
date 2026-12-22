@@ -281,6 +281,13 @@
 	};
 };
 
+&icp {
+	memory-region = <&camera_region>;
+	firmware-name = "qcom/sm7125/CAMERA_ICP.elf";
+
+	status = "okay";
+};
+
 &remoteproc_adsp {
 	glink-edge {
 		apr {
