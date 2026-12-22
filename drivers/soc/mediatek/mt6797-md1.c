@@ -14,16 +14,24 @@
 #include <linux/bits.h>
 #include <linux/clk.h>
 #include <linux/delay.h>
+#include <linux/dma-mapping.h>
 #include <linux/firmware.h>
 #include <linux/io.h>
+#include <linux/ioport.h>
+#include <linux/jiffies.h>
+#include <linux/ktime.h>
 #include <linux/mfd/syscon.h>
 #include <linux/module.h>
 #include <linux/mutex.h>
 #include <linux/of.h>
 #include <linux/of_reserved_mem.h>
 #include <linux/platform_device.h>
+#include <linux/pm.h>
+#include <linux/random.h>
 #include <linux/regmap.h>
 #include <linux/regulator/consumer.h>
+#include <linux/remoteproc.h>
+#include <linux/slab.h>
 #include <linux/unaligned.h>
 
 /* vendor arch/arm64/boot/dts/mt6797.dtsi:1784-1792 */
@@ -43,6 +51,7 @@ static const char * const mtk_md1_clock_names[] = {
 	"infra-md2md-ccif-0", "infra-md2md-ccif-1",
 	"infra-md2md-ccif-2", "infra-md2md-ccif-3",
 	"infra-md2md-ccif-4", "infra-md2md-ccif-5",
+	"infra-cldma",
 };
 
 /* vendor drivers/clk/mediatek/clk-mt6797-pg.c:132-157,182-222. */
@@ -225,6 +234,9 @@ struct mtk_md1_image_info {
 		u32 offset;
 		u32 size;
 	} region[MTK_MD1_REGION_COUNT];
+	u32 dsp_offset, dsp_size;
+	u32 arm7_offset, arm7_size;
+	u32 domain_attr[3];	/* AP, MD, MD hardware */
 };
 
 struct mtk_md1;
@@ -293,7 +305,7 @@ struct mtk_md1 {
 		u32 value;
 	} undo[MTK_MD1_MAX_UNDO];
 	unsigned int undo_count;
-	struct mtk_md1_mpu_undo mpu_undo[2];
+	struct mtk_md1_mpu_undo mpu_undo[8];
 	bool rolling_back;
 	bool readback;
 	int operation_error;
@@ -306,6 +318,8 @@ struct mtk_md1 {
 	bool image_valid;
 	unsigned int rails_enabled;
 	struct mutex power_lock;
+	struct mtk_md1_boot *boot;
+	struct rproc *rproc;
 };
 
 static bool mtk_md1_power_cycle;
@@ -404,6 +418,13 @@ static int mtk_md1_parse_check_header(const u8 *payload, size_t payload_size,
 	info->mem_size = le32_to_cpu(hdr.mem_size);
 	info->image_size = le32_to_cpu(hdr.md_img_size);
 	info->version = le32_to_cpu(hdr.header_verno);
+	info->dsp_offset = le32_to_cpu(hdr.dsp_img_offset);
+	info->dsp_size = le32_to_cpu(hdr.dsp_img_size);
+	info->arm7_offset = le32_to_cpu(hdr.arm7_img_offset);
+	info->arm7_size = le32_to_cpu(hdr.arm7_img_size);
+	/* vendor ccci_platform.c: indexed by MD1, MD3 and MDHW. */
+	for (i = 0; i < ARRAY_SIZE(info->domain_attr); i++)
+		info->domain_attr[i] = le32_to_cpu(hdr.domain_attr[i]);
 	if (!info->mem_size || !info->image_size ||
 	    info->image_size > payload_size - sizeof(hdr))
 		return -EINVAL;
@@ -598,7 +619,7 @@ static int mtk_md1_check_initial_off(struct mtk_md1 *md)
 	ret = regmap_read(md->infracfg, MTK_MD1_SRCCLKENA_TRAP, &status);
 	if (ret)
 		return ret;
-	dev_info(md->dev, "0x10001f0c read-only value %#x; ambiguous SRCCLKENA/wake register not written\n",
+	dev_info(md->dev, "0x10001f0c (SRCCLKENA/wake) is %#x\n",
 		 status);
 	return 0;
 }
@@ -928,7 +949,12 @@ static int mtk_md1_change32(struct mtk_md1 *md, u32 addr, u32 mask, u32 value)
 	md->readback = false;
 	if (ret)
 		return ret;
-	return readback == new ? 0 : -EIO;
+	if (readback == new)
+		return 0;
+	if (md->dev)
+		dev_err(md->dev, "register %#x: wrote %#x, reads %#x\n",
+			addr, new, readback);
+	return -EIO;
 }
 
 static void mtk_md1_log_mmio_restore(struct mtk_md1 *md, u32 addr, u32 old,
@@ -1522,6 +1548,1417 @@ unlock:
 	return ret;
 }
 
+/*
+ * Staged boot up to handshake 2.  Writing "start" to the remoteproc runs the
+ * stages up to the stage= parameter and holds there; "stop" (or unbind) undoes
+ * them.  CLDMA is polled and no interrupt is requested.  Nothing here sends an
+ * AT command or enables the radio.
+ *
+ * "vendor" below is MediaTek's 3.18 kernel, drivers/misc/mediatek/.
+ */
+
+enum mtk_md1_boot_stage {
+	MTK_MD1_BOOT_CHECK = 1,
+	MTK_MD1_BOOT_MEMORY,
+	MTK_MD1_BOOT_POWER,
+	MTK_MD1_BOOT_RELEASE,
+	MTK_MD1_BOOT_HS1,
+	MTK_MD1_BOOT_HS2,
+};
+
+static const char * const mtk_md1_stage_names[] = {
+	"none", "check", "memory", "power", "release", "HS1", "HS2",
+};
+
+static int mtk_md1_stage;
+module_param_named(stage, mtk_md1_stage, int, 0644);
+MODULE_PARM_DESC(stage,
+		 "highest boot stage a remoteproc start may run: 0 none (default), 1 check, 2 memory, 3 power, 4 release, 5 HS1, 6 HS2");
+
+static bool mtk_md1_trust_lk_image;
+module_param_named(trust_lk_image, mtk_md1_trust_lk_image, bool, 0444);
+MODULE_PARM_DESC(trust_lk_image,
+		 "continue when the image the bootloader loaded differs from the firmware file");
+
+#define MTK_MD1_FW_IMG		"mediatek/mt6797/md1img.bin"
+#define MTK_MD1_FW_DSP		"mediatek/mt6797/md1dsp.bin"
+#define MTK_MD1_FW_ARM7		"mediatek/mt6797/md1arm7.bin"
+
+/* AP-MD1 and MD1-MD3 halves of the 6 MiB shared reservation. */
+#define MTK_MD1_SMEM_TOTAL	0x600000
+#define MTK_MD1_SMEM_SIZE	0x200000
+/* vendor eccci/mt6797/ccci_config.h: exception area, then runtime data. */
+#define MTK_MD1_SMEM_RUNTIME	0x10000
+#define MTK_MD1_RT_SIZE		0x800
+
+/* vendor eccci/mt6797/cldma_platform.c:60-99. */
+#define MTK_MD1_INFRA_PD_RST_SET	0x120
+#define MTK_MD1_INFRA_PD_RST_CLR	0x124
+#define MTK_MD1_INFRA_AO_RST_SET	0x140
+#define MTK_MD1_INFRA_AO_RST_CLR	0x144
+#define MTK_MD1_PD_RST_CLDMA		BIT(13)
+#define MTK_MD1_AO_RST_CLDMA		BIT(4)
+
+/* vendor cldma_platform.c md_cd_power_on(): 0x10001f0c with MD3 configured. */
+#define MTK_MD1_SRCCLKENA_MASK	0xbb
+#define MTK_MD1_SRCCLKENA_VALUE	0x29
+
+/* vendor cldma_platform.h:30,37,202 and modem_reg_base.h:26,45-47. */
+#define MTK_MD1_MD_WDT		0x200f0100
+#define MTK_MD1_MD_WDT_OFF	0x55000008
+#define MTK_MD1_L1_WDT		0x26010000
+#define MTK_MD1_L1_WDT_OFF	0x2200
+#define MTK_MD1_EMI_STEP_BUS	(0x20060000 + 0xc4)
+#define MTK_MD1_EMI_STEP_L1	(0x260f0000 + 0x220)
+#define MTK_MD1_BOOT_VECTOR_EN	0x20000024
+#define MTK_MD1_BOOT_STATS	0x10201300
+
+/* vendor eccci/mt6797/cldma_reg.h, AO (0x10014000) and PDN (0x10219000). */
+#define MTK_CLDMA_UL_START_BK(q)	(0x804 + 4 * (q))
+#define MTK_CLDMA_SO_CFG		0xa04
+#define MTK_CLDMA_SO_CHECKSUM		0xa74
+#define MTK_CLDMA_SO_START_ADDR(q)	(0xa78 + 4 * (q))
+#define MTK_CLDMA_SO_STATUS		0xab8
+#define MTK_CLDMA_DEBUG_ID_EN		0xac8
+#define MTK_CLDMA_BUS_CFG		0xc90
+#define MTK_CLDMA_UL_START_ADDR(q)	(0x04 + 4 * (q))
+#define MTK_CLDMA_UL_STATUS		0x50
+#define MTK_CLDMA_UL_START_CMD		0x54
+#define MTK_CLDMA_UL_STOP_CMD		0x5c
+#define MTK_CLDMA_UL_ERROR		0x60
+#define MTK_CLDMA_UL_CFG		0x74
+#define MTK_CLDMA_HPQR			0x118
+#define MTK_CLDMA_UL_CHECKSUM		0x140
+#define MTK_CLDMA_SO_ERROR		0x300
+#define MTK_CLDMA_SO_START_CMD		0x3bc
+#define MTK_CLDMA_SO_RESUME_CMD		0x3c0
+#define MTK_CLDMA_SO_STOP_CMD		0x3c4
+
+/* vendor eccci/mt6797/ccci_platform.c:938 ccci_reset_ccif_hw(). */
+#define MTK_CCIF_BUSY		0x04
+#define MTK_CCIF_TCHNUM		0x0c
+#define MTK_CCIF_ACK		0x14
+#define MTK_CCIF_SRAM		0x100
+#define MTK_CCIF_SRAM_SIZE	0x200
+
+/* Control is queue 0, FS/RPC queue 1 (vendor modem_cldma.c queue mapping). */
+#define MTK_MD1_RXQ		2
+#define MTK_MD1_RXD		4
+#define MTK_MD1_QMASK		GENMASK(MTK_MD1_RXQ - 1, 0)
+/* vendor ccci_bm.h: SKB_4K. */
+#define MTK_MD1_BUF		3584
+
+/* vendor modem_cldma.h:258-285. */
+#define MTK_MD1_GPD_HWO		BIT(0)
+#define MTK_MD1_GPD_RX_INIT	0x81
+#define MTK_MD1_GPD_TX_INIT	0x80
+
+struct mtk_md1_gpd {
+	u8 flags;
+	u8 checksum;
+	__le16 aux;	/* RX: buffer size.  TX: debug id. */
+	__le32 next;
+	__le32 data;
+	__le16 len;
+	__le16 tail;	/* RX: debug id.  TX: ext_len, non_used. */
+};
+
+static_assert(sizeof(struct mtk_md1_gpd) == 16);
+
+struct mtk_md1_dma {
+	struct mtk_md1_gpd rx[MTK_MD1_RXQ][MTK_MD1_RXD];
+	struct mtk_md1_gpd tx;
+	u8 rxbuf[MTK_MD1_RXQ][MTK_MD1_RXD][MTK_MD1_BUF];
+	u8 txbuf[MTK_MD1_BUF];
+};
+
+/* vendor include/mt-plat/mt_ccci_common.h:78 and eccci/ccci_core.h. */
+struct mtk_md1_ccci_header {
+	__le32 data[2];
+	__le16 channel;
+	__le16 seq;
+	__le32 reserved;
+};
+
+#define MTK_CCCI_CONTROL_RX	0
+#define MTK_CCCI_CONTROL_TX	1
+#define MTK_CCCI_SEQ_ASSERT	BIT(15)
+#define MTK_CCCI_HS_MAGIC	0x5555ffff
+#define MTK_CCCI_MSG_HS		0
+#define MTK_CCCI_MSG_EXCEPTION	4
+#define MTK_CCCI_MD_PATTERN	0x49434343
+#define MTK_CCCI_AP_PATTERN	0x43434349
+#define MTK_CCCI_FEATURES	64
+
+#define MTK_CCCI_NOT_EXIST	0
+#define MTK_CCCI_NOT_SUPPORT	1
+#define MTK_CCCI_MUST		2
+#define MTK_CCCI_OPTIONAL	3
+#define MTK_CCCI_BACKWARD	4
+
+struct mtk_md1_md_query {
+	__le32 head;
+	u8 feature[MTK_CCCI_FEATURES];	/* mask: low nibble, version: high */
+	__le32 tail;
+};
+
+struct mtk_md1_ap_query {
+	__le32 head;
+	u8 feature[MTK_CCCI_FEATURES];
+	__le32 share_memory_support;
+	__le32 ap_rt_addr, ap_rt_size;
+	__le32 md_rt_addr, md_rt_size;
+	__le32 mpu_start, mpu_size;
+	__le32 tail;
+};
+
+static_assert(sizeof(struct mtk_md1_md_query) == 72);
+static_assert(sizeof(struct mtk_md1_ap_query) == 100);
+
+struct mtk_md1_rt_params {
+	u32 smem;	/* AP-MD1 shared memory, MD view */
+	u32 md13;	/* MD1-MD3 shared memory, MD view */
+	u32 image, image_size;
+	u32 random;
+	u64 seconds;
+};
+
+enum mtk_md1_window {
+	MTK_MD1_WIN_AO,
+	MTK_MD1_WIN_PDN,
+	MTK_MD1_WIN_CCIF_A,
+	MTK_MD1_WIN_CCIF_B,
+	MTK_MD1_WIN_COUNT,
+};
+
+struct mtk_md1_boot {
+	const struct firmware *fw;
+	struct clk_bulk_data clks[ARRAY_SIZE(mtk_md1_clock_names)];
+	void __iomem *win[MTK_MD1_WIN_COUNT];
+	struct mtk_md1_dma *dma;
+	dma_addr_t dma_handle;
+	u8 *smem;
+	int old_uv[2];
+	unsigned int mpu_used;
+	unsigned int rx_next[MTK_MD1_RXQ];
+	struct mtk_md1_md_query query;
+	u32 lk_loaded;
+	bool image_no_map;
+	bool active;
+	bool clocks_on;
+	bool powered;
+	bool pll_mapped;
+	bool cldma_on;
+	bool dead;	/* an undo failed: only a reboot is safe */
+};
+
+/* vendor emi_mpu.h:17-78: one range and one attribute register per region. */
+static u32 mtk_md1_mpu_range_reg(unsigned int region)
+{
+	return 0x160 + region / 8 * 0x100 + region % 8 * 8;
+}
+
+static u32 mtk_md1_mpu_attr_reg(unsigned int region)
+{
+	return 0x1a0 + region / 8 * 0x100 + region % 4 * 8 +
+	       (region % 8 >= 4 ? 4 : 0);
+}
+
+/*
+ * The five CHECK_HEADER regions and their EMI MPU region ids and defaults,
+ * vendor eccci/mt6797/ccci_platform.c (MPU_ATTR_DEFAULT, header parser).
+ */
+static const struct {
+	u8 id;
+	u8 def[8];
+} mtk_md1_mpu_header[MTK_MD1_REGION_COUNT] = {
+	{ 11, { 4, 4, 5, 5, 5, 5, 5, 4 } },	/* ROM and DSP */
+	{ 12, { 4, 0, 5, 5, 5, 5, 5, 4 } },	/* MCU RW, HW RO */
+	{ 13, { 4, 4, 5, 5, 5, 5, 5, 0 } },	/* MCU RO, HW RW */
+	{ 10, { 4, 0, 5, 5, 5, 5, 5, 0 } },	/* MCU RW, HW RW */
+	{ 14, { 4, 0, 5, 5, 5, 5, 5, 4 } },	/* RW */
+};
+
+/* The header may override domains 0 (AP), 1 (MD) and 7 (MD hardware). */
+static u32 mtk_md1_header_attr(const struct mtk_md1_image_info *image,
+			       unsigned int index)
+{
+	static const u8 domain[] = { 0, 1, 7 };
+	u32 attr = 0;
+	unsigned int d, i;
+
+	for (d = 0; d < 8; d++) {
+		u32 perm = mtk_md1_mpu_header[index].def[d];
+
+		for (i = 0; i < ARRAY_SIZE(domain); i++) {
+			u32 value = (image->domain_attr[i] >> (4 * index)) & 0xf;
+
+			if (domain[i] == d && value <= 5)
+				perm = value;
+		}
+		attr |= perm << (3 * d);
+	}
+	return attr;
+}
+
+static void mtk_md1_put_feature(u8 **p, unsigned int id, u8 info,
+				const void *data, u32 len)
+{
+	struct {
+		u8 id;
+		u8 info;
+		u8 reserved[2];
+		__le32 len;
+	} head = { .id = id, .info = info, .len = cpu_to_le32(len) };
+
+	memcpy(*p, &head, sizeof(head));
+	*p += sizeof(head);
+	if (len)
+		memcpy(*p, data, len);
+	*p += len;
+}
+
+/*
+ * vendor eccci/ccci_modem.c config_ap_side_feature() and
+ * ccci_md_prepare_runtime_data().  There is no SCP, C2K or CCB here, so CCIF
+ * and CCISM shared memory are not offered.  Returns the number of bytes
+ * written; out must hold MTK_MD1_RT_SIZE.
+ */
+static int mtk_md1_build_runtime(const u8 *md_feature,
+				 const struct mtk_md1_rt_params *params,
+				 u8 *out)
+{
+	static const u8 ap_feature[MTK_CCCI_FEATURES] = {
+		[0] = MTK_CCCI_MUST,		/* boot info */
+		[1] = MTK_CCCI_MUST,		/* exception memory */
+		[2] = MTK_CCCI_NOT_SUPPORT,	/* CCIF memory */
+		[3] = MTK_CCCI_NOT_SUPPORT,	/* smart logging */
+		[4] = MTK_CCCI_MUST,		/* MD1-MD3 memory */
+		[5] = MTK_CCCI_MUST,		/* DMA remap */
+		[6] = MTK_CCCI_NOT_SUPPORT,	/* 32 kHz-less RTC */
+		[7] = MTK_CCCI_MUST,		/* random seed */
+		[8] = MTK_CCCI_MUST,		/* GPS co-clock */
+		[9] = MTK_CCCI_MUST,		/* SBP id */
+		[10] = MTK_CCCI_MUST,		/* CCCI options */
+		[11] = MTK_CCCI_MUST,		/* wall clock */
+		[12] = MTK_CCCI_MUST,		/* C2K */
+		[13] = MTK_CCCI_OPTIONAL,	/* image address */
+		[14] = MTK_CCCI_NOT_SUPPORT,	/* CCISM */
+		[15] = MTK_CCCI_NOT_SUPPORT,	/* CCB */
+		[16] = MTK_CCCI_NOT_SUPPORT,	/* DHL raw */
+		[17] = MTK_CCCI_NOT_SUPPORT,	/* DT netd */
+		[18] = MTK_CCCI_NOT_SUPPORT,	/* DT USB */
+		[19] = MTK_CCCI_MUST,		/* EE after EPOF */
+		[20] = MTK_CCCI_MUST,		/* CCMNI MTU */
+		[21] = MTK_CCCI_NOT_SUPPORT,	/* customer value */
+		[24] = MTK_CCCI_NOT_SUPPORT,	/* C2K MEID */
+	};
+	u8 *p = out;
+	unsigned int i;
+
+	for (i = 0; i < MTK_CCCI_FEATURES; i++) {
+		u8 mask = md_feature[i] & 0xf, version = md_feature[i] >> 4;
+		__le32 data[4] = { };
+		u32 len = 0;
+		u8 info = 0;
+
+		if (mask == MTK_CCCI_MUST && ap_feature[i] < MTK_CCCI_MUST)
+			return -EOPNOTSUPP;
+
+		/* Every AP-side version is 0. */
+		if (mask == MTK_CCCI_NOT_EXIST || mask == MTK_CCCI_MUST)
+			info = md_feature[i];
+		else if (mask == MTK_CCCI_OPTIONAL)
+			info = !version && ap_feature[i] >= MTK_CCCI_MUST ?
+			       MTK_CCCI_MUST : MTK_CCCI_NOT_SUPPORT;
+		else if (mask == MTK_CCCI_BACKWARD)
+			info = MTK_CCCI_MUST;
+
+		if ((info & 0xf) == MTK_CCCI_MUST) {
+			len = 16;
+			switch (i) {
+			case 0:		/* channel, start id 0: normal boot */
+				data[0] = cpu_to_le32(MTK_CCCI_CONTROL_RX);
+				break;
+			case 1:
+				data[0] = cpu_to_le32(params->smem);
+				data[1] = cpu_to_le32(MTK_MD1_SMEM_RUNTIME);
+				len = 8;
+				break;
+			case 4:
+				data[0] = cpu_to_le32(params->md13);
+				data[1] = cpu_to_le32(MTK_MD1_SMEM_SIZE);
+				len = 8;
+				break;
+			case 7:
+				data[0] = cpu_to_le32(params->random);
+				break;
+			case 10:	/* sequence check and MD polling */
+				data[0] = cpu_to_le32(BIT(0) | BIT(1));
+				break;
+			case 11:	/* UTC */
+				data[0] = cpu_to_le32(lower_32_bits(params->seconds));
+				data[1] = cpu_to_le32(upper_32_bits(params->seconds));
+				break;
+			case 13:
+				data[0] = cpu_to_le32(params->image);
+				data[1] = cpu_to_le32(params->image_size);
+				len = 8;
+				break;
+			case 20:	/* receive buffer minus CCCI header */
+				data[0] = cpu_to_le32(MTK_MD1_BUF -
+						      sizeof(struct mtk_md1_ccci_header));
+				len = 4;
+				break;
+			default:	/* 5, 8, 9, 12, 19: all zero */
+				break;
+			}
+		}
+		mtk_md1_put_feature(&p, i, info, data, len);
+	}
+	return p - out;
+}
+
+static int mtk_md1_poke(struct mtk_md1 *md, phys_addr_t addr, u32 value)
+{
+	void __iomem *va = ioremap(addr, 4);
+
+	if (!va)
+		return -ENOMEM;
+	dev_info(md->dev, "write %pa = %#x\n", &addr, value);
+	writel(value, va);
+	iounmap(va);
+	return 0;
+}
+
+static void mtk_md1_log_hw(struct mtk_md1 *md)
+{
+	static const struct {
+		const char *name;
+		u32 addr;
+	} regs[] = {
+		{ "PWR_STATUS", MTK_MD1_SPM_BASE + MTK_MD1_PWR_STATUS },
+		{ "PWR_STATUS_2ND", MTK_MD1_SPM_BASE + MTK_MD1_PWR_STATUS_2ND },
+		{ "MDBSI_CON", MTK_MD1_SPM_BASE + MTK_MD1_MDBSI_CON },
+		{ "infra LPAE", MTK_MD1_INFRA_BASE + MTK_MD1_INFRA_LPAE },
+		{ "infra SRCCLKENA", MTK_MD1_INFRA_BASE + MTK_MD1_SRCCLKENA_TRAP },
+		{ "bank0 map0", MTK_MD1_INFRA_BASE + MTK_MD1_BANK0_MAP0 },
+		{ "bank0 map1", MTK_MD1_INFRA_BASE + MTK_MD1_BANK0_MAP1 },
+		{ "bank4 map0", MTK_MD1_INFRA_BASE + MTK_MD1_BANK4_MAP0 },
+		{ "bank4 map1", MTK_MD1_INFRA_BASE + MTK_MD1_BANK4_MAP1 },
+	};
+	unsigned int i;
+	u32 value, attr;
+
+	for (i = 0; i < ARRAY_SIZE(regs); i++)
+		if (!md->ops->read32(md, regs[i].addr, &value))
+			dev_info(md->dev, "%s = %#010x\n", regs[i].name, value);
+
+	for (i = 7; i <= 14; i++) {
+		if (i == 8)
+			continue;
+		if (mtk_md1_smc_read32(md, mtk_md1_mpu_range_reg(i), &value) ||
+		    mtk_md1_smc_read32(md, mtk_md1_mpu_attr_reg(i), &attr))
+			dev_warn(md->dev, "EMI MPU region %u unreadable\n", i);
+		else
+			dev_info(md->dev, "EMI MPU region %u: range %#010x attr %#010x\n",
+				 i, value, attr);
+	}
+
+	for (i = 0; i < ARRAY_SIZE(md->rails); i++)
+		dev_info(md->dev, "%s: enabled %d, %d uV\n", md->rails[i].supply,
+			 regulator_is_enabled(md->rails[i].consumer),
+			 regulator_get_voltage(md->rails[i].consumer));
+}
+
+/* The bootloader names its reservations mblock-N-ccci and gives no phandle. */
+static struct reserved_mem *mtk_md1_find_ccci(struct mtk_md1 *md,
+					      u64 min, u64 max, u64 align)
+{
+	struct reserved_mem *found = NULL, *rmem;
+	struct device_node *parent;
+
+	parent = of_find_node_by_path("/reserved-memory");
+	if (!parent)
+		return NULL;
+	for_each_available_child_of_node_scoped(parent, child) {
+		if (!strstr(of_node_full_name(child), "ccci"))
+			continue;
+		rmem = of_reserved_mem_lookup(child);
+		if (!rmem || rmem->size < min || rmem->size > max ||
+		    !IS_ALIGNED(rmem->base, align))
+			continue;
+		if (found) {
+			dev_err(md->dev, "more than one ccci reservation of %#llx bytes\n",
+				min);
+			found = NULL;
+			break;
+		}
+		found = rmem;
+	}
+	of_node_put(parent);
+	return found;
+}
+
+/*
+ * Copy a partition payload to the image reservation, or with write false only
+ * compare the first len bytes of it.  Only sizes and offsets are logged.
+ */
+static int mtk_md1_image(struct mtk_md1 *md, const char *name,
+			 const struct firmware *fw, u32 offset, u32 len,
+			 bool write)
+{
+	const u8 *payload;
+	size_t size, i;
+	u8 *va;
+	int ret;
+
+	ret = mtk_md1_image_payload(fw->data, fw->size, &payload, &size);
+	if (ret)
+		return ret;
+	if (len && len < size)
+		size = len;
+	if (!size || offset >= md->image.mem_size ||
+	    size > md->image.mem_size - offset)
+		return -EINVAL;
+
+	va = memremap(md->image_mem->base + offset, size,
+		      write ? MEMREMAP_WC : MEMREMAP_WB);
+	if (!va)
+		return -ENOMEM;
+	if (write) {
+		memcpy(va, payload, size);
+		dev_info(md->dev, "%s: loaded %#zx bytes at +%#x\n", name, size,
+			 offset);
+	} else if (memcmp(va, payload, size)) {
+		for (i = 0; va[i] == payload[i]; i++)
+			;
+		dev_warn(md->dev, "%s: memory at +%#x differs from the file, first at %#zx of %#zx\n",
+			 name, offset, i, size);
+		ret = -EILSEQ;
+	} else {
+		dev_info(md->dev, "%s: %#zx bytes at +%#x match\n", name, size,
+			 offset);
+	}
+	memunmap(va);
+	return ret;
+}
+
+static int mtk_md1_images(struct mtk_md1 *md, bool write)
+{
+	const struct {
+		const char *name;
+		u32 offset, len;
+	} extra[] = {
+		{ MTK_MD1_FW_DSP, md->image.dsp_offset, md->image.dsp_size },
+		{ MTK_MD1_FW_ARM7, md->image.arm7_offset, md->image.arm7_size },
+	};
+	unsigned int i;
+	int ret, error;
+
+	error = mtk_md1_image(md, "md1img", md->boot->fw, 0,
+			      md->image.image_size, write);
+	for (i = 0; i < ARRAY_SIZE(extra); i++) {
+		const struct firmware *fw;
+
+		if (!extra[i].offset)
+			continue;
+		ret = request_firmware(&fw, extra[i].name, md->dev);
+		if (!ret) {
+			ret = mtk_md1_image(md, extra[i].name, fw,
+					    extra[i].offset, extra[i].len, write);
+			release_firmware(fw);
+		}
+		if (ret && !error)
+			error = ret;
+	}
+	/* Order the image before anything the modem side can observe. */
+	wmb();
+	return error;
+}
+
+static int mtk_md1_boot_check(struct mtk_md1 *md)
+{
+	struct mtk_md1_boot *boot = md->boot;
+	const u8 *payload;
+	size_t size;
+	u32 range;
+	int ret;
+
+	ret = mtk_md1_image_payload(boot->fw->data, boot->fw->size, &payload, &size);
+	if (!ret)
+		ret = mtk_md1_parse_check_header(payload, size, &md->image);
+	if (ret) {
+		dev_err(md->dev, "invalid MD1 image\n");
+		return ret;
+	}
+	md->image_valid = true;
+	dev_info(md->dev, "image: memory %#x, raw %#x, DSP +%#x %#x, ARM7 +%#x %#x\n",
+		 md->image.mem_size, md->image.image_size, md->image.dsp_offset,
+		 md->image.dsp_size, md->image.arm7_offset, md->image.arm7_size);
+
+	mtk_md1_log_hw(md);
+
+	if (!md->image_mem)
+		md->image_mem = mtk_md1_find_ccci(md, md->image.mem_size, U64_MAX,
+						  MTK_MD1_REMAP_BANK_SIZE);
+	if (!md->shared_mem)
+		md->shared_mem = mtk_md1_find_ccci(md, MTK_MD1_SMEM_TOTAL,
+						   MTK_MD1_SMEM_TOTAL,
+						   MTK_MD1_MPU_ALIGN);
+	if (!md->image_mem || !md->shared_mem ||
+	    md->image_mem->size < md->image.mem_size ||
+	    !IS_ALIGNED(md->image_mem->base, MTK_MD1_REMAP_BANK_SIZE) ||
+	    md->shared_mem->size != MTK_MD1_SMEM_TOTAL) {
+		dev_err(md->dev, "no usable MD1 image and shared reservations\n");
+		return -ENODEV;
+	}
+	boot->image_no_map = region_intersects(md->image_mem->base,
+					       md->image_mem->size,
+					       IORESOURCE_SYSTEM_RAM,
+					       IORES_DESC_NONE) == REGION_DISJOINT;
+	dev_info(md->dev, "image reservation %pa+%pa (%s), shared %pa+%pa\n",
+		 &md->image_mem->base, &md->image_mem->size,
+		 boot->image_no_map ? "no-map" : "mapped",
+		 &md->shared_mem->base, &md->shared_mem->size);
+
+	ret = mtk_md1_check_initial_off(md);
+	if (ret)
+		return ret;
+
+	/* The bootloader protects the ROM region only when it loaded MD1. */
+	ret = mtk_md1_smc_read32(md, mtk_md1_mpu_range_reg(11), &range);
+	if (ret)
+		return ret;
+	boot->lk_loaded = range;
+	dev_info(md->dev, "bootloader %s MD1\n", range ? "loaded" : "did not load");
+	if (range)
+		mtk_md1_images(md, false);	/* stage 2 decides */
+	return 0;
+}
+
+/* Save a region in the next undo slot and program it. */
+static int mtk_md1_boot_protect(struct mtk_md1 *md, unsigned int region,
+				phys_addr_t start, u64 size, u32 attr)
+{
+	struct mtk_md1_boot *boot = md->boot;
+	int ret;
+
+	if (boot->mpu_used == ARRAY_SIZE(md->mpu_undo))
+		return -ENOSPC;
+	ret = mtk_md1_mpu_request(md, &md->mpu_undo[boot->mpu_used].request,
+				  region, mtk_md1_mpu_range_reg(region),
+				  mtk_md1_mpu_attr_reg(region), start,
+				  round_up(start + size, MTK_MD1_MPU_ALIGN) - 1,
+				  attr);
+	if (ret)
+		return ret;
+	ret = mtk_md1_mpu_program(md, boot->mpu_used++);
+	dev_info(md->dev, "EMI MPU region %u: %pa size %#llx attr %#x: %d\n",
+		 region, &start, size, attr, ret);
+	return ret;
+}
+
+static int mtk_md1_boot_protect_header(struct mtk_md1 *md, unsigned int index,
+				       u32 attr)
+{
+	return mtk_md1_boot_protect(md, mtk_md1_mpu_header[index].id,
+				    md->image_mem->base +
+				    md->image.region[index].offset,
+				    md->image.region[index].size, attr);
+}
+
+static int mtk_md1_boot_memory(struct mtk_md1 *md)
+{
+	struct mtk_md1_boot *boot = md->boot;
+	phys_addr_t smem = md->shared_mem->base;
+	u32 translated, selector;
+	unsigned int i;
+	int ret;
+
+	ret = md->ops->read32(md, MTK_MD1_INFRA_BASE + MTK_MD1_INFRA_LPAE,
+			      &selector);
+	if (ret)
+		return ret;
+	md->plan.emi_offset = selector & MTK_MD1_DDR_4GB_SUPPORT ?
+			      0 : MTK_MD1_DRAM_OFFSET;
+
+	ret = mtk_md1_translate_address(md, md->image_mem->base, &translated);
+	if (!ret)
+		ret = mtk_md1_pack_remap(translated, &md->plan.remap[0]);
+	if (!ret)
+		ret = mtk_md1_translate_address(md, round_down(smem, MTK_MD1_REMAP_BANK_SIZE),
+						&translated);
+	if (!ret)
+		ret = mtk_md1_pack_remap(translated, &md->plan.remap[2]);
+	if (ret)
+		return ret;
+
+	if (region_intersects(smem, MTK_MD1_SMEM_TOTAL, IORESOURCE_SYSTEM_RAM,
+			      IORES_DESC_NONE) != REGION_DISJOINT) {
+		dev_err(md->dev, "shared reservation must be no-map\n");
+		return -EINVAL;
+	}
+	boot->smem = memremap(smem, 2 * MTK_MD1_SMEM_SIZE, MEMREMAP_WC);
+	if (!boot->smem)
+		return -ENOMEM;
+	memset(boot->smem, 0, 2 * MTK_MD1_SMEM_SIZE);
+
+	if (boot->lk_loaded) {
+		ret = mtk_md1_images(md, false);
+		if (ret == -EILSEQ && mtk_md1_trust_lk_image)
+			ret = 0;
+		if (ret)
+			return ret;
+	} else {
+		/* Never write where another owner has set up protection. */
+		for (i = 1; i < MTK_MD1_REGION_COUNT; i++) {
+			unsigned int reg = mtk_md1_mpu_range_reg(mtk_md1_mpu_header[i].id);
+			u32 range;
+
+			ret = mtk_md1_smc_read32(md, reg, &range);
+			if (ret)
+				return ret;
+			if (range)
+				return -EBUSY;
+		}
+		if (!boot->image_no_map) {
+			dev_err(md->dev, "loading needs a no-map image reservation\n");
+			return -EINVAL;
+		}
+		ret = mtk_md1_images(md, true);
+		if (ret)
+			return ret;
+	}
+
+	/* vendor ccci_platform.c ccci_set_mem_remap(): INFRA 0x1300..0x1314. */
+	for (i = 0; i < 2; i++) {
+		ret = mtk_md1_change32(md, MTK_MD1_INFRA_BASE + MTK_MD1_BANK0_MAP0 + 4 * i,
+				       U32_MAX, md->plan.remap[i]);
+		if (!ret)
+			ret = mtk_md1_change32(md, MTK_MD1_INFRA_BASE +
+					       MTK_MD1_BANK4_MAP0 + 4 * i,
+					       U32_MAX, md->plan.remap[2 + i]);
+		if (ret)
+			return ret;
+	}
+
+	ret = mtk_md1_boot_protect(md, MTK_MD1_MPU_SHARED_ID, smem,
+				   MTK_MD1_SMEM_SIZE,
+				   MTK_MD1_MPU_SHARED_PERMISSION);
+	/* The bootloader has already done regions 10-12 and 14 itself. */
+	for (i = 0; !ret && !boot->lk_loaded && i < MTK_MD1_REGION_COUNT; i++) {
+		u32 attr = mtk_md1_header_attr(&md->image, i);
+
+		if (mtk_md1_mpu_header[i].id != MTK_MD1_MPU_FIRST_ID)
+			ret = mtk_md1_boot_protect_header(md, i, attr);
+	}
+	return ret;
+}
+
+/* vendor eccci/mt6797/ccci_platform.c:938. */
+static void mtk_md1_reset_ccif(struct mtk_md1_boot *boot)
+{
+	void __iomem *a = boot->win[MTK_MD1_WIN_CCIF_A];
+	void __iomem *b = boot->win[MTK_MD1_WIN_CCIF_B];
+	u32 busy = readl(a + MTK_CCIF_BUSY);
+	unsigned int ch;
+
+	for (ch = 0; ch < 16; ch++) {
+		if (!(busy & BIT(ch)))
+			continue;
+		writel(ch, a + MTK_CCIF_TCHNUM);
+		writel(ch, b + MTK_CCIF_TCHNUM);
+	}
+	writel(readl(b + MTK_CCIF_BUSY), a + MTK_CCIF_ACK);
+	writel(readl(a + MTK_CCIF_BUSY), b + MTK_CCIF_ACK);
+	memset_io(a + MTK_CCIF_SRAM, 0, MTK_CCIF_SRAM_SIZE);
+	memset_io(b + MTK_CCIF_SRAM, 0, MTK_CCIF_SRAM_SIZE);
+}
+
+static void mtk_md1_reset_cldma(struct mtk_md1 *md)
+{
+	regmap_write(md->infracfg, MTK_MD1_INFRA_AO_RST_SET, MTK_MD1_AO_RST_CLDMA);
+	regmap_write(md->infracfg, MTK_MD1_INFRA_AO_RST_CLR, MTK_MD1_AO_RST_CLDMA);
+	regmap_write(md->infracfg, MTK_MD1_INFRA_PD_RST_SET, MTK_MD1_PD_RST_CLDMA);
+	regmap_write(md->infracfg, MTK_MD1_INFRA_PD_RST_CLR, MTK_MD1_PD_RST_CLDMA);
+}
+
+/* The windows overlap their MD-side neighbours, so map without requesting. */
+static int mtk_md1_map_transport(struct mtk_md1 *md)
+{
+	static const char * const names[MTK_MD1_WIN_COUNT] = {
+		"ap-cldma-ao", "ap-cldma-pdn", "ap-ccif", "md-ccif",
+	};
+	struct platform_device *pdev = to_platform_device(md->dev);
+	unsigned int i;
+
+	for (i = 0; i < MTK_MD1_WIN_COUNT; i++) {
+		struct resource *res;
+
+		res = platform_get_resource_byname(pdev, IORESOURCE_MEM, names[i]);
+		if (!res)
+			return -EINVAL;
+		md->boot->win[i] = ioremap(res->start, resource_size(res));
+		if (!md->boot->win[i])
+			return -ENOMEM;
+	}
+	return 0;
+}
+
+static int mtk_md1_boot_power(struct mtk_md1 *md)
+{
+	static const int target_uv[] = { 1100000, 1000000 };	/* VSRAM, VMODEM */
+	static const unsigned int rail[] = { 0, 2 };
+	struct mtk_md1_boot *boot = md->boot;
+	unsigned int i, pll_undo;
+	int ret;
+
+	ret = mtk_md1_map_transport(md);
+	if (ret)
+		return ret;
+	/* Touching CCIF or CLDMA with its clock gated hangs the bus. */
+	ret = clk_bulk_prepare_enable(ARRAY_SIZE(boot->clks), boot->clks);
+	if (ret)
+		return ret;
+	boot->clocks_on = true;
+	dev_info(md->dev, "power: reset CCIF and CLDMA\n");
+	mtk_md1_reset_ccif(boot);
+	mtk_md1_reset_cldma(md);
+
+	if (!md->apmixed) {
+		struct regmap *map;
+
+		map = syscon_regmap_lookup_by_compatible("mediatek,mt6797-apmixedsys");
+		if (IS_ERR(map))
+			return PTR_ERR(map);
+		md->apmixed = map;
+	}
+
+	for (i = 0; i < ARRAY_SIZE(rail); i++) {
+		ret = regulator_get_voltage(md->rails[rail[i]].consumer);
+		if (ret < 0)
+			return ret;
+		boot->old_uv[i] = ret;
+	}
+	boot->powered = true;
+	dev_info(md->dev, "power: rails on\n");
+	ret = md->ops->rails_on(md);
+	if (ret)
+		return ret;
+	/* vendor cldma_platform.c:555-577 VOSEL_ON 0x50 and 0x40. */
+	for (i = 0; i < ARRAY_SIZE(rail); i++) {
+		ret = regulator_set_voltage(md->rails[rail[i]].consumer,
+					    target_uv[i], target_uv[i]);
+		if (ret)
+			return ret;
+		dev_info(md->dev, "%s: %d uV, was %d\n", md->rails[rail[i]].supply,
+			 regulator_get_voltage(md->rails[rail[i]].consumer),
+			 boot->old_uv[i]);
+	}
+	usleep_range(300, 400);
+
+	dev_info(md->dev, "power: clock buffers\n");
+	ret = mtk_md1_enable_rf_clock_buffer(md);
+	if (ret)
+		return ret;
+	dev_info(md->dev, "power: MTCMOS on\n");
+	ret = md->ops->mtcmos_on(md);
+	if (ret)
+		return ret;
+	dev_info(md->dev, "power: SRCCLKENA\n");
+	ret = mtk_md1_change32(md, MTK_MD1_INFRA_BASE + MTK_MD1_SRCCLKENA_TRAP,
+			       MTK_MD1_SRCCLKENA_MASK, MTK_MD1_SRCCLKENA_VALUE);
+	if (ret)
+		return ret;
+
+	ret = md->ops->map_pll(md);
+	if (ret)
+		return ret;
+	boot->pll_mapped = true;
+	dev_info(md->dev, "power: PLL\n");
+	pll_undo = md->undo_count;
+	ret = mtk_md1_pll_init(md);
+	/*
+	 * Powering MD1 off resets its own registers, and they must not be
+	 * touched after that: keep only the AP-side entries for rollback.
+	 */
+	for (i = pll_undo; i < md->undo_count; i++)
+		if (md->undo[i].addr < 0x20000000)
+			md->undo[pll_undo++] = md->undo[i];
+	md->undo_count = pll_undo;
+	if (ret)
+		return ret;
+
+	dev_info(md->dev, "power: watchdogs and EMI step registers\n");
+	/* MD1 is powered: its address space is reachable until MTCMOS off. */
+	ret = mtk_md1_poke(md, MTK_MD1_MD_WDT, MTK_MD1_MD_WDT_OFF);
+	if (!ret)
+		ret = mtk_md1_poke(md, MTK_MD1_L1_WDT, MTK_MD1_L1_WDT_OFF);
+	if (!ret)
+		ret = mtk_md1_poke(md, MTK_MD1_EMI_STEP_BUS, 0x7);
+	if (!ret)
+		ret = mtk_md1_poke(md, MTK_MD1_EMI_STEP_L1, 0x1);
+	if (!ret)
+		ret = mtk_md1_poke(md, MTK_MD1_EMI_STEP_L1, 0x81);
+	if (ret)
+		return ret;
+
+	return mtk_md1_boot_protect_header(md, 2, MTK_MD1_MPU_FIRST_PERMISSION);
+}
+
+static void mtk_md1_rx_arm(struct mtk_md1_gpd *gpd)
+{
+	gpd->len = 0;
+	/* The descriptor is complete before the engine may take it. */
+	dma_wmb();
+	gpd->flags = MTK_MD1_GPD_RX_INIT;
+}
+
+static void mtk_md1_cldma_set(void __iomem *reg, u32 bits)
+{
+	writel(readl(reg) | bits, reg);
+}
+
+/* vendor eccci/modem_cldma.c:1438 cldma_reset() and :1485 cldma_start(). */
+static int mtk_md1_cldma_start(struct mtk_md1 *md)
+{
+	struct mtk_md1_boot *boot = md->boot;
+	void __iomem *ao = boot->win[MTK_MD1_WIN_AO];
+	void __iomem *pdn = boot->win[MTK_MD1_WIN_PDN];
+	struct mtk_md1_dma *dma;
+	unsigned int q, i;
+	int ret;
+
+	ret = dma_set_mask_and_coherent(md->dev, DMA_BIT_MASK(32));
+	if (ret)
+		return ret;
+	dma = dma_alloc_coherent(md->dev, sizeof(*dma), &boot->dma_handle,
+				 GFP_KERNEL);
+	if (!dma)
+		return -ENOMEM;
+	boot->dma = dma;
+
+	for (q = 0; q < MTK_MD1_RXQ; q++) {
+		boot->rx_next[q] = 0;
+		for (i = 0; i < MTK_MD1_RXD; i++) {
+			struct mtk_md1_gpd *gpd = &dma->rx[q][i];
+			dma_addr_t next = boot->dma_handle +
+				offsetof(struct mtk_md1_dma, rx[q][0]) +
+				(i + 1) % MTK_MD1_RXD * sizeof(*gpd);
+
+			gpd->aux = cpu_to_le16(MTK_MD1_BUF);
+			gpd->next = cpu_to_le32(next);
+			gpd->data = cpu_to_le32(boot->dma_handle +
+				offsetof(struct mtk_md1_dma, rxbuf[q][i][0]));
+			mtk_md1_rx_arm(gpd);
+		}
+	}
+	dma->tx.flags = MTK_MD1_GPD_TX_INIT;
+	dma->tx.data = cpu_to_le32(boot->dma_handle +
+				   offsetof(struct mtk_md1_dma, txbuf));
+	dma->tx.next = cpu_to_le32(boot->dma_handle +
+				   offsetof(struct mtk_md1_dma, tx));
+
+	mtk_md1_cldma_set(ao + MTK_CLDMA_SO_CFG, 0x5);
+	mtk_md1_cldma_set(ao + MTK_CLDMA_BUS_CFG, 0x2);
+	writel(0, pdn + MTK_CLDMA_HPQR);
+	writel(0, pdn + MTK_CLDMA_UL_CHECKSUM);
+	writel(0, ao + MTK_CLDMA_SO_CHECKSUM);
+	mtk_md1_cldma_set(pdn + MTK_CLDMA_UL_CFG, 0x40);
+	mtk_md1_cldma_set(ao + MTK_CLDMA_SO_CFG, 0x40);
+	writel(0, ao + MTK_CLDMA_DEBUG_ID_EN);
+
+	writel(boot->dma_handle + offsetof(struct mtk_md1_dma, tx),
+	       pdn + MTK_CLDMA_UL_START_ADDR(0));
+	writel(boot->dma_handle + offsetof(struct mtk_md1_dma, tx),
+	       ao + MTK_CLDMA_UL_START_BK(0));
+	for (q = 0; q < MTK_MD1_RXQ; q++)
+		writel(boot->dma_handle + offsetof(struct mtk_md1_dma, rx[q][0]),
+		       ao + MTK_CLDMA_SO_START_ADDR(q));
+	boot->cldma_on = true;
+	writel(MTK_MD1_QMASK, pdn + MTK_CLDMA_SO_START_CMD);
+	readl(pdn + MTK_CLDMA_SO_START_CMD);
+	return 0;
+}
+
+static int mtk_md1_cldma_stop(struct mtk_md1 *md)
+{
+	struct mtk_md1_boot *boot = md->boot;
+	void __iomem *ao = boot->win[MTK_MD1_WIN_AO];
+	void __iomem *pdn = boot->win[MTK_MD1_WIN_PDN];
+	u32 ul, so;
+	unsigned int i;
+
+	for (i = 0; i < 1000; i++) {
+		writel(MTK_MD1_QMASK, pdn + MTK_CLDMA_UL_STOP_CMD);
+		writel(MTK_MD1_QMASK, pdn + MTK_CLDMA_SO_STOP_CMD);
+		ul = readl(pdn + MTK_CLDMA_UL_STATUS) & MTK_MD1_QMASK;
+		so = readl(ao + MTK_CLDMA_SO_STATUS) & MTK_MD1_QMASK;
+		if (!ul && !so)
+			break;
+		usleep_range(100, 200);
+	}
+	/* Reset in any case, then check that nothing is still running. */
+	mtk_md1_reset_cldma(md);
+	ul = readl(pdn + MTK_CLDMA_UL_STATUS) & MTK_MD1_QMASK;
+	so = readl(ao + MTK_CLDMA_SO_STATUS) & MTK_MD1_QMASK;
+	if (ul || so) {
+		dev_err(md->dev, "CLDMA still active (UL %#x, SO %#x): leaking its buffers\n",
+			ul, so);
+		return -EBUSY;
+	}
+	boot->cldma_on = false;
+	return 0;
+}
+
+static void mtk_md1_log_link(struct mtk_md1 *md)
+{
+	struct mtk_md1_boot *boot = md->boot;
+	void __iomem *stats = ioremap(MTK_MD1_BOOT_STATS, 8);
+
+	if (stats) {
+		dev_info(md->dev, "BOOT_STATS %#010x %#010x\n", readl(stats),
+			 readl(stats + 4));
+		iounmap(stats);
+	}
+	if (!boot->cldma_on)
+		return;
+	dev_info(md->dev, "CLDMA UL status %#x error %#x, SO status %#x error %#x\n",
+		 readl(boot->win[MTK_MD1_WIN_PDN] + MTK_CLDMA_UL_STATUS),
+		 readl(boot->win[MTK_MD1_WIN_PDN] + MTK_CLDMA_UL_ERROR),
+		 readl(boot->win[MTK_MD1_WIN_AO] + MTK_CLDMA_SO_STATUS),
+		 readl(boot->win[MTK_MD1_WIN_PDN] + MTK_CLDMA_SO_ERROR));
+	dev_info(md->dev, "CCIF busy: AP %#x, MD %#x\n",
+		 readl(boot->win[MTK_MD1_WIN_CCIF_A] + MTK_CCIF_BUSY),
+		 readl(boot->win[MTK_MD1_WIN_CCIF_B] + MTK_CCIF_BUSY));
+}
+
+static int mtk_md1_boot_release(struct mtk_md1 *md)
+{
+	int ret;
+
+	ret = mtk_md1_poke(md, MTK_MD1_BOOT_VECTOR_EN, 1);
+	if (!ret)
+		ret = mtk_md1_cldma_start(md);
+	if (!ret)
+		mtk_md1_log_link(md);
+	return ret;
+}
+
+/*
+ * Poll the receive queues until a control-channel message arrives.  Packets
+ * of other channels are only counted in the log: nothing serves them yet.
+ */
+static int mtk_md1_wait_control(struct mtk_md1 *md, u8 *out, size_t *out_len,
+				unsigned int timeout_ms)
+{
+	struct mtk_md1_boot *boot = md->boot;
+	unsigned long end = jiffies + msecs_to_jiffies(timeout_ms);
+
+	do {
+		bool idle = true;
+		unsigned int q;
+
+		for (q = 0; q < MTK_MD1_RXQ; q++) {
+			unsigned int i = boot->rx_next[q];
+			struct mtk_md1_gpd *gpd = &boot->dma->rx[q][i];
+			const struct mtk_md1_ccci_header *hdr;
+			u16 len, channel;
+			bool control;
+
+			if (READ_ONCE(gpd->flags) & MTK_MD1_GPD_HWO)
+				continue;
+			/* Read the data only after the engine gave it up. */
+			dma_rmb();
+			idle = false;
+			len = le16_to_cpu(gpd->len);
+			hdr = (const void *)boot->dma->rxbuf[q][i];
+			channel = len >= sizeof(*hdr) ?
+				  le16_to_cpu(hdr->channel) : U16_MAX;
+			control = !q && channel == MTK_CCCI_CONTROL_RX &&
+				  len <= MTK_MD1_BUF;
+			if (control) {
+				dev_info(md->dev, "rx control: len %u seq %#x data %#x %#x reserved %#x\n",
+					 len, le16_to_cpu(hdr->seq),
+					 le32_to_cpu(hdr->data[0]),
+					 le32_to_cpu(hdr->data[1]),
+					 le32_to_cpu(hdr->reserved));
+				memcpy(out, hdr, len);
+				*out_len = len;
+			} else {
+				dev_info(md->dev, "rx queue %u channel %u len %u (not served)\n",
+					 q, channel, len);
+			}
+			mtk_md1_rx_arm(gpd);
+			if (!(readl(boot->win[MTK_MD1_WIN_AO] + MTK_CLDMA_SO_STATUS) &
+			      BIT(q)))
+				writel(BIT(q), boot->win[MTK_MD1_WIN_PDN] +
+				       MTK_CLDMA_SO_RESUME_CMD);
+			boot->rx_next[q] = (i + 1) % MTK_MD1_RXD;
+			if (control)
+				return 0;
+		}
+		if (idle)
+			usleep_range(1000, 2000);
+		else
+			cond_resched();
+	} while (time_before(jiffies, end));
+
+	return -ETIMEDOUT;
+}
+
+static int mtk_md1_boot_hs1(struct mtk_md1 *md)
+{
+	const struct mtk_md1_ccci_header *hdr;
+	struct mtk_md1_md_query *query = &md->boot->query;
+	u8 *msg = kmalloc(MTK_MD1_BUF, GFP_KERNEL);
+	size_t len;
+	int ret;
+
+	if (!msg)
+		return -ENOMEM;
+	hdr = (const void *)msg;
+	do {
+		ret = mtk_md1_wait_control(md, msg, &len, 10000);
+		if (ret)
+			goto out;
+		if (le32_to_cpu(hdr->data[1]) == MTK_CCCI_MSG_EXCEPTION) {
+			ret = -EIO;
+			goto out;
+		}
+	} while (le32_to_cpu(hdr->data[1]) != MTK_CCCI_MSG_HS ||
+		 le32_to_cpu(hdr->reserved) != MTK_CCCI_HS_MAGIC);
+
+	/* vendor port_proxy.c:1636: a v2 modem appends its feature query. */
+	if (len != sizeof(*hdr) + sizeof(*query)) {
+		dev_err(md->dev, "HS1 without a feature query (len %zu)\n", len);
+		ret = -EPROTO;
+		goto out;
+	}
+	memcpy(query, msg + sizeof(*hdr), sizeof(*query));
+	if (le32_to_cpu(query->head) != MTK_CCCI_MD_PATTERN ||
+	    le32_to_cpu(query->tail) != MTK_CCCI_MD_PATTERN) {
+		ret = -EPROTO;
+		goto out;
+	}
+	dev_info(md->dev, "MD features: %*ph\n", 32, query->feature);
+	dev_info(md->dev, "MD features: %*ph\n", 32, query->feature + 32);
+out:
+	kfree(msg);
+	return ret;
+}
+
+static int mtk_md1_send_query(struct mtk_md1 *md,
+			      const struct mtk_md1_ap_query *query)
+{
+	struct mtk_md1_boot *boot = md->boot;
+	struct mtk_md1_dma *dma = boot->dma;
+	struct mtk_md1_ccci_header hdr = {
+		.data[1] = cpu_to_le32(sizeof(hdr) + sizeof(*query)),
+		.channel = cpu_to_le16(MTK_CCCI_CONTROL_TX),
+		.seq = cpu_to_le16(MTK_CCCI_SEQ_ASSERT),
+		.reserved = cpu_to_le32(MTK_CCCI_HS_MAGIC),
+	};
+	unsigned int i;
+
+	memcpy(dma->txbuf, &hdr, sizeof(hdr));
+	memcpy(dma->txbuf + sizeof(hdr), query, sizeof(*query));
+	dma->tx.len = cpu_to_le16(sizeof(hdr) + sizeof(*query));
+	dma->tx.tail = cpu_to_le16(1 << 8);
+	/* Buffer and length are visible before ownership moves. */
+	dma_wmb();
+	dma->tx.flags = MTK_MD1_GPD_TX_INIT | MTK_MD1_GPD_HWO;
+	/* Ownership is visible before the engine is started. */
+	wmb();
+	writel(BIT(0), boot->win[MTK_MD1_WIN_PDN] + MTK_CLDMA_UL_START_CMD);
+	readl(boot->win[MTK_MD1_WIN_PDN] + MTK_CLDMA_UL_START_CMD);
+
+	for (i = 0; i < 100; i++) {
+		if (!(READ_ONCE(dma->tx.flags) & MTK_MD1_GPD_HWO))
+			return 0;
+		usleep_range(1000, 2000);
+	}
+	dev_err(md->dev, "HS2 message was not sent\n");
+	return -ETIMEDOUT;
+}
+
+static int mtk_md1_boot_hs2(struct mtk_md1 *md)
+{
+	struct mtk_md1_boot *boot = md->boot;
+	phys_addr_t smem = md->shared_mem->base;
+	u32 offset = round_down(smem, MTK_MD1_REMAP_BANK_SIZE) -
+		     MTK_MD1_DRAM_OFFSET;
+	const struct mtk_md1_rt_params params = {
+		.smem = smem - offset,
+		.md13 = smem + MTK_MD1_SMEM_SIZE - offset,
+		.image = md->image_mem->base,
+		.image_size = md->image.image_size,
+		.random = get_random_u32(),
+		.seconds = ktime_get_real_seconds(),
+	};
+	struct mtk_md1_ap_query query = {
+		.head = cpu_to_le32(MTK_CCCI_AP_PATTERN),
+		.feature[1] = 1 << 4,
+		.share_memory_support = cpu_to_le32(1),
+		.ap_rt_addr = cpu_to_le32(params.smem + MTK_MD1_SMEM_RUNTIME),
+		.ap_rt_size = cpu_to_le32(MTK_MD1_RT_SIZE),
+		.md_rt_addr = cpu_to_le32(params.smem + MTK_MD1_SMEM_RUNTIME +
+					  MTK_MD1_RT_SIZE),
+		.md_rt_size = cpu_to_le32(MTK_MD1_RT_SIZE),
+		.mpu_start = cpu_to_le32(params.smem),
+		.mpu_size = cpu_to_le32(2 * MTK_MD1_SMEM_SIZE),
+		.tail = cpu_to_le32(MTK_CCCI_AP_PATTERN),
+	};
+	u32 attr = mtk_md1_header_attr(&md->image, 2);
+	struct mtk_md1_mpu_outcome outcome;
+	const struct mtk_md1_ccci_header *hdr;
+	unsigned int i;
+	size_t len;
+	u8 *msg;
+	int ret;
+
+	msg = kmalloc(MTK_MD1_BUF, GFP_KERNEL);
+	if (!msg)
+		return -ENOMEM;
+	hdr = (const void *)msg;
+
+	ret = mtk_md1_build_runtime(boot->query.feature, &params, msg);
+	if (ret < 0) {
+		dev_err(md->dev, "the modem requires a feature the AP lacks\n");
+		goto out;
+	}
+	dev_info(md->dev, "runtime data: %d bytes\n", ret);
+
+	/*
+	 * Second-stage protection of the region programmed last in stage 3; its
+	 * saved undo values stay those from before stage 3.
+	 */
+	for (i = 0; i < boot->mpu_used; i++) {
+		struct mtk_md1_mpu_request *request = &md->mpu_undo[i].request;
+
+		if (request->region != MTK_MD1_MPU_FIRST_ID)
+			continue;
+		request->attr = attr;
+		ret = mtk_md1_mpu_set(md, request, &outcome);
+		dev_info(md->dev, "EMI MPU region %u second stage attr %#x: %d\n",
+			 request->region, attr, ret);
+		if (ret)
+			goto out;
+	}
+
+	ret = mtk_md1_build_runtime(boot->query.feature, &params,
+				    boot->smem + MTK_MD1_SMEM_RUNTIME);
+	if (ret < 0)
+		goto out;
+	/* The runtime data is in memory before the modem is told about it. */
+	wmb();
+	ret = mtk_md1_send_query(md, &query);
+	if (ret)
+		goto out;
+
+	do {
+		/*
+		 * The modem may want its file server before it reports ready.
+		 * Without one, a timeout here with "not served" lines is the
+		 * expected result.
+		 */
+		ret = mtk_md1_wait_control(md, msg, &len, 10000);
+		if (ret)
+			goto out;
+		if (le32_to_cpu(hdr->data[1]) == MTK_CCCI_MSG_EXCEPTION) {
+			ret = -EIO;
+			goto out;
+		}
+	} while (le32_to_cpu(hdr->data[1]) != MTK_CCCI_MSG_HS ||
+		 le32_to_cpu(hdr->reserved) == MTK_CCCI_HS_MAGIC);
+out:
+	kfree(msg);
+	return ret;
+}
+
+/*
+ * Undo whatever the stages did, in the order that is safe: stop DMA, power MD1
+ * off, and only then give back its memory map and protection.
+ */
+static int mtk_md1_boot_unwind(struct mtk_md1 *md)
+{
+	struct mtk_md1_boot *boot = md->boot;
+	static const unsigned int rail[] = { 0, 2 };
+	unsigned int i;
+	int ret = 0;
+
+	if (boot->cldma_on)
+		ret = mtk_md1_cldma_stop(md);
+	if (boot->pll_mapped) {
+		md->ops->unmap_pll(md);
+		boot->pll_mapped = false;
+	}
+	if (boot->powered) {
+		int off = md->ops->power_off(md);
+
+		dev_info(md->dev, "MD1 power off: %d\n", off);
+		if (off) {
+			/* MD1 may still run: leave its protection in place. */
+			boot->dead = true;
+			return off;
+		}
+		for (i = 0; i < ARRAY_SIZE(rail); i++)
+			regulator_set_voltage(md->rails[rail[i]].consumer,
+					      boot->old_uv[i], boot->old_uv[i]);
+		boot->powered = false;
+	}
+	i = mtk_md1_rollback_mmio(md);
+	if (i && !ret)
+		ret = i;
+	while (boot->mpu_used) {
+		int err = mtk_md1_mpu_restore(md, --boot->mpu_used);
+
+		if (err && !ret)
+			ret = err;
+	}
+	if (boot->dma && !boot->cldma_on) {
+		dma_free_coherent(md->dev, sizeof(*boot->dma), boot->dma,
+				  boot->dma_handle);
+		boot->dma = NULL;
+	}
+	if (boot->smem) {
+		memunmap(boot->smem);
+		boot->smem = NULL;
+	}
+	if (boot->clocks_on && !boot->cldma_on) {
+		clk_bulk_disable_unprepare(ARRAY_SIZE(boot->clks), boot->clks);
+		boot->clocks_on = false;
+	}
+	for (i = 0; i < MTK_MD1_WIN_COUNT; i++) {
+		if (boot->win[i])
+			iounmap(boot->win[i]);
+		boot->win[i] = NULL;
+	}
+	if (ret)
+		boot->dead = true;
+	boot->active = false;
+	return ret;
+}
+
+static int mtk_md1_rproc_load(struct rproc *rproc, const struct firmware *fw)
+{
+	struct mtk_md1 *md = dev_get_drvdata(rproc->dev.parent);
+
+	md->boot->fw = fw;
+	return 0;
+}
+
+static int mtk_md1_rproc_start(struct rproc *rproc)
+{
+	static int (* const steps[])(struct mtk_md1 *md) = {
+		mtk_md1_boot_check, mtk_md1_boot_memory, mtk_md1_boot_power,
+		mtk_md1_boot_release, mtk_md1_boot_hs1, mtk_md1_boot_hs2,
+	};
+	struct mtk_md1 *md = dev_get_drvdata(rproc->dev.parent);
+	struct mtk_md1_boot *boot = md->boot;
+	int last = READ_ONCE(mtk_md1_stage);
+	int stage, ret = 0;
+
+	if (last < MTK_MD1_BOOT_CHECK || last > MTK_MD1_BOOT_HS2) {
+		dev_err(md->dev, "stage=%d: set 1..6 to allow a start\n", last);
+		return -EPERM;
+	}
+
+	mutex_lock(&md->power_lock);
+	if (boot->dead) {
+		ret = -EIO;
+		goto unlock;
+	}
+	boot->active = true;
+	md->undo_count = 0;
+	memset(md->mpu_undo, 0, sizeof(md->mpu_undo));
+
+	for (stage = 1; stage <= last; stage++) {
+		dev_info(md->dev, "stage %d (%s): start\n", stage,
+			 mtk_md1_stage_names[stage]);
+		ret = steps[stage - 1](md);
+		if (ret) {
+			dev_err(md->dev, "stage %d (%s): failed: %d\n", stage,
+				mtk_md1_stage_names[stage], ret);
+			if (stage > MTK_MD1_BOOT_POWER)
+				mtk_md1_log_link(md);
+			mtk_md1_boot_unwind(md);
+			goto unlock;
+		}
+		dev_info(md->dev, "stage %d (%s): ok\n", stage,
+			 mtk_md1_stage_names[stage]);
+	}
+	dev_info(md->dev, "holding after stage %d; stop the remoteproc to undo\n",
+		 last);
+unlock:
+	boot->fw = NULL;
+	mutex_unlock(&md->power_lock);
+	return ret;
+}
+
+static int mtk_md1_rproc_stop(struct rproc *rproc)
+{
+	struct mtk_md1 *md = dev_get_drvdata(rproc->dev.parent);
+	int ret;
+
+	mutex_lock(&md->power_lock);
+	ret = mtk_md1_boot_unwind(md);
+	mutex_unlock(&md->power_lock);
+	dev_info(md->dev, "stopped: %d\n", ret);
+	return ret;
+}
+
+static const struct rproc_ops mtk_md1_rproc_ops = {
+	.load = mtk_md1_rproc_load,
+	.start = mtk_md1_rproc_start,
+	.stop = mtk_md1_rproc_stop,
+};
+
+static int mtk_md1_boot_register(struct mtk_md1 *md, const char *firmware)
+{
+	struct mtk_md1_boot *boot;
+	struct rproc *rproc;
+	unsigned int i;
+	int ret;
+
+	boot = devm_kzalloc(md->dev, sizeof(*boot), GFP_KERNEL);
+	if (!boot)
+		return -ENOMEM;
+	md->boot = boot;
+	for (i = 0; i < ARRAY_SIZE(boot->clks); i++)
+		boot->clks[i].id = mtk_md1_clock_names[i];
+	ret = devm_clk_bulk_get(md->dev, ARRAY_SIZE(boot->clks), boot->clks);
+	if (ret)
+		return ret;
+
+	rproc = devm_rproc_alloc(md->dev, "mt6797-md1", &mtk_md1_rproc_ops,
+				 firmware, 0);
+	if (!rproc)
+		return -ENOMEM;
+	rproc->auto_boot = false;
+	md->rproc = rproc;
+	return devm_rproc_add(md->dev, rproc);
+}
+
+/* A suspend would cut clocks and rails under a running modem. */
+static int mtk_md1_suspend(struct device *dev)
+{
+	struct mtk_md1 *md = dev_get_drvdata(dev);
+
+	return md->boot->active ? -EBUSY : 0;
+}
+
+static DEFINE_SIMPLE_DEV_PM_OPS(mtk_md1_pm_ops, mtk_md1_suspend, NULL);
+
+static void mtk_md1_shutdown(struct platform_device *pdev)
+{
+	struct mtk_md1 *md = platform_get_drvdata(pdev);
+
+	if (md->boot->active)
+		rproc_shutdown(md->rproc);
+}
+
 static int mtk_md1_probe(struct platform_device *pdev)
 {
 	static const char * const supplies[] = { "vsram-md", "vmd1", "vmodem" };
@@ -1577,8 +3014,15 @@ static int mtk_md1_probe(struct platform_device *pdev)
 			return ret;
 	}
 
-	dev_info(md->dev,
-		 "MD1 foundation ready only; no boot release, AT port or data path\n");
+	if (of_property_read_string(md->dev->of_node, "firmware-name",
+				    &firmware_name))
+		firmware_name = MTK_MD1_FW_IMG;
+	ret = mtk_md1_boot_register(md, firmware_name);
+	if (ret)
+		return dev_err_probe(md->dev, ret, "cannot register the remoteproc\n");
+
+	dev_info(md->dev, "ready, stage=%d; no AT port or data path\n",
+		 mtk_md1_stage);
 	return 0;
 }
 
@@ -1590,9 +3034,11 @@ MODULE_DEVICE_TABLE(of, mtk_md1_of_match);
 
 static struct platform_driver mtk_md1_driver = {
 	.probe = mtk_md1_probe,
+	.shutdown = mtk_md1_shutdown,
 	.driver = {
 		.name = "mt6797-md1",
 		.of_match_table = mtk_md1_of_match,
+		.pm = pm_sleep_ptr(&mtk_md1_pm_ops),
 	},
 };
 module_platform_driver(mtk_md1_driver);
@@ -2655,7 +4101,54 @@ static void mtk_md1_stage_power_failure_test(struct kunit *test)
 	mtk_md1_test_expect_restored(test, ctx);
 }
 
+static void mtk_md1_mpu_register_test(struct kunit *test)
+{
+	/* vendor emi_mpu.h: MPUH, MPUL_2ND, MPUF2, MPUJ2_2ND, MPUE2 and MPUI2. */
+	KUNIT_EXPECT_EQ(test, 0x198U, mtk_md1_mpu_range_reg(7));
+	KUNIT_EXPECT_EQ(test, 0x1bcU, mtk_md1_mpu_attr_reg(7));
+	KUNIT_EXPECT_EQ(test, 0x288U, mtk_md1_mpu_range_reg(13));
+	KUNIT_EXPECT_EQ(test, 0x2acU, mtk_md1_mpu_attr_reg(13));
+	KUNIT_EXPECT_EQ(test, 0x2a0U, mtk_md1_mpu_attr_reg(8));
+	KUNIT_EXPECT_EQ(test, 0x2a4U, mtk_md1_mpu_attr_reg(12));
+}
+
+static void mtk_md1_header_attr_test(struct kunit *test)
+{
+	/* 0xf is out of range, so every domain takes the vendor default. */
+	struct mtk_md1_image_info image = {
+		.domain_attr = { U32_MAX, U32_MAX, U32_MAX },
+	};
+
+	KUNIT_EXPECT_EQ(test, 0x0016db64U, mtk_md1_header_attr(&image, 2));
+	/* Domain 1 of header region 2 overridden with 1. */
+	image.domain_attr[1] = 0xfffff1ff;
+	KUNIT_EXPECT_EQ(test, 0x0016db4cU, mtk_md1_header_attr(&image, 2));
+}
+
+static void mtk_md1_runtime_data_test(struct kunit *test)
+{
+	const struct mtk_md1_rt_params params = { .smem = 0x40000000 };
+	u8 feature[MTK_CCCI_FEATURES] = { };
+	u8 *out = kunit_kzalloc(test, MTK_MD1_RT_SIZE, GFP_KERNEL);
+
+	KUNIT_ASSERT_NOT_NULL(test, out);
+	/* Nothing requested: 64 empty 8-byte entries. */
+	KUNIT_EXPECT_EQ(test, 512, mtk_md1_build_runtime(feature, &params, out));
+	/* Exception memory required: its address and size follow entry 1. */
+	feature[1] = MTK_CCCI_MUST;
+	KUNIT_EXPECT_EQ(test, 520, mtk_md1_build_runtime(feature, &params, out));
+	KUNIT_EXPECT_EQ(test, 0x40000000U, get_unaligned_le32(out + 16));
+	KUNIT_EXPECT_EQ(test, 0x10000U, get_unaligned_le32(out + 20));
+	/* A required feature the AP does not offer is fatal. */
+	feature[15] = MTK_CCCI_MUST;
+	KUNIT_EXPECT_EQ(test, -EOPNOTSUPP,
+			mtk_md1_build_runtime(feature, &params, out));
+}
+
 static struct kunit_case mtk_md1_test_cases[] = {
+	KUNIT_CASE(mtk_md1_mpu_register_test),
+	KUNIT_CASE(mtk_md1_header_attr_test),
+	KUNIT_CASE(mtk_md1_runtime_data_test),
 	KUNIT_CASE(mtk_md1_image_parser_test),
 	KUNIT_CASE(mtk_md1_image_reject_test),
 	KUNIT_CASE(mtk_md1_stage_disabled_test),
@@ -2683,5 +4176,8 @@ static struct kunit_suite mtk_md1_test_suite = {
 kunit_test_suite(mtk_md1_test_suite);
 #endif
 
-MODULE_DESCRIPTION("MediaTek MT6797 MD1 resource and bounded power foundations");
+MODULE_FIRMWARE(MTK_MD1_FW_IMG);
+MODULE_FIRMWARE(MTK_MD1_FW_DSP);
+MODULE_FIRMWARE(MTK_MD1_FW_ARM7);
+MODULE_DESCRIPTION("MediaTek MT6797 MD1 modem staged boot");
 MODULE_LICENSE("GPL");
