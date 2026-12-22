@@ -197,16 +197,22 @@ static int s5kgw1p_power_on(struct device *dev)
 		return ret;
 	usleep_range(1000, 1500);
 
+	/*
+	 * Stock order and delays: release reset, 10 ms, MCLK, then 2 ms from
+	 * the vendor sensor-module power sequence plus 11 ms that the vendor
+	 * kernel adds (MCLK to I2C timing) before the first access.
+	 */
+	gpiod_set_value_cansleep(s->reset_gpio, 0);	/* release reset */
+	usleep_range(10000, 11000);
+
 	ret = clk_prepare_enable(s->clk);
 	if (ret)
 		goto err_reg;
-	usleep_range(1000, 1500);
-
-	gpiod_set_value_cansleep(s->reset_gpio, 0);	/* release reset */
-	usleep_range(10000, 11000);
+	usleep_range(13000, 14000);
 	return 0;
 
 err_reg:
+	gpiod_set_value_cansleep(s->reset_gpio, 1);
 	regulator_bulk_disable(S5KGW1P_NUM_SUPPLIES, s->supplies);
 	return ret;
 }
