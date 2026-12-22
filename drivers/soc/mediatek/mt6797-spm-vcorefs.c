@@ -116,6 +116,14 @@
 #define SPM_PASR_DPD_1			0x634
 #define SPM_PASR_DPD_2			0x638
 
+/*
+ * The CPU DVFS processor (vendor "CSPM", second SPM-like block): the program
+ * takes two of its hardware semaphores, mt6797/mt_cpufreq_hybrid.c:282-293.
+ */
+#define DVFSP_POWERON_CONFIG_EN		0x000
+#define DVFSP_SEMA1_M0			0x420
+#define DVFSP_SEMA2_M0			0x430
+
 /* INFRACFG_AO 4 GiB mode */
 #define INFRA_MISC			0xf00
 #define  INFRA_MISC_4GB_MODE		BIT(13)
@@ -204,7 +212,7 @@ static const struct vcorefs_grade {
 
 enum {
 	CLK_DRAMC_A, CLK_DRAMC_B, CLK_AXI, CLK_AXI_LOW, CLK_AXI_LOW_PARENT,
-	VCOREFS_NUM_CLKS
+	CLK_DVFSP2, VCOREFS_NUM_CLKS
 };
 
 struct vcorefs {
@@ -214,6 +222,7 @@ struct vcorefs {
 	void __iomem *ddrphy;
 	void __iomem *emi;
 	void __iomem *pwrap;
+	void __iomem *dvfsp;
 	struct clk_bulk_data clks[VCOREFS_NUM_CLKS];
 	struct clk *axi_boot;
 	phys_addr_t dummy_read[2];
@@ -691,6 +700,33 @@ unlock:
 }
 
 /*
+ * The program spins until it gets these semaphores, with whatever it gated on
+ * the way still gated, and it does not enable writes to the block itself. The
+ * vendor kernel does that at boot (mt6797/mt_eem.c:6495). Check here, before
+ * anything is started, that they can be taken.
+ */
+static int vcorefs_check_sema(struct vcorefs *vc)
+{
+	static const u16 sema[] = { DVFSP_SEMA1_M0, DVFSP_SEMA2_M0 };
+	unsigned int i;
+
+	writel(SPM_REGWR_CFG_KEY | BIT(0),
+	       vc->dvfsp + DVFSP_POWERON_CONFIG_EN);
+	for (i = 0; i < ARRAY_SIZE(sema); i++) {
+		/* writing 1 requests a free semaphore or releases a held one */
+		writel(1, vc->dvfsp + sema[i]);
+		if (!(readl(vc->dvfsp + sema[i]) & BIT(0))) {
+			dev_err(vc->spm.dev,
+				"DVFS processor semaphore %#x is not free\n",
+				sema[i]);
+			return -EBUSY;
+		}
+		writel(1, vc->dvfsp + sema[i]);
+	}
+	return 0;
+}
+
+/*
  * Load the program and start it: spm.c spm_register_init(), then
  * vcorefs.c __go_to_vcore_dvfs() with its default pwr_ctrl. It starts with
  * the high level requested.
@@ -700,6 +736,9 @@ static int vcorefs_start(struct vcorefs *vc)
 	u32 con1, con0, val, shuffle, i;
 	int ret;
 
+	ret = vcorefs_check_sema(vc);
+	if (ret)
+		return ret;
 	ret = vcorefs_prepare_pmic(vc);
 	if (ret)
 		return ret;
@@ -1072,8 +1111,10 @@ static int vcorefs_get_resources(struct platform_device *pdev,
 {
 	static const char * const clk_names[VCOREFS_NUM_CLKS] = {
 		"dramc-a", "dramc-b", "axi", "axi-low", "axi-low-parent",
+		"dvfsp2",
 	};
 	struct device *dev = &pdev->dev;
+	struct resource *res;
 	unsigned int i;
 	int ret;
 
@@ -1104,6 +1145,13 @@ static int vcorefs_get_resources(struct platform_device *pdev,
 	vc->pwrap = vcorefs_iomap_phandle(dev, "mediatek,pwrap");
 	if (!vc->pwrap)
 		return -ENODEV;
+	/* shared with its other semaphore users, so not requested */
+	res = platform_get_resource_byname(pdev, IORESOURCE_MEM, "dvfsp");
+	if (!res)
+		return -ENODEV;
+	vc->dvfsp = devm_ioremap(dev, res->start, resource_size(res));
+	if (!vc->dvfsp)
+		return -ENOMEM;
 
 	vcorefs_find_dummy_read(vc);
 	return vcorefs_get_pmic(vc);
