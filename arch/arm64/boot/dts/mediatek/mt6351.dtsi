@@ -4,6 +4,8 @@
  * The interrupt line is board wiring and belongs in the board file.
  */
 
+#include <dt-bindings/iio/adc/mediatek,mt6351-auxadc.h>
+
 &pwrap {
 	status = "okay";
 
@@ -64,6 +66,11 @@
 					reg = <0x6 0x2>;
 				};
 			};
+		};
+
+		voltage-monitor {
+			compatible = "mediatek,mt6351-lbat";
+			io-channels = <&pmic_adc MT6351_AUXADC_BATADC>;
 		};
 
 		power-controller {
