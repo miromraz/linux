@@ -1286,6 +1286,12 @@
 	};
 };
 
+/* does nothing until the mt6797-spm module is loaded with mode=N */
+&vcorefs {
+	mediatek,pmic = <&pmic>;
+	status = "okay";
+};
+
 &pio {
 	/*
 	 * Static data-path routing for the right USB-C port (ON Semi
