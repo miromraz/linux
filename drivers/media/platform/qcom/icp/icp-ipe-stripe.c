@@ -463,6 +463,7 @@ static void ipe_stripe_set(struct ipe_stripe *stripe,
 	s32 hnr_x = (s32)base_fetch_start - (s32)(width / 2) + 2;
 	s32 hnr_y = -(s32)(height / 2) + 2;
 	unsigned int i;
+	s32 lnr_x;
 
 	ipe_range_set(&stripe->pixels[0], anr_start, anr_end - 1);
 	ipe_range_set(&stripe->pixels[4], start, end - 1);
@@ -492,7 +493,16 @@ static void ipe_stripe_set(struct ipe_stripe *stripe,
 			cpu_to_le16(ext_start > tf_margin + anr ? ext_start - tf_margin - anr : 0);
 		stripe->horizontal.anr.lnr_start = cpu_to_le16(anr_start);
 	}
+	/*
+	 * The first radius of the ANR lens noise reduction, in half size pixels.
+	 * It runs in the last filter of the pass, whose own margin is that of
+	 * the pass with the others bypassed.
+	 */
+	lnr_x = anr && anr_start ? anr_start + IPE_STRIPE_ANR_BYPASS_MARGIN : 0;
+	stripe->horizontal.anr.log_start = cpu_to_le32(params->anr_lnr_start[0] +
+						       lnr_x / 2 * params->anr_lnr_scale);
 	stripe->anr.x = stripe->horizontal.anr;
+	stripe->anr.y.log_start = cpu_to_le32(params->anr_lnr_start[1]);
 	stripe->tf.refinement_start_x = cpu_to_le16(1);
 	stripe->tf.refinement_blocks_x = cpu_to_le16(1);
 	stripe->tf.refinement_start_index = cpu_to_le16(-1);
@@ -579,6 +589,7 @@ int icp_ipe_stripe_generate_params(void *data, size_t capacity, u32 width, u32 h
 	header->work_pixels = cpu_to_le32(info->work_pixels);
 	ipe_axis_set(&pass->vertical, height, height, 0, 0, 0, height,
 		     profile->cell_y, true, false, false, false);
+	pass->vertical.anr.log_start = cpu_to_le32(params->anr_lnr_start[1]);
 	if (params->flags & ICP_IPE_STRIPE_TF) {
 		pass->vertical.tf_motion = pass->vertical.tf_image;
 		ipe_range_set(&pass->vertical.crop[0], 0, height - 1);
