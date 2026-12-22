@@ -935,6 +935,7 @@ static void mtk_jpeg_enc_device_run(void *priv)
 
 	src_buf = v4l2_m2m_next_src_buf(ctx->fh.m2m_ctx);
 	dst_buf = v4l2_m2m_next_dst_buf(ctx->fh.m2m_ctx);
+	v4l2_m2m_buf_copy_metadata(src_buf, dst_buf);
 
 	ret = pm_runtime_resume_and_get(jpeg->dev);
 	if (ret < 0)
@@ -1004,6 +1005,8 @@ static void mtk_jpeg_dec_device_run(void *priv)
 		v4l2_m2m_job_finish(jpeg->m2m_dev, ctx->fh.m2m_ctx);
 		return;
 	}
+
+	v4l2_m2m_buf_copy_metadata(src_buf, dst_buf);
 
 	ret = pm_runtime_resume_and_get(jpeg->dev);
 	if (ret < 0)
