@@ -1137,6 +1137,8 @@ static void mtk_jpeg_set_default_params(struct mtk_jpeg_ctx *ctx)
 	q->pix_mp.width = MTK_JPEG_MIN_WIDTH;
 	q->pix_mp.height = MTK_JPEG_MIN_HEIGHT;
 	mtk_jpeg_try_fmt_mplane(&q->pix_mp, q->fmt);
+	q->enc_crop_rect.width = q->pix_mp.width;
+	q->enc_crop_rect.height = q->pix_mp.height;
 
 	q = &ctx->cap_q;
 	q->fmt = mtk_jpeg_find_format(jpeg->variant->formats,
