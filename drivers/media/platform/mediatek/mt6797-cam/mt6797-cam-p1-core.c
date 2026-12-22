@@ -155,6 +155,7 @@ struct cam_node {
 struct cam_geometry {
 	const struct cam_format *fmt;
 	u32 width, height;		/* TG */
+	struct v4l2_rect crop;		/* of the TG frame, for RRZO */
 	u32 rrzo_width, rrzo_height;
 	u32 awb_x, awb_y, awb_w, awb_h;
 	u32 flk_x, flk_y, flk_w, flk_h;
@@ -420,19 +421,20 @@ static void cam_pipe_config(struct mt6797_cam *cam)
 static void cam_rrz_config(struct mt6797_cam *cam)
 {
 	const struct cam_geometry *geo = &cam->geo;
+	const struct v4l2_rect *crop = &geo->crop;
 	u32 ow = geo->rrzo_width, oh = geo->rrzo_height;
 
 	writel(CAM_RRZ_CTL_EN |
-	       FIELD_PREP(CAM_RRZ_CTL_COEF_H, cam_rrz_coef(geo->width, ow)) |
-	       FIELD_PREP(CAM_RRZ_CTL_COEF_V, cam_rrz_coef(geo->height, oh)),
+	       FIELD_PREP(CAM_RRZ_CTL_COEF_H, cam_rrz_coef(crop->width, ow)) |
+	       FIELD_PREP(CAM_RRZ_CTL_COEF_V, cam_rrz_coef(crop->height, oh)),
 	       cam->base + CAM_RRZ_CTL);
 	writel(geo->width | geo->height << 16, cam->base + CAM_RRZ_IN_IMG);
 	writel(ow | oh << 16, cam->base + CAM_RRZ_OUT_IMG);
-	writel(cam_rrz_step(geo->width, ow), cam->base + CAM_RRZ_HORI_STEP);
-	writel(cam_rrz_step(geo->height, oh), cam->base + CAM_RRZ_VERT_STEP);
-	writel(0, cam->base + CAM_RRZ_HORI_INT_OFST);
+	writel(cam_rrz_step(crop->width, ow), cam->base + CAM_RRZ_HORI_STEP);
+	writel(cam_rrz_step(crop->height, oh), cam->base + CAM_RRZ_VERT_STEP);
+	writel(crop->left, cam->base + CAM_RRZ_HORI_INT_OFST);
 	writel(0, cam->base + CAM_RRZ_HORI_SUB_OFST);
-	writel(0, cam->base + CAM_RRZ_VERT_INT_OFST);
+	writel(crop->top, cam->base + CAM_RRZ_VERT_INT_OFST);
 	writel(0, cam->base + CAM_RRZ_VERT_SUB_OFST);
 	writel((ow - 1) << 16, cam->base + CAM_RMX_CROP);
 	writel(oh, cam->base + CAM_RMX_VSIZE);
@@ -895,6 +897,7 @@ static int cam_get_geometry(struct mt6797_cam *cam)
 	fmt = v4l2_subdev_state_get_format(state, CAM_PAD_RRZO);
 	geo->rrzo_width = fmt->width;
 	geo->rrzo_height = fmt->height;
+	geo->crop = *v4l2_subdev_state_get_crop(state, CAM_PAD_RRZO);
 	v4l2_subdev_unlock_state(state);
 
 	if (!geo->fmt)
@@ -1462,6 +1465,8 @@ static int cam_init_state(struct v4l2_subdev *sd,
 	*v4l2_subdev_state_get_format(state, CAM_PAD_SINK) = cam_default_fmt;
 	*v4l2_subdev_state_get_format(state, CAM_PAD_IMGO) = cam_default_fmt;
 	*v4l2_subdev_state_get_format(state, CAM_PAD_RRZO) = cam_default_fmt;
+	*v4l2_subdev_state_get_crop(state, CAM_PAD_RRZO) =
+		(struct v4l2_rect){ 0, 0, CAM_MAX_WIDTH, CAM_MAX_HEIGHT };
 	*v4l2_subdev_state_get_format(state, CAM_PAD_STATS) = cam_stats_fmt;
 	*v4l2_subdev_state_get_format(state, CAM_PAD_PARAMS) = cam_stats_fmt;
 	return 0;
@@ -1498,6 +1503,7 @@ static int cam_enum_frame_size(struct v4l2_subdev *sd,
 			       struct v4l2_subdev_frame_size_enum *fse)
 {
 	const struct v4l2_mbus_framefmt *sink;
+	const struct v4l2_rect *crop;
 
 	if (fse->index)
 		return -EINVAL;
@@ -1524,8 +1530,11 @@ static int cam_enum_frame_size(struct v4l2_subdev *sd,
 			fse->min_width = sink->width;
 			fse->min_height = sink->height;
 		} else {
-			fse->min_width = ALIGN(DIV_ROUND_UP(sink->width, 4), 2);
-			fse->min_height = ALIGN(DIV_ROUND_UP(sink->height, 4), 2);
+			crop = v4l2_subdev_state_get_crop(state, CAM_PAD_RRZO);
+			fse->min_width = ALIGN(DIV_ROUND_UP(crop->width, 4), 2);
+			fse->max_width = crop->width;
+			fse->min_height = ALIGN(DIV_ROUND_UP(crop->height, 4), 2);
+			fse->max_height = crop->height;
 		}
 		return 0;
 	}
@@ -1536,14 +1545,14 @@ static int cam_enum_frame_size(struct v4l2_subdev *sd,
  * filter coefficient below that.
  */
 static void cam_rrzo_clamp(struct v4l2_mbus_framefmt *fmt,
-			   const struct v4l2_mbus_framefmt *sink)
+			   const struct v4l2_rect *crop, u32 code)
 {
 	fmt->width = clamp_t(u32, ALIGN_DOWN(fmt->width, 2),
-			     ALIGN(DIV_ROUND_UP(sink->width, 4), 2), sink->width);
+			     ALIGN(DIV_ROUND_UP(crop->width, 4), 2), crop->width);
 	fmt->height = clamp_t(u32, ALIGN_DOWN(fmt->height, 2),
-			      ALIGN(DIV_ROUND_UP(sink->height, 4), 2),
-			      sink->height);
-	fmt->code = sink->code;
+			      ALIGN(DIV_ROUND_UP(crop->height, 4), 2),
+			      crop->height);
+	fmt->code = code;
 	fmt->field = V4L2_FIELD_NONE;
 	fmt->colorspace = V4L2_COLORSPACE_RAW;
 	fmt->ycbcr_enc = V4L2_YCBCR_ENC_DEFAULT;
@@ -1559,6 +1568,7 @@ static int cam_set_fmt(struct v4l2_subdev *sd,
 	struct mt6797_cam *cam = sd_to_cam(sd);
 	struct v4l2_mbus_framefmt *format = &fmt->format;
 	struct v4l2_mbus_framefmt *sink;
+	struct v4l2_rect *crop;
 
 	/* Queued parameters were checked against the frame size. */
 	if (fmt->which == V4L2_SUBDEV_FORMAT_ACTIVE &&
@@ -1567,6 +1577,7 @@ static int cam_set_fmt(struct v4l2_subdev *sd,
 		return -EBUSY;
 
 	sink = v4l2_subdev_state_get_format(state, CAM_PAD_SINK);
+	crop = v4l2_subdev_state_get_crop(state, CAM_PAD_RRZO);
 
 	switch (fmt->pad) {
 	case CAM_PAD_SINK:
@@ -1582,12 +1593,13 @@ static int cam_set_fmt(struct v4l2_subdev *sd,
 		format->quantization = V4L2_QUANTIZATION_DEFAULT;
 		format->xfer_func = V4L2_XFER_FUNC_DEFAULT;
 		*sink = *format;
-		/* IMGO is the full frame; RRZO starts unscaled. */
+		/* IMGO is the full frame; RRZO starts uncropped and unscaled. */
 		*v4l2_subdev_state_get_format(state, CAM_PAD_IMGO) = *format;
 		*v4l2_subdev_state_get_format(state, CAM_PAD_RRZO) = *format;
+		*crop = (struct v4l2_rect){ 0, 0, sink->width, sink->height };
 		return 0;
 	case CAM_PAD_RRZO:
-		cam_rrzo_clamp(format, sink);
+		cam_rrzo_clamp(format, crop, sink->code);
 		*v4l2_subdev_state_get_format(state, CAM_PAD_RRZO) = *format;
 		return 0;
 	default:
@@ -1595,11 +1607,70 @@ static int cam_set_fmt(struct v4l2_subdev *sd,
 	}
 }
 
+/* RRZ cuts the crop rectangle out of the sink's frame before it scales. */
+static int cam_get_selection(struct v4l2_subdev *sd,
+			     const struct v4l2_subdev_client_info *ci,
+			     struct v4l2_subdev_state *state,
+			     struct v4l2_subdev_selection *sel)
+{
+	const struct v4l2_mbus_framefmt *sink;
+
+	if (sel->pad != CAM_PAD_RRZO)
+		return -EINVAL;
+
+	switch (sel->target) {
+	case V4L2_SEL_TGT_CROP:
+		sel->r = *v4l2_subdev_state_get_crop(state, CAM_PAD_RRZO);
+		return 0;
+	case V4L2_SEL_TGT_CROP_DEFAULT:
+	case V4L2_SEL_TGT_CROP_BOUNDS:
+		sink = v4l2_subdev_state_get_format(state, CAM_PAD_SINK);
+		sel->r = (struct v4l2_rect){ 0, 0, sink->width, sink->height };
+		return 0;
+	default:
+		return -EINVAL;
+	}
+}
+
+static int cam_set_selection(struct v4l2_subdev *sd,
+			     const struct v4l2_subdev_client_info *ci,
+			     struct v4l2_subdev_state *state,
+			     struct v4l2_subdev_selection *sel)
+{
+	const struct v4l2_mbus_framefmt *sink;
+	struct v4l2_mbus_framefmt *format;
+	struct v4l2_rect *r = &sel->r;
+
+	if (sel->pad != CAM_PAD_RRZO || sel->target != V4L2_SEL_TGT_CROP)
+		return -EINVAL;
+	if (sel->which == V4L2_SUBDEV_FORMAT_ACTIVE &&
+	    media_entity_is_streaming(&sd->entity))
+		return -EBUSY;
+
+	/* Even positions keep the Bayer order. */
+	sink = v4l2_subdev_state_get_format(state, CAM_PAD_SINK);
+	r->width = clamp_t(u32, ALIGN_DOWN(r->width, 2), CAM_MIN_WIDTH,
+			   sink->width);
+	r->height = clamp_t(u32, ALIGN_DOWN(r->height, 2), CAM_MIN_HEIGHT,
+			    sink->height);
+	r->left = clamp_t(s32, r->left, 0, sink->width - r->width) & ~1;
+	r->top = clamp_t(s32, r->top, 0, sink->height - r->height) & ~1;
+	*v4l2_subdev_state_get_crop(state, CAM_PAD_RRZO) = *r;
+
+	/* RRZO starts unscaled again. */
+	format = v4l2_subdev_state_get_format(state, CAM_PAD_RRZO);
+	format->width = r->width;
+	format->height = r->height;
+	return 0;
+}
+
 static const struct v4l2_subdev_pad_ops cam_pad_ops = {
 	.enum_mbus_code = cam_enum_mbus_code,
 	.enum_frame_size = cam_enum_frame_size,
 	.get_fmt = v4l2_subdev_get_fmt,
 	.set_fmt = cam_set_fmt,
+	.get_selection = cam_get_selection,
+	.set_selection = cam_set_selection,
 	.link_validate = v4l2_subdev_link_validate_default,
 };
 
