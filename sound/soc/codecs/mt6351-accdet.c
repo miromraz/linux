@@ -58,6 +58,7 @@
 #define MT6351_ACCDET_CON12		0x0f5e
 #define MT6351_ACCDET_CON14		0x0f62
 #define MT6351_ACCDET_CON15		0x0f64
+#define MT6351_ACCDET_CON19		0x0f6a
 
 /* MT6351_TOP_CKPDN_CON2: accessory detection clock gate */
 #define ACCDET_CK_PDN			BIT(9)
@@ -84,6 +85,11 @@
 /* MT6351_ACCDET_CON14: comparator A/B state */
 #define ACCDET_STATE_AB_SHIFT		6
 #define ACCDET_STATE_AB_MASK		0x03
+/*
+ * MT6351_ACCDET_CON19: debounced level of the EINT input
+ * (ACCDET_EINT_MEM_IN in the vendor upmu_hw.h)
+ */
+#define ACCDET_EINT_MEM_IN		BIT(10)
 /* MT6351_ACCDET_CON15: EINT (plug) PWM and debounce control */
 #define ACCDET_EINT_DEB_MASK		(0x07 << 4)
 #define ACCDET_EINT_DEB_IN		0x60	/* 256 ms, wait for plug-in */
@@ -316,7 +322,18 @@ static void mt6351_accdet_handle_eint(struct mt6351_accdet *priv)
 	unsigned int val;
 	int ret;
 
-	priv->plugged = !priv->plugged;
+	/*
+	 * Take the state from the input level instead of counting interrupts,
+	 * so that a bounce or a swap during suspend cannot invert it.
+	 */
+	ret = regmap_read(priv->regmap, MT6351_ACCDET_CON19, &val);
+	if (ret)
+		priv->plugged = !priv->plugged;
+	else
+		priv->plugged = !!(val & ACCDET_EINT_MEM_IN) ==
+				!!priv->data.eint_pol;
+	dev_dbg(priv->dev, "EINT: plugged %d\n", priv->plugged);
+
 	ret = mt6351_accdet_arm_eint(priv);
 	if (ret)
 		dev_err(priv->dev, "failed to arm the EINT: %d\n", ret);
