@@ -480,13 +480,14 @@
 	 * The little cluster shares one FY/M/L frequency table (mask 0xffad),
 	 * with SB separate. Vproc is the DA9214 buck A rail; Vsram is the CPU
 	 * SRAM LDO (cpu_sram, constrained 1.15-1.20 V). The top entries now
-	 * reach 1.15 V and so need the SRAM LDO (mem-supply) for Vsram to track
-	 * Vproc. Nominally Vsram >= Vproc + 100 mV (min_volt_shift); at the
-	 * 1.20 V Vsram ceiling the 1.15 V top OPP narrows that to 50 mV, as in
-	 * the vendor driver, which clamps Vsram at MAX_VSRAM = 1.20 V and lets
-	 * Vproc approach it. Entries stop above the point where a /4 post
-	 * divider would be needed (no CKDIV model yet). A numeric suffix on an
-	 * OPP node name only keeps duplicate frequencies unique; the active
+	 * reach 1.20 V and so need the SRAM LDO (mem-supply) for Vsram to track
+	 * Vproc. Nominally Vsram >= Vproc + 100 mV (min_volt_shift); the 1.20 V
+	 * Vsram ceiling narrows that above 1.10 V, down to nothing at the top
+	 * OPPs, as in the vendor driver, which clamps Vsram at MAX_VSRAM =
+	 * 1.20 V and lets Vproc (at most MAX_VPROC_VOLT = 1.20 V) reach it.
+	 * Entries stop above the point where a /4 post divider would be needed
+	 * (no CKDIV model yet). A numeric suffix on an OPP node name only keeps
+	 * duplicate frequencies unique; the active
 	 * OPP is chosen by opp-supported-hw.
 	 */
 	cluster0_opp: opp-table-cluster0 {
@@ -496,9 +497,18 @@
 		/*
 		 * FY / M / L bins (shared little-cluster table). The entries
 		 * above the fixed-LDO 1.09 V level need the CPU SRAM LDO
-		 * (mem-supply) for Vsram tracking; the top entry is 1.15 V, the
-		 * ceiling of this table.
+		 * (mem-supply) for Vsram tracking.
 		 */
+		opp-1391000000 {
+			opp-hz = /bits/ 64 <1391000000>;
+			opp-microvolt = <1200000>;
+			opp-supported-hw = <0xffad>;
+		};
+		opp-1339000000 {
+			opp-hz = /bits/ 64 <1339000000>;
+			opp-microvolt = <1180000>;
+			opp-supported-hw = <0xffad>;
+		};
 		opp-1287000000 {
 			opp-hz = /bits/ 64 <1287000000>;
 			opp-microvolt = <1150000>;
@@ -551,6 +561,21 @@
 		};
 
 		/* SB bin */
+		opp-1547000000-1 {
+			opp-hz = /bits/ 64 <1547000000>;
+			opp-microvolt = <1200000>;
+			opp-supported-hw = <0x0052>;
+		};
+		opp-1495000000-1 {
+			opp-hz = /bits/ 64 <1495000000>;
+			opp-microvolt = <1190000>;
+			opp-supported-hw = <0x0052>;
+		};
+		opp-1443000000-1 {
+			opp-hz = /bits/ 64 <1443000000>;
+			opp-microvolt = <1170000>;
+			opp-supported-hw = <0x0052>;
+		};
 		opp-1391000000-1 {
 			opp-hz = /bits/ 64 <1391000000>;
 			opp-microvolt = <1150000>;
@@ -610,8 +635,18 @@
 		/*
 		 * FY / M bins (shared big-cluster table). As for the little
 		 * cluster, the entries above the fixed-LDO 1.09 V level need the
-		 * CPU SRAM LDO for Vsram tracking; the top entry is 1.15 V.
+		 * CPU SRAM LDO for Vsram tracking.
 		 */
+		opp-1846000000 {
+			opp-hz = /bits/ 64 <1846000000>;
+			opp-microvolt = <1200000>;
+			opp-supported-hw = <0x7fad>;
+		};
+		opp-1781000000 {
+			opp-hz = /bits/ 64 <1781000000>;
+			opp-microvolt = <1180000>;
+			opp-supported-hw = <0x7fad>;
+		};
 		opp-1703000000 {
 			opp-hz = /bits/ 64 <1703000000>;
 			opp-microvolt = <1150000>;
@@ -674,6 +709,21 @@
 		};
 
 		/* SB bin */
+		opp-2002000000-1 {
+			opp-hz = /bits/ 64 <2002000000>;
+			opp-microvolt = <1200000>;
+			opp-supported-hw = <0x0052>;
+		};
+		opp-1950000000-1 {
+			opp-hz = /bits/ 64 <1950000000>;
+			opp-microvolt = <1190000>;
+			opp-supported-hw = <0x0052>;
+		};
+		opp-1885000000-1 {
+			opp-hz = /bits/ 64 <1885000000>;
+			opp-microvolt = <1170000>;
+			opp-supported-hw = <0x0052>;
+		};
 		opp-1820000000-1 {
 			opp-hz = /bits/ 64 <1820000000>;
 			opp-microvolt = <1150000>;
@@ -731,12 +781,31 @@
 		};
 
 		/*
-		 * L bin: the vendor VPROC1_L column pins every L-bin cluster OPP
-		 * at 1.09 V, so they are pinned here too. The CCI is on the same
-		 * buck A rail but is now its own devfreq consumer, with Vsram on
-		 * the CPU SRAM LDO, so it holds the rail at its own frequency's
-		 * voltage rather than depending on the cluster or the board floor.
+		 * L bin: the entries up to 1274 MHz are all pinned at 1.09 V,
+		 * above the vendor VPROC1_L value for the lower ones, so that
+		 * the rail also covers the CCI. The entries above 1274 MHz take
+		 * the vendor voltages.
 		 */
+		opp-1599000000-2 {
+			opp-hz = /bits/ 64 <1599000000>;
+			opp-microvolt = <1200000>;
+			opp-supported-hw = <0x8000>;
+		};
+		opp-1534000000-2 {
+			opp-hz = /bits/ 64 <1534000000>;
+			opp-microvolt = <1180000>;
+			opp-supported-hw = <0x8000>;
+		};
+		opp-1456000000-2 {
+			opp-hz = /bits/ 64 <1456000000>;
+			opp-microvolt = <1150000>;
+			opp-supported-hw = <0x8000>;
+		};
+		opp-1378000000-2 {
+			opp-hz = /bits/ 64 <1378000000>;
+			opp-microvolt = <1130000>;
+			opp-supported-hw = <0x8000>;
+		};
 		opp-1274000000-2 {
 			opp-hz = /bits/ 64 <1274000000>;
 			opp-microvolt = <1090000>;
@@ -937,8 +1006,8 @@
 	 * two Cortex-A53 clusters; making it a devfreq consumer lets it hold
 	 * that rail at the voltage its own frequency needs, instead of the
 	 * board pinning a fixed floor. Vsram here is the CPU SRAM LDO (cpu_sram,
-	 * tracked 1.15-1.20 V), not the fixed B SRAM LDO; entries take the vendor
-	 * CCI-table voltages (up to 1.09 V) and stop
+	 * tracked 1.15-1.20 V), not the Cortex-A72 SRAM LDO; entries take the
+	 * vendor CCI-table voltages and stop
 	 * near 500 MHz, below which the CCI PLL would need a /4 post divider the
 	 * MCUMIXED clock driver does not model. opp-supported-hw groups the
 	 * efuse func codes per bin, as in the cluster tables (FY/M, SB and the
@@ -949,6 +1018,26 @@
 		opp-shared;
 
 		/* FY / M bins (shared CCI table) */
+		opp-923000000 {
+			opp-hz = /bits/ 64 <923000000>;
+			opp-microvolt = <1200000>;
+			opp-supported-hw = <0x7fad>;
+		};
+		opp-884000000 {
+			opp-hz = /bits/ 64 <884000000>;
+			opp-microvolt = <1180000>;
+			opp-supported-hw = <0x7fad>;
+		};
+		opp-858000000 {
+			opp-hz = /bits/ 64 <858000000>;
+			opp-microvolt = <1150000>;
+			opp-supported-hw = <0x7fad>;
+		};
+		opp-819000000 {
+			opp-hz = /bits/ 64 <819000000>;
+			opp-microvolt = <1130000>;
+			opp-supported-hw = <0x7fad>;
+		};
 		opp-754000000 {
 			opp-hz = /bits/ 64 <754000000>;
 			opp-microvolt = <1090000>;
@@ -976,6 +1065,41 @@
 		};
 
 		/* SB bin */
+		opp-988000000-1 {
+			opp-hz = /bits/ 64 <988000000>;
+			opp-microvolt = <1200000>;
+			opp-supported-hw = <0x0052>;
+		};
+		opp-975000000-1 {
+			opp-hz = /bits/ 64 <975000000>;
+			opp-microvolt = <1190000>;
+			opp-supported-hw = <0x0052>;
+		};
+		opp-936000000-1 {
+			opp-hz = /bits/ 64 <936000000>;
+			opp-microvolt = <1170000>;
+			opp-supported-hw = <0x0052>;
+		};
+		opp-910000000-1 {
+			opp-hz = /bits/ 64 <910000000>;
+			opp-microvolt = <1150000>;
+			opp-supported-hw = <0x0052>;
+		};
+		opp-884000000-1 {
+			opp-hz = /bits/ 64 <884000000>;
+			opp-microvolt = <1140000>;
+			opp-supported-hw = <0x0052>;
+		};
+		opp-845000000-1 {
+			opp-hz = /bits/ 64 <845000000>;
+			opp-microvolt = <1130000>;
+			opp-supported-hw = <0x0052>;
+		};
+		opp-819000000-1 {
+			opp-hz = /bits/ 64 <819000000>;
+			opp-microvolt = <1100000>;
+			opp-supported-hw = <0x0052>;
+		};
 		opp-754000000-1 {
 			opp-hz = /bits/ 64 <754000000>;
 			opp-microvolt = <1070000>;
@@ -998,6 +1122,26 @@
 		};
 
 		/* L bin (CCI_L on the VPROC1_L column) */
+		opp-806000000-2 {
+			opp-hz = /bits/ 64 <806000000>;
+			opp-microvolt = <1200000>;
+			opp-supported-hw = <0x8000>;
+		};
+		opp-767000000-2 {
+			opp-hz = /bits/ 64 <767000000>;
+			opp-microvolt = <1180000>;
+			opp-supported-hw = <0x8000>;
+		};
+		opp-728000000-2 {
+			opp-hz = /bits/ 64 <728000000>;
+			opp-microvolt = <1150000>;
+			opp-supported-hw = <0x8000>;
+		};
+		opp-689000000-2 {
+			opp-hz = /bits/ 64 <689000000>;
+			opp-microvolt = <1130000>;
+			opp-supported-hw = <0x8000>;
+		};
 		opp-637000000-2 {
 			opp-hz = /bits/ 64 <637000000>;
 			opp-microvolt = <1090000>;
