@@ -17514,6 +17514,13 @@ F:	drivers/media/platform/mediatek/mt6797-cam/
 F:	include/uapi/linux/media/mediatek/mt6797-dip-config.h
 F:	include/uapi/linux/media/mediatek/mt6797-isp-config.h
 
+MEDIATEK MT6797 VCORE AND DRAM SCALING DRIVER
+M:	miromraz <mraz.miro@seznam.cz>
+L:	linux-pm@vger.kernel.org
+L:	linux-mediatek@lists.infradead.org (moderated for non-subscribers)
+S:	Maintained
+F:	Documentation/devicetree/bindings/soc/mediatek/mediatek,mt6797-vcorefs.yaml
+
 MEDIATEK MT76 WIRELESS LAN DRIVER
 M:	Felix Fietkau <nbd@nbd.name>
 M:	Lorenzo Bianconi <lorenzo@kernel.org>
