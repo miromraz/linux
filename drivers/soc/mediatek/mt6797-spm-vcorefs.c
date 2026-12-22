@@ -176,6 +176,11 @@
 
 enum { MODE_OFF, MODE_READ, MODE_VERIFY, MODE_RUN_FIXED, MODE_RUN };
 
+static unsigned int halt_mask;
+module_param(halt_mask, uint, 0444);
+MODULE_PARM_DESC(halt_mask,
+		 "TEST: DVFS halt sources to honour (1 DISP1, 2 DISP0, 4 ISP; vendor 7)");
+
 static int mode;
 module_param(mode, int, 0444);
 MODULE_PARM_DESC(mode,
@@ -846,7 +851,8 @@ static int vcorefs_start(struct vcorefs *vc)
 	 * none through: the panel may flicker during a switch.
 	 */
 	spm_wr(vc, SPM_SRC2_MASK, CPU_MD_EMI_DVFS_REQ_PROT_DIS |
-	       CPU_MD_DVFS_REQ_MERGE_MASK_B);
+	       CPU_MD_DVFS_REQ_MERGE_MASK_B |
+	       (halt_mask & DVFS_HALT_MASK_B));
 	spm_rmw(vc, SPM_CLK_CON, CC_SRCLKENA_MASK_0 | SPM_LOCK_INFRA_DCM, 0);
 	for (i = SPM_WFI_EN_FIRST; i <= SPM_WFI_EN_LAST; i += 4)
 		spm_wr(vc, i, 0);
