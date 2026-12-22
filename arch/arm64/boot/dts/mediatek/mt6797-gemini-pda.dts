@@ -1293,7 +1293,7 @@
 	};
 };
 
-/* does nothing until the mt6797-spm module is loaded with mode=N */
+/* the mt6797-spm module raises the DRAM to its top rate when it loads */
 &vcorefs {
 	mediatek,pmic = <&pmic>;
 	status = "okay";
