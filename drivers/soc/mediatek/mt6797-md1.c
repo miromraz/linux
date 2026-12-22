@@ -145,8 +145,8 @@ static const char * const mtk_md1_clock_names[] = {
 #define MTK_MD1_BUSL2DCM_CON3		0x198
 
 /* ATF include/bl31/services/sip_svc.h:85-90 and drivers/emi/emi_mpu.c. */
-#define MTK_SIP_KERNEL_EMIMPU_READ	0x82000208
-#define MTK_SIP_KERNEL_EMIMPU_SET	0x82000209
+#define MTK_SIP_KERNEL_EMIMPU_READ	0xc2000208
+#define MTK_SIP_KERNEL_EMIMPU_SET	0xc2000209
 #define MTK_MD1_MPU_SHARED_ID		7
 #define MTK_MD1_MPU_FIRST_ID		13
 #define MTK_MD1_MPU_SHARED_RANGE	0x198
@@ -900,7 +900,8 @@ static int mtk_md1_map_pll(struct mtk_md1 *md)
 static void mtk_md1_hw_smc(struct mtk_md1 *md, u32 function, u64 arg0,
 			   u64 arg1, u64 arg2, struct arm_smccc_res *res)
 {
-	arm_smccc_1_1_invoke(function, arg0, arg1, arg2, res);
+	/* The PSCI 0.2 firmware gives the arm_smccc_1_1 calls no conduit */
+	arm_smccc_smc(function, arg0, arg1, arg2, 0, 0, 0, 0, res);
 }
 
 static void mtk_md1_hw_udelay(struct mtk_md1 *md, unsigned int us)
