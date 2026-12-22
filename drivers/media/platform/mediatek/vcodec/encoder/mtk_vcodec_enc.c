@@ -1098,8 +1098,7 @@ static int mtk_venc_encode_header(void *priv)
 	}
 	src_buf = v4l2_m2m_next_src_buf(ctx->m2m_ctx);
 	if (src_buf) {
-		dst_buf->vb2_buf.timestamp = src_buf->vb2_buf.timestamp;
-		dst_buf->timecode = src_buf->timecode;
+		v4l2_m2m_buf_copy_metadata(src_buf, dst_buf);
 	} else {
 		mtk_v4l2_venc_err(ctx, "No timestamp for the header buffer.");
 	}
@@ -1214,6 +1213,7 @@ static void mtk_venc_worker(struct work_struct *work)
 		};
 
 		vb2_set_plane_payload(&dst_buf->vb2_buf, 0, 0);
+		dst_buf->field = V4L2_FIELD_NONE;
 		dst_buf->flags |= V4L2_BUF_FLAG_LAST;
 		v4l2_m2m_buf_done(dst_buf, VB2_BUF_STATE_DONE);
 		v4l2_event_queue_fh(&ctx->fh, &eos_event);
@@ -1240,8 +1240,7 @@ static void mtk_venc_worker(struct work_struct *work)
 	ret = venc_if_encode(ctx, VENC_START_OPT_ENCODE_FRAME,
 			     &frm_buf, &bs_buf, &enc_result);
 
-	dst_buf->vb2_buf.timestamp = src_buf->vb2_buf.timestamp;
-	dst_buf->timecode = src_buf->timecode;
+	v4l2_m2m_buf_copy_metadata(src_buf, dst_buf);
 
 	if (enc_result.is_key_frm)
 		dst_buf->flags |= V4L2_BUF_FLAG_KEYFRAME;
