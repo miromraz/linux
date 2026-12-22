@@ -116,6 +116,7 @@
 #define MSDC_CFG_HS400_CK_MODE_EXTRA  BIT(22)	/* RW */
 #define MSDC_CFG_CKDIV_EXTRA    GENMASK(19, 8)	/* RW */
 #define MSDC_CFG_CKMOD_EXTRA    GENMASK(21, 20)	/* RW */
+#define MSDC_CFG_START_BIT      GENMASK(24, 23)	/* RW */
 
 /* MSDC_IOCON mask */
 #define MSDC_IOCON_SDR104CKS    BIT(0)	/* RW */
@@ -337,6 +338,9 @@
 #define PAD_CMD_RD_RXDLY_SEL    BIT(11)		/* RW */
 #define PAD_CMD_TX_DLY          GENMASK(16, 12)	/* RW */
 
+/* PAD_CMD_TUNE mask */
+#define PAD_CMD_TUNE_TXDLY	GENMASK(10, 6)	/* RW */
+
 /* EMMC50_PAD_DS_TUNE mask */
 #define PAD_DS_DLY_SEL		BIT(16)	/* RW */
 #define PAD_DS_DLY2_SEL		BIT(15)	/* RW */
@@ -436,6 +440,7 @@ struct mtk_mmc_compatible {
 	u8 clk_div_bits;
 	bool recheck_sdio_irq;
 	bool hs400_tune; /* only used for MT8173 */
+	bool hs400_mt6797; /* needs extra settings while in HS400 */
 	bool needs_top_base;
 	u32 pad_tune_reg;
 	bool async_fifo;
@@ -584,6 +589,7 @@ static const struct mtk_mmc_compatible mt6797_compat = {
 	.clk_div_bits = 12,
 	.recheck_sdio_irq = false,
 	.hs400_tune = false,
+	.hs400_mt6797 = true,
 	.pad_tune_reg = MSDC_PAD_TUNE0,
 	.async_fifo = true,
 	.data_tune = true,
@@ -1020,6 +1026,25 @@ static void msdc_new_tx_setting(struct msdc_host *host)
 	writel(val, host->top_base + LOOP_TEST_CONTROL);
 }
 
+/*
+ * The values are the ones the vendor kernel uses. Outside HS400 they go back
+ * to what msdc_init_hw() leaves behind.
+ */
+static void msdc_set_mt6797_hs400(struct msdc_host *host, bool hs400)
+{
+	/* CMD response and write CRC status enable delay */
+	u32 sts_delay = hs400 ? 5 : 2;
+
+	sdr_set_field(host->base + MSDC_PATCH_BIT2, MSDC_PB2_RESPSTSENSEL,
+		      sts_delay);
+	sdr_set_field(host->base + MSDC_PATCH_BIT2, MSDC_PB2_CRCSTSENSEL,
+		      sts_delay);
+	/* In HS400 read data starts on either edge */
+	sdr_set_field(host->base + MSDC_CFG, MSDC_CFG_START_BIT, hs400 ? 2 : 0);
+	sdr_set_field(host->base + PAD_CMD_TUNE, PAD_CMD_TUNE_TXDLY,
+		      hs400 ? 9 : 0);
+}
+
 static void msdc_set_mclk(struct msdc_host *host, unsigned char timing, u32 hz)
 {
 	struct mmc_host *mmc = mmc_from_priv(host);
@@ -1145,6 +1170,8 @@ static void msdc_set_mclk(struct msdc_host *host, unsigned char timing, u32 hz)
 		}
 	}
 
+	if (host->dev_comp->hs400_mt6797)
+		msdc_set_mt6797_hs400(host, timing == MMC_TIMING_MMC_HS400);
 	if (timing == MMC_TIMING_MMC_HS400 &&
 	    host->dev_comp->hs400_tune)
 		sdr_set_field(host->base + tune_reg,
