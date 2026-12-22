@@ -127,7 +127,6 @@
 #define PP_IQ_SRAM_32BIT	0x504
 #define PP_UNK_9C0		0x9c0	/* 0xe00 for lossless frames */
 
-#define VP9_TIMEOUT_MS		100
 #define VP9_SCALE_ONE		BIT(14)	/* reference scale factor of 1.0 */
 
 /* VP9 VLD: bit reader, bool decoder, header registers, probability SRAM */
@@ -1487,7 +1486,7 @@ static int vp9_decode_frame(struct vdec_vp9_hal_inst *inst,
 		goto out;
 
 	if (mtk_vcodec_wait_for_done_ctx(inst->ctx, MTK_INST_IRQ_RECEIVED,
-					 VP9_TIMEOUT_MS, MTK_VDEC_CORE)) {
+					 WAIT_INTR_TIMEOUT_MS, MTK_VDEC_CORE)) {
 		err = -ETIMEDOUT;
 		goto out;
 	}
