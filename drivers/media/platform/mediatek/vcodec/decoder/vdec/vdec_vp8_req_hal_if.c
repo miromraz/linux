@@ -485,9 +485,7 @@ static int vp8_replay_header(struct vdec_vp8_hal_inst *inst,
 	int err;
 
 	if (key) {
-		err = vp8_literal_eq(inst, 1, 0, "color_space");
-		if (err)
-			return err;
+		vp8_literal(inst, 1);		/* color_space */
 		inst->clamping = vp8_literal(inst, 1);
 	}
 
