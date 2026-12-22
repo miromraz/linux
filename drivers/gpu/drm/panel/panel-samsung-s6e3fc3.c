@@ -28,6 +28,9 @@ struct panel_info {
 	struct regulator_bulk_data supplies[2];
 
 	bool enabled;
+	/* fingerprint HBM level, 0 = normal; under the backlight's update_lock */
+	unsigned int mask_brightness;
+	int vrefresh;
 };
 
 struct panel_desc {
@@ -199,6 +202,147 @@ static const struct panel_desc ams646yd04_desc = {
 	.init_sequence = ams646yd04_init_sequence,
 };
 
+/*
+ * High brightness mode for the under-display fingerprint sensor, for REV G
+ * panels, as the vendor driver does it (ss_brightness_gamma_mode2_hbm and
+ * gamma_mode2_{hbm,normal}_tx_cmds_revG). Levels are the vendor's
+ * mask_brightness units, 256 (425 nits) to 486 (800 nits).
+ */
+#define S6E3FC3_HBM_MIN		256
+#define S6E3FC3_HBM_MAX		486
+
+/* vendor hbm_candela_map_table_revG: DBV for index 0..230 */
+static u16 s6e3fc3_hbm_dbv(unsigned int i)
+{
+	if (i <= 18)
+		return 2 * i;
+	if (i <= 74)
+		return i + 18;
+	if (i <= 104)
+		return 2 * i - 57;
+	if (i <= 109)
+		return 3 * i - 161;
+	return 3 * i - 162;
+}
+
+static int s6e3fc3_hbm_set(struct panel_info *pinfo, unsigned int level,
+			   u16 brightness)
+{
+	struct mipi_dsi_multi_context dsi_ctx = { .dsi = pinfo->dsi };
+	unsigned int frame = pinfo->vrefresh > 60 ? 12 : 17;
+	unsigned int delay = pinfo->vrefresh > 60 ? 12 : 9;
+	unsigned int i = level - S6E3FC3_HBM_MIN;
+	u16 dbv = level ? s6e3fc3_hbm_dbv(i) : brightness;
+	/* vendor hbm_aor_manual[] */
+	u16 aor = !level ? 0x18 : i <= 74 ? 400 - 5 * i : 0x18;
+
+	pinfo->dsi->mode_flags &= ~MIPI_DSI_MODE_LPM;
+
+	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0xf0, 0x5a, 0x5a);
+	if (level) {
+		/* smooth dimming off first */
+		mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0xb0, 0x00, 0x91, 0x63);
+		mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0x63, 0x20);
+		mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0x53, 0x20);
+		mipi_dsi_msleep(&dsi_ctx, frame);
+		mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0xf7, 0x0f);
+	}
+	/* ACL off */
+	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0x55, 0x00);
+
+	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0xb0, 0x00, 0x91, 0x63);
+	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0x63, 0x20);
+	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0xb0, 0x02, 0x03, 0x63);
+	mipi_dsi_dcs_write_var_seq_multi(&dsi_ctx, 0x63, 0xf1, level ? 0x00 : 0x07);
+	mipi_dsi_dcs_write_var_seq_multi(&dsi_ctx, 0x53, level ? 0xe0 : 0x20);
+	mipi_dsi_dcs_write_var_seq_multi(&dsi_ctx, MIPI_DCS_SET_DISPLAY_BRIGHTNESS,
+					 dbv >> 8, dbv & 0xff);
+	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0xb5, 0x14);
+	/* panel limitation: the AOR setting must follow a little later */
+	mipi_dsi_msleep(&dsi_ctx, delay);
+	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0xb0, 0x02, 0x03, 0x63);
+	mipi_dsi_dcs_write_var_seq_multi(&dsi_ctx, 0x63, 0xf0, level ? 0x07 : 0x00);
+	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0xb0, 0x00, 0x76, 0x63);
+	mipi_dsi_dcs_write_var_seq_multi(&dsi_ctx, 0x63, level ? 0x01 : 0x00,
+					 aor >> 8, aor & 0xff);
+	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0xf7, 0x0f);
+	if (!level) {
+		/* smooth dimming back on, as the next stock brightness write does */
+		mipi_dsi_msleep(&dsi_ctx, frame);
+		mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0xb0, 0x00, 0x91, 0x63);
+		mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0x63, 0x60);
+		mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0xf7, 0x0f);
+	}
+	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0xf0, 0xa5, 0xa5);
+
+	pinfo->dsi->mode_flags |= MIPI_DSI_MODE_LPM;
+
+	return dsi_ctx.accum_err;
+}
+
+/* The sequences above are only known to be right for REV G (ID 80 00 0a) */
+static int s6e3fc3_hbm_check_panel(struct panel_info *pinfo)
+{
+	u8 id;
+	int ret;
+
+	pinfo->dsi->mode_flags &= ~MIPI_DSI_MODE_LPM;
+	ret = mipi_dsi_dcs_read(pinfo->dsi, 0xdc, &id, sizeof(id));
+	pinfo->dsi->mode_flags |= MIPI_DSI_MODE_LPM;
+	if (ret < 0)
+		return ret;
+	if (ret != sizeof(id) || (id & 0x0f) < 0x0a)
+		return -EOPNOTSUPP;
+
+	return 0;
+}
+
+static ssize_t mask_brightness_show(struct device *dev,
+				    struct device_attribute *attr, char *buf)
+{
+	struct mipi_dsi_device *dsi = bl_get_data(to_backlight_device(dev));
+	struct panel_info *pinfo = mipi_dsi_get_drvdata(dsi);
+
+	return sysfs_emit(buf, "%u\n", pinfo->mask_brightness);
+}
+
+static ssize_t mask_brightness_store(struct device *dev,
+				     struct device_attribute *attr,
+				     const char *buf, size_t count)
+{
+	struct backlight_device *bl = to_backlight_device(dev);
+	struct mipi_dsi_device *dsi = bl_get_data(bl);
+	struct panel_info *pinfo = mipi_dsi_get_drvdata(dsi);
+	unsigned int level;
+	int ret;
+
+	ret = kstrtouint(buf, 0, &level);
+	if (ret)
+		return ret;
+	if (level && (level < S6E3FC3_HBM_MIN || level > S6E3FC3_HBM_MAX))
+		return -EINVAL;
+
+	mutex_lock(&bl->update_lock);
+	if (level && (!pinfo->enabled || backlight_is_blank(bl))) {
+		ret = -ENXIO;
+	} else if (level) {
+		ret = s6e3fc3_hbm_check_panel(pinfo);
+		if (!ret) {
+			/* set even if a write fails, so that 0 undoes it */
+			pinfo->mask_brightness = level;
+			ret = s6e3fc3_hbm_set(pinfo, level, 0);
+		}
+	} else if (pinfo->mask_brightness) {
+		ret = s6e3fc3_hbm_set(pinfo, 0, backlight_get_brightness(bl));
+		if (!ret)
+			pinfo->mask_brightness = 0;
+	}
+	mutex_unlock(&bl->update_lock);
+
+	return ret ?: count;
+}
+static DEVICE_ATTR_RW(mask_brightness);
+
 static void s6e3fc3_reset(struct panel_info *pinfo)
 {
 	gpiod_set_value_cansleep(pinfo->reset_gpio, 1);
@@ -227,8 +371,9 @@ static int s6e3fc3_enable(struct drm_panel *panel)
 	 * Pass the stored level: backlight_get_brightness() reads 0 here, the
 	 * backlight is un-blanked only after this op, in drm_panel_enable().
 	 */
+	pinfo->vrefresh = s6e3fc3_vrefresh(pinfo);
 	pinfo->desc->init_sequence(&dsi_ctx, panel->backlight->props.brightness,
-				   s6e3fc3_vrefresh(pinfo));
+				   pinfo->vrefresh);
 	if (dsi_ctx.accum_err) {
 		gpiod_set_value_cansleep(pinfo->reset_gpio, 1);
 		regulator_bulk_disable(ARRAY_SIZE(pinfo->supplies), pinfo->supplies);
@@ -260,7 +405,10 @@ static int s6e3fc3_disable(struct drm_panel *panel)
 	struct panel_info *pinfo = to_panel_info(panel);
 	struct mipi_dsi_multi_context dsi_ctx = { .dsi = pinfo->dsi };
 
+	mutex_lock(&panel->backlight->update_lock);
 	pinfo->enabled = false;
+	pinfo->mask_brightness = 0;
+	mutex_unlock(&panel->backlight->update_lock);
 
 	mipi_dsi_dcs_set_display_off_multi(&dsi_ctx);
 	mipi_dsi_dcs_enter_sleep_mode_multi(&dsi_ctx);
@@ -330,6 +478,14 @@ static int s6e3fc3_bl_update_status(struct backlight_device *bl)
 	if (!pinfo->enabled)
 		return 0;
 
+	/* In HBM the new level is only stored, until HBM ends or a blank ends it */
+	if (pinfo->mask_brightness) {
+		if (!backlight_is_blank(bl))
+			return 0;
+		pinfo->mask_brightness = 0;
+		return s6e3fc3_hbm_set(pinfo, 0, brightness);
+	}
+
 	dsi->mode_flags &= ~MIPI_DSI_MODE_LPM;
 
 	ret = mipi_dsi_dcs_set_display_brightness_large(dsi, brightness);
@@ -377,8 +533,18 @@ static struct backlight_device *s6e3fc3_create_backlight(struct mipi_dsi_device 
 		.scale = BACKLIGHT_SCALE_LINEAR,
 	};
 
-	return devm_backlight_device_register(dev, dev_name(dev), dev, dsi,
-					      &s6e3fc3_bl_ops, &props);
+	struct backlight_device *bl;
+	int ret;
+
+	bl = devm_backlight_device_register(dev, dev_name(dev), dev, dsi,
+					    &s6e3fc3_bl_ops, &props);
+	if (IS_ERR(bl))
+		return bl;
+
+	/* removed with the backlight device */
+	ret = device_create_file(&bl->dev, &dev_attr_mask_brightness);
+
+	return ret ? ERR_PTR(ret) : bl;
 }
 
 static int s6e3fc3_probe(struct mipi_dsi_device *dsi)
