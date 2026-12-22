@@ -17,12 +17,18 @@ description:
   registers live in the infracfg block, so the node is a child of the infracfg
   syscon and reaches the registers through the parent regmap.
 
+  The Cortex-A72 cluster has its own SRAM LDO (mediatek,mt6797-cpu-big-sram).
+  Only secure firmware can write it, so that node has no registers and no
+  parent requirement.
+
 allOf:
   - $ref: regulator.yaml#
 
 properties:
   compatible:
-    const: mediatek,mt6797-cpu-sram
+    enum:
+      - mediatek,mt6797-cpu-big-sram
+      - mediatek,mt6797-cpu-sram
 
 required:
   - compatible
@@ -44,6 +50,14 @@ examples:
             regulator-max-microvolt = <1200000>;
             regulator-always-on;
         };
+    };
+
+    regulator-cpu-big-sram {
+        compatible = "mediatek,mt6797-cpu-big-sram";
+        regulator-name = "vsram-cpu-big";
+        regulator-min-microvolt = <1100000>;
+        regulator-max-microvolt = <1200000>;
+        regulator-always-on;
     };
 
 ...
