@@ -2328,9 +2328,16 @@ static int mtk_md1_boot_power(struct mtk_md1 *md)
 	mtk_md1_reset_cldma(md);
 
 	if (!md->apmixed) {
+		struct device_node *np;
 		struct regmap *map;
 
-		map = syscon_regmap_lookup_by_compatible("mediatek,mt6797-apmixedsys");
+		np = of_find_compatible_node(NULL, NULL,
+					     "mediatek,mt6797-apmixedsys");
+		if (!np)
+			return -ENODEV;
+		/* a clock controller, not a "syscon" */
+		map = device_node_to_regmap(np);
+		of_node_put(np);
 		if (IS_ERR(map))
 			return PTR_ERR(map);
 		md->apmixed = map;
