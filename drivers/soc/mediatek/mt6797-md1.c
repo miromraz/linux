@@ -92,8 +92,13 @@ static const char * const mtk_md1_clock_names[] = {
 /* vendor mt_spm_reg_mt6797.h:193,1217-1219; retained PCM confirms 0x10006404. */
 #define MTK_MD1_SPM_BASE		0x10006000
 #define MTK_MD1_MDBSI_CON		0x404
-#define MTK_MD1_RF_CLK_BUF_MASK		GENMASK(2, 0)
-#define MTK_MD1_RF_CLK_BUF_MODEM_ON	0x5
+/*
+ * vendor spm_v2/mt_clkbuf_ctl.c spm_clk_buf_ctrl(): buffer i of 1..3 is bit
+ * i - 1, and the modem-on table is { on, off, on, on }.  Bit 0 is the
+ * connectivity buffer, so leave it as found and set only the modem's two.
+ */
+#define MTK_MD1_RF_CLK_BUF_MASK		GENMASK(2, 1)
+#define MTK_MD1_RF_CLK_BUF_MODEM_ON	GENMASK(2, 1)
 
 /* vendor mt_clkbuf_ctl.c:423-476 (only the non-PMIC/RF branch is replayed). */
 #define MTK_MD1_APMIXED_BASE		0x1000c000
@@ -2338,7 +2343,7 @@ static void mtk_md1_stage_sequence_test(struct kunit *test)
 				    0x88000000, 0x881fffff, 0x38b6d140);
 	pos[5] = mtk_md1_test_find(ctx, 0, MTK_MD1_TEST_RAILS_ON, 0, 0, 0);
 	pos[6] = mtk_md1_test_find(ctx, 0, MTK_MD1_TEST_WRITE,
-				    MTK_MD1_SPM_BASE + MTK_MD1_MDBSI_CON, 5, 0);
+				    MTK_MD1_SPM_BASE + MTK_MD1_MDBSI_CON, 6, 0);
 	pos[7] = mtk_md1_test_find(ctx, 0, MTK_MD1_TEST_MTCMOS_ON, 0, 0, 0);
 	pos[8] = mtk_md1_test_find(ctx, 0, MTK_MD1_TEST_WRITE,
 				    MTK_MD1_APMIXED_BASE + MTK_MD1_MDPLL1_CON0,
