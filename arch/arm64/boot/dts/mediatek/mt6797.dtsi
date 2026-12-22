@@ -1856,8 +1856,8 @@
 			 <&topckgen CLK_TOP_MUX_MSDC50_0_HCLK>,
 			 <&topckgen CLK_TOP_MUX_MSDC50_0>;
 		clock-names = "source", "hclk", "source_cg";
-			resets = <&infrasys MT6797_INFRA_MSDC0_RST>;
-			reset-names = "hrst";
+		resets = <&infrasys MT6797_INFRA_MSDC0_RST>;
+		reset-names = "hrst";
 		status = "disabled";
 	};
 
@@ -1869,8 +1869,8 @@
 			 <&topckgen CLK_TOP_MUX_AXI>,
 			 <&topckgen CLK_TOP_MUX_MSDC30_1>;
 		clock-names = "source", "hclk", "source_cg";
-			resets = <&infrasys MT6797_INFRA_MSDC1_RST>;
-			reset-names = "hrst";
+		resets = <&infrasys MT6797_INFRA_MSDC1_RST>;
+		reset-names = "hrst";
 		status = "disabled";
 	};
 
