@@ -808,6 +808,16 @@ static void mtk_jpeg_set_queue_data(struct mtk_jpeg_ctx *ctx,
 		 param->dec_w, param->dec_h);
 }
 
+/* Fill in the buffer data that does not depend on the result of the job. */
+static void mtk_jpeg_start_job(struct mtk_jpeg_ctx *ctx,
+			       struct vb2_v4l2_buffer *src_buf,
+			       struct vb2_v4l2_buffer *dst_buf)
+{
+	v4l2_m2m_buf_copy_metadata(src_buf, dst_buf);
+	src_buf->sequence = ctx->out_q.sequence++;
+	dst_buf->sequence = ctx->cap_q.sequence++;
+}
+
 /*
  * Return a CAPTURE buffer that is queued after the drain is complete.
  *
@@ -825,6 +835,7 @@ static bool mtk_jpeg_buf_is_last(struct mtk_jpeg_ctx *ctx, struct vb2_buffer *vb
 		return false;
 
 	vbuf->field = V4L2_FIELD_NONE;
+	vbuf->sequence = ctx->cap_q.sequence++;
 	v4l2_m2m_last_buffer_done(ctx->fh.m2m_ctx, vbuf);
 	return true;
 }
@@ -907,6 +918,7 @@ static void mtk_jpeg_dec_buf_queue(struct vb2_buffer *vb)
 		/* The job fails later, but it needs a CAPTURE buffer to run. */
 		if (vb2_is_streaming(dst_vq))
 			goto end;
+		to_vb2_v4l2_buffer(vb)->sequence = ctx->out_q.sequence++;
 		vb2_buffer_done(vb, VB2_BUF_STATE_ERROR);
 		return;
 	}
@@ -946,6 +958,7 @@ static void mtk_jpeg_enc_stop_streaming(struct vb2_queue *q)
 		v4l2_m2m_buf_done(vb, VB2_BUF_STATE_ERROR);
 
 	mtk_jpeg_stop_drain(ctx, q);
+	mtk_jpeg_get_q_data(ctx, q->type)->sequence = 0;
 }
 
 static void mtk_jpeg_dec_stop_streaming(struct vb2_queue *q)
@@ -984,6 +997,8 @@ static void mtk_jpeg_dec_stop_streaming(struct vb2_queue *q)
 	/* A drain continues with the new resolution. */
 	if (!source_change)
 		mtk_jpeg_stop_drain(ctx, q);
+
+	mtk_jpeg_get_q_data(ctx, q->type)->sequence = 0;
 }
 
 static const struct vb2_ops mtk_jpeg_dec_qops = {
@@ -1049,7 +1064,7 @@ static void mtk_jpeg_enc_device_run(void *priv)
 
 	src_buf = v4l2_m2m_next_src_buf(ctx->fh.m2m_ctx);
 	dst_buf = v4l2_m2m_next_dst_buf(ctx->fh.m2m_ctx);
-	v4l2_m2m_buf_copy_metadata(src_buf, dst_buf);
+	mtk_jpeg_start_job(ctx, src_buf, dst_buf);
 
 	ret = pm_runtime_resume_and_get(jpeg->dev);
 	if (ret < 0)
@@ -1117,7 +1132,7 @@ static void mtk_jpeg_dec_device_run(void *priv)
 		return;
 	}
 
-	v4l2_m2m_buf_copy_metadata(src_buf, dst_buf);
+	mtk_jpeg_start_job(ctx, src_buf, dst_buf);
 
 	if (!jpeg_src_buf->header_valid)
 		goto dec_end;
@@ -1738,7 +1753,7 @@ retry_select:
 	if (!dst_buf)
 		goto getbuf_fail;
 
-	v4l2_m2m_buf_copy_metadata(src_buf, dst_buf);
+	mtk_jpeg_start_job(ctx, src_buf, dst_buf);
 
 	mtk_jpegenc_set_hw_param(ctx, hw_id, src_buf, dst_buf);
 	ret = pm_runtime_resume_and_get(comp_jpeg[hw_id]->dev);
@@ -1841,19 +1856,20 @@ retry_select:
 	if (!dst_buf)
 		goto getbuf_fail;
 
-	v4l2_m2m_buf_copy_metadata(src_buf, dst_buf);
 	jpeg_src_buf = mtk_jpeg_vb2_to_srcbuf(&src_buf->vb2_buf);
 	jpeg_dst_buf = mtk_jpeg_vb2_to_srcbuf(&dst_buf->vb2_buf);
 
-	if (!jpeg_src_buf->header_valid)
-		goto dec_end;
-
-	if (mtk_jpeg_check_resolution_change(ctx,
-					     &jpeg_src_buf->dec_param)) {
+	if (jpeg_src_buf->header_valid &&
+	    mtk_jpeg_check_resolution_change(ctx, &jpeg_src_buf->dec_param)) {
 		mtk_jpeg_queue_src_chg_event(ctx);
 		ctx->state = MTK_JPEG_SOURCE_CHANGE;
 		goto getbuf_fail;
 	}
+
+	mtk_jpeg_start_job(ctx, src_buf, dst_buf);
+
+	if (!jpeg_src_buf->header_valid)
+		goto dec_end;
 
 	jpeg_src_buf->curr_ctx = ctx;
 	jpeg_src_buf->frame_num = ctx->total_frame_num;

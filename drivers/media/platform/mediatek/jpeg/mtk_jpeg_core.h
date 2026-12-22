@@ -264,11 +264,13 @@ struct mtk_jpeg_fmt {
  * @fmt:	  driver-specific format of this queue
  * @pix_mp:	  multiplanar format
  * @enc_crop_rect:	jpeg encoder crop information
+ * @sequence:	  sequence number of the next buffer
  */
 struct mtk_jpeg_q_data {
 	struct mtk_jpeg_fmt	*fmt;
 	struct v4l2_pix_format_mplane pix_mp;
 	struct v4l2_rect enc_crop_rect;
+	u32 sequence;
 };
 
 /**
