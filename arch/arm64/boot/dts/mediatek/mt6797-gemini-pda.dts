@@ -1120,10 +1120,17 @@
 	status = "okay";
 };
 
+/*
+ * The bootloader passes its own mblock-N-ccci reservations, which the driver
+ * finds by name, so drop the dynamic ones.  Nothing happens until stage= is
+ * set and the remoteproc is started.
+ */
 &md1 {
+	/delete-property/ memory-region;
 	vsram-md-supply = <&mt6351_vsram_md_reg>;
 	vmd1-supply = <&mt6351_vmd1_reg>;
 	vmodem-supply = <&mt6351_vmodem_reg>;
+	status = "okay";
 };
 
 &mfg_async {
