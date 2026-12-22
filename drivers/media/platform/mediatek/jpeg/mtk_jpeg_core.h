@@ -90,6 +90,7 @@ struct mtk_jpeg_src_buf {
 	struct list_head list;
 	u32 bs_size;
 	struct mtk_jpeg_dec_param dec_param;
+	bool header_valid;
 
 	struct mtk_jpeg_ctx *curr_ctx;
 };

@@ -791,7 +791,7 @@ static void mtk_jpeg_dec_buf_queue(struct vb2_buffer *vb)
 	struct mtk_jpeg_dec_param *param;
 	struct mtk_jpeg_dev *jpeg = ctx->jpeg;
 	struct mtk_jpeg_src_buf *jpeg_src_buf;
-	bool header_valid;
+	struct vb2_queue *dst_vq;
 
 	v4l2_dbg(2, debug, &jpeg->v4l2_dev, "(%d) buf_q id=%d, vb=%p\n",
 		 vb->vb2_queue->type, vb->index, vb);
@@ -803,18 +803,20 @@ static void mtk_jpeg_dec_buf_queue(struct vb2_buffer *vb)
 	param = &jpeg_src_buf->dec_param;
 	memset(param, 0, sizeof(*param));
 
-	header_valid = mtk_jpeg_parse(param, (u8 *)vb2_plane_vaddr(vb, 0),
-				      vb2_get_plane_payload(vb, 0));
-	if (!header_valid) {
+	dst_vq = v4l2_m2m_get_dst_vq(ctx->fh.m2m_ctx);
+	jpeg_src_buf->header_valid =
+		mtk_jpeg_parse(param, (u8 *)vb2_plane_vaddr(vb, 0),
+			       vb2_get_plane_payload(vb, 0));
+	if (!jpeg_src_buf->header_valid) {
 		v4l2_err(&jpeg->v4l2_dev, "Header invalid.\n");
+		/* The job fails later, but it needs a CAPTURE buffer to run. */
+		if (vb2_is_streaming(dst_vq))
+			goto end;
 		vb2_buffer_done(vb, VB2_BUF_STATE_ERROR);
 		return;
 	}
 
 	if (ctx->state == MTK_JPEG_INIT) {
-		struct vb2_queue *dst_vq = v4l2_m2m_get_vq(
-			ctx->fh.m2m_ctx, V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE);
-
 		mtk_jpeg_queue_src_chg_event(ctx);
 		mtk_jpeg_set_queue_data(ctx, param);
 		ctx->state = vb2_is_streaming(dst_vq) ?
@@ -862,10 +864,16 @@ static void mtk_jpeg_dec_stop_streaming(struct vb2_queue *q)
 	if (ctx->state == MTK_JPEG_SOURCE_CHANGE &&
 	    V4L2_TYPE_IS_CAPTURE(q->type)) {
 		struct mtk_jpeg_src_buf *src_buf;
+		struct v4l2_m2m_buffer *b;
 
-		vb = v4l2_m2m_next_src_buf(ctx->fh.m2m_ctx);
-		src_buf = mtk_jpeg_vb2_to_srcbuf(&vb->vb2_buf);
-		mtk_jpeg_set_queue_data(ctx, &src_buf->dec_param);
+		/* The first valid image is the one with the new resolution. */
+		v4l2_m2m_for_each_src_buf(ctx->fh.m2m_ctx, b) {
+			src_buf = mtk_jpeg_vb2_to_srcbuf(&b->vb.vb2_buf);
+			if (src_buf->header_valid) {
+				mtk_jpeg_set_queue_data(ctx, &src_buf->dec_param);
+				break;
+			}
+		}
 		ctx->state = MTK_JPEG_RUNNING;
 	} else if (V4L2_TYPE_IS_OUTPUT(q->type)) {
 		ctx->state = MTK_JPEG_INIT;
@@ -1003,7 +1011,8 @@ static void mtk_jpeg_dec_device_run(void *priv)
 	dst_buf = v4l2_m2m_next_dst_buf(ctx->fh.m2m_ctx);
 	jpeg_src_buf = mtk_jpeg_vb2_to_srcbuf(&src_buf->vb2_buf);
 
-	if (mtk_jpeg_check_resolution_change(ctx, &jpeg_src_buf->dec_param)) {
+	if (jpeg_src_buf->header_valid &&
+	    mtk_jpeg_check_resolution_change(ctx, &jpeg_src_buf->dec_param)) {
 		mtk_jpeg_queue_src_chg_event(ctx);
 		ctx->state = MTK_JPEG_SOURCE_CHANGE;
 		v4l2_m2m_job_finish(jpeg->m2m_dev, ctx->fh.m2m_ctx);
@@ -1011,6 +1020,9 @@ static void mtk_jpeg_dec_device_run(void *priv)
 	}
 
 	v4l2_m2m_buf_copy_metadata(src_buf, dst_buf);
+
+	if (!jpeg_src_buf->header_valid)
+		goto dec_end;
 
 	ret = pm_runtime_resume_and_get(jpeg->dev);
 	if (ret < 0)
@@ -1048,8 +1060,14 @@ dec_end:
 static int mtk_jpeg_dec_job_ready(void *priv)
 {
 	struct mtk_jpeg_ctx *ctx = priv;
+	struct vb2_v4l2_buffer *src_buf;
 
-	return (ctx->state == MTK_JPEG_RUNNING) ? 1 : 0;
+	if (ctx->state == MTK_JPEG_RUNNING)
+		return 1;
+
+	/* A broken image fails without the hardware, in any state. */
+	src_buf = v4l2_m2m_next_src_buf(ctx->fh.m2m_ctx);
+	return src_buf && !mtk_jpeg_vb2_to_srcbuf(&src_buf->vb2_buf)->header_valid;
 }
 
 static const struct v4l2_m2m_ops mtk_jpeg_enc_m2m_ops = {
@@ -1738,6 +1756,9 @@ retry_select:
 	v4l2_m2m_buf_copy_metadata(src_buf, dst_buf);
 	jpeg_src_buf = mtk_jpeg_vb2_to_srcbuf(&src_buf->vb2_buf);
 	jpeg_dst_buf = mtk_jpeg_vb2_to_srcbuf(&dst_buf->vb2_buf);
+
+	if (!jpeg_src_buf->header_valid)
+		goto dec_end;
 
 	if (mtk_jpeg_check_resolution_change(ctx,
 					     &jpeg_src_buf->dec_param)) {
