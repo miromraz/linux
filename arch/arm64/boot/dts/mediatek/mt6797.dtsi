@@ -37,6 +37,25 @@
 		ovl-2l1 = &ovl1_2l;
 	};
 
+	reserved-memory {
+		#address-cells = <2>;
+		#size-cells = <2>;
+		ranges;
+
+		/*
+		 * SPM PCM program (8 KiB instruction memory). In 4 GiB mode the
+		 * SPM only reaches 0x40000000-0xbfffffff; the alignment follows
+		 * the vendor spm-reserve-memory node.
+		 */
+		spm_pcm_memory: spm-pcm-memory {
+			compatible = "shared-dma-pool";
+			size = <0 0x2000>;
+			alignment = <0 0x10000>;
+			alloc-ranges = <0 0x40000000 0 0x80000000>;
+			no-map;
+		};
+	};
+
 	psci {
 		compatible = "arm,psci-0.2";
 		method = "smc";
@@ -1786,6 +1805,13 @@
 					};
 				};
 			};
+		};
+
+		spm {
+			compatible = "mediatek,mt6797-spm";
+			interrupts = <GIC_SPI 180 IRQ_TYPE_LEVEL_LOW>;
+			memory-region = <&spm_pcm_memory>;
+			mediatek,infracfg = <&infrasys>;
 		};
 	};
 
