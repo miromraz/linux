@@ -192,6 +192,9 @@ struct mt6351_priv {
 	unsigned int dl_rate;
 	unsigned int ul_rate;
 
+	/* Mic Bias 1 reference and low power mode from before a capture */
+	unsigned int micbias1_idle;
+
 	int ana_gain[AUDIO_ANALOG_VOLUME_TYPE_MAX];
 
 	int hp_en_counter;
@@ -1012,9 +1015,14 @@ static int mt_mic_bias_1_event(struct snd_soc_dapm_widget *w,
 			       int event)
 {
 	struct snd_soc_component *cmpnt = snd_soc_dapm_to_component(w->dapm);
+	struct mt6351_priv *priv = snd_soc_component_get_drvdata(cmpnt);
+	unsigned int val;
 
 	switch (event) {
 	case SND_SOC_DAPM_PRE_PMU:
+		/* Jack detection shares this bias: remember what it set. */
+		if (!regmap_read(cmpnt->regmap, MT6351_AUDENC_ANA_CON10, &val))
+			priv->micbias1_idle = val;
 		/* MIC Bias 1 LowPower: 0_Normal */
 		regmap_update_bits(cmpnt->regmap, MT6351_AUDENC_ANA_CON10,
 				   0x3 << RG_AUDMICBIAS1LOWPEN, 0x0);
@@ -1024,10 +1032,10 @@ static int mt_mic_bias_1_event(struct snd_soc_dapm_widget *w,
 				   0x7 << RG_AUDMICBIAS1VREF);
 		break;
 	case SND_SOC_DAPM_POST_PMD:
-		/* MISBIAS1 = 1P7V */
 		regmap_update_bits(cmpnt->regmap, MT6351_AUDENC_ANA_CON10,
-				   0x7 << RG_AUDMICBIAS1VREF,
-				   0x0 << RG_AUDMICBIAS1VREF);
+				   0x7 << RG_AUDMICBIAS1VREF |
+				   0x3 << RG_AUDMICBIAS1LOWPEN,
+				   priv->micbias1_idle);
 		break;
 	default:
 		break;
