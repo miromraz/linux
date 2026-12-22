@@ -630,6 +630,7 @@ static struct cpufreq_driver mtk_cpufreq_driver = {
 	.verify = cpufreq_generic_frequency_table_verify,
 	.target_index = mtk_cpufreq_set_target,
 	.get = cpufreq_generic_get,
+	.set_boost = cpufreq_boost_set_sw,
 	.init = mtk_cpufreq_init,
 	.exit = mtk_cpufreq_exit,
 	.register_em = cpufreq_register_em_with_opp,
