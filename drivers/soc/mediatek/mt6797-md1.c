@@ -145,8 +145,8 @@ static const char * const mtk_md1_clock_names[] = {
 #define MTK_MD1_BUSL2DCM_CON3		0x198
 
 /* ATF include/bl31/services/sip_svc.h:85-90 and drivers/emi/emi_mpu.c. */
-#define MTK_SIP_KERNEL_EMIMPU_READ	0xc2000208
-#define MTK_SIP_KERNEL_EMIMPU_SET	0xc2000209
+#define MTK_SIP_KERNEL_EMIMPU_READ	0x82000208
+#define MTK_SIP_KERNEL_EMIMPU_SET	0x82000209
 #define MTK_MD1_MPU_SHARED_ID		7
 #define MTK_MD1_MPU_FIRST_ID		13
 #define MTK_MD1_MPU_SHARED_RANGE	0x198
