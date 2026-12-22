@@ -231,7 +231,7 @@ config GEHC_ACHC
 
 config GOODIX_GW9558
 	tristate "Goodix GW9558 optical fingerprint sensor (Samsung/QSEE AP side)"
-	depends on OF && GPIOLIB
+	depends on OF && GPIOLIB && REGULATOR
 	help
 	  Power and reset GPIO management for Goodix GW9558 optical under-display
 	  fingerprint sensors whose SPI bus is owned by Qualcomm QSEE (as on the

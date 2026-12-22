@@ -27,6 +27,7 @@
 #include <linux/of.h>
 #include <linux/platform_device.h>
 #include <linux/pm_wakeup.h>
+#include <linux/regulator/consumer.h>
 #include <linux/uaccess.h>
 
 #define GW9558_DEV_NAME			"goodix_fp"
@@ -65,6 +66,7 @@ struct gw9558_data {
 	struct device *fp_dev;
 	struct gpio_desc *pwr_gpio;
 	struct gpio_desc *reset_gpio;
+	struct regulator *vdd;
 	struct wakeup_source *ws;
 	struct mutex lock; /* serializes power, reset and open count */
 	unsigned int users;
@@ -79,11 +81,18 @@ struct gw9558_data {
 	const char *model_info;
 };
 
-static void gw9558_power_set_locked(struct gw9558_data *gw, bool enable)
+static int gw9558_power_set_locked(struct gw9558_data *gw, bool enable)
 {
+	int ret;
+
 	lockdep_assert_held(&gw->lock);
 
 	if (enable && !gw->ldo_on) {
+		if (gw->vdd) {
+			ret = regulator_enable(gw->vdd);
+			if (ret)
+				return ret;
+		}
 		if (gw->pwr_gpio)
 			gpiod_set_value_cansleep(gw->pwr_gpio, 1);
 		usleep_range(11000, 11100);
@@ -97,8 +106,12 @@ static void gw9558_power_set_locked(struct gw9558_data *gw, bool enable)
 		}
 		if (gw->pwr_gpio)
 			gpiod_set_value_cansleep(gw->pwr_gpio, 0);
+		if (gw->vdd)
+			regulator_disable(gw->vdd);
 		gw->ldo_on = false;
 	}
+
+	return 0;
 }
 
 static void gw9558_reset_locked(struct gw9558_data *gw)
@@ -259,6 +272,7 @@ static long gw9558_ioctl(struct file *filp, unsigned int cmd, unsigned long arg)
 	void __user *uarg = (void __user *)arg;
 	char model[GW9558_MODEL_INFO_LEN] = {};
 	unsigned int val;
+	int ret;
 	u8 tmp;
 
 	if (_IOC_TYPE(cmd) != GF_IOC_MAGIC)
@@ -293,9 +307,9 @@ static long gw9558_ioctl(struct file *filp, unsigned int cmd, unsigned long arg)
 
 	case GF_IOC_ENABLE_POWER:
 		mutex_lock(&gw->lock);
-		gw9558_power_set_locked(gw, true);
+		ret = gw9558_power_set_locked(gw, true);
 		mutex_unlock(&gw->lock);
-		return 0;
+		return ret;
 
 	case GF_IOC_DISABLE_POWER:
 		mutex_lock(&gw->lock);
@@ -309,9 +323,9 @@ static long gw9558_ioctl(struct file *filp, unsigned int cmd, unsigned long arg)
 		if (val > 1)
 			return -EINVAL;
 		mutex_lock(&gw->lock);
-		gw9558_power_set_locked(gw, val != 0);
+		ret = gw9558_power_set_locked(gw, val != 0);
 		mutex_unlock(&gw->lock);
-		return 0;
+		return ret;
 
 	case GF_IOC_GET_FW_INFO:
 		tmp = 1;
@@ -376,6 +390,19 @@ static int gw9558_probe(struct platform_device *pdev)
 	if (IS_ERR(gw->pwr_gpio))
 		return dev_err_probe(dev, PTR_ERR(gw->pwr_gpio),
 				     "failed to get power-gpios\n");
+
+	gw->vdd = devm_regulator_get_optional(dev, "vdd");
+	if (IS_ERR(gw->vdd)) {
+		if (PTR_ERR(gw->vdd) != -ENODEV)
+			return dev_err_probe(dev, PTR_ERR(gw->vdd),
+					     "failed to get vdd supply\n");
+		gw->vdd = NULL;
+	} else {
+		/* the sensor wants 3.3 V; the rail's range may be wider */
+		ret = regulator_set_voltage(gw->vdd, 3300000, 3300000);
+		if (ret)
+			return dev_err_probe(dev, ret, "failed to set vdd to 3.3 V\n");
+	}
 
 	gw->reset_gpio = devm_gpiod_get(dev, "reset", GPIOD_OUT_LOW);
 	if (IS_ERR(gw->reset_gpio))
