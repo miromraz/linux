@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0-only
-/* Qualcomm SM7150 A5 image control processor, firmware/HFI provider. */
+/* Qualcomm SM7150/SM7125 A5 image control processor, firmware/HFI provider. */
 
 #include <kunit/static_stub.h>
 
@@ -21,6 +21,7 @@
 #include <linux/of.h>
 #include <linux/of_address.h>
 #include <linux/of_device.h>
+#include <linux/property.h>
 #include <linux/overflow.h>
 #include <linux/platform_device.h>
 #include <linux/pm_domain.h>
@@ -40,7 +41,7 @@
 #include "icp-ipe-m2m.h"
 #include "icp.h"
 
-/* Stock SM7150 A5 address space, independent of the host DMA domain. */
+/* Stock A5 address space (same on SM7150 and SM7125), independent of the host DMA domain. */
 #define ICP_FW_SIZE		(SZ_4M + SZ_1M)
 #define ICP_SHARED_IOVA		0x07400000
 #define ICP_SHARED_SIZE		0x09600000
@@ -94,22 +95,76 @@
 static_assert(sizeof(struct icp_hfi_qtbl) <= ICP_CMD_OFF);
 static_assert(ICP_DEBUG_OFF + ICP_DEBUG_WORDS * sizeof(u32) <= ICP_HFI_SIZE);
 
-static const char * const icp_clock_names[] = {
+/* A core domain (BPS or one IPE) owns four clocks; the rest belong to TOP. */
+#define ICP_CORE_CLOCKS		4
+#define ICP_MAX_CLOCKS		20
+#define ICP_MAX_DOMAINS		(ICP_IPE_NUM_CORES + 3)
+
+struct icp_soc {
+	const char * const *clock_names;	/* TOP, then BPS, then each IPE */
+	unsigned int num_clocks;
+	const char * const *domain_names;	/* top, bps, each IPE, cx */
+	unsigned int num_ipe;
+	/* Rates set at power on, ended by a zero rate. */
+	struct {
+		unsigned int clock;
+		unsigned long rate;
+	} rates[7];
+	unsigned long ipe_rates[4];
+	u32 pc_cores;				/* IPE_BPS_PC property core mask */
+	bool camnoc;				/* separate CAMNOC vote */
+};
+
+static const char * const icp_sm7150_clocks[] = {
 	"gcc_hf_axi", "gcc_sf_axi", "soc_ahb", "cpas_ahb", "camnoc_axi",
 	"fast_ahb", "icp_ahb", "icp",
 	"bps_ahb", "bps_areg", "bps_axi", "bps",
 	"ipe0_ahb", "ipe0_areg", "ipe0_axi", "ipe0",
 	"ipe1_ahb", "ipe1_areg", "ipe1_axi", "ipe1",
 };
+static const char * const icp_sm7150_domains[] = { "top", "bps", "ipe0", "ipe1", "cx" };
 
-static const struct {
-	unsigned int first_clock;
-	unsigned int num_clocks;
-} icp_cores[] = {
-	{ 0, 8 }, { 8, 4 }, { 12, 4 }, { 16, 4 },
+/* camcc-sc7180 has no ICP AHB clock and gcc-sc7180 no camera SF AXI clock. */
+static const char * const icp_sm7125_clocks[] = {
+	"gcc_hf_axi", "soc_ahb", "cpas_ahb", "camnoc_axi", "fast_ahb", "icp",
+	"bps_ahb", "bps_areg", "bps_axi", "bps",
+	"ipe0_ahb", "ipe0_areg", "ipe0_axi", "ipe0",
+};
+static const char * const icp_sm7125_domains[] = { "top", "bps", "ipe0", "cx" };
+
+static_assert(ARRAY_SIZE(icp_sm7150_clocks) <= ICP_MAX_CLOCKS);
+static_assert(ARRAY_SIZE(icp_sm7150_domains) <= ICP_MAX_DOMAINS);
+
+/* IPE core clock levels (stock sdmmagpie-camera.dtsi cam_ipe0 clock-rates). */
+#define ICP_IPE_RATE_LOW 340000000UL
+
+static const struct icp_soc icp_sm7150 = {
+	.clock_names = icp_sm7150_clocks,
+	.num_clocks = ARRAY_SIZE(icp_sm7150_clocks),
+	.domain_names = icp_sm7150_domains,
+	.num_ipe = 2,
+	.rates = {
+		{ 2, 80000000 }, { 5, 200000000 }, { 7, 400000000 },
+		{ 11, 200000000 }, { 15, ICP_IPE_RATE_LOW }, { 19, ICP_IPE_RATE_LOW },
+	},
+	.ipe_rates = { ICP_IPE_RATE_LOW, 430000000, 520000000, 600000000 },
+	.pc_cores = ICP_HFI_PC_BPS | ICP_HFI_PC_IPE0 | ICP_HFI_PC_IPE1,
 };
 
-static const char * const icp_domain_names[] = { "top", "bps", "ipe0", "ipe1", "cx" };
+/* Stock atoll-camera.dtsi: one IPE, ICP 360 MHz, IPE 360/432/540/600 MHz. */
+static const struct icp_soc icp_sm7125 = {
+	.clock_names = icp_sm7125_clocks,
+	.num_clocks = ARRAY_SIZE(icp_sm7125_clocks),
+	.domain_names = icp_sm7125_domains,
+	.num_ipe = 1,
+	.rates = {
+		{ 1, 80000000 }, { 4, 200000000 }, { 5, 360000000 },
+		{ 9, 200000000 }, { 13, 360000000 },
+	},
+	.ipe_rates = { 360000000, 432000000, 540000000, 600000000 },
+	.pc_cores = ICP_HFI_PC_BPS | ICP_HFI_PC_IPE0,
+	.camnoc = true,
+};
 
 struct icp_a5;
 
@@ -146,12 +201,13 @@ struct icp_ipe_session {
 struct icp_a5 {
 	struct kref reference;
 	struct device *dev;
+	const struct icp_soc *soc;
 	void __iomem *sierra;
 	struct resource *mmio;
 	struct resource *firmware_mmio[3];
-	struct clk_bulk_data clocks[ARRAY_SIZE(icp_clock_names)];
+	struct clk_bulk_data clocks[ICP_MAX_CLOCKS];
 	struct dev_pm_domain_list *domains;
-	struct icc_path *ahb, *memory;
+	struct icc_path *ahb, *memory, *camnoc;
 	unsigned long ipe_rate;
 	unsigned int powered;
 	int irq;
@@ -396,14 +452,25 @@ static void icp_voltage_off(struct icp_a5 *icp)
 
 	if (!icp->cx_on)
 		return;
-	cx = icp->domains->pd_devs[ARRAY_SIZE(icp_cores)];
+	cx = icp->domains->pd_devs[2 + icp->soc->num_ipe];
 	dev_pm_domain_set_performance_state(cx, 0);
 	pm_runtime_put_sync(cx);
 	icp->cx_on = false;
 }
 
+/* Power core 0 is TOP, 1 is BPS, then the IPEs: their clocks in that order. */
+static unsigned int icp_core_clocks(const struct icp_soc *soc, unsigned int i,
+				    unsigned int *first)
+{
+	unsigned int top = soc->num_clocks - ICP_CORE_CLOCKS * (1 + soc->num_ipe);
+
+	*first = i ? top + ICP_CORE_CLOCKS * (i - 1) : 0;
+	return i ? ICP_CORE_CLOCKS : top;
+}
+
 static int icp_enable_core(struct icp_a5 *icp, unsigned int i)
 {
+	unsigned int first, num = icp_core_clocks(icp->soc, i, &first);
 	int ret;
 
 	ret = pm_runtime_resume_and_get(icp->domains->pd_devs[i]);
@@ -415,8 +482,7 @@ static int icp_enable_core(struct icp_a5 *icp, unsigned int i)
 		if (ret)
 			goto put_domain;
 	}
-	ret = clk_bulk_prepare_enable(icp_cores[i].num_clocks,
-				      &icp->clocks[icp_cores[i].first_clock]);
+	ret = clk_bulk_prepare_enable(num, &icp->clocks[first]);
 	if (ret)
 		goto put_domain;
 	icp->powered++;
@@ -427,46 +493,42 @@ put_domain:
 }
 
 /*
- * IPE core clock levels (stock sdmmagpie-camera.dtsi cam_ipe0 clock-rates).
  * Stock CamX needs a frame's striped pixels (stripe overlaps included) / 0.73
  * cycles within the frame time (camxipenode.cpp UpdateClock,
  * camxtitan17xdefs.h IPE17xClockEfficiency); cam_icp sums the active contexts
  * (cam_icp_calc_total_clk) and votes the lowest level at or above the sum.
  */
-#define ICP_IPE_RATE_LOW 340000000UL
-static const unsigned long icp_ipe_rates[] = {
-	ICP_IPE_RATE_LOW, 430000000, 520000000, 600000000,
-};
-
 /* ponytail: 30 fps assumed, the fastest sensor mode here; take the frame duration for faster modes */
-static unsigned long icp_ipe_rate(u64 pixels)
+static unsigned long icp_ipe_rate(const struct icp_soc *soc, u64 pixels)
 {
 	u64 need = div_u64(pixels * 30 * 100, 73);
 	unsigned int i;
 
-	for (i = 0; i < ARRAY_SIZE(icp_ipe_rates) - 1 && icp_ipe_rates[i] < need; i++)
+	for (i = 0; i < ARRAY_SIZE(soc->ipe_rates) - 1 && soc->ipe_rates[i] < need; i++)
 		;
-	return icp_ipe_rates[i];
+	return soc->ipe_rates[i];
 }
 
 /* Called with session_lock held; changes the rate only between frames. */
 static int icp_ipe_set_rate(struct icp_a5 *icp)
 {
 	struct icp_ipe_session *session;
+	unsigned int core, first;
 	unsigned long rate;
 	u64 pixels = 0;
-	int ret;
+	int ret = 0;
 
 	list_for_each_entry(session, &icp->sessions, list)
 		if (!session->closed && !session->dead)
 			pixels += session->work_pixels;
-	rate = icp_ipe_rate(pixels);
+	rate = icp_ipe_rate(icp->soc, pixels);
 	if (rate == icp->ipe_rate)
 		return 0;
-	/* ipe0 and ipe1 (clocks 15 and 19) share camcc_ipe_0_clk_src. */
-	ret = clk_set_rate(icp->clocks[15].clk, rate);
-	if (!ret)
-		ret = clk_set_rate(icp->clocks[19].clk, rate);
+	/* All IPE branch clocks share camcc_ipe_0_clk_src. */
+	for (core = 0; core < icp->soc->num_ipe && !ret; core++) {
+		icp_core_clocks(icp->soc, 2 + core, &first);
+		ret = clk_set_rate(icp->clocks[first + ICP_CORE_CLOCKS - 1].clk, rate);
+	}
 	/* After a failure the shared RCG rate is unknown: set it again next time. */
 	icp->ipe_rate = ret ? 0 : rate;
 	return ret;
@@ -474,12 +536,9 @@ static int icp_ipe_set_rate(struct icp_a5 *icp)
 
 static int icp_power_on(struct icp_a5 *icp)
 {
-	static const struct { unsigned int clock; unsigned long rate; } rates[] = {
-		{ 2, 80000000 }, { 5, 200000000 }, { 7, 400000000 },
-		{ 11, 200000000 }, { 15, ICP_IPE_RATE_LOW }, { 19, ICP_IPE_RATE_LOW },
-	};
-	struct device *cx = icp->domains->pd_devs[ARRAY_SIZE(icp_cores)];
-	unsigned int i;
+	const struct icp_soc *soc = icp->soc;
+	struct device *cx = icp->domains->pd_devs[2 + soc->num_ipe];
+	unsigned int i, first, num;
 	int ret;
 
 	ret = pm_runtime_resume_and_get(cx);
@@ -501,6 +560,9 @@ static int icp_power_on(struct icp_a5 *icp)
 	ret = icc_set_bw(icp->memory, 40000, 40000);
 	if (ret)
 		goto clear_ahb;
+	ret = icc_set_bw(icp->camnoc, 40000, 40000);
+	if (ret)
+		goto clear_memory;
 	/* Obtain only top/shared access before inspecting a possible prior owner.
 	 * Do not retune its CPU or touch BPS/IPE until A5_ENABLE is clear.
 	 */
@@ -511,13 +573,13 @@ static int icp_power_on(struct icp_a5 *icp)
 		icp->wedged = true;
 		return -EBUSY;
 	}
-	for (i = 0; i < ARRAY_SIZE(rates); i++) {
-		ret = clk_set_rate(icp->clocks[rates[i].clock].clk, rates[i].rate);
+	for (i = 0; i < ARRAY_SIZE(soc->rates) && soc->rates[i].rate; i++) {
+		ret = clk_set_rate(icp->clocks[soc->rates[i].clock].clk, soc->rates[i].rate);
 		if (ret)
 			goto unwind;
 	}
-	icp->ipe_rate = ICP_IPE_RATE_LOW;
-	for (i = 1; i < ARRAY_SIZE(icp_cores); i++) {
+	icp->ipe_rate = soc->ipe_rates[0];
+	for (i = 1; i < 2 + soc->num_ipe; i++) {
 		ret = icp_enable_core(icp, i);
 		if (ret)
 			goto unwind;
@@ -527,10 +589,12 @@ static int icp_power_on(struct icp_a5 *icp)
 unwind:
 	while (icp->powered) {
 		i = --icp->powered;
-		clk_bulk_disable_unprepare(icp_cores[i].num_clocks,
-					   &icp->clocks[icp_cores[i].first_clock]);
+		num = icp_core_clocks(icp->soc, i, &first);
+		clk_bulk_disable_unprepare(num, &icp->clocks[first]);
 		pm_runtime_put_sync(icp->domains->pd_devs[i]);
 	}
+	icc_set_bw(icp->camnoc, 0, 0);
+clear_memory:
 	icc_set_bw(icp->memory, 0, 0);
 clear_ahb:
 	icc_set_bw(icp->ahb, 0, 0);
@@ -541,14 +605,15 @@ clear_voltage:
 
 static void icp_power_off(struct icp_a5 *icp)
 {
-	unsigned int i;
+	unsigned int i, first, num;
 
 	while (icp->powered) {
 		i = --icp->powered;
-		clk_bulk_disable_unprepare(icp_cores[i].num_clocks,
-					   &icp->clocks[icp_cores[i].first_clock]);
+		num = icp_core_clocks(icp->soc, i, &first);
+		clk_bulk_disable_unprepare(num, &icp->clocks[first]);
 		pm_runtime_put_sync(icp->domains->pd_devs[i]);
 	}
+	icc_set_bw(icp->camnoc, 0, 0);
 	icc_set_bw(icp->memory, 0, 0);
 	icc_set_bw(icp->ahb, 0, 0);
 	icp_voltage_off(icp);
@@ -1405,7 +1470,7 @@ static int icp_initialize(struct icp_a5 *icp)
 		.size = cpu_to_le32(sizeof(init)), .type = cpu_to_le32(ICP_HFI_CMD_SYS_INIT),
 	};
 	const u32 properties[] = { ICP_HFI_PROP_UBWC_CFG, 0x73, 0x1cf };
-	const u32 pc_policy[] = { ICP_HFI_PROP_IPE_BPS_PC, 0, ICP_HFI_PC_ALL_CORES };
+	const u32 pc_policy[] = { ICP_HFI_PROP_IPE_BPS_PC, 0, icp->soc->pc_cores };
 	__le32 ubwc[6];
 	__le32 pc[6];
 	struct icp_hfi_ping ping = {
@@ -1675,9 +1740,10 @@ static void icp_free_resources(struct icp_a5 *icp)
 	icp_ipe_hw_put(icp->ipe_hw);
 	if (icp->domains)
 		dev_pm_domain_detach_list(icp->domains);
+	icc_put(icp->camnoc);
 	icc_put(icp->memory);
 	icc_put(icp->ahb);
-	clk_bulk_put(ARRAY_SIZE(icp->clocks), icp->clocks);
+	clk_bulk_put(icp->soc->num_clocks, icp->clocks);
 	if (icp->sierra)
 		iounmap(icp->sierra);
 	for (i = ARRAY_SIZE(icp->firmware_mmio); i-- > 0;)
@@ -1704,8 +1770,9 @@ static int icp_get_resources(struct icp_a5 *icp, struct platform_device *pdev)
 		{ "qgic", 0x6000 }, { "csr", 0x3000 }, { "bps", 0x3000 },
 	};
 	static_assert(ARRAY_SIZE(firmware_regions) == ARRAY_SIZE(icp->firmware_mmio));
-	static const struct dev_pm_domain_attach_data domains = {
-		.pd_names = icp_domain_names, .num_pd_names = ARRAY_SIZE(icp_domain_names),
+	const struct icp_soc *soc = icp->soc;
+	const struct dev_pm_domain_attach_data domains = {
+		.pd_names = soc->domain_names, .num_pd_names = 3 + soc->num_ipe,
 		.pd_flags = PD_FLAG_NO_DEV_LINK,
 	};
 	struct device *dev = &pdev->dev;
@@ -1745,9 +1812,9 @@ static int icp_get_resources(struct icp_a5 *icp, struct platform_device *pdev)
 		if (!icp->firmware_mmio[i])
 			return -EBUSY;
 	}
-	for (i = 0; i < ARRAY_SIZE(icp->clocks); i++)
-		icp->clocks[i].id = icp_clock_names[i];
-	ret = clk_bulk_get(dev, ARRAY_SIZE(icp->clocks), icp->clocks);
+	for (i = 0; i < soc->num_clocks; i++)
+		icp->clocks[i].id = soc->clock_names[i];
+	ret = clk_bulk_get(dev, soc->num_clocks, icp->clocks);
 	if (ret)
 		return ret;
 	icp->ahb = of_icc_get(dev, "ahb");
@@ -1762,14 +1829,22 @@ static int icp_get_resources(struct icp_a5 *icp, struct platform_device *pdev)
 		icp->memory = NULL;
 		return ret;
 	}
+	if (soc->camnoc) {
+		icp->camnoc = of_icc_get(dev, "camnoc");
+		if (IS_ERR(icp->camnoc)) {
+			ret = PTR_ERR(icp->camnoc);
+			icp->camnoc = NULL;
+			return ret;
+		}
+	}
 	ret = dev_pm_domain_attach_list(dev, &domains, &icp->domains);
 	if (ret < 0)
 		return ret;
-	if (!icp->domains || icp->domains->num_pds != ARRAY_SIZE(icp_domain_names))
+	if (!icp->domains || icp->domains->num_pds != 3 + soc->num_ipe)
 		return -ENODEV;
-	for (i = 0; i < ARRAY_SIZE(ipe_domains); i++)
+	for (i = 0; i < soc->num_ipe; i++)
 		ipe_domains[i] = icp->domains->pd_devs[2 + i];
-	ret = icp_ipe_hw_get(pdev, ipe_domains, &icp->ipe_hw);
+	ret = icp_ipe_hw_get(pdev, ipe_domains, soc->num_ipe, &icp->ipe_hw);
 	if (ret)
 		return ret;
 	node = of_parse_phandle(dev->of_node, "memory-region", 0);
@@ -1808,7 +1883,7 @@ static int icp_get_resources(struct icp_a5 *icp, struct platform_device *pdev)
 	return ret;
 }
 
-static int icp_require_cold_domains(struct device * const domains[3])
+static int icp_require_cold_domains(struct device * const *domains, unsigned int num)
 {
 	unsigned int i;
 
@@ -1816,7 +1891,7 @@ static int icp_require_cold_domains(struct device * const domains[3])
 	 * domain can be a retained initiator after a failed frame or kexec.
 	 * Refuse before our first power vote or any SID translation change.
 	 */
-	for (i = 0; i < 3; i++) {
+	for (i = 0; i < num; i++) {
 		if (!domains[i] || !domains[i]->pm_domain)
 			return -ENODEV;
 		if (dev_pm_genpd_is_on(domains[i]))
@@ -1844,6 +1919,7 @@ static int icp_probe(struct platform_device *pdev)
 	if (!icp)
 		return -ENOMEM;
 	icp->dev = get_device(&pdev->dev);
+	icp->soc = device_get_match_data(&pdev->dev);
 	kref_init(&icp->reference);
 	mutex_init(&icp->session_lock);
 	INIT_LIST_HEAD(&icp->sessions);
@@ -1856,7 +1932,7 @@ static int icp_probe(struct platform_device *pdev)
 	ret = icp_get_resources(icp, pdev);
 	if (ret)
 		goto free;
-	ret = icp_require_cold_domains(&icp->domains->pd_devs[1]);
+	ret = icp_require_cold_domains(&icp->domains->pd_devs[1], 1 + icp->soc->num_ipe);
 	if (ret) {
 		dev_err(icp->dev, "processing domains are not proven off; refusing warm-owner takeover\n");
 		goto free;
@@ -1965,14 +2041,15 @@ static const struct dev_pm_ops icp_pm_ops = {
 };
 
 static const struct of_device_id icp_match[] = {
-	{ .compatible = "qcom,sm7150-icp" },
+	{ .compatible = "qcom,sm7125-icp", .data = &icp_sm7125 },
+	{ .compatible = "qcom,sm7150-icp", .data = &icp_sm7150 },
 	{}
 };
 MODULE_DEVICE_TABLE(of, icp_match);
 
 static struct platform_driver icp_driver = {
 	.probe = icp_probe, .remove = icp_remove, .shutdown = icp_shutdown,
-	.driver = { .name = "qcom-sm7150-icp", .of_match_table = icp_match,
+	.driver = { .name = "qcom-icp", .of_match_table = icp_match,
 		.pm = pm_ptr(&icp_pm_ops) },
 };
 static int __init icp_init(void)
@@ -1996,7 +2073,7 @@ static void __exit icp_exit(void)
 }
 module_exit(icp_exit);
 
-MODULE_DESCRIPTION("Qualcomm SM7150 A5 image control processor HFI provider");
+MODULE_DESCRIPTION("Qualcomm SM7150/SM7125 A5 image control processor HFI provider");
 MODULE_LICENSE("GPL");
 
 #if IS_ENABLED(CONFIG_VIDEO_QCOM_ICP_KUNIT_TEST)

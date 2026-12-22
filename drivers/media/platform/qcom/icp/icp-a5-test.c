@@ -321,6 +321,7 @@ static struct icp_session_test_context *icp_session_test_init(struct kunit *test
 	ctx = kunit_kzalloc(test, sizeof(*ctx), GFP_KERNEL);
 	KUNIT_ASSERT_NOT_NULL(test, ctx);
 	icp = &ctx->icp;
+	icp->soc = &icp_sm7150;
 	icp->dev = kunit_device_register(test, "icp-session");
 	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, icp->dev);
 	dev_set_drvdata(icp->dev, icp);
@@ -1668,22 +1669,22 @@ static void icp_cold_domains_follow_genpd_state(struct kunit *test)
 		entries[i].attached = true;
 		domains[i] = entries[i].dev;
 	}
-	KUNIT_EXPECT_EQ(test, icp_require_cold_domains(domains), 0);
+	KUNIT_EXPECT_EQ(test, icp_require_cold_domains(domains, 3), 0);
 	/* Exercise actual genpd runtime transitions, without power-controller MMIO. */
 	pm_runtime_enable(domains[2]);
 	entries[2].runtime_enabled = true;
 	KUNIT_ASSERT_EQ(test, pm_runtime_resume_and_get(domains[2]), 0);
-	KUNIT_EXPECT_EQ(test, icp_require_cold_domains(domains), -EBUSY);
+	KUNIT_EXPECT_EQ(test, icp_require_cold_domains(domains, 3), -EBUSY);
 	KUNIT_ASSERT_EQ(test, pm_runtime_put_sync_suspend(domains[2]), 0);
-	KUNIT_EXPECT_EQ(test, icp_require_cold_domains(domains), 0);
+	KUNIT_EXPECT_EQ(test, icp_require_cold_domains(domains, 3), 0);
 	missing = root_device_register("icp-cold-missing");
 	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, missing);
 	KUNIT_ASSERT_EQ(test, kunit_add_action_or_reset(test,
 		icp_cold_test_unregister_device, missing), 0);
 	domains[1] = missing;
-	KUNIT_EXPECT_EQ(test, icp_require_cold_domains(domains), -ENODEV);
+	KUNIT_EXPECT_EQ(test, icp_require_cold_domains(domains, 3), -ENODEV);
 	domains[1] = NULL;
-	KUNIT_EXPECT_EQ(test, icp_require_cold_domains(domains), -ENODEV);
+	KUNIT_EXPECT_EQ(test, icp_require_cold_domains(domains, 3), -ENODEV);
 }
 
 struct icp_halt_test_context {
@@ -1889,16 +1890,29 @@ static void icp_boot_publishes_after_cpu_start(struct kunit *test)
 /* Stock IPE clock rule: pixels x 30 / 0.73 rounded up to the next stock level. */
 static void icp_ipe_rate_levels(struct kunit *test)
 {
-	KUNIT_EXPECT_EQ(test, icp_ipe_rate(0), 340000000UL);
+	KUNIT_EXPECT_EQ(test, icp_ipe_rate(&icp_sm7150, 0), 340000000UL);
 	/* 2016x1512, 7 stripes with a 16-pixel fetch margin: 2208 x 1512 */
-	KUNIT_EXPECT_EQ(test, icp_ipe_rate(2208ULL * 1512), 340000000UL);
+	KUNIT_EXPECT_EQ(test, icp_ipe_rate(&icp_sm7150, 2208ULL * 1512), 340000000UL);
 	/* 340 MHz x 0.73 / 30 = 8273333.3 pixels */
-	KUNIT_EXPECT_EQ(test, icp_ipe_rate(8273333), 340000000UL);
-	KUNIT_EXPECT_EQ(test, icp_ipe_rate(8273334), 430000000UL);
+	KUNIT_EXPECT_EQ(test, icp_ipe_rate(&icp_sm7150, 8273333), 340000000UL);
+	KUNIT_EXPECT_EQ(test, icp_ipe_rate(&icp_sm7150, 8273334), 430000000UL);
 	/* 4032x3024, 14 stripes: 4448 x 3024 */
-	KUNIT_EXPECT_EQ(test, icp_ipe_rate(4448ULL * 3024), 600000000UL);
+	KUNIT_EXPECT_EQ(test, icp_ipe_rate(&icp_sm7150, 4448ULL * 3024), 600000000UL);
 	/* two such sessions stay at the top level */
-	KUNIT_EXPECT_EQ(test, icp_ipe_rate(2 * 4448ULL * 3024), 600000000UL);
+	KUNIT_EXPECT_EQ(test, icp_ipe_rate(&icp_sm7150, 2 * 4448ULL * 3024), 600000000UL);
+	/* SM7125 levels, and the clock table split of its single IPE. */
+	KUNIT_EXPECT_EQ(test, icp_ipe_rate(&icp_sm7125, 0), 360000000UL);
+	KUNIT_EXPECT_EQ(test, icp_ipe_rate(&icp_sm7125, 4448ULL * 3024), 600000000UL);
+	{
+		unsigned int first;
+
+		KUNIT_EXPECT_EQ(test, icp_core_clocks(&icp_sm7125, 0, &first), 6);
+		KUNIT_EXPECT_EQ(test, icp_core_clocks(&icp_sm7125, 2, &first), 4);
+		KUNIT_EXPECT_STREQ(test, icp_sm7125.clock_names[first], "ipe0_ahb");
+		KUNIT_EXPECT_EQ(test, icp_core_clocks(&icp_sm7150, 0, &first), 8);
+		KUNIT_EXPECT_EQ(test, icp_core_clocks(&icp_sm7150, 3, &first), 4);
+		KUNIT_EXPECT_STREQ(test, icp_sm7150.clock_names[first], "ipe1_ahb");
+	}
 }
 
 static struct kunit_case icp_dispatch_cases[] = {
