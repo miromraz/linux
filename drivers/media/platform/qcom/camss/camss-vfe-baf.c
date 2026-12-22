@@ -12,20 +12,26 @@
 bool vfe170_baf = true;
 module_param_named(titan170_baf, vfe170_baf, bool, 0444);
 MODULE_PARM_DESC(titan170_baf,
-	"Enable startup-only, single-ROI Titan170 BF v2.4 statistics (default: 1)");
+	"Enable single-ROI Titan170 BF v2.4 statistics (default: 1)");
+bool vfe170_baf_live = true;
+module_param_named(titan170_baf_live, vfe170_baf_live, bool, 0444);
+MODULE_PARM_DESC(titan170_baf_live,
+		 "Accept a new BF filter, coring and gamma while streaming (default: 1)");
 
 /* Offsets and fields: original camxifebfstats24.cpp and titan170_ife.h. */
 #define VFE_BAF_H1_IIR_EN		BIT(9)
 #define VFE_BAF_V_IIR_EN		BIT(13)
 #define VFE_BAF_GAMMA_LUT_EN		BIT(1)
+#define VFE_BAF_GAMMA_BANK		BIT(2)
 #define VFE_BAF_CH_SEL			BIT(3)
+#define VFE_BAF_ROI_BANK		BIT(16)
 
 #define VFE_DMI_CFG			0xc24
 #define VFE_DMI_ADDR			0xc28
 #define VFE_DMI_DATA_LO			0xc30
 #define VFE_DMI_AUTO_INC_EN		BIT(8)
-#define VFE_DMI_BAF_ROI_BANK0		0x40
-#define VFE_DMI_BAF_GAMMA_BANK0		0x42
+#define VFE_DMI_BAF_ROI(bank)		(0x40 + (bank))
+#define VFE_DMI_BAF_GAMMA(bank)		(0x42 + (bank))
 
 #define VFE_BAF_MIN_LEFT		304
 #define VFE_BAF_MIN_TOP			72
@@ -54,12 +60,10 @@ static const struct {
 	{ 0x0af0, 3, 9 }, /* horizontal FIR and two IIR sections */
 	{ 0x0b40, 23, 3 }, /* vertical IIR, first section */
 	{ 0x0c9c, 110, 2 }, /* vertical IIR, second section */
-	{ 0x0ca4, 112, 2 }, /* active window */
 	{ 0x0b4c, 26, 1 }, /* output shifts */
 	{ 0x0b50, 27, 5 }, /* horizontal threshold/coring */
 	{ 0x0b78, 37, 5 }, /* vertical threshold/coring */
 	{ 0x0b8c, 42, 2 }, /* coring gains */
-	{ 0x0b94, 44, 6 }, /* centered non-H-scale configuration */
 };
 
 static int vfe_baf_filter(struct vfe_baf_config *config, unsigned int base,
@@ -188,41 +192,60 @@ static void vfe_baf_dmi64(struct vfe_device *vfe, u64 value)
 	vfe_dmi64_write(vfe, lower_32_bits(value), upper_32_bits(value));
 }
 
-void vfe_baf_program(struct vfe_device *vfe, const struct vfe_baf_config *config,
-		     u32 width, u32 height)
+bool vfe_baf_same_window(const struct vfe_baf_config *a, const struct vfe_baf_config *b)
 {
-	u64 roi = (u64)config->left << 41 | (u64)config->top << 27 |
-		  (u64)config->width << 14 | config->height;
-	u32 reg[VFE_BAF_REG_WORDS];
-	unsigned int i, j;
+	return a->left == b->left && a->top == b->top &&
+	       a->width == b->width && a->height == b->height;
+}
 
-	memcpy(reg, config->reg, sizeof(reg));
+void vfe_baf_frame(struct vfe_device *vfe, u32 width, u32 height)
+{
 	/* SetActiveWindow: IIR margins inside the CAMIF frame. */
-	reg[112] = VFE_BAF_ACTIVE_X_MARGIN | VFE_BAF_ACTIVE_Y_MARGIN << 16;
-	reg[113] = (width - VFE_BAF_ACTIVE_X_MARGIN) |
-		  (height - VFE_BAF_ACTIVE_Y_MARGIN) << 16;
+	writel_relaxed(VFE_BAF_ACTIVE_X_MARGIN | VFE_BAF_ACTIVE_Y_MARGIN << 16,
+		       vfe->base + 0x0ca4);
+	writel_relaxed((width - VFE_BAF_ACTIVE_X_MARGIN) |
+		       (height - VFE_BAF_ACTIVE_Y_MARGIN) << 16, vfe->base + 0x0ca8);
 	/*
 	 * Still programmed with SCALE_EN off, as verified on hardware.
 	 * DownscalerConfig, centered crop: H_IN = width / 2 - 1 and
 	 * H_OUT = width / 4 - 1, SCALE_Y_IN_WIDTH = H_IN, skip count, MN and
 	 * phase init 0. A52 stock, CAMIF width 4624: 0x04830907.
 	 */
-	reg[44] = (width / 2 - 1) | (width / 4 - 1) << 16;
-	reg[45] = VFE_BAF_SCALE_H_PHASE;
-	reg[48] = width / 2 - 1;
+	writel_relaxed((width / 2 - 1) | (width / 4 - 1) << 16, vfe->base + 0x0b94);
+	writel_relaxed(VFE_BAF_SCALE_H_PHASE, vfe->base + 0x0b98);
+	writel_relaxed(0, vfe->base + 0x0b9c);
+	writel_relaxed(0, vfe->base + 0x0ba0);
+	writel_relaxed(width / 2 - 1, vfe->base + 0x0ba4);
+	writel_relaxed(0, vfe->base + 0x0ba8);
+}
+
+void vfe_baf_registers(struct vfe_device *vfe, const struct vfe_baf_config *config, u8 bank)
+{
+	/* Stock flips both banks with every update (IFEBFStats24::CreateCmdList). */
+	u32 banks = bank ? VFE_BAF_GAMMA_BANK | VFE_BAF_ROI_BANK : 0;
+	unsigned int i, j;
+
 	for (i = 0; i < ARRAY_SIZE(vfe_baf_ranges); i++)
 		for (j = 0; j < vfe_baf_ranges[i].words; j++)
-			writel_relaxed(reg[vfe_baf_ranges[i].start + j],
+			writel_relaxed(config->reg[vfe_baf_ranges[i].start + j] |
+				       (vfe_baf_ranges[i].start + j ? 0 : banks),
 				       vfe->base + vfe_baf_ranges[i].offset + 4 * j);
+}
 
-	writel_relaxed(VFE_DMI_AUTO_INC_EN | VFE_DMI_BAF_ROI_BANK0,
+void vfe_baf_upload(struct vfe_device *vfe, const struct vfe_baf_config *config, u8 bank)
+{
+	u64 roi = (u64)config->left << 41 | (u64)config->top << 27 |
+		  (u64)config->width << 14 | config->height;
+	unsigned int i;
+
+	writel_relaxed(VFE_DMI_AUTO_INC_EN | VFE_DMI_BAF_ROI(bank),
 		       vfe->base + VFE_DMI_CFG);
 	writel_relaxed(0, vfe->base + VFE_DMI_ADDR);
 	vfe_baf_dmi64(vfe, config->frame_tag);
 	vfe_baf_dmi64(vfe, roi);
 	vfe_baf_dmi64(vfe, 0);
 	if (config->gamma_enabled) {
-		writel_relaxed(VFE_DMI_AUTO_INC_EN | VFE_DMI_BAF_GAMMA_BANK0,
+		writel_relaxed(VFE_DMI_AUTO_INC_EN | VFE_DMI_BAF_GAMMA(bank),
 			       vfe->base + VFE_DMI_CFG);
 		writel_relaxed(0, vfe->base + VFE_DMI_ADDR);
 		for (i = 0; i < VFE_BAF_GAMMA_WORDS; i++)

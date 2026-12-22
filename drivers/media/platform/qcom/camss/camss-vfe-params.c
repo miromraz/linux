@@ -685,6 +685,8 @@ static void params_merge(struct vfe_pix_params *dst,
 	}
 	if (update->mask & VFE_PARAMS_GAMMA)
 		memcpy(dst->gamma, update->gamma, sizeof(dst->gamma));
+	if (update->mask & VFE_PARAMS_BAF)
+		dst->baf = update->baf;
 	if (update->mask & VFE_PARAMS_IQ)
 		dst->iq = update->iq;
 	dst->mask = update->mask;
@@ -709,11 +711,17 @@ static void params_upload_work(struct work_struct *work)
 		return;
 	}
 	buf = list_first_entry(&p->pending, struct vfe_params_buffer, list);
-	/* A replay names its banks: each must be the one hardware is not using. */
+	/*
+	 * A replay names its banks: each must be the one hardware is not using.
+	 * A stream keeps the BAF window it started with, which its statistics
+	 * report.
+	 */
 	iq = &buf->config.iq;
 	if (((buf->config.mask & VFE_PARAMS_IQ) &&
 	     ((p->active_bank ^ iq->banks) & iq->classes) != iq->classes) ||
-	    (buf->config.mask & VFE_PARAMS_BAF)) {
+	    ((buf->config.mask & VFE_PARAMS_BAF) &&
+	     !(vfe170_baf_live && line->stats.baf_on &&
+	       vfe_baf_same_window(&buf->config.baf, &line->stats.baf)))) {
 		list_del_init(&buf->list);
 		params_trace(line, 5, -EBUSY);
 		spin_unlock_irqrestore(&vfe->output_lock, flags);
@@ -730,12 +738,13 @@ static void params_upload_work(struct work_struct *work)
 	p->generation = line->output.pix.generation;
 	p->phase = VFE_PARAMS_UPLOAD;
 	p->cancelled = false;
-	/* Independent double buffers: gamma/linear/LSC/ABF/GTM have distinct ownership bits. */
+	/* Independent double buffers with distinct ownership bits. */
 	banks = !!(p->staged.mask & VFE_PARAMS_GAMMA);
 	banks |= !!(p->staged.mask & VFE_PARAMS_LINEARIZATION) << 1;
 	banks |= !!(p->staged.mask & VFE_PARAMS_LSC) << 2;
 	banks |= !!(p->staged.mask & VFE_PARAMS_ABF) << VFE_BANK_ABF;
 	banks |= !!(p->staged.mask & VFE_PARAMS_GTM) << VFE_BANK_GTM;
+	banks |= !!(p->staged.mask & VFE_PARAMS_BAF) << VFE_BANK_BAF;
 	if (p->staged.mask & VFE_PARAMS_IQ)
 		banks |= p->staged.iq.classes;
 	p->staged_bank = p->active_bank ^ banks;

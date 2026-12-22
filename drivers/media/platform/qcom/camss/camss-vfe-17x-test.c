@@ -3528,7 +3528,9 @@ static void pix_test_baf_parse_and_program(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, config.reg[43], 17u);
 
 	writel(0x10, t->vfe.base + VFE_MODULE_STATS_EN);
-	vfe_baf_program(&t->vfe, &config, 4032, 3024);
+	vfe_baf_frame(&t->vfe, 4032, 3024);
+	vfe_baf_registers(&t->vfe, &config, 0);
+	vfe_baf_upload(&t->vfe, &config, 0);
 	KUNIT_EXPECT_EQ(test, pix_reg(t, 0x0ae4), 0x220au);
 	KUNIT_EXPECT_EQ(test, pix_reg(t, 0x0ae8), 1465u << 16 | 435);
 	KUNIT_EXPECT_EQ(test, pix_reg(t, 0x0aec), 148u);
@@ -3562,6 +3564,43 @@ static void pix_test_baf_parse_and_program(struct kunit *test)
 
 	for (i = 0; i < CAMSS_BAF_GAMMA_ENTRIES; i++)
 		KUNIT_EXPECT_EQ(test, config.gamma[i], input.gamma[i]);
+}
+
+/* A live update fills and selects the bank it is given, and leaves the frame setup alone. */
+static void pix_test_baf_live(struct kunit *test)
+{
+	struct pix_test *t = test->priv;
+	struct vfe_device *vfe = &t->vfe;
+	struct vfe_line *line = pix_line(t);
+	struct vfe_pix_params *config = kunit_kzalloc(test, sizeof(*config), GFP_KERNEL);
+	static struct camss_params_baf input;
+
+	KUNIT_ASSERT_NOT_NULL(test, config);
+	pix_baf_fixture(&input);
+	vfe_params_defaults(config);
+	config->mask = VFE_PARAMS_BAF;
+	KUNIT_ASSERT_EQ(test, vfe_baf_parse(&config->baf, &input), 0);
+	writel(0x55aa, vfe->base + 0x0ca8);
+	writel(0x14, vfe->base + VFE_MODULE_STATS_EN);
+	line->output.pix.sof_sequence = 1;
+	writel(1, vfe->base + VFE_DIAG_SENSOR_FRM_CNT_STATUS);
+
+	vfe170_params_upload(line, config, BIT(VFE_BANK_BAF));
+	KUNIT_EXPECT_EQ(test, pix_reg(t, 0x0ae4), 0u);
+	KUNIT_EXPECT_EQ(test, pix_reg(t, VFE_DMI_DATA_LO), input.gamma[31]);
+	KUNIT_EXPECT_EQ(test, pix_reg(t, VFE_DMI_CFG), 0u);
+	KUNIT_ASSERT_EQ(test, vfe170_params_commit(line, config, BIT(VFE_BANK_BAF)), 0);
+	KUNIT_EXPECT_EQ(test, pix_reg(t, 0x0ae4), 0x1220eu);
+	KUNIT_EXPECT_EQ(test, pix_reg(t, 0x0b50), 1182u);
+	KUNIT_EXPECT_EQ(test, pix_reg(t, 0x0b78), 2000u);
+	KUNIT_EXPECT_EQ(test, pix_reg(t, 0x0ca8), 0x55aau);
+	KUNIT_EXPECT_EQ(test, pix_reg(t, VFE_MODULE_STATS_EN), 0x14u);
+	KUNIT_EXPECT_EQ(test, pix_reg(t, VFE_REG_UPDATE_CMD), BIT(0));
+
+	config->baf.reg[27] = 3000;
+	KUNIT_ASSERT_EQ(test, vfe170_params_commit(line, config, 0), 0);
+	KUNIT_EXPECT_EQ(test, pix_reg(t, 0x0ae4), 0x220au);
+	KUNIT_EXPECT_EQ(test, pix_reg(t, 0x0b50), 3000u);
 }
 
 static void pix_test_baf_invalid_inputs(struct kunit *test)
@@ -3718,6 +3757,7 @@ static void pix_test_baf_serialization(struct kunit *test)
 
 static struct kunit_case pix_test_cases[] = {
 	KUNIT_CASE(pix_test_baf_parse_and_program),
+	KUNIT_CASE(pix_test_baf_live),
 	KUNIT_CASE(pix_test_baf_invalid_inputs),
 	KUNIT_CASE(pix_test_baf_optional),
 	KUNIT_CASE(pix_test_baf_serialization),

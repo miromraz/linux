@@ -1048,6 +1048,60 @@ static void params_test_independent_lut_banks(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, t->returned, 7);
 }
 
+/* Live BAF: another bank and the same window, else the buffer fails alone. */
+static void params_test_baf_live(struct kunit *test)
+{
+	struct params_test *t = test->priv;
+	struct vfe_line *line = params_test_line(t);
+	struct vfe_baf_config *baf = &t->buf.config.baf;
+	static const struct {
+		bool live, on;
+		u16 left;
+		bool ok;
+	} rows[] = {
+		{ true, true, 750, true },
+		{ true, true, 752, false },
+		{ true, false, 750, false },
+		{ false, true, 750, false },
+		{ true, true, 750, true },
+	};
+	unsigned int i;
+	u8 bank = 1;	/* the gamma of params_test_live_begin() */
+
+	params_test_live_begin(test);
+	vfe_params_irq(line, 0, 0, 100, VFE_PARAMS_IRQ_END);
+	vfe_params_irq(line, 0, 7, 200, VFE_PARAMS_IRQ_SOF | VFE_PARAMS_IRQ_RUP);
+	line->stats.baf.left = 750;
+	t->buf.config.mask = VFE_PARAMS_BAF;
+	for (i = 0; i < ARRAY_SIZE(rows); i++) {
+		int uploads = t->uploads;
+
+		vfe170_baf_live = rows[i].live;
+		line->stats.baf_on = rows[i].on;
+		baf->left = rows[i].left;
+		baf->reg[27] = 100 + i;
+		list_add_tail(&t->buf.list, &line->params.pending);
+		params_upload_work(&line->params.upload_work);
+		KUNIT_EXPECT_EQ(test, t->uploads, uploads + rows[i].ok);
+		if (rows[i].ok) {
+			bank ^= BIT(VFE_BANK_BAF);
+			KUNIT_EXPECT_EQ(test, t->uploaded_bank, bank);
+			line->output.pix.sof_sequence = 8 + i;
+			vfe_params_irq(line, 0, 0, 300, VFE_PARAMS_IRQ_END);
+			vfe_params_irq(line, 0, 8 + i, 400,
+				       VFE_PARAMS_IRQ_SOF | VFE_PARAMS_IRQ_RUP);
+			KUNIT_EXPECT_EQ(test, line->params.active.baf.reg[27], 100 + i);
+		}
+		KUNIT_EXPECT_EQ(test, line->params.active_bank, bank);
+		KUNIT_EXPECT_EQ(test, line->params.phase, VFE_PARAMS_IDLE);
+		KUNIT_EXPECT_EQ(test, t->returned, 2 + i);
+		KUNIT_EXPECT_EQ(test, t->state,
+				rows[i].ok ? VB2_BUF_STATE_DONE : VB2_BUF_STATE_ERROR);
+		KUNIT_EXPECT_EQ(test, t->faults, 0);
+	}
+	vfe170_baf_live = true;
+}
+
 static void params_test_lsc_fields_and_coverage(struct kunit *test)
 {
 	struct params_test *t = test->priv;
@@ -1535,6 +1589,7 @@ static struct kunit_case params_tests[] = {
 	KUNIT_CASE(params_test_layout_and_channels),
 	KUNIT_CASE(params_test_reject_proposal_ids),
 	KUNIT_CASE(params_test_baf_optional),
+	KUNIT_CASE(params_test_baf_live),
 	KUNIT_CASE(params_test_lengths),
 	KUNIT_CASE(params_test_headers),
 	KUNIT_CASE(params_test_wb_rejects_offsets_and_overflow),

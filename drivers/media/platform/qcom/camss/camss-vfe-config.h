@@ -267,9 +267,14 @@ struct camss_stats_hdr_bhist {
 	__u32 bins[256][3];
 } __attribute__((aligned(8)));
 
-/* Startup-only BF v2.4 experiment: single IFE, one primary ROI, two IIR
- * sections per axis, no FIR and fixed LUT bank 0. Coefficients are signed
- * two's-complement Q14. Coring gains are 10-bit; thresholds 17-bit.
+/* BF v2.4 experiment: single IFE, one primary ROI, two IIR sections per
+ * axis and no FIR. Coefficients are signed two's-complement Q14. Coring
+ * gains are 10-bit; thresholds 17-bit.
+ *
+ * Only a stream that starts with this block has the statistics. With the
+ * titan170_baf_live module parameter it also takes later blocks with the
+ * same ROI; one with another ROI fails its whole buffer. The statistics
+ * repeat the frame_tag of the block they were measured with.
  */
 #define CAMSS_PARAMS_BAF_EXPERIMENTAL 0x800a
 #define CAMSS_BAF_GAMMA_ENTRIES 32
