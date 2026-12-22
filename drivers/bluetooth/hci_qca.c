@@ -2596,6 +2596,10 @@ static int qca_serdev_probe(struct serdev_device *serdev)
 		hdev->shutdown = qca_hci_shutdown;
 	}
 
+	/* qca_suspend() only puts the IBS link to sleep, power stays on */
+	if (data && data->soc_type == QCA_WCN3990)
+		hci_set_quirk(hdev, HCI_QUIRK_ADV_IN_SUSPEND);
+
 	if (data) {
 		/* Wideband speech support must be set per driver since it can't
 		 * be queried via hci. Same with the valid le states quirk.
