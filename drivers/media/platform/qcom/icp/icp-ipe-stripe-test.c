@@ -24,6 +24,10 @@ static const struct ipe_native_geometry ipe_native[] = {
 	{ 2016, 1512, 14304, 6692, 241824, 3120768, 7, 8, 42 },
 	{ 3264, 2448, 18096, 8576, 314208, 8166528, 10, 9, 32 },
 	{ 4032, 3024, 20624, 10460, 362464, 12483072, 13, 10, 42 },
+	/* SM7125 sizes: computed from the generator rules, not measured. */
+	{ 1280, 960, 11776, 4808, 193568, 1251840, 4, 7, 52 },
+	{ 1440, 1080, 12408, 5436, 205632, 1589760, 5, 7, 41 },
+	{ 4624, 3468, 22520, 11716, 398656, 16424448, 15, 10, 32 },
 };
 
 static void ipe_stripe_native_sizes(struct kunit *test)
@@ -495,10 +499,44 @@ static void ipe_stripe_rejects_noncanonical(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, icp_ipe_stripe_validate(NULL, 7984, 128, 96, 0, &info), -EINVAL);
 }
 
+/* LTM cells and radial scales, as the SM7125 stock striping carries them. */
+static void ipe_stripe_sm7125_profiles(struct kunit *test)
+{
+	static const u32 stock[][5] = {
+		{ 1280, 960, 107, 7, 52 },	/* derived, no stock striping */
+		{ 1440, 1080, 120, 7, 41 },
+		{ 4624, 3468, 386, 10, 32 },
+	};
+	struct icp_ipe_stripe_info info;
+	struct ipe_striping *data;
+	unsigned int i, j;
+
+	data = kunit_kzalloc(test, 22520, GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, data);
+	for (i = 0; i < ARRAY_SIZE(stock); i++) {
+		KUNIT_ASSERT_EQ(test, icp_ipe_stripe_generate(data, 22520, stock[i][0],
+							      stock[i][1], ICP_IPE_STRIPE_LTM,
+							      &info), 0);
+		KUNIT_EXPECT_EQ(test, le16_to_cpu(data->header.pass[0].ltm_ip_enable), 1);
+		KUNIT_EXPECT_EQ(test, le16_to_cpu(data->header.pass[0].vertical.ltm.cell_size),
+				stock[i][2]);
+		for (j = 0; j < info.stripes; j++) {
+			const struct ipe_stripe *stripe = &data->stripes[j];
+
+			KUNIT_EXPECT_EQ(test, le16_to_cpu(stripe->horizontal.ltm.cell_size),
+					stock[i][2]);
+			KUNIT_EXPECT_EQ(test, le16_to_cpu(stripe->asf.radial_shift), stock[i][3]);
+			KUNIT_EXPECT_EQ(test, le16_to_cpu(stripe->asf.radial_scale), stock[i][4]);
+			KUNIT_EXPECT_EQ(test, le16_to_cpu(stripe->hnr.radial.scale), stock[i][4]);
+		}
+	}
+}
+
 static struct kunit_case ipe_stripe_cases[] = {
 	KUNIT_CASE(ipe_stripe_native_sizes),
 	KUNIT_CASE(ipe_stripe_native_fields),
 	KUNIT_CASE(ipe_stripe_radial_profiles),
+	KUNIT_CASE(ipe_stripe_sm7125_profiles),
 	KUNIT_CASE(ipe_stripe_output_partition),
 	KUNIT_CASE(ipe_stripe_asf_native),
 	KUNIT_CASE(ipe_stripe_tf_native),

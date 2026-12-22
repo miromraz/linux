@@ -105,7 +105,7 @@ static void ipe_config_reject(struct kunit *test)
 	memset(wire, 0xa5, 1216);
 	KUNIT_EXPECT_EQ(test, icp_ipe_config_build(wire, &config, 0), -EINVAL);
 	KUNIT_EXPECT_PTR_EQ(test, memchr_inv(wire, 0xa5, 1216), NULL);
-	config.width = 4098;
+	config.width = 4626;
 	KUNIT_EXPECT_EQ(test, icp_ipe_config_build(wire, &config, 0), -EINVAL);
 	config.width = 2016;
 	/* The stride is 32-byte aligned, from the width up to ALIGN(width, 64). */
@@ -151,6 +151,7 @@ static void ipe_main_sizes(struct kunit *test)
 {
 	const u32 dimensions[][2] = {
 		{ 1920, 1080 }, { 2016, 1136 }, { 2016, 1512 }, { 3264, 2448 }, { 4032, 3024 },
+		{ 1280, 960 }, { 1440, 1080 }, { 4624, 3468 },
 	};
 	unsigned int i;
 
@@ -388,7 +389,7 @@ static void ipe_ccm_striping_unchanged(struct kunit *test)
 {
 	static const u32 dimensions[][2] = {
 		{ 128, 96 }, { 1920, 1080 }, { 2016, 1136 }, { 2016, 1512 },
-		{ 3264, 2448 }, { 4032, 3024 },
+		{ 3264, 2448 }, { 4032, 3024 }, { 1280, 960 }, { 1440, 1080 }, { 4624, 3468 },
 	};
 	struct ipe_test_frame *frame;
 	void *baseline;

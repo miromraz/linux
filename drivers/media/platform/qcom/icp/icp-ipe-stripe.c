@@ -290,14 +290,23 @@ struct ipe_stripe_profile {
  * Qualified against the original host routine, including every defined field.
  * The small profile is an offline oracle fixture. Radial normalization and LTM
  * cell selection are deliberately not extrapolated to unqualified geometries.
+ *
+ * The SM7125 sizes follow the same rules: LTM cells are width / 12 and height / 9
+ * rounded up, and the radial shift is the smallest one giving a scale of at least
+ * 32, where scale = (2^18 << shift) / (half width^2 + half height^2). The values
+ * for 1440x1080 and 4624x3468 match the striping in SM7125 stock captures;
+ * 1280x960 has no stock striping and is derived from the rules only.
  */
 static const struct ipe_stripe_profile ipe_profiles[] = {
 	{ 128, 96, 27, 27, 0, 40, 43, false },
+	{ 1280, 960, 107, 107, 7, 52, 52, true },
+	{ 1440, 1080, 120, 120, 7, 41, 41, true },
 	{ 1920, 1080, 160, 120, 8, 55, 55, true },
 	{ 2016, 1136, 168, 127, 8, 50, 50, true },
 	{ 2016, 1512, 168, 168, 8, 42, 42, true },
 	{ 3264, 2448, 272, 272, 9, 32, 32, true },
 	{ 4032, 3024, 336, 336, 10, 42, 42, true },
+	{ 4624, 3468, 386, 386, 10, 32, 32, true },
 };
 
 static const struct ipe_stripe_profile *ipe_profile_find(u32 width, u32 height)
