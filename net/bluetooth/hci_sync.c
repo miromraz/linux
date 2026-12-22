@@ -2962,79 +2962,77 @@ static size_t adv_instance_list_copy(struct hci_dev *hdev, u8 *ids)
 	return n;
 }
 
-/* TEMPORARY, not for upstream: leave sets the kernel does not know about
- * (raw HCI socket users such as find-my/beacon.py) running in suspend.
+/* TEMPORARY, not for upstream: handle of an advertising set created by a raw
+ * HCI socket user (find-my/beacon.py) to run in suspend, 0 = none.
  */
-static bool keep_foreign_adv;
-module_param(keep_foreign_adv, bool, 0644);
+static u8 keep_foreign_adv;
+module_param(keep_foreign_adv, byte, 0644);
 
 static bool adv_keep_in_suspend(struct hci_dev *hdev, u8 instance)
 {
 	struct adv_info *adv;
 	bool keep = false;
 
-	/* The controller loses power on hibernation. With LL Privacy the
-	 * resolving list cannot be updated while a set is left enabled.
-	 */
-	if (!hci_test_quirk(hdev, HCI_QUIRK_ADV_IN_SUSPEND) ||
-	    hdev->hibernating || ll_privacy_capable(hdev) ||
-	    mgmt_get_connectable(hdev))
-		return false;
-
 	hci_dev_lock(hdev);
 	adv = hci_find_adv_instance(hdev, instance);
 	if (adv)
-		keep = adv->enabled &&
-		       (adv->flags & MGMT_ADV_FLAG_KEEP_IN_SUSPEND) &&
+		keep = (adv->flags & MGMT_ADV_FLAG_KEEP_IN_SUSPEND) &&
 		       !(adv->flags & MGMT_ADV_FLAG_CONNECTABLE);
 	hci_dev_unlock(hdev);
 
 	return keep;
 }
 
-/* Like hci_disable_advertising_sync(), but leaves the sets of instances which
- * asked to keep advertising during suspend.
+/* The set keeps its parameters, address and data while disabled, so it can be
+ * enabled again by handle alone. Failure means it is gone, which is fine.
  */
-static int hci_suspend_advertising_sync(struct hci_dev *hdev)
+static void hci_enable_foreign_adv_sync(struct hci_dev *hdev)
+{
+	u8 buf[sizeof(struct hci_cp_le_set_ext_adv_enable) +
+	       sizeof(struct hci_cp_ext_adv_set)] = {};
+	struct hci_cp_le_set_ext_adv_enable *cmd = (void *)buf;
+	struct hci_cp_ext_adv_set *set = (void *)cmd->data;
+
+	cmd->enable = 0x01;
+	cmd->num_of_sets = 0x01;
+	/* ponytail: duration 0 (forever), the original one is not known */
+	set->handle = keep_foreign_adv;
+
+	__hci_cmd_sync_status(hdev, HCI_OP_LE_SET_EXT_ADV_ENABLE, sizeof(buf),
+			      buf, HCI_CMD_TIMEOUT);
+}
+
+/* Restart, at the very end of suspend, the advertising which may stay on while
+ * the host sleeps. Doing it last means that the accept and resolving lists are
+ * only ever changed with all sets disabled, so this also works with LL Privacy.
+ * Instances using a resolvable private address are not kept: rotating it needs
+ * the host. Without HCI_PRIVACY a non-connectable instance has a
+ * non-resolvable (or static, public) address.
+ */
+static void hci_suspend_keep_advertising_sync(struct hci_dev *hdev)
 {
 	u8 ids[U8_MAX];
-	bool keep[U8_MAX];
-	bool any = false;
 	size_t i, n;
-	int err;
 
-	if (!ext_adv_capable(hdev))
-		return hci_disable_advertising_sync(hdev);
+	/* The controller loses power on hibernation */
+	if (!hci_test_quirk(hdev, HCI_QUIRK_ADV_IN_SUSPEND) ||
+	    !ext_adv_capable(hdev) || !hdev->advertising_paused ||
+	    hdev->hibernating)
+		return;
+
+	if (keep_foreign_adv)
+		hci_enable_foreign_adv_sync(hdev);
+
+	if (hci_dev_test_flag(hdev, HCI_PRIVACY) || mgmt_get_connectable(hdev))
+		return;
 
 	n = adv_instance_list_copy(hdev, ids);
 	for (i = 0; i < n; i++) {
-		keep[i] = adv_keep_in_suspend(hdev, ids[i]);
-		any |= keep[i];
+		if (adv_keep_in_suspend(hdev, ids[i]) &&
+		    hci_enable_ext_advertising_sync(hdev, ids[i]))
+			bt_dev_warn(hdev, "Unable to keep advertising %u",
+				    ids[i]);
 	}
-
-	/* Nothing to keep: disable all sets, including unknown ones */
-	if (!any && !(keep_foreign_adv &&
-		      hci_test_quirk(hdev, HCI_QUIRK_ADV_IN_SUSPEND)))
-		return hci_disable_advertising_sync(hdev);
-
-	if (hci_dev_test_flag(hdev, HCI_LE_ADV_0)) {
-		err = hci_disable_ext_adv_legacy_instance_sync(hdev);
-		if (err)
-			return err;
-		/* hci_resume_advertising_sync() needs it to re-enable */
-		hci_dev_set_flag(hdev, HCI_LE_ADV_0);
-	}
-
-	for (i = 0; i < n; i++) {
-		if (keep[i])
-			continue;
-
-		err = hci_disable_ext_adv_instance_sync(hdev, ids[i]);
-		if (err)
-			return err;
-	}
-
-	return 0;
 }
 
 /* This function disables/pause all advertising instances */
@@ -3071,10 +3069,7 @@ static int hci_pause_advertising_sync(struct hci_dev *hdev)
 	/* Call to disable any advertisements active on the controller.
 	 * This will succeed even if no advertisements are configured.
 	 */
-	if (hdev->suspended)
-		err = hci_suspend_advertising_sync(hdev);
-	else
-		err = hci_disable_advertising_sync(hdev);
+	err = hci_disable_advertising_sync(hdev);
 	if (err)
 		return err;
 
@@ -7138,6 +7133,7 @@ int hci_suspend_sync(struct hci_dev *hdev)
 	 */
 	if (!hdev->wakeup || !hdev->wakeup(hdev)) {
 		hdev->suspend_state = BT_SUSPEND_DISCONNECT;
+		hci_suspend_keep_advertising_sync(hdev);
 		return 0;
 	}
 
@@ -7154,6 +7150,7 @@ int hci_suspend_sync(struct hci_dev *hdev)
 	hdev->scanning_paused = true;
 
 	hdev->suspend_state = BT_SUSPEND_CONFIGURE_WAKE;
+	hci_suspend_keep_advertising_sync(hdev);
 
 	return 0;
 }
@@ -7222,6 +7219,12 @@ int hci_resume_sync(struct hci_dev *hdev)
 
 	hdev->suspended = false;
 
+	/* Disable what was kept on air: the resolving list cannot be changed
+	 * while a set is enabled.
+	 */
+	if (hdev->advertising_paused)
+		hci_disable_advertising_sync(hdev);
+
 	/* Restore event mask */
 	hci_set_event_mask_sync(hdev);
 
@@ -7236,6 +7239,9 @@ int hci_resume_sync(struct hci_dev *hdev)
 
 	/* Resume other advertisements */
 	hci_resume_advertising_sync(hdev);
+	if (keep_foreign_adv &&
+	    hci_test_quirk(hdev, HCI_QUIRK_ADV_IN_SUSPEND))
+		hci_enable_foreign_adv_sync(hdev);
 
 	/* Resume discovery */
 	hci_resume_discovery_sync(hdev);
