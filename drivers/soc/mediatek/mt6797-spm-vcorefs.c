@@ -103,6 +103,8 @@
 #define  FLAG_DIS_VCORE_DVS		BIT(3)
 #define  FLAG_DIS_VCORE_DFS		BIT(4)
 #define  FLAG_RUN_COMMON_SCENARIO	BIT(10)
+/* R0_SC_DPY_VREF_CH0_EN, _DLL_EN, _2ND_DLL_EN, _DLL_CK_CH0_EN */
+#define  R0_STOCK			(BIT(27) | GENMASK(31, 29))
 #define SPM_SW_RSV(n)			(0x608 + 4 * (n))
 /* SPM_SW_RSV_1[3:0] handshake, include/spm_v2/mt_spm_vcore_dvfs_mt6797.h */
 #define  RSV1_CMD			GENMASK(3, 0)
@@ -697,8 +699,17 @@ static int vcorefs_start(struct vcorefs *vc)
 		goto reset;
 	}
 
-	/* r0 carries the memory controls the preloader set up, r7 the power */
-	spm_wr(vc, SPM_PCM_REG_DATA_INI, spm_rd(vc, SPM_POWER_ON_VAL0));
+	/*
+	 * r0 drives the memory clock and PHY controls while PWR_IO_EN[0] is
+	 * set (pcm_def_mt6797.h, "R0 Define") and the program changes only
+	 * its bits 12 and 13. After a stop POWER_ON_VAL0 holds what r0 was.
+	 * Before the first start it is 0, as in the vendor kernel, whose r0
+	 * was nevertheless found to be R0_STOCK on this board: the PHY, VREF
+	 * and DLL enables, nothing turned off. Seed that rather than rely on
+	 * the enables not mattering.
+	 */
+	val = spm_rd(vc, SPM_POWER_ON_VAL0);
+	spm_wr(vc, SPM_PCM_REG_DATA_INI, val ? val : R0_STOCK);
 	spm_wr(vc, SPM_PCM_PWR_IO_EN, PCM_RF_SYNC_R0);
 	spm_wr(vc, SPM_PCM_PWR_IO_EN, 0);
 	spm_wr(vc, SPM_PCM_REG_DATA_INI, POWER_ON_VAL1_DEF);
@@ -759,6 +770,7 @@ unlock:
 static int vcorefs_check_state(struct vcorefs *vc)
 {
 	struct device *dev = vc->spm.dev;
+	u32 fsm = spm_rd(vc, SPM_PCM_FSM_STA) & PCM_FSM_STA_MASK;
 	int sel = vcorefs_vcore_sel(vc);
 
 	if (sel < 0)
@@ -769,12 +781,10 @@ static int vcorefs_check_state(struct vcorefs *vc)
 				     VCORE_UV(sel));
 	if (FIELD_GET(SHUFFLE_SEL, readl(vc->ddrphy + DDRPHY_SHUFFLE)) > 1)
 		return dev_err_probe(dev, -ENODEV, "unexpected DRAM level\n");
-	if (!spm_rd(vc, SPM_POWER_ON_VAL0))
-		return dev_err_probe(dev, -ENODEV,
-				     "no memory control value in POWER_ON_VAL0\n");
-	if ((spm_rd(vc, SPM_PCM_FSM_STA) & PCM_FSM_PCM_KICK) ||
-	    spm_rd(vc, SPM_PCM_PWR_IO_EN) ||
-	    spm_rd(vc, SPM_PCM_REG1_DATA) == PCM_REG1_VCOREFS)
+	/* REG1 may survive a PCM reset, so it only counts with a moved FSM */
+	if ((fsm & PCM_FSM_PCM_KICK) || spm_rd(vc, SPM_PCM_PWR_IO_EN) ||
+	    (spm_rd(vc, SPM_PCM_REG1_DATA) == PCM_REG1_VCOREFS &&
+	     fsm != PCM_FSM_STA_DEF))
 		return dev_err_probe(dev, -EBUSY, "PCM is in use\n");
 	if (!vc->dummy_read[0] || !vc->dummy_read[1])
 		return dev_err_probe(dev, -ENODEV,

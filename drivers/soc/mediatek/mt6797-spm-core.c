@@ -36,8 +36,6 @@
  * drivers/.
  */
 
-/* PCM_FSM_STA after a PCM reset, include/spm_v2/mt_spm_internal.h:39 */
-#define PCM_FSM_STA_DEF			0x48490
 /* IM_STATE "ready" bit, named FSM_IM_REDY in mt6797/mt_cpufreq_hybrid.c:432 */
 #define PCM_FSM_IM_READY		4
 /* PCM_REG1_DATA value while the VCORE DVFS program runs, mt_spm_internal.c:312 */
