@@ -86,6 +86,7 @@ config SND_SOC_MT6797_MT6351
 	depends on SND_SOC_MT6797 && MTK_PMIC_WRAP
 	depends on SND_SOC_MT6351_ACCDET || !SND_SOC_MT6351_ACCDET
 	select SND_SOC_MT6351
+	select SND_SOC_MTK_BTCVSD
 	help
 	  This adds ASoC driver for Mediatek MT6797 boards
 	  with the MT6351 codecs.

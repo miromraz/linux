@@ -101,6 +101,11 @@ SND_SOC_DAILINK_DEFS(pcm2,
 	DAILINK_COMP_ARRAY(COMP_DUMMY()),
 	DAILINK_COMP_ARRAY(COMP_EMPTY()));
 
+SND_SOC_DAILINK_DEFS(btcvsd,
+		     DAILINK_COMP_ARRAY(COMP_DUMMY()),
+		     DAILINK_COMP_ARRAY(COMP_DUMMY()),
+		     DAILINK_COMP_ARRAY(COMP_EMPTY()));
+
 static struct snd_soc_dai_link mt6797_mt6351_dai_links[] = {
 	/* FE */
 	{
@@ -203,6 +208,15 @@ static struct snd_soc_dai_link mt6797_mt6351_dai_links[] = {
 		.ignore_suspend = 1,
 		SND_SOC_DAILINK_REG(pcm2),
 	},
+	/*
+	 * Bluetooth voice, coded in userspace. Optional, so it has to stay the
+	 * last link: without mediatek,btcvsd it is left out.
+	 */
+	{
+		.name = "BTCVSD",
+		.stream_name = "BTCVSD",
+		SND_SOC_DAILINK_REG(btcvsd),
+	},
 };
 
 /*
@@ -246,6 +260,7 @@ static int mt6797_mt6351_dev_probe(struct platform_device *pdev)
 	struct snd_soc_card *card = &mt6797_mt6351_card;
 	struct device_node *np = pdev->dev.of_node;
 	struct device_node *platform_node, *codec_node, *accdet_node;
+	struct device_node *btcvsd_node;
 	struct snd_soc_dai_link *dai_link;
 	struct mt6797_mt6351_priv *priv;
 	struct snd_soc_aux_dev *aux;
@@ -296,6 +311,19 @@ static int mt6797_mt6351_dev_probe(struct platform_device *pdev)
 	card->aux_dev = aux;
 	card->num_aux_devs = num_aux;
 
+	/* The last link is the Bluetooth voice one. */
+	card->num_links = ARRAY_SIZE(mt6797_mt6351_dai_links);
+	btcvsd_node = of_parse_phandle(np, "mediatek,btcvsd", 0);
+	if (btcvsd_node) {
+		ret = devm_add_action_or_reset(&pdev->dev,
+					       mt6797_mt6351_put_node,
+					       btcvsd_node);
+		if (ret)
+			return ret;
+	} else {
+		card->num_links--;
+	}
+
 	if (of_property_present(np, "audio-routing")) {
 		ret = snd_soc_of_parse_audio_routing(card, "audio-routing");
 		if (ret)
@@ -312,6 +340,12 @@ static int mt6797_mt6351_dev_probe(struct platform_device *pdev)
 		if (dai_link->platforms->name)
 			continue;
 		dai_link->platforms->of_node = platform_node;
+	}
+
+	/* Unlike the others, this link has the BTCVSD as its platform. */
+	if (btcvsd_node) {
+		dai_link = &mt6797_mt6351_dai_links[card->num_links - 1];
+		dai_link->platforms->of_node = btcvsd_node;
 	}
 
 	codec_node = of_parse_phandle(pdev->dev.of_node,
