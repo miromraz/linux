@@ -436,3 +436,4 @@ module_platform_driver(mt6351_lbat_driver);
 
 MODULE_DESCRIPTION("MediaTek MT6351 low battery CPU throttling");
 MODULE_LICENSE("GPL");
+MODULE_IMPORT_NS("IIO_CONSUMER");
