@@ -303,6 +303,25 @@ static unsigned int vcorefs_dram_rate(struct vcorefs *vc, bool top)
 	return rate;
 }
 
+/*
+ * The VOSEL code the buck is putting out right now, or a negative error. The
+ * PMIC reports it Gray coded, as BUCK_ALL_CON6 (*_BIN2GRAY_MAP_ENB) is 0: on
+ * the Gemini PDA all eight bucks read back the Gray code of their setting.
+ */
+static int vcorefs_vcore_sel(struct vcorefs *vc)
+{
+	unsigned int val;
+	int ret;
+
+	ret = regmap_read(vc->pmic, MT6351_BUCK_VCORE_CON7, &val);
+	if (ret)
+		return ret;
+	val &= VCORE_SEL_MASK;
+	val ^= val >> 4;
+	val ^= val >> 2;
+	return val ^ val >> 1;
+}
+
 static int vcorefs_show(struct seq_file *s, void *unused)
 {
 	struct vcorefs *vc = s->private;
@@ -311,7 +330,8 @@ static int vcorefs_show(struct seq_file *s, void *unused)
 		MT6351_VCORE_ANA_CON8, MT6351_BUCK_VCORE_CON3,
 		MT6351_BUCK_VCORE_CON9,
 	};
-	unsigned int con0 = 0, on = 0, sw = 0, out = 0, i;
+	unsigned int con0 = 0, on = 0, sw = 0, i;
+	int out;
 
 	regmap_read(vc->pmic, MT6351_BUCK_VCORE_CON0, &con0);
 	regmap_read(vc->pmic, MT6351_BUCK_VCORE_CON4, &sw);
@@ -320,9 +340,8 @@ static int vcorefs_show(struct seq_file *s, void *unused)
 		   vcorefs_dram_rate(vc, false), vcorefs_dram_rate(vc, true),
 		   readl(vc->ddrphy + DDRPHY_SHUFFLE));
 	seq_printf(s, "vcore_con0 %#x vosel %#x vosel_on %#x\n", con0, sw, on);
-	regmap_read(vc->pmic, MT6351_BUCK_VCORE_CON7, &out);
-	seq_printf(s, "vcore_out %#lx vcore_uv %lu\n", out & VCORE_SEL_MASK,
-		   VCORE_UV(out & VCORE_SEL_MASK));
+	out = vcorefs_vcore_sel(vc);
+	seq_printf(s, "vcore_out %#x vcore_uv %d\n", out, VCORE_UV(out));
 	for (i = 0; i < ARRAY_SIZE(tune); i++) {
 		unsigned int val = 0;
 
@@ -371,15 +390,6 @@ static u32 vcorefs_hpm_sel(struct vcorefs *vc)
 	return (vcorefs_hpm_uv(vc) - 600000) / 6250;
 }
 
-/* the VOSEL code the buck is putting out right now, or a negative error */
-static int vcorefs_vcore_sel(struct vcorefs *vc)
-{
-	unsigned int val;
-	int ret;
-
-	ret = regmap_read(vc->pmic, MT6351_BUCK_VCORE_CON7, &val);
-	return ret ?: val & VCORE_SEL_MASK;
-}
 
 /*
  * The boot chain leaves the MT6351 VCORE buck without the settings the
