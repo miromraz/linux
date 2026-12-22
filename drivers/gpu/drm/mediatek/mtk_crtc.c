@@ -861,14 +861,13 @@ static void mtk_crtc_atomic_begin(struct drm_crtc *crtc,
 	struct drm_device *dev = mtk_crtc->base.dev;
 	unsigned long flags;
 
-	if (mtk_crtc->event && mtk_crtc_state->base.event)
-		drm_err(dev, "new event while there is still a pending event\n");
-
 	if (mtk_crtc_state->base.event) {
 		mtk_crtc_state->base.event->pipe = drm_crtc_index(crtc);
 		WARN_ON(drm_crtc_vblank_get(crtc) != 0);
 
 		spin_lock_irqsave(&crtc->dev->event_lock, flags);
+		if (mtk_crtc->event)
+			drm_err(dev, "new event while there is still a pending event\n");
 		mtk_crtc->event = mtk_crtc_state->base.event;
 		spin_unlock_irqrestore(&crtc->dev->event_lock, flags);
 
