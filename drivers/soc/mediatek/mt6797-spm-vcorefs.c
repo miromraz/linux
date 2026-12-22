@@ -11,7 +11,8 @@
  * base/power/spm_v2/mt_spm_vcorefs_mt6797.c, "internal.c" and "spm.c" are
  * mt_spm_internal.c and mt_spm.c next to it.
  *
- * Nothing touches the hardware unless the "mode" module parameter asks for it.
+ * By default the DRAM is raised to its top rate and left there. The "mode"
+ * module parameter can turn this off, limit it to a readout or allow scaling.
  */
 
 #include <linux/bitfield.h>
