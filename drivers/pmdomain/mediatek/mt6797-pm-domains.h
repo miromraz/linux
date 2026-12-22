@@ -18,6 +18,7 @@
 #define MT6797_SPM_DIS_PWR_CON		0x030c
 #define MT6797_SPM_MJC_PWR_CON		0x0310
 #define MT6797_SPM_AUDIO_PWR_CON	0x0314
+#define MT6797_SPM_CONN_PWR_CON		0x032c
 #define MT6797_SPM_MFG_ASYNC_PWR_CON	0x0334
 #define MT6797_SPM_MFG_PWR_CON		0x0338
 #define MT6797_SPM_MFG_SRAM_CON		0x033c
@@ -25,6 +26,8 @@
 #define MT6797_SPM_MFG_CORE1_PWR_CON	0x0344
 #define MT6797_SPM_MFG_CORE2_PWR_CON	0x0348
 #define MT6797_SPM_MFG_CORE3_PWR_CON	0x034c
+
+#define MT6797_TOP_AXI_PROT_EN_CONN	(BIT(17) | BIT(18))
 
 /*
  * MT6797 power domain support
@@ -166,6 +169,23 @@ static const struct scpsys_domain_data scpsys_domain_data_mt6797[] = {
 		.sram_pdn_bits = GENMASK(8, 8),
 		.sram_pdn_ack_bits = GENMASK(12, 12),
 		.caps = MTK_SCPD_KEEP_DEFAULT_OFF,
+	},
+	[MT6797_POWER_DOMAIN_CONN] = {
+		.name = "conn",
+		.sta_mask = BIT(1),
+		.ctl_offs = MT6797_SPM_CONN_PWR_CON,
+		.pwr_sta_offs = MT6797_SPM_PWR_STATUS,
+		.pwr_sta2nd_offs = MT6797_SPM_PWR_STATUS_2ND,
+		/* The connectivity island has no separately gated SRAM. */
+		.bp_cfg = {
+			BUS_PROT_INFRA_UPDATE_TOPAXI(MT6797_TOP_AXI_PROT_EN_CONN),
+		},
+		/*
+		 * No in-tree driver claims CONN yet, and a warm reset can leave
+		 * the connectivity island powered. Shut it down at boot so the
+		 * VCN rails can be cut without wedging a still-powered island.
+		 */
+		.caps = MTK_SCPD_KEEP_DEFAULT_OFF | MTK_SCPD_OFF_AT_BOOT,
 	},
 };
 
