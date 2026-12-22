@@ -102,7 +102,7 @@ static const char * const mtk_md1_clock_names[] = {
 #define MTK_MD1_SPM_BASE		0x10006000
 #define MTK_MD1_MDBSI_CON		0x404
 /*
- * vendor spm_v2/mt_clkbuf_ctl.c spm_clk_buf_ctrl(): buffer i of 1..3 is bit
+ * vendor base/power/mt6797/mt_clkbuf_ctl.c spm_clk_buf_ctrl(): buffer i of 1..3 is bit
  * i - 1, and the modem-on table is { on, off, on, on }.  Bit 0 is the
  * connectivity buffer, so leave it as found and set only the modem's two.
  */
@@ -1505,6 +1505,27 @@ rollback:
 	return ret;
 }
 
+static int mtk_md1_get_apmixed(struct mtk_md1 *md)
+{
+	struct device_node *np;
+	struct regmap *map;
+
+	if (md->apmixed)
+		return 0;
+
+	np = of_find_compatible_node(NULL, NULL, "mediatek,mt6797-apmixedsys");
+	if (!np)
+		return -ENODEV;
+	/* A clock controller, not a syscon. */
+	map = device_node_to_regmap(np);
+	of_node_put(np);
+	if (IS_ERR(map))
+		return PTR_ERR(map);
+	md->apmixed = map;
+
+	return 0;
+}
+
 static int mtk_md1_run_power_cycle(struct mtk_md1 *md)
 {
 	int ret;
@@ -1520,14 +1541,10 @@ static int mtk_md1_run_power_cycle(struct mtk_md1 *md)
 	ret = mtk_md1_check_initial_off(md);
 	if (ret)
 		goto unlock;
-	if (mtk_md1_pll && !md->apmixed) {
-		md->apmixed = syscon_regmap_lookup_by_compatible(
-						"mediatek,mt6797-apmixedsys");
-		if (IS_ERR(md->apmixed)) {
-			ret = PTR_ERR(md->apmixed);
-			md->apmixed = NULL;
+	if (mtk_md1_pll) {
+		ret = mtk_md1_get_apmixed(md);
+		if (ret)
 			goto unlock;
-		}
 	}
 
 	ret = mtk_md1_stage_c(md);
@@ -1690,6 +1707,8 @@ struct mtk_md1_ccci_header {
 #define MTK_CCCI_MD_PATTERN	0x49434343
 #define MTK_CCCI_AP_PATTERN	0x43434349
 #define MTK_CCCI_FEATURES	64
+/* Control messages to accept while waiting for a handshake one. */
+#define MTK_MD1_HS_MSGS		32
 
 #define MTK_CCCI_NOT_EXIST	0
 #define MTK_CCCI_NOT_SUPPORT	1
@@ -2327,21 +2346,9 @@ static int mtk_md1_boot_power(struct mtk_md1 *md)
 	mtk_md1_reset_ccif(boot);
 	mtk_md1_reset_cldma(md);
 
-	if (!md->apmixed) {
-		struct device_node *np;
-		struct regmap *map;
-
-		np = of_find_compatible_node(NULL, NULL,
-					     "mediatek,mt6797-apmixedsys");
-		if (!np)
-			return -ENODEV;
-		/* a clock controller, not a "syscon" */
-		map = device_node_to_regmap(np);
-		of_node_put(np);
-		if (IS_ERR(map))
-			return PTR_ERR(map);
-		md->apmixed = map;
-	}
+	ret = mtk_md1_get_apmixed(md);
+	if (ret)
+		return ret;
 
 	for (i = 0; i < ARRAY_SIZE(rail); i++) {
 		ret = regulator_get_voltage(md->rails[rail[i]].consumer);
@@ -2621,6 +2628,7 @@ static int mtk_md1_boot_hs1(struct mtk_md1 *md)
 	const struct mtk_md1_ccci_header *hdr;
 	struct mtk_md1_md_query *query = &md->boot->query;
 	u8 *msg = kmalloc(MTK_MD1_BUF, GFP_KERNEL);
+	unsigned int tries = MTK_MD1_HS_MSGS;
 	size_t len;
 	int ret;
 
@@ -2628,7 +2636,8 @@ static int mtk_md1_boot_hs1(struct mtk_md1 *md)
 		return -ENOMEM;
 	hdr = (const void *)msg;
 	do {
-		ret = mtk_md1_wait_control(md, msg, &len, 10000);
+		ret = tries-- ? mtk_md1_wait_control(md, msg, &len, 10000) :
+				-ETIMEDOUT;
 		if (ret)
 			goto out;
 		if (le32_to_cpu(hdr->data[1]) == MTK_CCCI_MSG_EXCEPTION) {
@@ -2721,6 +2730,7 @@ static int mtk_md1_boot_hs2(struct mtk_md1 *md)
 	u32 attr = mtk_md1_header_attr(&md->image, 2);
 	struct mtk_md1_mpu_outcome outcome;
 	const struct mtk_md1_ccci_header *hdr;
+	unsigned int tries = MTK_MD1_HS_MSGS;
 	unsigned int i;
 	size_t len;
 	u8 *msg;
@@ -2771,7 +2781,8 @@ static int mtk_md1_boot_hs2(struct mtk_md1 *md)
 		 * Without one, a timeout here with "not served" lines is the
 		 * expected result.
 		 */
-		ret = mtk_md1_wait_control(md, msg, &len, 10000);
+		ret = tries-- ? mtk_md1_wait_control(md, msg, &len, 10000) :
+				-ETIMEDOUT;
 		if (ret)
 			goto out;
 		if (le32_to_cpu(hdr->data[1]) == MTK_CCCI_MSG_EXCEPTION) {
@@ -2838,7 +2849,8 @@ static int mtk_md1_boot_unwind(struct mtk_md1 *md)
 		clk_bulk_disable_unprepare(ARRAY_SIZE(boot->clks), boot->clks);
 		boot->clocks_on = false;
 	}
-	for (i = 0; i < MTK_MD1_WIN_COUNT; i++) {
+	/* A retried stop still needs the windows while CLDMA runs. */
+	for (i = 0; i < MTK_MD1_WIN_COUNT && !boot->cldma_on; i++) {
 		if (boot->win[i])
 			iounmap(boot->win[i]);
 		boot->win[i] = NULL;
