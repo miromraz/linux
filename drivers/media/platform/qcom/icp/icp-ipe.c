@@ -443,6 +443,12 @@ void icp_ipe_iq_stripe_params(const struct icp_ipe_iq *iq,
 {
 	memset(params, 0, sizeof(*params));
 	params->flags = icp_ipe_iq_stripe_asf(iq);
+	if (iq && iq->anr_enable) {
+		/* lnrXStart, lnrXRelInc, lnrYStart; all zero with the LNR off */
+		params->anr_lnr_start[0] = (s32)iq->anr.params[5];
+		params->anr_lnr_scale = (s32)iq->anr.params[6];
+		params->anr_lnr_start[1] = (s32)iq->anr.params[7];
+	}
 	if (!iq || !iq->tf_enable)
 		return;
 	params->flags |= ICP_IPE_STRIPE_TF;
