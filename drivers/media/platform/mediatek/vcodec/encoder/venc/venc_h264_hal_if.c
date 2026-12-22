@@ -104,6 +104,7 @@ struct venc_h264_hal {
 
 	unsigned int width;
 	unsigned int height;
+	unsigned int chroma_offset;
 	unsigned int mbw;
 	unsigned int mbh;
 	unsigned int profile_idc;
@@ -403,7 +404,8 @@ static void h264_hal_program(struct venc_h264_hal *inst,
 	h264_hal_write(inst, VENC_BS_SIZE, bs_size >> 7);
 	h264_hal_write(inst, VENC_BS_ADDR, bs_addr >> 4);
 	h264_hal_write(inst, VENC_SRC_Y, frm->fb_addr[0].dma_addr >> 4);
-	h264_hal_write(inst, VENC_SRC_C, frm->fb_addr[1].dma_addr >> 4);
+	h264_hal_write(inst, VENC_SRC_C,
+		       (frm->fb_addr[0].dma_addr + inst->chroma_offset) >> 4);
 	h264_hal_write(inst, VENC_SRC_CR, 0);
 	h264_hal_write(inst, VENC_REF_Y, inst->rec_luma[ref].dma_addr >> 4);
 	h264_hal_write(inst, VENC_REF_C, inst->rec_chroma[ref].dma_addr >> 4);
@@ -541,8 +543,8 @@ static int h264_hal_encode_frame(struct venc_h264_hal *inst,
 	/* room for the headers, their filler and some frame data */
 	if (bs_buf->size < 3 * H264_HAL_BS_ALIGN)
 		return -ENOSPC;
-	if ((frm_buf->fb_addr[0].dma_addr | frm_buf->fb_addr[1].dma_addr) & 15) {
-		mtk_venc_err(inst->ctx, "source planes not 16-byte aligned");
+	if (frm_buf->fb_addr[0].dma_addr & 15) {
+		mtk_venc_err(inst->ctx, "source buffer not 16-byte aligned");
 		return -EINVAL;
 	}
 
@@ -686,6 +688,7 @@ static int h264_hal_set_enc(struct venc_h264_hal *inst,
 			     prm->height);
 		return -EINVAL;
 	}
+	inst->chroma_offset = prm->buf_width * prm->buf_height;
 
 	/* Main is encoded as Constrained Baseline, which Main decoders accept. */
 	inst->profile_idc =

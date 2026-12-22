@@ -306,6 +306,15 @@ static void vidioc_try_fmt_cap(struct mtk_vcodec_enc_ctx *ctx,
 /* V4L2 specification suggests the driver corrects the format struct if any of
  * the dimensions is unsupported
  */
+/*
+ * NV12 in one buffer, for MT6797. The encoder fetches the source in units of
+ * 128 bytes, so it can read up to one unit past the last line.
+ */
+static u32 mtk_venc_nv12_size(u32 width, u32 height)
+{
+	return width * height * 3 / 2 + ALIGN(width, 128) - width;
+}
+
 static int vidioc_try_fmt_out(struct mtk_vcodec_enc_ctx *ctx, struct v4l2_format *f,
 			      const struct mtk_video_fmt *fmt)
 {
@@ -356,7 +365,10 @@ static int vidioc_try_fmt_out(struct mtk_vcodec_enc_ctx *ctx, struct v4l2_format
 			((ALIGN(pix_fmt_mp->width, 16) * 2) * 16);
 	pix_fmt_mp->plane_fmt[0].bytesperline = pix_fmt_mp->width;
 
-	if (pix_fmt_mp->num_planes == 2) {
+	if (pix_fmt_mp->num_planes == 1) {
+		pix_fmt_mp->plane_fmt[0].sizeimage =
+			mtk_venc_nv12_size(pix_fmt_mp->width, pix_fmt_mp->height);
+	} else if (pix_fmt_mp->num_planes == 2) {
 		pix_fmt_mp->plane_fmt[1].sizeimage =
 			(pix_fmt_mp->width * pix_fmt_mp->height) / 2 +
 			(ALIGN(pix_fmt_mp->width, 16) * 16);
@@ -392,6 +404,7 @@ static void mtk_venc_set_param(struct mtk_vcodec_enc_ctx *ctx,
 	case V4L2_PIX_FMT_YVU420M:
 		param->input_yuv_fmt = VENC_YUV_FORMAT_YV12;
 		break;
+	case V4L2_PIX_FMT_NV12:
 	case V4L2_PIX_FMT_NV12M:
 		param->input_yuv_fmt = VENC_YUV_FORMAT_NV12;
 		break;
@@ -1326,6 +1339,9 @@ void mtk_vcodec_enc_set_default_params(struct mtk_vcodec_enc_ctx *ctx)
 		(q_data->coded_width * q_data->coded_height) / 2 +
 		(ALIGN(q_data->coded_width, 16) * 16);
 	q_data->bytesperline[1] = q_data->coded_width;
+	if (q_data->fmt->num_planes == 1)
+		q_data->sizeimage[0] = mtk_venc_nv12_size(q_data->coded_width,
+							  q_data->coded_height);
 
 	q_data = &ctx->q_data[MTK_Q_DATA_DST];
 	memset(q_data, 0, sizeof(struct mtk_q_data));
