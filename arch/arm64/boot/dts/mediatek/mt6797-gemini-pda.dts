@@ -384,6 +384,7 @@
 		mediatek,platform = <&afe>;
 		mediatek,audio-codec = <&mt6351_codec>;
 		mediatek,accdet = <&accdet>;
+		mediatek,btcvsd = <&btcvsd>;
 		aux-devs = <&speaker_amp1>, <&speaker_amp2>;
 		audio-routing = "Speaker Amp 1 IN", "Headphone L",
 				"Speaker Amp 2 IN", "Headphone R",
@@ -395,6 +396,10 @@
 };
 
 &afe {
+	status = "okay";
+};
+
+&btcvsd {
 	status = "okay";
 };
 
