@@ -1362,6 +1362,13 @@ int mtk_vcodec_enc_ctrls_setup(struct mtk_vcodec_enc_ctx *ctx)
 	const struct v4l2_ctrl_ops *ops = &mtk_vcodec_enc_ctrl_ops;
 	struct v4l2_ctrl_handler *handler = &ctx->ctrl_hdl;
 	u8 h264_max_level;
+	u8 header_mode;
+
+	/* One CAPTURE buffer per frame, as GStreamer expects. */
+	if (ctx->dev->venc_pdata->no_firmware)
+		header_mode = V4L2_MPEG_VIDEO_HEADER_MODE_JOINED_WITH_1ST_FRAME;
+	else
+		header_mode = V4L2_MPEG_VIDEO_HEADER_MODE_SEPARATE;
 
 	if (ctx->dev->enc_capability & MTK_VENC_4K_CAPABILITY_ENABLE)
 		h264_max_level = V4L2_MPEG_VIDEO_H264_LEVEL_5_1;
@@ -1392,7 +1399,7 @@ int mtk_vcodec_enc_ctrls_setup(struct mtk_vcodec_enc_ctx *ctx)
 	v4l2_ctrl_new_std_menu(handler, ops,
 			V4L2_CID_MPEG_VIDEO_HEADER_MODE,
 			V4L2_MPEG_VIDEO_HEADER_MODE_JOINED_WITH_1ST_FRAME,
-			0, V4L2_MPEG_VIDEO_HEADER_MODE_SEPARATE);
+			0, header_mode);
 	v4l2_ctrl_new_std_menu(handler, ops, V4L2_CID_MPEG_VIDEO_H264_PROFILE,
 			V4L2_MPEG_VIDEO_H264_PROFILE_HIGH,
 			~((1 << V4L2_MPEG_VIDEO_H264_PROFILE_BASELINE) |
