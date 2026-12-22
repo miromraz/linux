@@ -743,8 +743,15 @@ static int vcorefs_start(struct vcorefs *vc)
 	spm_wr(vc, SPM_AP_STANDBY_CON, val | MD1_REQ_MASK_B | MD2_REQ_MASK_B);
 	spm_wr(vc, SPM_SRC_REQ, SPM_DVFS_FORCE_DOWN | SPM_DVFS_REQ);
 	spm_wr(vc, SPM_SRC_MASK, EMI_BW_DVFS_REQ_MASK);
+	/*
+	 * Before a switch the program waits for CPU_DVFS_REQ[16], the halt
+	 * status of the sources DVFS_HALT_MASK_B lets through: display (DISP0,
+	 * DISP1) and camera (ISP). The vendor lets all three through and its
+	 * drivers for them configure when they halt. Nothing here does, so let
+	 * none through: the panel may flicker during a switch.
+	 */
 	spm_wr(vc, SPM_SRC2_MASK, CPU_MD_EMI_DVFS_REQ_PROT_DIS |
-	       CPU_MD_DVFS_REQ_MERGE_MASK_B | DVFS_HALT_MASK_B);
+	       CPU_MD_DVFS_REQ_MERGE_MASK_B);
 	spm_rmw(vc, SPM_CLK_CON, CC_SRCLKENA_MASK_0 | SPM_LOCK_INFRA_DCM, 0);
 	for (i = SPM_WFI_EN_FIRST; i <= SPM_WFI_EN_LAST; i += 4)
 		spm_wr(vc, i, 0);
