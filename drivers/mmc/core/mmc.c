@@ -1843,6 +1843,23 @@ static int mmc_init_card(struct mmc_host *host, u32 ocr,
 
 		host->doing_init_tune = 0;
 
+		/*
+		 * Do not lose the card if HS400 does not work: it may hold the
+		 * root filesystem. Power cycle it and stay at HS200. A resumed
+		 * card keeps its EXT_CSD data, so clear HS400 there too.
+		 */
+		if (err && card->mmc_avail_type & EXT_CSD_CARD_TYPE_HS400) {
+			pr_warn("%s: HS400 failed (%d), falling back to HS200\n",
+				mmc_hostname(host), err);
+			host->caps2 &= ~(MMC_CAP2_HS400 | MMC_CAP2_HS400_ES);
+			card->mmc_avail_type &= ~(EXT_CSD_CARD_TYPE_HS400 |
+						  EXT_CSD_CARD_TYPE_HS400ES);
+			if (!oldcard)
+				mmc_remove_card(card);
+			mmc_power_cycle(host, ocr);
+			return mmc_init_card(host, ocr, oldcard);
+		}
+
 		if (err)
 			goto free_card;
 	} else if (mmc_card_hs400es(card)) {
