@@ -72,16 +72,16 @@
 #define SM5714_FLED_MODE_FLASH            0x2
 #define SM5714_TORCH_MAX_BRIGHTNESS       8	/* 50..225 mA in 25 mA steps */
 /*
- * Flash current: code 0..15 = 600..1350 mA in 50 mA steps (vendor A52Q DT
- * comment). The vendor driver's own conversion gives up to 1500 mA for the
- * same codes, the vendor flash limit; start at the lowest code.
+ * Camera-facing flash requests use the vendor conversion and its 1500 mA
+ * limit. The A52Q DT separately describes register codes 0..15 as 600..1350
+ * mA in 50 mA steps; do not confuse that register comment with request values.
  */
 #define SM5714_FLASH_MIN_UA               600000
 #define SM5714_FLASH_STEP_UA              50000
-#define SM5714_FLASH_MAX_UA               1350000
+#define SM5714_FLASH_MAX_UA               1500000
 /* No hardware flash timer is known: a work item ends the strobe */
-#define SM5714_FLASH_TIMEOUT_MIN_US       1000
-#define SM5714_FLASH_TIMEOUT_STEP_US      1000
+#define SM5714_FLASH_TIMEOUT_MIN_US       10000
+#define SM5714_FLASH_TIMEOUT_STEP_US      10000
 #define SM5714_FLASH_TIMEOUT_MAX_US       1280000	/* vendor flash duration-ms */
 #define SM5714_AICL_TH_4500MV             0x2
 #define SM5714_TOPOFF_TIMER_45MIN         0x3
@@ -513,10 +513,21 @@ out:
 	return ret;
 }
 
+static u32 sm5714_flash_current_code(u32 brightness)
+{
+	if (brightness < 700000)
+		return 0;
+	if (brightness < 800000)
+		return 1;
+	if (brightness < 900000)
+		return 2;
+	return 3 + (brightness - 900000) / SM5714_FLASH_STEP_UA;
+}
+
 /* Called with the lock held */
 static int sm5714_flash_on(struct sm5714_charger *drv)
 {
-	u32 code = (drv->fled.brightness.val - SM5714_FLASH_MIN_UA) / SM5714_FLASH_STEP_UA;
+	u32 code = sm5714_flash_current_code(drv->fled.brightness.val);
 	int ret;
 
 	ret = regmap_update_bits(drv->regmap, SM5714_CHG_REG_FLEDCNTL2,
@@ -1577,7 +1588,7 @@ static int sm5714_charger_probe(struct i2c_client *i2c)
 		.min = SM5714_FLASH_MIN_UA,
 		.max = SM5714_FLASH_MAX_UA,
 		.step = SM5714_FLASH_STEP_UA,
-		.val = SM5714_FLASH_MIN_UA,
+		.val = SM5714_FLASH_MAX_UA,
 	};
 	drv->fled.timeout = (struct led_flash_setting) {
 		.min = SM5714_FLASH_TIMEOUT_MIN_US,
