@@ -42,6 +42,7 @@ static const struct scpsys_domain_data scpsys_domain_data_mt6797[] = {
 		.pwr_sta2nd_offs = MT6797_SPM_PWR_STATUS_2ND,
 		.sram_pdn_bits = GENMASK(8, 8),
 		.sram_pdn_ack_bits = GENMASK(12, 12),
+		.caps = MTK_SCPD_KEEP_DEFAULT_OFF,
 	},
 	[MT6797_POWER_DOMAIN_VENC] = {
 		.name = "venc",
@@ -51,6 +52,7 @@ static const struct scpsys_domain_data scpsys_domain_data_mt6797[] = {
 		.pwr_sta2nd_offs = MT6797_SPM_PWR_STATUS_2ND,
 		.sram_pdn_bits = GENMASK(11, 8),
 		.sram_pdn_ack_bits = GENMASK(15, 12),
+		.caps = MTK_SCPD_KEEP_DEFAULT_OFF,
 	},
 	[MT6797_POWER_DOMAIN_ISP] = {
 		.name = "isp",
@@ -60,6 +62,7 @@ static const struct scpsys_domain_data scpsys_domain_data_mt6797[] = {
 		.pwr_sta2nd_offs = MT6797_SPM_PWR_STATUS_2ND,
 		.sram_pdn_bits = GENMASK(9, 8),
 		.sram_pdn_ack_bits = GENMASK(13, 12),
+		.caps = MTK_SCPD_KEEP_DEFAULT_OFF,
 	},
 	[MT6797_POWER_DOMAIN_MM] = {
 		.name = "mm",
@@ -82,6 +85,7 @@ static const struct scpsys_domain_data scpsys_domain_data_mt6797[] = {
 		.pwr_sta2nd_offs = MT6797_SPM_PWR_STATUS_2ND,
 		.sram_pdn_bits = GENMASK(11, 8),
 		.sram_pdn_ack_bits = GENMASK(15, 12),
+		.caps = MTK_SCPD_KEEP_DEFAULT_OFF,
 	},
 	[MT6797_POWER_DOMAIN_MFG_ASYNC] = {
 		.name = "mfg_async",
@@ -161,6 +165,7 @@ static const struct scpsys_domain_data scpsys_domain_data_mt6797[] = {
 		.pwr_sta2nd_offs = MT6797_SPM_PWR_STATUS_2ND,
 		.sram_pdn_bits = GENMASK(8, 8),
 		.sram_pdn_ack_bits = GENMASK(12, 12),
+		.caps = MTK_SCPD_KEEP_DEFAULT_OFF,
 	},
 };
 
