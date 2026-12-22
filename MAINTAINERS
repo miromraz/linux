@@ -17158,6 +17158,8 @@ M:	miromraz <mraz.miro@seznam.cz>
 L:	linux-hwmon@vger.kernel.org
 S:	Maintained
 F:	Documentation/devicetree/bindings/hwmon/mediatek,mt6351-lbat.yaml
+F:	Documentation/hwmon/mt6351-lbat.rst
+F:	drivers/hwmon/mt6351-lbat.c
 
 MEDIATEK MT6735 CLOCK & RESET DRIVERS
 M:	Yassine Oudjana <y.oudjana@protonmail.com>
