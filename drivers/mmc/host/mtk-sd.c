@@ -596,7 +596,7 @@ static const struct mtk_mmc_compatible mt6797_compat = {
 	.busy_check = false,
 	.stop_clk_fix = false,
 	.enhance_rx = false,
-	.support_64g = true,
+	.support_64g = false,
 };
 
 static const struct mtk_mmc_compatible mt7620_compat = {
