@@ -128,9 +128,16 @@
 #define MT6351_VCORE_ANA_CON2		0x452
 #define MT6351_VGPU_ANA_CON0		0x462
 #define MT6351_VOSEL_CTRL		BIT(1)
+/* not in mfd/mt6351/registers.h, names from the vendor upmu_hw.h */
+#define MT6351_VCORE_ANA_CON4		0x456
+#define MT6351_VCORE_ANA_CON5		0x458
+#define MT6351_VCORE_ANA_CON8		0x45e
+#define MT6351_BUCK_VCORE_CON3		0x606	/* soft change rates */
+#define MT6351_BUCK_VCORE_CON7		0x60e	/* code the buck outputs */
+#define MT6351_BUCK_VCORE_CON9		0x612	/* DVS transition timing */
+#define  VCORE_SEL_MASK			GENMASK(6, 0)
 #define VCORE_UV(sel)			(600000 + 6250 * (sel))
 #define VCORE_SEL_LPM			0x30	/* 0.90 V */
-#define VCORE_SEL_MAX			0x48	/* 1.05 V */
 
 /* DRAM rate readout, dramc/mt6797/mt_dramc.c:1224-1330 */
 #define DRAMC_SHU			0x028
@@ -299,7 +306,12 @@ static unsigned int vcorefs_dram_rate(struct vcorefs *vc, bool top)
 static int vcorefs_show(struct seq_file *s, void *unused)
 {
 	struct vcorefs *vc = s->private;
-	unsigned int con0 = 0, on = 0, sw = 0, i;
+	static const u16 tune[] = {
+		MT6351_VCORE_ANA_CON4, MT6351_VCORE_ANA_CON5,
+		MT6351_VCORE_ANA_CON8, MT6351_BUCK_VCORE_CON3,
+		MT6351_BUCK_VCORE_CON9,
+	};
+	unsigned int con0 = 0, on = 0, sw = 0, out = 0, i;
 
 	regmap_read(vc->pmic, MT6351_BUCK_VCORE_CON0, &con0);
 	regmap_read(vc->pmic, MT6351_BUCK_VCORE_CON4, &sw);
@@ -308,6 +320,15 @@ static int vcorefs_show(struct seq_file *s, void *unused)
 		   vcorefs_dram_rate(vc, false), vcorefs_dram_rate(vc, true),
 		   readl(vc->ddrphy + DDRPHY_SHUFFLE));
 	seq_printf(s, "vcore_con0 %#x vosel %#x vosel_on %#x\n", con0, sw, on);
+	regmap_read(vc->pmic, MT6351_BUCK_VCORE_CON7, &out);
+	seq_printf(s, "vcore_out %#lx vcore_uv %lu\n", out & VCORE_SEL_MASK,
+		   VCORE_UV(out & VCORE_SEL_MASK));
+	for (i = 0; i < ARRAY_SIZE(tune); i++) {
+		unsigned int val = 0;
+
+		regmap_read(vc->pmic, tune[i], &val);
+		seq_printf(s, "pmic %#x %#x\n", tune[i], val);
+	}
 	/* the wrapper slots overwrite these three whole registers */
 	regmap_read(vc->pmic, MT6351_VGPU_ANA_CON0, &con0);
 	regmap_read(vc->pmic, MT6351_VCORE_ANA_CON1, &sw);
@@ -338,11 +359,93 @@ static int vcorefs_show(struct seq_file *s, void *unused)
 }
 DEFINE_SHOW_ATTRIBUTE(vcorefs);
 
-/* base/power/spm_v2/mt_spm_pmic_wrap.c:196-218, PMIC_WRAP_PHASE_NORMAL */
-static void vcorefs_fill_slots(struct vcorefs *vc)
+static unsigned int vcorefs_hpm_uv(struct vcorefs *vc)
 {
-	unsigned int hpm_uv = vc->grade->rate == 1866 ? HPM_UV_1866 : HPM_UV;
-	u32 hpm = (hpm_uv - 600000) / 6250;
+	return vc->grade->rate == 1866 ? HPM_UV_1866 : HPM_UV;
+}
+
+static u32 vcorefs_hpm_sel(struct vcorefs *vc)
+{
+	return (vcorefs_hpm_uv(vc) - 600000) / 6250;
+}
+
+/* the VOSEL code the buck is putting out right now, or a negative error */
+static int vcorefs_vcore_sel(struct vcorefs *vc)
+{
+	unsigned int val;
+	int ret;
+
+	ret = regmap_read(vc->pmic, MT6351_BUCK_VCORE_CON7, &val);
+	return ret ?: val & VCORE_SEL_MASK;
+}
+
+/*
+ * The boot chain leaves the MT6351 VCORE buck without the settings the
+ * vendor kernel applies on every boot (power/mt6797/pmic_initial_setting.c,
+ * PMIC_INIT_SETTING_V1): the analog trims and, at line 311, VOSEL_CTRL, which
+ * makes the output follow VOSEL_ON, the register the program writes through
+ * the PMIC wrapper. Apply them, voltage first: VOSEL_ON holds the top level
+ * before the buck starts following it, so VCORE only ever rises here. The
+ * sleep settings (VSLEEP_EN, VOSEL_SLEEP) are not needed and left alone.
+ */
+static int vcorefs_prepare_pmic(struct vcorefs *vc)
+{
+	static const struct {
+		u16 reg, mask, val;
+	} init[] = {
+		{ MT6351_VCORE_ANA_CON1, 0x7800, 0x7800 },
+		{ MT6351_VCORE_ANA_CON2, 0x0008, 0x0008 },
+		{ MT6351_VCORE_ANA_CON4, 0x0080, 0x0080 },
+		{ MT6351_VCORE_ANA_CON5, 0x0070, 0x0010 },
+		{ MT6351_VCORE_ANA_CON8, 0xffff, 0x0400 },
+		{ MT6351_BUCK_VCORE_CON3, 0x7f7f, 0x0411 },
+		{ MT6351_BUCK_VCORE_CON9, 0x0003, 0x0003 },
+	};
+	u32 hpm = vcorefs_hpm_sel(vc);
+	unsigned int con1 = 0, con2 = 0, i;
+	int ret, sel;
+
+	for (i = 0; i < ARRAY_SIZE(init); i++) {
+		ret = regmap_update_bits(vc->pmic, init[i].reg, init[i].mask,
+					 init[i].val);
+		if (ret)
+			return ret;
+	}
+	/* the wrapper slots rewrite these two whole: they must match */
+	ret = regmap_read(vc->pmic, MT6351_VCORE_ANA_CON1, &con1);
+	if (!ret)
+		ret = regmap_read(vc->pmic, MT6351_VCORE_ANA_CON2, &con2);
+	if (ret)
+		return ret;
+	if (con1 != 0x7804 || con2 != 0x560a) {
+		dev_err(vc->spm.dev, "unexpected VCORE trims %#x %#x\n", con1,
+			con2);
+		return -ENODEV;
+	}
+
+	ret = regmap_update_bits(vc->pmic, MT6351_BUCK_VCORE_CON5,
+				 VCORE_SEL_MASK, hpm);
+	if (!ret)
+		ret = regmap_set_bits(vc->pmic, MT6351_BUCK_VCORE_CON0,
+				      MT6351_VOSEL_CTRL);
+	if (ret)
+		return ret;
+	/* 16 steps of 6.25 mV take far less than this */
+	usleep_range(1000, 2000);
+	sel = vcorefs_vcore_sel(vc);
+	if (sel != hpm) {
+		dev_err(vc->spm.dev, "VCORE did not rise to %u uV (%d)\n",
+			vcorefs_hpm_uv(vc), sel);
+		return sel < 0 ? sel : -EIO;
+	}
+	return 0;
+}
+
+/* base/power/spm_v2/mt_spm_pmic_wrap.c:196-218, PMIC_WRAP_PHASE_NORMAL */
+static int vcorefs_fill_slots(struct vcorefs *vc)
+{
+	unsigned int hpm_uv = vcorefs_hpm_uv(vc);
+	u32 hpm = vcorefs_hpm_sel(vc);
 	/* TRANS1-5 are sixths between LPM and HPM, mt_vcorefs_governor.c:208 */
 	u32 diff = hpm_uv - LPM_UV;
 	struct {
@@ -368,6 +471,13 @@ static void vcorefs_fill_slots(struct vcorefs *vc)
 		writel(slot[i].adr, vc->pwrap + PWRAP_DVFS_ADR(i));
 		writel(slot[i].data, vc->pwrap + PWRAP_DVFS_WDATA(i));
 	}
+	for (i = 0; i < PWRAP_DVFS_SLOTS; i++)
+		if (readl(vc->pwrap + PWRAP_DVFS_ADR(i)) != slot[i].adr ||
+		    readl(vc->pwrap + PWRAP_DVFS_WDATA(i)) != slot[i].data) {
+			dev_err(vc->spm.dev, "DVFS slot %u did not stick\n", i);
+			return -EIO;
+		}
+	return 0;
 }
 
 /* vcorefs.c:300-316: tell the program the request is coming */
@@ -512,6 +622,10 @@ static int vcorefs_start(struct vcorefs *vc)
 	if (mode != MODE_RUN)
 		flags |= FLAG_DIS_VCORE_DVS | FLAG_DIS_VCORE_DFS;
 
+	ret = vcorefs_prepare_pmic(vc);
+	if (ret)
+		return ret;
+
 	mutex_lock(&mt6797_spm_pcm_lock);
 
 	spm_wr(vc, SPM_POWERON_CONFIG_EN, SPM_REGWR_CFG_KEY | SPM_BCLK_CG_EN);
@@ -527,7 +641,9 @@ static int vcorefs_start(struct vcorefs *vc)
 	spm_wr(vc, SPM_SW_INT_CLEAR, PCM_SW_INT_ALL);
 	spm_wr(vc, SPM_CPU_WAKEUP_EVENT, 0);
 
-	vcorefs_fill_slots(vc);
+	ret = vcorefs_fill_slots(vc);
+	if (ret)
+		goto unlock;
 
 	/* seed the program with the level the DRAM is at, spm.c:869 */
 	shuffle = FIELD_GET(SHUFFLE_SEL, readl(vc->ddrphy + DDRPHY_SHUFFLE));
@@ -643,24 +759,14 @@ unlock:
 static int vcorefs_check_state(struct vcorefs *vc)
 {
 	struct device *dev = vc->spm.dev;
-	unsigned int con0, on;
-	int ret;
+	int sel = vcorefs_vcore_sel(vc);
 
-	ret = regmap_read(vc->pmic, MT6351_BUCK_VCORE_CON0, &con0);
-	if (!ret)
-		ret = regmap_read(vc->pmic, MT6351_BUCK_VCORE_CON5, &on);
-	if (ret)
-		return ret;
-
-	/* otherwise DRAM would be switched while VCORE stays where it is */
-	if (!(con0 & MT6351_VOSEL_CTRL))
-		return dev_err_probe(dev, -ENODEV,
-				     "VCORE does not follow VOSEL_ON (CON0 %#x)\n",
-				     con0);
-	if ((on & 0x7f) < VCORE_SEL_LPM || (on & 0x7f) > VCORE_SEL_MAX)
-		return dev_err_probe(dev, -ENODEV,
-				     "unexpected VCORE %u uV\n",
-				     VCORE_UV(on & 0x7f));
+	if (sel < 0)
+		return sel;
+	/* above the top level it would be lowered, below 0.9 V is unknown */
+	if (sel < VCORE_SEL_LPM || sel > vcorefs_hpm_sel(vc))
+		return dev_err_probe(dev, -ENODEV, "unexpected VCORE %u uV\n",
+				     VCORE_UV(sel));
 	if (FIELD_GET(SHUFFLE_SEL, readl(vc->ddrphy + DDRPHY_SHUFFLE)) > 1)
 		return dev_err_probe(dev, -ENODEV, "unexpected DRAM level\n");
 	if (!spm_rd(vc, SPM_POWER_ON_VAL0))
