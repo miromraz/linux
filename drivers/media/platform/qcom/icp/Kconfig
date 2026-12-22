@@ -14,7 +14,9 @@ config VIDEO_QCOM_ICP
 	  Private typed IPE sessions can construct and submit bounded single-frame
 	  NV12 jobs. A V4L2 mem2mem video node runs NV12 frames through the
 	  IPE colour stages (colour transform, correction, gamma, chroma
-	  enhancement).
+	  enhancement). On SM7125 a second mem2mem node runs the BPS on
+	  4624x3468 Bayer stills, using template firmware from userspace's
+	  firmware directory.
 	  The optional private hardware smoke client is separately configured
 	  and requires explicit opt-in.
 	  The provider binds idle and touches no hardware unless the qcom-icp

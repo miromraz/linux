@@ -96,7 +96,7 @@ static struct icp_m2m_ctx *icp_m2m_file2ctx(struct file *file)
 	return container_of(file_to_v4l2_fh(file), struct icp_m2m_ctx, fh);
 }
 
-/* NV12 at one stride for both queues: 32-byte aligned, width..ALIGN(width, 64). */
+/* NV12 at one stride for both queues: 16-byte aligned, width..ALIGN(width, 64). */
 static void icp_m2m_prepare_format(struct v4l2_pix_format *pix)
 {
 	const struct v4l2_frmsize_discrete *size;
@@ -108,7 +108,7 @@ static void icp_m2m_prepare_format(struct v4l2_pix_format *pix)
 	pix->width = size->width;
 	pix->height = size->height;
 	bpl = pix->bytesperline;
-	if (bpl < pix->width || bpl > ALIGN(pix->width, 64) || !IS_ALIGNED(bpl, 32))
+	if (bpl < pix->width || bpl > ALIGN(pix->width, 64) || !IS_ALIGNED(bpl, 16))
 		bpl = ALIGN(pix->width, 64);
 	pix->bytesperline = bpl;
 	pix->sizeimage = bpl * pix->height * 3 / 2;
