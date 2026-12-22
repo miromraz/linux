@@ -399,7 +399,7 @@ static int gw9558_probe(struct platform_device *pdev)
 		gw->vdd = NULL;
 	} else {
 		/* the sensor wants 3.3 V; the rail's range may be wider */
-		ret = regulator_set_voltage(gw->vdd, 3300000, 3300000);
+		ret = regulator_set_voltage(gw->vdd, 3300000, 3312000);
 		if (ret)
 			return dev_err_probe(dev, ret, "failed to set vdd to 3.3 V\n");
 	}
