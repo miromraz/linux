@@ -334,10 +334,15 @@ int samsung_ois_mcu_set_af_position(struct i2c_client *client, u16 position)
 	if (position > 1023)
 		return -EINVAL;
 
-	ois = i2c_get_clientdata(client);
-	if (!ois)
-		return -ENODEV;
 	dev = &client->dev;
+	/* Unbind holds this lock through remove, devres release and drvdata reset. */
+	device_lock(dev);
+	ois = i2c_get_clientdata(client);
+	if (!ois) {
+		device_unlock(dev);
+		return -ENODEV;
+	}
+
 	/* Stock uses (reg_data >> 7) >> 1: one quarter of the DAC code. */
 	af_position = position >> 2;
 
@@ -348,6 +353,7 @@ int samsung_ois_mcu_set_af_position(struct i2c_client *client, u16 position)
 		pm_runtime_put(dev);
 	}
 	mutex_unlock(&ois->lock);
+	device_unlock(dev);
 
 	if (ret)
 		dev_warn(dev, "updating OIS AF position failed: %d\n", ret);
