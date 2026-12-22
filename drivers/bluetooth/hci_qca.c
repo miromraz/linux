@@ -2597,7 +2597,11 @@ static int qca_serdev_probe(struct serdev_device *serdev)
 	}
 
 	/* qca_suspend() only puts the IBS link to sleep, power stays on */
-	if (data && data->soc_type == QCA_WCN3990)
+	if (data && (data->soc_type == QCA_WCN3950 ||
+		     data->soc_type == QCA_WCN3988 ||
+		     data->soc_type == QCA_WCN3990 ||
+		     data->soc_type == QCA_WCN3991 ||
+		     data->soc_type == QCA_WCN3998))
 		hci_set_quirk(hdev, HCI_QUIRK_ADV_IN_SUSPEND);
 
 	if (data) {
