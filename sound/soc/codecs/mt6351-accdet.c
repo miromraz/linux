@@ -588,10 +588,9 @@ static int mt6351_accdet_set_jack(struct snd_soc_component *component,
 
 	mutex_lock(&priv->res_lock);
 	priv->jack = jack;
+	/* A no-op without a jack; under the lock so it cannot go stale. */
+	mt6351_accdet_jack_report(priv);
 	mutex_unlock(&priv->res_lock);
-
-	if (jack)
-		mt6351_accdet_jack_report(priv);
 
 	return 0;
 }
