@@ -44,6 +44,7 @@
 #include <media/media-entity.h>
 #include <media/v4l2-async.h>
 #include <media/v4l2-device.h>
+#include <media/v4l2-event.h>
 #include <media/v4l2-ioctl.h>
 #include <media/v4l2-subdev.h>
 #include <media/videobuf2-dma-contig.h>
@@ -741,7 +742,13 @@ static void cam_sof(struct mt6797_cam *cam)
 {
 	struct cam_node *stats = &cam->nodes[CAM_NODE_STATS];
 	struct cam_buffer *buf;
+	struct v4l2_event event = {
+		.type = V4L2_EVENT_FRAME_SYNC,
+		.u.frame_sync.frame_sequence = cam->next_sequence,
+	};
 	unsigned int n;
+
+	v4l2_event_queue(cam->sd.devnode, &event);
 
 	cam->next_sequence++;
 	mt6797_cam_params_sof(cam->params);
@@ -1596,7 +1603,23 @@ static const struct v4l2_subdev_pad_ops cam_pad_ops = {
 	.link_validate = v4l2_subdev_link_validate_default,
 };
 
+static int cam_subscribe_event(struct v4l2_subdev *sd, struct v4l2_fh *fh,
+			       struct v4l2_event_subscription *sub)
+{
+	/* The event has no id. */
+	if (sub->type != V4L2_EVENT_FRAME_SYNC || sub->id)
+		return -EINVAL;
+
+	return v4l2_event_subscribe(fh, sub, 0, NULL);
+}
+
+static const struct v4l2_subdev_core_ops cam_core_ops = {
+	.subscribe_event = cam_subscribe_event,
+	.unsubscribe_event = v4l2_event_subdev_unsubscribe,
+};
+
 static const struct v4l2_subdev_ops cam_subdev_ops = {
+	.core = &cam_core_ops,
 	.pad = &cam_pad_ops,
 };
 
@@ -1736,7 +1759,7 @@ static int cam_probe(struct platform_device *pdev)
 	cam->sd.dev = dev;
 	cam->sd.owner = THIS_MODULE;
 	cam->sd.internal_ops = &cam_internal_ops;
-	cam->sd.flags |= V4L2_SUBDEV_FL_HAS_DEVNODE;
+	cam->sd.flags |= V4L2_SUBDEV_FL_HAS_DEVNODE | V4L2_SUBDEV_FL_HAS_EVENTS;
 	cam->sd.entity.function = MEDIA_ENT_F_PROC_VIDEO_ISP;
 	cam->sd.entity.ops = &cam_entity_ops;
 	cam->sd.fwnode = dev_fwnode(dev);
