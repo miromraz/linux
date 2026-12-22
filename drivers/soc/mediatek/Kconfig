@@ -77,8 +77,9 @@ config MTK_MT6797_VCOREFS
 	help
 	  Scale the DRAM frequency and the VCORE voltage of the MT6797 with a
 	  vendor program run by the SPM, driven by the memory controller's
-	  bandwidth monitor. It needs that firmware and does nothing unless
-	  the mt6797-spm "mode" module parameter is set. If unsure, say N.
+	  bandwidth monitor. It needs that firmware. By default it raises the
+	  DRAM to its top rate and stays there; the mt6797-spm "mode" module
+	  parameter changes that or turns it off. If unsure, say N.
 
 config MTK_MJC
 	tristate "MediaTek MT6797 MJC execution core"
