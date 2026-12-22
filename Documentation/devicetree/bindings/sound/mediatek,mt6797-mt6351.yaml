@@ -27,6 +27,13 @@ properties:
       The phandle of the MT6351 ACCDET node, to enable headset plug and
       button detection through a headset jack.
 
+  mediatek,btcvsd:
+    $ref: /schemas/types.yaml#/definitions/phandle
+    description:
+      The phandle of the Bluetooth voice (BTCVSD) node. It adds a PCM that
+      carries the coded SCO packets between userspace and the Bluetooth
+      firmware.
+
   aux-devs:
     $ref: /schemas/types.yaml#/definitions/phandle-array
     description:
@@ -58,6 +65,7 @@ examples:
         mediatek,platform = <&afe>;
         mediatek,audio-codec = <&mt6351_codec>;
         mediatek,accdet = <&accdet>;
+        mediatek,btcvsd = <&btcvsd>;
         aux-devs = <&speaker_amp>;
         audio-routing = "Speaker Amp IN", "LINEOUT L",
                         "AIN0", "Main Mic",
