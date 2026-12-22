@@ -36,7 +36,8 @@
 struct tile_fmt {
 	u32 hw, swap;
 	u32 bpp;	/* bytes per pixel, plane 0 */
-	bool rgb;	/* one RGB plane, otherwise NV12 or NV21 */
+	bool rgb;	/* one RGB plane, otherwise two 4:2:0 planes */
+	bool block;	/* 16x32 luma and 16x16 chroma blocks */
 };
 
 struct tile_scl {
@@ -69,8 +70,9 @@ static int tile_get_fmt(u32 c, struct tile_fmt *f)
 	f->swap = MDP_COLOR_IS_SWAPPED(c);
 	f->bpp = MDP_COLOR_BITS_PER_PIXEL(c) / 8;
 	f->rgb = MDP_COLOR_IS_RGB(c);
+	f->block = MDP_COLOR_IS_BLOCK_MODE(c);
 
-	/* RGB and NV12/NV21 only: the tile limits below are for these */
+	/* RGB and two-plane 4:2:0 only: the tile limits below are for these */
 	if (!f->rgb && (MDP_COLOR_GET_PLANE_COUNT(c) != 2 ||
 			MDP_COLOR_GET_H_SUBSAMPLE(c) != 1 ||
 			MDP_COLOR_GET_V_SUBSAMPLE(c) != 1))
@@ -253,9 +255,9 @@ static s32 align_down_end(s32 xe, s32 c)
 
 /*
  * One tile along one axis: backward from the WROT output window to the RDMA
- * input window, then forward again. RDMA reads whole chroma samples (rc
- * pixels) and drops what is outside the crop rectangle, so that the scaler
- * only sees the rectangle.
+ * input window, then forward again. RDMA reads whole chroma samples or blocks
+ * (rc pixels) and drops what is outside the crop rectangle, so that the
+ * scaler only sees the rectangle.
  * A cap of 0 means no cap.
  */
 static void tile_axis(const struct tile_frame *fr, const struct tile_scl *a,
@@ -424,7 +426,7 @@ int mdp_tile_gen_config(const struct img_ipi_frameparam *param,
 	const struct img_crop *crop = &out->crop;
 	s32 src_w = crop->width, src_h = crop->height;
 	s32 dst_w = ob->format.width, dst_h = ob->format.height;
-	s32 pw, ph, wc, rc, xs;
+	s32 pw, ph, wc, rcx, rcy, xs;
 	u32 rot = out->rotation, prof, i, n = 0;
 	bool flip = out->flags & IMG_CTRL_FLAG_HFLIP;
 	u32 sp0, sp1, dp0, dp1;
@@ -465,8 +467,9 @@ int mdp_tile_gen_config(const struct img_ipi_frameparam *param,
 	tile_rsz_axis(src_w, pw, &fr.h);
 	tile_rsz_axis(src_h, ph, &fr.v);
 	fr.rdma_cap = sf.rgb ? 2304 : 576;
-	/* 4:2:0 windows are aligned to the chroma samples */
-	rc = sf.rgb ? 1 : 2;
+	/* 4:2:0 windows are aligned to the chroma samples or the blocks */
+	rcx = sf.block ? 16 : sf.rgb ? 1 : 2;
+	rcy = sf.block ? 32 : rcx;
 	wc = df.rgb ? 1 : 2;
 	/* non-PQ path: vertical_first = 0, the cap is on the PRZ output */
 	if (!fr.bypass)
@@ -483,9 +486,9 @@ int mdp_tile_gen_config(const struct img_ipi_frameparam *param,
 		cfg->components[i].num_outputs = 1;
 
 	/* RDMA frame (DpEngine_RDMA::onConfigFrame) */
-	rdma->rdma.src_ctrl = sf.hw | sf.swap << 14 | 0x80000 |
-			      ((!sf.rgb && df.rgb) ? 0x400 : 0x600);
-	rdma->rdma.control = BIT(4) | BIT(12);
+	rdma->rdma.src_ctrl = sf.hw | sf.swap << 14 | sf.block << 15 | 0x80000 |
+			      ((!sf.rgb && !sf.block && df.rgb) ? 0x400 : 0x600);
+	rdma->rdma.control = BIT(4) | (sf.block ? 0 : BIT(12));
 	for (i = 0; i < (sf.rgb ? 1 : 2); i++) {
 		rdma->rdma.iova[i] = ib->iova[i];
 		rdma->rdma.iova_end[i] = ib->iova[i] +
@@ -525,7 +528,7 @@ int mdp_tile_gen_config(const struct img_ipi_frameparam *param,
 
 	/* vertical: one row of full-height stripes */
 	tile_axis(&fr, &fr.v, 0, crop->top, src_h, ph, TILE_MAXDIM, wc, 0,
-		  TILE_MAXDIM, rc, &ya);
+		  TILE_MAXDIM, rcy, &ya);
 	if (ya.w_oe != ph - 1)
 		return -EINVAL;
 
@@ -540,7 +543,7 @@ int mdp_tile_gen_config(const struct img_ipi_frameparam *param,
 		if (n == TILE_MAX_SUBFRMS)
 			return -E2BIG;
 		tile_axis(&fr, &fr.h, xs, crop->left, src_w, pw, fr.wrot_cap,
-			  wc, fr.prz_out_cap, fr.rdma_cap, rc, &xa);
+			  wc, fr.prz_out_cap, fr.rdma_cap, rcx, &xa);
 		if (xa.w_oe < xs)
 			return -EINVAL;
 
@@ -548,9 +551,16 @@ int mdp_tile_gen_config(const struct img_ipi_frameparam *param,
 		c = &rdma->subfrms[n];
 		tile_region(&c->in, xa.r_is, xa.r_ie, ya.r_is, ya.r_ie);
 		tile_region(&c->out, xa.r_os, xa.r_oe, ya.r_os, ya.r_oe);
-		rs->offset[0] = ya.r_is * sp0 + xa.r_is * sf.bpp;
-		if (!sf.rgb)
-			rs->offset[1] = (ya.r_is >> 1) * sp1 + (xa.r_is & ~1);
+		if (sf.block) {
+			/* the pitches are those of a row of blocks */
+			rs->offset[0] = (ya.r_is >> 5) * sp0 + xa.r_is * 32;
+			rs->offset[1] = (ya.r_is >> 5) * sp1 + xa.r_is * 16;
+		} else {
+			rs->offset[0] = ya.r_is * sp0 + xa.r_is * sf.bpp;
+			if (!sf.rgb)
+				rs->offset[1] = (ya.r_is >> 1) * sp1 +
+						(xa.r_is & ~1);
+		}
 		rs->src = tile_wh(xa.r_is, xa.r_ie, ya.r_is, ya.r_ie);
 		rs->clip = tile_wh(xa.r_os, xa.r_oe, ya.r_os, ya.r_oe);
 		rs->clip_ofst = xa.rbias | ya.rbias << 16;
