@@ -69,7 +69,6 @@ struct mt6351_lbat {
 	bool suspended;
 };
 
-/* host-test: begin */
 static unsigned int mt6351_lbat_code(long mv)
 {
 	return min_t(long, mv * (MT6351_LBAT_MAX_CODE + 1) / MT6351_LBAT_FULL_MV,
@@ -101,15 +100,12 @@ static void mt6351_lbat_arm(struct mt6351_lbat *lbat)
 			     low | MT6351_LBAT_EN | MT6351_LBAT_IRQ_EN);
 }
 
-/* host-test: end */
-
 static s32 mt6351_lbat_limit(struct mt6351_lbat *lbat, unsigned int cpu)
 {
 	return lbat->throttled ? lbat->policies[cpu].floor_khz :
 				 FREQ_QOS_MAX_DEFAULT_VALUE;
 }
 
-/* host-test: begin */
 static void mt6351_lbat_set(struct mt6351_lbat *lbat, bool throttled)
 {
 	unsigned int cpu;
@@ -147,8 +143,6 @@ static irqreturn_t mt6351_lbat_high_irq(int irq, void *data)
 	mt6351_lbat_set(data, false);
 	return IRQ_HANDLED;
 }
-
-/* host-test: end */
 
 static void mt6351_lbat_add_policy(struct mt6351_lbat *lbat,
 				   struct cpufreq_policy *policy)
