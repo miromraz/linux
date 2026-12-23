@@ -72,6 +72,9 @@ struct fusb301 {
 	struct regulator *vbus;
 	bool vbus_on;
 	int irq;
+	/* serialises status updates with a change of the port type */
+	struct mutex lock;
+	unsigned int last_state;
 	struct delayed_work poll_work;
 	enum typec_pwr_opmode pwr_opmode;
 	unsigned int partner_type;
@@ -85,12 +88,12 @@ struct fusb301 {
  * itself; the board gates it with an external supply. Enable that supply only
  * while a sink partner is attached and disable it again otherwise.
  */
-static void fusb301_vbus_set(struct fusb301 *fusb, bool on)
+static int fusb301_vbus_set(struct fusb301 *fusb, bool on)
 {
 	int ret;
 
 	if (!fusb->vbus || fusb->vbus_on == on)
-		return;
+		return 0;
 
 	if (on)
 		ret = regulator_enable(fusb->vbus);
@@ -99,10 +102,12 @@ static void fusb301_vbus_set(struct fusb301 *fusb, bool on)
 	if (ret) {
 		dev_warn(fusb->dev, "failed to %s VBUS: %d\n",
 			 on ? "enable" : "disable", ret);
-		return;
+		return ret;
 	}
 
 	fusb->vbus_on = on;
+
+	return 0;
 }
 
 static unsigned int fusb301_mode_for_port_type(enum typec_port_type type)
@@ -234,6 +239,8 @@ static int fusb301_set_port_type(struct typec_port *port,
 	struct fusb301 *fusb = typec_get_drvdata(port);
 	int ret;
 
+	guard(mutex)(&fusb->lock);
+
 	ret = regmap_update_bits(fusb->regmap, FUSB301_REG_MODE,
 				 FUSB301_MODE_MASK,
 				 fusb301_mode_for_port_type(type));
@@ -260,10 +267,12 @@ static void fusb301_unregister_partner(struct fusb301 *fusb)
 static int fusb301_update_status(struct fusb301 *fusb)
 {
 	struct typec_partner_desc desc = { };
-	unsigned int status, type, partner_type;
+	unsigned int status, type, partner_type, state;
 	enum typec_role pwr_role;
 	enum typec_data_role data_role;
-	int ret;
+	int ret, vbus_ret;
+
+	guard(mutex)(&fusb->lock);
 
 	ret = regmap_read(fusb->regmap, FUSB301_REG_STATUS, &status);
 	if (ret)
@@ -273,8 +282,16 @@ static int fusb301_update_status(struct fusb301 *fusb)
 	if (ret)
 		return ret;
 
+	/*
+	 * The class and the role switch send an event for every report, also
+	 * for an unchanged one. Do not repeat it on every poll.
+	 */
+	state = type << 8 | status;
+	if (state == fusb->last_state)
+		return 0;
+
 	if (!(status & FUSB301_STATUS_ATTACH)) {
-		fusb301_vbus_set(fusb, false);
+		vbus_ret = fusb301_vbus_set(fusb, false);
 		fusb301_unregister_partner(fusb);
 		fusb->partner_type = 0;
 		fusb301_set_sink_current(fusb, 0);
@@ -286,7 +303,7 @@ static int fusb301_update_status(struct fusb301 *fusb)
 		typec_set_vconn_role(fusb->port, pwr_role);
 		typec_set_pwr_opmode(fusb->port, fusb->pwr_opmode);
 		typec_set_orientation(fusb->port, TYPEC_ORIENTATION_NONE);
-		return 0;
+		goto out;
 	}
 
 	partner_type = type & (FUSB301_TYPE_SINK | FUSB301_TYPE_SOURCE);
@@ -299,7 +316,7 @@ static int fusb301_update_status(struct fusb301 *fusb)
 		pwr_role = TYPEC_SINK;
 
 	/* Source VBUS only for a sink partner, never for an accessory. */
-	fusb301_vbus_set(fusb, partner_type & FUSB301_TYPE_SINK);
+	vbus_ret = fusb301_vbus_set(fusb, partner_type & FUSB301_TYPE_SINK);
 
 	if (partner_type != fusb->partner_type) {
 		fusb301_unregister_partner(fusb);
@@ -332,6 +349,11 @@ static int fusb301_update_status(struct fusb301 *fusb)
 	typec_set_orientation(fusb->port, fusb301_orientation(status));
 	fusb->partner_type = partner_type;
 
+out:
+	/* a VBUS supply that failed to switch gets another try */
+	if (!vbus_ret)
+		fusb->last_state = state;
+
 	return 0;
 }
 
@@ -354,8 +376,8 @@ static irqreturn_t fusb301_irq(int irq, void *data)
 
 /*
  * Boards that do not route the active-low interrupt poll the controller:
- * fusb301_update_status() only touches the port state on an actual change,
- * so it is safe to run it periodically.
+ * fusb301_update_status() returns early when nothing changed, so it is safe
+ * to run it periodically.
  */
 static void fusb301_poll_work(struct work_struct *work)
 {
@@ -419,6 +441,11 @@ static int fusb301_probe(struct i2c_client *client)
 		return -ENOMEM;
 
 	fusb->dev = dev;
+	fusb->last_state = UINT_MAX;
+	ret = devm_mutex_init(dev, &fusb->lock);
+	if (ret)
+		return ret;
+
 	fusb->regmap = devm_regmap_init_i2c(client, &fusb301_regmap_config);
 	if (IS_ERR(fusb->regmap))
 		return dev_err_probe(dev, PTR_ERR(fusb->regmap),
