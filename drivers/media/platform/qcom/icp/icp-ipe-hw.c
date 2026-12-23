@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
-/* Titan 170 IPE register ownership and bounded CDM/TOP reset. */
+/* Titan 170 IPE and BPS register ownership and bounded CDM/TOP reset. */
 
+#include <kunit/static_stub.h>
 #include <linux/device.h>
 #include <linux/err.h>
 #include <linux/io.h>
@@ -28,10 +29,10 @@
 struct icp_ipe_hw {
 	struct device *dev;
 	unsigned int num_cores;
-	struct device *domain[ICP_IPE_NUM_CORES];
-	struct resource *region[ICP_IPE_NUM_CORES];
-	void __iomem *base[ICP_IPE_NUM_CORES];
-	struct regmap *map[ICP_IPE_NUM_CORES];
+	struct device *domain[ICP_ENGINE_MAX];
+	struct resource *region[ICP_ENGINE_MAX];
+	void __iomem *base[ICP_ENGINE_MAX];
+	struct regmap *map[ICP_ENGINE_MAX];
 	struct mutex lock;
 	int (*software_control)(struct icp_ipe_hw *hw, unsigned int core);
 };
@@ -132,6 +133,7 @@ int icp_ipe_hw_start(struct icp_ipe_hw *hw, struct icp_ipe_reset_result *result)
 
 int icp_ipe_hw_stop(struct icp_ipe_hw *hw, struct icp_ipe_reset_result *result)
 {
+	KUNIT_STATIC_STUB_REDIRECT(icp_ipe_hw_stop, hw, result);
 	return hw ? icp_ipe_hw_reset(hw, GENMASK(hw->num_cores - 1, 0), result) : -EINVAL;
 }
 
@@ -141,7 +143,7 @@ void icp_ipe_hw_put(struct icp_ipe_hw *hw)
 
 	if (!hw)
 		return;
-	for (core = ICP_IPE_NUM_CORES; core-- > 0;) {
+	for (core = ICP_ENGINE_MAX; core-- > 0;) {
 		if (hw->map[core])
 			regmap_exit(hw->map[core]);
 		if (hw->base[core])
@@ -153,18 +155,17 @@ void icp_ipe_hw_put(struct icp_ipe_hw *hw)
 	kfree(hw);
 }
 
-int icp_ipe_hw_get(struct platform_device *pdev,
+int icp_ipe_hw_get(struct platform_device *pdev, const char * const *names,
 		   struct device * const *domains, unsigned int num_cores,
 		   struct icp_ipe_hw **out)
 {
-	static const char * const names[] = { "ipe0", "ipe1" };
 	struct icp_ipe_hw *hw;
 	struct regmap_config config = icp_ipe_regmap_config;
 	struct resource *region;
 	unsigned int core;
 	int ret;
 
-	if (!pdev || !domains || !out || !num_cores || num_cores > ICP_IPE_NUM_CORES)
+	if (!pdev || !names || !domains || !out || !num_cores || num_cores > ICP_ENGINE_MAX)
 		return -EINVAL;
 	*out = NULL;
 	for (core = 0; core < num_cores; core++)
