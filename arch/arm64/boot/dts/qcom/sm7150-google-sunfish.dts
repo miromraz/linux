@@ -11,6 +11,7 @@
 #include <dt-bindings/gpio/gpio.h>
 #include <dt-bindings/interrupt-controller/irq.h>
 #include <dt-bindings/leds/common.h>
+#include <dt-bindings/phy/phy-qcom-qusb2.h>
 #include <dt-bindings/pinctrl/qcom,pmic-gpio.h>
 #include <dt-bindings/regulator/qcom,rpmh-regulator.h>
 #include <dt-bindings/sound/qcom,q6asm.h>
@@ -1839,6 +1840,14 @@
 	vdd-supply = <&vdd_usb_hs_core>;
 	vdda-pll-supply = <&vdda_usb_hs_1p8>;
 	vdda-phy-dpdm-supply = <&vdda_usb_hs_3p1>;
+
+	qcom,imp-res-offset-value = <8>;
+	qcom,bias-ctrl-value = <0x22>;
+	qcom,charge-ctrl-value = <3>;
+	qcom,hstx-trim-value = <QUSB2_V2_HSTX_TRIM_19_8_MA>;
+	qcom,preemphasis-level = <QUSB2_V2_PREEMPHASIS_10_PERCENT>;
+	qcom,preemphasis-width = <QUSB2_V2_PREEMPHASIS_WIDTH_HALF_BIT>;
+
 	status = "okay";
 };
 
