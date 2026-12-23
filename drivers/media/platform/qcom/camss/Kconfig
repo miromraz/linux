@@ -8,8 +8,6 @@ config VIDEO_QCOM_CAMSS
 	select VIDEOBUF2_DMA_SG
 	select VIDEOBUF2_VMALLOC
 	select V4L2_FWNODE
-	select GENERIC_PHY
-	imply PHY_QCOM_MIPI_CSI2
 
 config VIDEO_QCOM_CAMSS_SM7150_PHY_DIAG
 	bool "Private SM7150 CSIPHY auxiliary-register diagnostic"

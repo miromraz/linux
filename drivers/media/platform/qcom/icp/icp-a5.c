@@ -34,6 +34,7 @@
 #include "icp-hfi.h"
 #include "icp-hw-test.h"
 #include "icp-ipe.h"
+#include "icp-ipe-stripe.h"
 #include "icp-ipe-hw.h"
 #include "icp-ipe-job.h"
 #include "icp-ipe-m2m.h"
@@ -130,10 +131,15 @@ struct icp_ipe_session {
 	struct icp_config_buffer config;
 	struct icp_ipe_config format;
 	struct icp_ipe_requirements requirements;
+	struct icp_ipe_buffer tf_reference[2];
+	struct icp_ipe_tf_history tf_history;
 	struct icp_ipe_job *job;
+	/* Kept image imports; released with the job's owner, see icp-ipe-job.h. */
+	struct icp_ipe_import_cache imports;
 	unsigned int job_mapped;
 	u64 cookie;
 	u32 handle;
+	u32 work_pixels;
 	bool configured, closed, dead, firmware_mapped, pm_held, frame_submitted;
 };
 
@@ -146,6 +152,7 @@ struct icp_a5 {
 	struct clk_bulk_data clocks[ARRAY_SIZE(icp_clock_names)];
 	struct dev_pm_domain_list *domains;
 	struct icc_path *ahb, *memory;
+	unsigned long ipe_rate;
 	unsigned int powered;
 	int irq;
 	bool irq_requested, irq_enabled;
@@ -196,6 +203,8 @@ static void icp_session_free(struct icp_ipe_session *session)
 {
 	struct icp_a5 *icp = session->icp;
 
+	/* Freed sessions own no job; normally the release paths emptied this. */
+	icp_ipe_import_cache_release(&session->imports);
 	list_del(&session->list);
 	kfree(session);
 	kref_put(&icp->reference, icp_release);
@@ -417,11 +426,57 @@ put_domain:
 	return ret;
 }
 
+/*
+ * IPE core clock levels (stock sdmmagpie-camera.dtsi cam_ipe0 clock-rates).
+ * Stock CamX needs a frame's striped pixels (stripe overlaps included) / 0.73
+ * cycles within the frame time (camxipenode.cpp UpdateClock,
+ * camxtitan17xdefs.h IPE17xClockEfficiency); cam_icp sums the active contexts
+ * (cam_icp_calc_total_clk) and votes the lowest level at or above the sum.
+ */
+#define ICP_IPE_RATE_LOW 340000000UL
+static const unsigned long icp_ipe_rates[] = {
+	ICP_IPE_RATE_LOW, 430000000, 520000000, 600000000,
+};
+
+/* ponytail: 30 fps assumed, the fastest sensor mode here; take the frame duration for faster modes */
+static unsigned long icp_ipe_rate(u64 pixels)
+{
+	u64 need = div_u64(pixels * 30 * 100, 73);
+	unsigned int i;
+
+	for (i = 0; i < ARRAY_SIZE(icp_ipe_rates) - 1 && icp_ipe_rates[i] < need; i++)
+		;
+	return icp_ipe_rates[i];
+}
+
+/* Called with session_lock held; changes the rate only between frames. */
+static int icp_ipe_set_rate(struct icp_a5 *icp)
+{
+	struct icp_ipe_session *session;
+	unsigned long rate;
+	u64 pixels = 0;
+	int ret;
+
+	list_for_each_entry(session, &icp->sessions, list)
+		if (!session->closed && !session->dead)
+			pixels += session->work_pixels;
+	rate = icp_ipe_rate(pixels);
+	if (rate == icp->ipe_rate)
+		return 0;
+	/* ipe0 and ipe1 (clocks 15 and 19) share camcc_ipe_0_clk_src. */
+	ret = clk_set_rate(icp->clocks[15].clk, rate);
+	if (!ret)
+		ret = clk_set_rate(icp->clocks[19].clk, rate);
+	/* After a failure the shared RCG rate is unknown: set it again next time. */
+	icp->ipe_rate = ret ? 0 : rate;
+	return ret;
+}
+
 static int icp_power_on(struct icp_a5 *icp)
 {
 	static const struct { unsigned int clock; unsigned long rate; } rates[] = {
 		{ 2, 80000000 }, { 5, 200000000 }, { 7, 400000000 },
-		{ 11, 200000000 }, { 15, 340000000 }, { 19, 340000000 },
+		{ 11, 200000000 }, { 15, ICP_IPE_RATE_LOW }, { 19, ICP_IPE_RATE_LOW },
 	};
 	struct device *cx = icp->domains->pd_devs[ARRAY_SIZE(icp_cores)];
 	unsigned int i;
@@ -461,6 +516,7 @@ static int icp_power_on(struct icp_a5 *icp)
 		if (ret)
 			goto unwind;
 	}
+	icp->ipe_rate = ICP_IPE_RATE_LOW;
 	for (i = 1; i < ARRAY_SIZE(icp_cores); i++) {
 		ret = icp_enable_core(icp, i);
 		if (ret)
@@ -727,6 +783,50 @@ static int icp_session_command(struct icp_ipe_session *session, u32 opcode,
 				      session->cookie, cookie, result);
 }
 
+static void icp_session_tf_free(struct icp_ipe_session *session)
+{
+	unsigned int i;
+
+	for (i = 0; i < ARRAY_SIZE(session->tf_reference); i++) {
+		struct icp_ipe_buffer *reference = &session->tf_reference[i];
+
+		if (reference->vaddr)
+			dma_free_coherent(&session->icp->context->dev, reference->size,
+					  reference->vaddr, reference->iova);
+		memset(reference, 0, sizeof(*reference));
+	}
+}
+
+/* Both slots are session-owned; only a completed frame advances their history. */
+static int icp_session_tf_allocate(struct icp_ipe_session *session)
+{
+	const struct icp_ipe_config *config = &session->format;
+	size_t luma, size;
+	unsigned int i;
+
+	if (!config->tf_enable || session->tf_reference[0].vaddr)
+		return 0;
+	if (check_mul_overflow((size_t)config->stride, (size_t)config->height, &luma) ||
+	    check_add_overflow(luma, luma / 2, &size))
+		return -EOVERFLOW;
+	size = PAGE_ALIGN(size);
+	for (i = 0; i < ARRAY_SIZE(session->tf_reference); i++) {
+		struct icp_ipe_buffer *reference = &session->tf_reference[i];
+		dma_addr_t iova;
+
+		reference->vaddr = dma_alloc_coherent(&session->icp->context->dev, size,
+						       &iova, GFP_KERNEL);
+		if (!reference->vaddr) {
+			icp_session_tf_free(session);
+			return -ENOMEM;
+		}
+		reference->iova = iova;
+		reference->size = size;
+	}
+	icp_ipe_tf_history_reset(&session->tf_history);
+	return 0;
+}
+
 static int icp_session_map(struct icp_ipe_session *session, bool map)
 {
 	const struct icp_hfi_mem_map region = {
@@ -776,6 +876,8 @@ static int icp_retire_sessions(struct icp_a5 *icp)
 		icp_ipe_job_release(session->job);
 		session->job = NULL;
 		session->job_mapped = 0;
+		icp_ipe_import_cache_release(&session->imports);
+		icp_session_tf_free(session);
 		ret = icp->buffer_ops->release(icp, &session->config);
 		if (ret) {
 			dev_warn(icp->dev, "retaining ICP configuration after release failure: %d\n", ret);
@@ -952,6 +1054,7 @@ int icp_ipe_session_configure(struct icp_ipe_session *session,
 	requirements->cdm_bytes = result.cdm_size;
 	session->format = *config;
 	session->requirements = *requirements;
+	icp_ipe_tf_history_reset(&session->tf_history);
 	session->configured = true;
 unlock:
 	mutex_unlock(&icp->session_lock);
@@ -983,10 +1086,13 @@ static int icp_session_job_map(struct icp_ipe_session *session, bool map)
 	return 0;
 }
 
-int icp_ipe_session_process_iq(struct icp_ipe_session *session, struct dma_buf *input,
-			       struct dma_buf *output, const struct icp_ipe_iq *iq,
-			       u32 request_id, struct icp_ipe_process_status *status)
+int icp_ipe_session_process_keep(struct icp_ipe_session *session, struct dma_buf *input,
+				 struct dma_buf *output, const struct icp_ipe_iq *iq,
+				 unsigned int keep, u32 request_id,
+				 struct icp_ipe_process_status *status)
 {
+	const struct icp_ipe_buffer *reference_input = NULL, *reference_output = NULL;
+	unsigned int reference_read, reference_write;
 	struct icp_hfi_frame_result result;
 	struct icp_a5 *icp;
 	__le32 packet[10], address;
@@ -1016,9 +1122,39 @@ int icp_ipe_session_process_iq(struct icp_ipe_session *session, struct dma_buf *
 	if (ret)
 		goto unlock;
 	/* Active optional IQ still needs a qualified hardware client. */
-	ret = icp_ipe_job_prepare(&icp->context->dev, &session->format,
-				  &session->requirements, iq, input, output,
-				  request_id, 0, &session->job);
+	if (session->format.tf_enable != (iq && iq->tf_enable)) {
+		ret = -EINVAL;
+		goto unlock;
+	}
+	{
+		struct icp_ipe_stripe_params params;
+		struct icp_ipe_stripe_info info;
+
+		icp_ipe_iq_stripe_params(iq, &params);
+		/* A size query: -ENOSPC with info filled. */
+		if (icp_ipe_stripe_generate_params(NULL, 0, session->format.width,
+						   session->format.height, &params,
+						   &info) == -ENOSPC)
+			session->work_pixels = info.work_pixels;
+	}
+	/* A rate the clock refuses only slows the IPE; the frame stays safe. */
+	ret = icp_ipe_set_rate(icp);
+	if (ret)
+		dev_warn_ratelimited(icp->dev, "IPE clock not raised: %d, running at the current rate\n",
+				     ret);
+	ret = icp_session_tf_allocate(session);
+	if (ret)
+		goto unlock;
+	if (session->format.tf_enable) {
+		icp_ipe_tf_history_plan(&session->tf_history, &reference_read, &reference_write);
+		reference_output = &session->tf_reference[reference_write];
+		if (reference_read != ICP_IPE_TF_REFERENCE_CURRENT)
+			reference_input = &session->tf_reference[reference_read];
+	}
+	ret = icp_ipe_job_prepare_cached(&icp->context->dev, &session->format,
+					 &session->requirements, iq, input, output,
+					 reference_input, reference_output, &session->imports,
+					 keep, request_id, 0, &session->job);
 	if (ret)
 		goto unlock;
 	ret = icp_session_job_map(session, true);
@@ -1062,6 +1198,8 @@ int icp_ipe_session_process_iq(struct icp_ipe_session *session, struct dma_buf *
 		goto unlock;
 	icp_ipe_job_release(session->job);
 	session->job = NULL;
+	if (session->format.tf_enable)
+		icp_ipe_tf_history_complete(&session->tf_history);
 unlock:
 	status->frame_completed = completed;
 	status->dma_retained = !!session->job;
@@ -1071,11 +1209,41 @@ unlock:
 	return ret;
 }
 
+int icp_ipe_session_process_iq(struct icp_ipe_session *session, struct dma_buf *input,
+			       struct dma_buf *output, const struct icp_ipe_iq *iq,
+			       u32 request_id, struct icp_ipe_process_status *status)
+{
+	return icp_ipe_session_process_keep(session, input, output, iq, 0, request_id, status);
+}
+
 int icp_ipe_session_process(struct icp_ipe_session *session, struct dma_buf *input,
 			    struct dma_buf *output, u32 request_id,
 			    struct icp_ipe_process_status *status)
 {
 	return icp_ipe_session_process_iq(session, input, output, NULL, request_id, status);
+}
+
+int icp_ipe_session_reset_tf(struct icp_ipe_session *session)
+{
+	struct icp_a5 *icp;
+	int ret = 0;
+
+	if (!session)
+		return -EINVAL;
+	icp = session->icp;
+	device_lock(icp->dev);
+	mutex_lock(&icp->session_lock);
+	if (icp->removing || session->dead)
+		ret = -ENODEV;
+	else if (session->job)
+		ret = -EBUSY;
+	else if (!session->configured || !session->format.tf_enable)
+		ret = -EINVAL;
+	if (!ret)
+		icp_ipe_tf_history_reset(&session->tf_history);
+	mutex_unlock(&icp->session_lock);
+	device_unlock(icp->dev);
+	return ret;
 }
 
 int icp_ipe_session_destroy(struct icp_ipe_session *session)
@@ -1111,6 +1279,8 @@ int icp_ipe_session_destroy(struct icp_ipe_session *session)
 		if (!ret) {
 			icp_ipe_job_release(session->job);
 			session->job = NULL;
+			icp_ipe_import_cache_release(&session->imports);
+			icp_session_tf_free(session);
 		}
 		if (ret)
 			icp_fail(icp, ret);
@@ -1118,6 +1288,9 @@ int icp_ipe_session_destroy(struct icp_ipe_session *session)
 		ret = -EIO;
 	}
 	session->closed = true;
+	/* Best effort: a failed lowering keeps the higher rate. */
+	if (!icp->removing && !icp->wedged)
+		icp_ipe_set_rate(icp);
 	put_pm = session->pm_held;
 	session->pm_held = false;
 	if (!session->dead)

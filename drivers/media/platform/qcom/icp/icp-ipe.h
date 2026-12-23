@@ -5,18 +5,27 @@
 #include <linux/build_bug.h>
 #include <linux/stddef.h>
 #include <linux/types.h>
+#include "icp-ipe-stripe.h"
 
 #define ICP_IPE_NUM_PORTS		14
 #define ICP_IPE_NUM_PLANES		2
 #define ICP_IPE_MAX_BATCH		16
 #define ICP_IPE_INPUT_FULL		0
 #define ICP_IPE_OUTPUT_DISPLAY		8
+/* TF reference ports: fwdefs.h IPE_IO_IMAGES FULL_REF in/out; absent from the config while TF is off. */
+#define ICP_IPE_INPUT_FULL_REF		4
+#define ICP_IPE_OUTPUT_FULL_REF		10
+/* TF register block: IPE_IPE_0_NPS_CLC_TF_TF_CONFIG_0, IPETFReg17xLength words (camxipetf10titan17x.cpp). */
+#define ICP_IPE_TF_REG_BASE		0x2e68
+#define ICP_IPE_TF_REGS			94
 #define ICP_IPE_FORMAT_LINEAR_NV12	20
 #define ICP_IPE_NUM_PROGRAM_ARRAYS	12
 #define ICP_IPE_MAX_PROGRAMS		3
+#define ICP_IPE_PROGRAM_LTM_LUT		11
 #define ICP_IPE_PROGRAM_GLUT_LUT	12
 #define ICP_IPE_PROGRAM_ASF_LUT		14
 #define ICP_IPE_PROGRAM_ANR		18
+#define ICP_IPE_PROGRAM_TF		19
 #define ICP_IPE_PROGRAM_GENERIC		20
 #define ICP_IPE_PROGRAM_SKIP		255
 #define ICP_IPE_IMAGE_IOVA		0x10c00000U
@@ -31,6 +40,7 @@ struct icp_ipe_config {
 	u32 width;
 	u32 height;
 	u32 stride;
+	bool tf_enable;
 };
 
 /* Firmware returns these separately for each CONFIG_IO transaction. */
@@ -186,6 +196,63 @@ struct icp_ipe_anr {
 	u32 reg[ICP_IPE_ANR_REGS];
 };
 
+/*
+ * Local tone mapping (stock ltm13, IPE LTM v1.3). Only the 13 look-up tables
+ * and the firmware LtmParameters are written; the module registers belong to the
+ * firmware. The values are the integer results of the stock calculation; the
+ * driver only checks that they fit the hardware fields.
+ *
+ * params is IpeIQSettings LtmParameters: EN, RGAMMA_EN, LA_EN, MASK_EN,
+ * dcBinInitCnt, rgb2yC1..C4, ipLceThd, ipYRatioMax, maskD0..D5, maskShift,
+ * maskScale, downscaleMNHorTermination, downscaleMNVerTermination,
+ * dataCollectionEnabled and ltmImgProcessEn. EN must be 1 for an enabled stage.
+ *
+ * lut holds the tables back to back in DMI select order (select = index + 1):
+ * weight[12], LA0[64], LA1[64], curve[64], scale[64], mask[64], LCE+[16],
+ * LCE-[16], reverse gamma 0..4[64 each]; 684 words. Each 64 and 16 entry table
+ * word is base | (delta to the next entry << 12) in 24 bits, the reverse gamma
+ * words base | (delta << 14) in 28 bits, a weight word is 16 bits.
+ */
+#define ICP_IPE_LTM_PARAMS		23
+#define ICP_IPE_LTM_EN		0
+#define ICP_IPE_LTM_DC_EN		21
+#define ICP_IPE_LTM_IP_EN		22
+#define ICP_IPE_LTM_TABLES		13
+#define ICP_IPE_LTM_LUT_WORDS		684
+struct icp_ipe_ltm {
+	u32 params[ICP_IPE_LTM_PARAMS];
+	u32 lut[ICP_IPE_LTM_LUT_WORDS];
+};
+
+/*
+ * Temporal filter, full pass only. params and refinement are the corresponding
+ * firmware fields; reg is the continuous 94-word block at ICP_IPE_TF_REG_BASE.
+ * Both ghost-disable switches must agree. Dither and input substitution are
+ * outside the qualified linear-NV12 topology and are rejected. Full-reference
+ * history is owned by the IPE session, not supplied in this structure.
+ */
+#define ICP_IPE_TF_PARAMS		86
+#define ICP_IPE_TF_REFINEMENT		28
+/*
+ * ICA settings without the zoom windows: struct icp_ipe_ica_settings from
+ * y_interpolation through interpolation_coefficients. For the reference-path
+ * ICA2, zero leaves the reference fetch at constant zero samples, so TF then
+ * has no history to blend.
+ */
+#define ICP_IPE_ICA_WORDS		30
+struct icp_ipe_tf {
+	u32 params[ICP_IPE_TF_PARAMS];
+	u32 reg[ICP_IPE_TF_REGS];
+	u32 refinement[ICP_IPE_TF_REFINEMENT];
+	u32 ica[ICP_IPE_ICA_WORDS];
+};
+
+#define ICP_IPE_TF_REFERENCE_CURRENT	2
+struct icp_ipe_tf_history {
+	unsigned int write;
+	bool valid;
+};
+
 /* Optional per-frame IQ stages. A NULL icp_ipe_iq, or all disabled, is bypass. */
 struct icp_ipe_iq {
 	bool ccm_enable;
@@ -194,12 +261,24 @@ struct icp_ipe_iq {
 	bool cv_enable;
 	bool asf_enable;
 	bool anr_enable;
+	bool ltm_enable;
+	bool tf_enable;
 	struct icp_ipe_ccm ccm;
 	struct icp_ipe_cst cst;
 	struct icp_ipe_cv cv;
 	struct icp_ipe_glut glut;
 	struct icp_ipe_asf asf;
 	struct icp_ipe_anr anr;
+	struct icp_ipe_ltm ltm;
+	struct icp_ipe_tf tf;
+	/*
+	 * Input ICA1 settings while any stage is on. Zero leaves 8-bit input
+	 * LSB-aligned in the 10-bit pipeline (CST, ANR and TF then see a
+	 * quarter of the stock range, the 8-bit TF reference keeps bits 9:2);
+	 * stock sets invalid pixel interpolation and eightBitOutputAlignment
+	 * (camxipenode.cpp FillIQSetting), the 10-bit domain of its tuning.
+	 */
+	u32 ica1[ICP_IPE_ICA_WORDS];
 };
 
 /*
@@ -211,6 +290,7 @@ struct icp_ipe_iq {
  * is its nine register runs, each behind its continuous write header.
  */
 #define ICP_IPE_ANR_PROGRAM_WORDS	(2 * ICP_IPE_ANR_RUNS + ICP_IPE_ANR_REGS)
+#define ICP_IPE_TF_PROGRAM_WORDS	(ICP_IPE_TF_REGS + 2)
 #define ICP_IPE_ASF_DMI_TABLES		9
 #define ICP_IPE_ASF_LUT_WORDS		(8 * 256 + ICP_IPE_ASF_SKIN_ENTRIES)
 struct icp_ipe_iq_program {
@@ -222,6 +302,10 @@ struct icp_ipe_iq_program {
 	__le32 glut_lut[3][256];
 	__le32 asf_lut[ICP_IPE_ASF_LUT_WORDS];
 	__le32 anr[ICP_IPE_ANR_PROGRAM_WORDS];
+	__le32 ltm_dmi[3 * ICP_IPE_LTM_TABLES];
+	__le32 padding_ltm[15];
+	__le32 ltm_lut[ICP_IPE_LTM_LUT_WORDS];
+	__le32 tf[ICP_IPE_TF_PROGRAM_WORDS];
 };
 
 struct icp_ipe_image_info {
@@ -348,13 +432,13 @@ struct icp_ipe_iq_settings {
 	struct icp_ipe_ica_settings ica[2];
 	__le32 anr[ICP_IPE_ANR_PARAMS];
 	__le32 disabled_anr_passes[3][ICP_IPE_ANR_PARAMS];
-	__le32 disabled_tf[4][86];
+	__le32 tf[4][ICP_IPE_TF_PARAMS];
 	__le32 tf_rounding[2];
 	__le32 disabled_ds4[20];
 	__le32 disabled_cac[3];
 	__le32 chroma_upscaler[2];
 	__le32 color_transform_enable;
-	__le32 disabled_ltm[23];
+	__le32 ltm[ICP_IPE_LTM_PARAMS];
 	__le32 color_correct_enable;
 	__le32 gamma_enable;
 	__le32 disabled_lut2d;
@@ -371,7 +455,7 @@ struct icp_ipe_iq_settings {
 	__le32 display_rounding[2];
 	struct icp_ipe_clamp_settings video_clamp;
 	struct icp_ipe_clamp_settings display_clamp;
-	__le32 disabled_refinement[28];
+	__le32 refinement[ICP_IPE_TF_REFINEMENT];
 };
 
 struct icp_ipe_program {
@@ -414,6 +498,8 @@ struct icp_ipe_frame_buffers {
 	struct icp_ipe_buffer iq_program;
 	struct icp_ipe_buffer input[ICP_IPE_NUM_PLANES];
 	struct icp_ipe_buffer output[ICP_IPE_NUM_PLANES];
+	struct icp_ipe_buffer reference_input[ICP_IPE_NUM_PLANES];
+	struct icp_ipe_buffer reference_output[ICP_IPE_NUM_PLANES];
 };
 
 static_assert(sizeof(struct icp_ipe_image_info) == 52);
@@ -436,6 +522,8 @@ static_assert(offsetof(struct icp_ipe_frame, user_arg) == 3808);
 static_assert(sizeof(struct icp_ipe_zoom_window) == 24);
 static_assert(sizeof(struct icp_ipe_ica_settings) == 192);
 static_assert(offsetof(struct icp_ipe_ica_settings, grid_enable) == 176);
+static_assert(offsetof(struct icp_ipe_ica_settings, shift_x_q16) ==
+	      offsetof(struct icp_ipe_ica_settings, y_interpolation) + 4 * ICP_IPE_ICA_WORDS);
 static_assert(sizeof(struct icp_ipe_iq_settings) == 2584);
 static_assert(offsetof(struct icp_ipe_iq_settings, color_correct_enable) == 2188);
 static_assert(sizeof(struct icp_ipe_ccm_program) == 44);
@@ -448,10 +536,14 @@ static_assert(offsetof(struct icp_ipe_iq_program, asf_dmi) == 476);
 static_assert(offsetof(struct icp_ipe_iq_program, glut_lut) == 640);
 static_assert(offsetof(struct icp_ipe_iq_program, asf_lut) == 3712);
 static_assert(offsetof(struct icp_ipe_iq_program, anr) == 11972);
-static_assert(sizeof(struct icp_ipe_iq_program) == 13352);
+static_assert(offsetof(struct icp_ipe_iq_program, ltm_dmi) == 13352);
+static_assert(offsetof(struct icp_ipe_iq_program, ltm_lut) == 13568);
+static_assert(offsetof(struct icp_ipe_iq_program, tf) == 16304);
+static_assert(sizeof(struct icp_ipe_iq_program) == 16688);
+static_assert(offsetof(struct icp_ipe_iq_settings, ltm) == 2096);
 static_assert(offsetof(struct icp_ipe_iq_settings, anr) == 384);
 static_assert(offsetof(struct icp_ipe_iq_settings, disabled_anr_passes) == 440);
-static_assert(offsetof(struct icp_ipe_iq_settings, disabled_tf) == 608);
+static_assert(offsetof(struct icp_ipe_iq_settings, tf) == 608);
 static_assert(offsetof(struct icp_ipe_iq_settings, video_clamp) == 2440);
 static_assert(offsetof(struct icp_ipe_iq_settings, display_clamp) == 2456);
 static_assert(sizeof(struct icp_ipe_program) == 24);
@@ -460,11 +552,18 @@ static_assert(offsetof(struct icp_ipe_program_array, program) == 8);
 static_assert(sizeof(struct icp_ipe_frame_package) == 4776);
 static_assert(offsetof(struct icp_ipe_frame_package, array) == 3816);
 
+void icp_ipe_tf_history_reset(struct icp_ipe_tf_history *history);
+void icp_ipe_tf_history_plan(struct icp_ipe_tf_history *history,
+			     unsigned int *read, unsigned int *write);
+void icp_ipe_tf_history_complete(struct icp_ipe_tf_history *history);
+
 int icp_ipe_config_build(struct icp_ipe_config_io *dst,
 			 const struct icp_ipe_config *config, u64 user_arg);
 int icp_ipe_iq_validate(const struct icp_ipe_iq *iq);
 bool icp_ipe_iq_active(const struct icp_ipe_iq *iq);
 u32 icp_ipe_iq_stripe_asf(const struct icp_ipe_iq *iq);
+void icp_ipe_iq_stripe_params(const struct icp_ipe_iq *iq,
+			      struct icp_ipe_stripe_params *params);
 int icp_ipe_frame_build(const struct icp_ipe_config *config,
 			const struct icp_ipe_requirements *requirements,
 			const struct icp_ipe_frame_buffers *buffers,

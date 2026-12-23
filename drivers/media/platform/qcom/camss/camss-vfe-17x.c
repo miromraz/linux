@@ -84,6 +84,13 @@ MODULE_PARM_DESC(titan170_cpu_latency_us,
 #define		GLOBAL_RESET_CMD_VFE_DOMAIN	BIT(30)
 #define		GLOBAL_RESET_CMD_RESET_BYPASS	BIT(31)
 
+#define VFE170_RESET_MASK (GLOBAL_RESET_CMD_CORE | GLOBAL_RESET_CMD_CAMIF | \
+			   GLOBAL_RESET_CMD_BUS | GLOBAL_RESET_CMD_BUS_BDG | \
+			   GLOBAL_RESET_CMD_REGISTER | GLOBAL_RESET_CMD_TESTGEN | \
+			   GLOBAL_RESET_CMD_DSP | GLOBAL_RESET_CMD_IDLE_CGC | \
+			   GLOBAL_RESET_CMD_RDI0 | GLOBAL_RESET_CMD_RDI1 | \
+			   GLOBAL_RESET_CMD_RDI2 | GLOBAL_RESET_CMD_RDI3)
+
 #define VFE_MODULE_CGC_OVERRIDE(n)		(0x02c + (n) * 4) /* lens, stats, color, zoom, bus */
 #define VFE_MODULE_LENS_EN			(0x040)
 #define		LENS_EN_BPC			BIT(6)
@@ -306,10 +313,13 @@ MODULE_PARM_DESC(titan170_cpu_latency_us,
 #define		STATUS2_DUAL_COMP_OVERWRITE		BIT(7)
 
 #define VFE_BUS_IRQ_CLEAR_GLOBAL		(0x2068)
+#define VFE_BUS_COMP_ERROR_STATUS		(0x206c)
+#define VFE_BUS_COMP_OVERWRITE_STATUS		(0x2070)
 
 #define VFE_BUS_WM_DEBUG_STATUS_CFG		(0x226c)
 #define		DEBUG_STATUS_CFG_STATUS0(n)	BIT(n)
 #define		DEBUG_STATUS_CFG_STATUS1(n)	BIT(8 + (n))
+#define VFE_BUS_WM_DEBUG_STATUS_0		(0x2270)
 
 #define VFE_BUS_WM_ADDR_SYNC_FRAME_HEADER	(0x2080)
 
@@ -374,6 +384,7 @@ MODULE_PARM_DESC(titan170_cpu_latency_us,
 #define VFE_HDR_BHIST_WM	12
 #define VFE_TL_BG_WM		13
 #define VFE_BG_WM		15
+#define VFE_BAF_WM		14
 #define VFE_STATS_CFG		0xaac
 #define VFE_BHIST_OFFSET	0xbe4
 #define VFE_BHIST_COUNT		0xbe8
@@ -391,25 +402,12 @@ static inline void vfe_reg_set(struct vfe_device *vfe, u32 reg, u32 set_bits)
 
 static void vfe_global_reset(struct vfe_device *vfe)
 {
-	u32 reset_bits = GLOBAL_RESET_CMD_CORE		|
-			 GLOBAL_RESET_CMD_CAMIF		|
-			 GLOBAL_RESET_CMD_BUS		|
-			 GLOBAL_RESET_CMD_BUS_BDG	|
-			 GLOBAL_RESET_CMD_REGISTER	|
-			 GLOBAL_RESET_CMD_TESTGEN	|
-			 GLOBAL_RESET_CMD_DSP		|
-			 GLOBAL_RESET_CMD_IDLE_CGC	|
-			 GLOBAL_RESET_CMD_RDI0		|
-			 GLOBAL_RESET_CMD_RDI1		|
-			 GLOBAL_RESET_CMD_RDI2		|
-			 GLOBAL_RESET_CMD_RDI3;
-
 	writel_relaxed(BIT(31), vfe->base + VFE_IRQ_MASK_0);
 
 	/* Make sure IRQ mask has been written before resetting */
 	wmb();
 
-	writel_relaxed(reset_bits, vfe->base + VFE_GLOBAL_RESET_CMD);
+	writel_relaxed(VFE170_RESET_MASK, vfe->base + VFE_GLOBAL_RESET_CMD);
 }
 
 static void vfe_bus_common_init(struct vfe_device *vfe)
@@ -655,7 +653,7 @@ static void vfe_pix_rgb_lut(struct vfe_device *vfe, const u32 gamma[3][64], u8 b
  * advances: LO-then-HI stored entry k with entry k-1's HI (GTM readback,
  * 2026-10-28; linearization HI words were zero, so it never showed).
  */
-static void vfe_dmi64_write(struct vfe_device *vfe, u32 lo, u32 hi)
+void vfe_dmi64_write(struct vfe_device *vfe, u32 lo, u32 hi)
 {
 	writel(hi, vfe->base + VFE_DMI_DATA_HI);
 	writel(lo, vfe->base + VFE_DMI_DATA_LO);
@@ -1091,6 +1089,12 @@ static void vfe_bhist_queue_addr(struct vfe_device *vfe, struct vfe_pix_ring *ri
 		trace_camss_pix_addr(vfe->id, ring->line->output.pix.generation,
 			VFE_TL_BG_WM, idx, ring->frame[idx].dma + VFE_TL_BG_OFFSET);
 	}
+	if (ring->line->stats.baf_on) {
+		writel_relaxed(ring->frame[idx].dma + VFE_BAF_OFFSET,
+			       vfe->base + VFE_BUS_WM_IMAGE_ADDR(VFE_BAF_WM));
+		trace_camss_pix_addr(vfe->id, ring->line->output.pix.generation,
+			VFE_BAF_WM, idx, ring->frame[idx].dma + VFE_BAF_OFFSET);
+	}
 
 }
 
@@ -1105,24 +1109,32 @@ static void vfe_bhist_stop(struct vfe_device *vfe, struct vfe_pix_ring *ring)
 	}
 	if (vfe170_tlbg)
 		writel_relaxed(0, vfe->base + VFE_BUS_WM_CFG(VFE_TL_BG_WM));
+	if (ring->line->stats.baf_on)
+		writel_relaxed(0, vfe->base + VFE_BUS_WM_CFG(VFE_BAF_WM));
 	writel_relaxed(0, vfe->base + VFE_BUS_COMP_MASK(VFE_STATS_COMP_GRP));
 	writel_relaxed(0, vfe->base + VFE_MODULE_STATS_EN);
 }
 
 /* Keep both the ROI origin and cell dimensions on the Bayer period. */
-static int vfe_bg_geometry(struct vfe_bg_geometry *grid, u32 width, u32 height)
+static int vfe_grid_geometry(struct vfe_bg_geometry *grid, u32 width, u32 height,
+			     u32 cols, u32 rows)
 {
-	u32 cell_w = round_down(width / VFE_BG_COLS, 2);
-	u32 cell_h = round_down(height / VFE_BG_ROWS, 2);
+	u32 cell_w = round_down(width / cols, 2);
+	u32 cell_h = round_down(height / rows, 2);
 
 	if (cell_w < 2 || cell_h < 2)
 		return -EINVAL;
 
-	grid->left = round_down((width - cell_w * VFE_BG_COLS) / 2, 2);
-	grid->top = round_down((height - cell_h * VFE_BG_ROWS) / 2, 2);
+	grid->left = round_down((width - cell_w * cols) / 2, 2);
+	grid->top = round_down((height - cell_h * rows) / 2, 2);
 	grid->region_width = cell_w;
 	grid->region_height = cell_h;
 	return 0;
+}
+
+static int vfe_bg_geometry(struct vfe_bg_geometry *grid, u32 width, u32 height)
+{
+	return vfe_grid_geometry(grid, width, height, VFE_BG_COLS, VFE_BG_ROWS);
 }
 
 enum vfe_bg_source {
@@ -1154,13 +1166,17 @@ static bool vfe_bg_mode_verified(enum vfe_bg_source source, u32 code,
 		       width == 2000 && height == 1128;
 	case VFE_BG_SOURCE_SM7150:
 		/*
-		 * Pixel 4a IMX363 4032x3024 and its 2x2 binned 2016x1512, and
-		 * IMX355 3280x2464.
+		 * Pixel 4a IMX363 4032x3024, its 2x2 binned 2016x1512 and the
+		 * binned 16:9 2016x1136, and IMX355 3280x2464 and its 3264x2448
+		 * crop at (8, 8) and 1920x1080 crop at (680, 692).
 		 */
 		return code == MEDIA_BUS_FMT_SRGGB10_1X10 &&
 		       ((width == 4032 && height == 3024) ||
 			(width == 2016 && height == 1512) ||
-			(width == 3280 && height == 2464));
+			(width == 2016 && height == 1136) ||
+			(width == 3280 && height == 2464) ||
+			(width == 3264 && height == 2448) ||
+			(width == 1920 && height == 1080));
 	default:
 		return false;
 	}
@@ -1180,6 +1196,7 @@ static void vfe_bg_serialize(struct camss_stats_awb_bg *dst, const u8 *src,
 {
 	bool tl = type == CAMSS_STATS_TL_BG_EXPERIMENTAL;
 	unsigned int i, n = tl ? VFE_TL_BG_REGIONS : VFE_BG_REGIONS;
+	const struct vfe_bg_geometry *grid;
 
 	/* The caller zeroes the entire container, including all saturated fields. */
 	dst->header.type = type;
@@ -1190,12 +1207,13 @@ static void vfe_bg_serialize(struct camss_stats_awb_bg *dst, const u8 *src,
 	else
 		dst->config_flags = CAMSS_AWB_BG_SCALE_UNVERIFIED;
 	dst->mbus_code = stats->bg_mbus_code;
-	dst->left = vfe170_3a ? 0 : stats->bg.left;
-	dst->top = vfe170_3a ? 0 : stats->bg.top;
+	grid = tl ? &stats->tl : &stats->bg;
+	dst->left = vfe170_3a ? 0 : grid->left;
+	dst->top = vfe170_3a ? 0 : grid->top;
 	dst->columns = tl ? VFE_TL_BG_COLS : VFE_BG_COLS;
 	dst->rows = tl ? VFE_TL_BG_ROWS : VFE_BG_ROWS;
-	dst->region_width = tl ? 144 : vfe170_3a ? 72 : stats->bg.region_width;
-	dst->region_height = tl ? 144 : vfe170_3a ? 72 : stats->bg.region_height;
+	dst->region_width = vfe170_3a ? (tl ? 144 : 72) : grid->region_width;
+	dst->region_height = vfe170_3a ? (tl ? 144 : 72) : grid->region_height;
 	for (i = 0; i < 4; i++)
 		dst->high[i] = (!vfe170_3a || tl) ? 0x3fff :
 			type == CAMSS_STATS_HDR_BE_EXPERIMENTAL ? 0x3f9d : 0x3c3f;
@@ -1220,10 +1238,15 @@ static int vfe_bhist_copy(struct vfe_device *vfe, struct vfe_pix_ring *ring,
 	struct vfe_bhist_buffer *dst = vb2_plane_vaddr(&buf->vb.vb2_buf, 0);
 	const __le32 *src = frame->cpu;
 	size_t size = vfe_stats_payload_size();
+	bool baf = vfe170_baf && ring->line->stats.baf_on;
 	unsigned int i;
+	int ret;
 
 	if (!dst || vb2_plane_size(&buf->vb.vb2_buf, 0) < size)
 		return -EINVAL;
+	/* Buffers are sized for titan170_baf; only a BAF stream carries the block. */
+	if (vfe170_baf && !baf)
+		size -= VFE_BAF_BLOCK_SIZE;
 	memset(dst, 0, size);
 	dst->version = V4L2_ISP_PARAMS_VERSION_V1;
 	dst->data_size = size - 8;
@@ -1258,6 +1281,18 @@ static int vfe_bhist_copy(struct vfe_device *vfe, struct vfe_pix_ring *ring,
 			vfe_bg_serialize((void *)(hist + 1), frame->cpu + VFE_TL_BG_OFFSET,
 					 &ring->line->stats,
 					 CAMSS_STATS_TL_BG_EXPERIMENTAL);
+	} else if (vfe170_tlbg) {
+		vfe_bg_serialize((void *)(dst + 1) + VFE_BG_BLOCK_SIZE,
+				 frame->cpu + VFE_TL_BG_OFFSET, &ring->line->stats,
+				 CAMSS_STATS_TL_BG_EXPERIMENTAL);
+	}
+	if (baf) {
+		ret = vfe_baf_serialize((void *)dst + size - VFE_BAF_BLOCK_SIZE,
+					frame->cpu + VFE_BAF_OFFSET,
+					&ring->line->stats.baf,
+					ring->line->stats.bg_mbus_code);
+		if (ret)
+			return ret;
 	}
 	vb2_set_plane_payload(&buf->vb.vb2_buf, 0, size);
 	return 0;
@@ -1344,12 +1379,23 @@ static void vfe_bhist_config(struct vfe_device *vfe, u32 w, u32 h)
 		writel_relaxed(VFE_HDR_BHIST_DMA_SIZE,
 			       vfe->base + VFE_BUS_WM_FRAME_INC(VFE_HDR_BHIST_WM));
 	}
+	if (vfe->line[VFE_LINE_PIX].stats.baf_on) {
+		vfe_pix_wm_config(vfe, VFE_BAF_WM, 0, 0, VFE_BAF_DMA_SIZE);
+		/* STATS_BF: WM14, PACKER_FMT_PLAIN_64 = 0xA (cam_vfe_bus_ver2.c) */
+		writel_relaxed(0xa, vfe->base + VFE_BUS_WM_PACKER_CFG(VFE_BAF_WM));
+		writel_relaxed(VFE_BAF_DMA_SIZE,
+			       vfe->base + VFE_BUS_WM_FRAME_INC(VFE_BAF_WM));
+	}
 	if (vfe170_tlbg) {
+		const struct vfe_bg_geometry *tl = &vfe->line[VFE_LINE_PIX].stats.tl;
+
 		/* Stock splits 18/14 columns over two IFEs; one IFE takes all 32. */
-		writel_relaxed(0, vfe->base + 0xbac);
+		writel_relaxed(vfe170_3a ? 0 : tl->left | tl->top << 16, vfe->base + 0xbac);
 		writel_relaxed((VFE_TL_BG_COLS - 1) | (VFE_TL_BG_ROWS - 1) << 16,
 			       vfe->base + 0xbb0);
-		writel_relaxed(143 | 143 << 16, vfe->base + 0xbb4);
+		writel_relaxed(vfe170_3a ? 143 | 143 << 16 :
+			       (tl->region_width - 1) | (tl->region_height - 1) << 16,
+			       vfe->base + 0xbb4);
 		writel_relaxed(0x3fff3fff, vfe->base + 0xbb8);
 		writel_relaxed(0x3fff3fff, vfe->base + 0xbbc);
 		writel_relaxed(0, vfe->base + 0xbc0);
@@ -1783,7 +1829,10 @@ static int vfe_pix_enable(struct vfe_line *line)
 	size_t size;
 	int ret;
 
-	if (vfe170_tlbg && !vfe170_3a)
+	/* Outside the stock emulation the tintless grid rides on the awbbg path. */
+	if (vfe170_tlbg && !vfe170_3a &&
+	    (!vfe170_awbbg || vfe_grid_geometry(&line->stats.tl, w, h,
+						VFE_TL_BG_COLS, VFE_TL_BG_ROWS)))
 		return -EINVAL;
 	if (vfe170_3a && (!vfe170_bhist || vfe170_awbbg ||
 			 w != 4624 || h != 3468 || sink->code != MEDIA_BUS_FMT_SGRBG10_1X10))
@@ -1895,12 +1944,18 @@ static int vfe_pix_enable(struct vfe_line *line)
 	if (vfe170_bhist) {
 		vfe_bg_capture_snapshot(&line->stats, vfe_bg_source(vfe->camss),
 					sink->code, w, h);
+		/* vfe_params_take() validated a BAF block (params_check_size). */
+		line->stats.baf = params->baf;
+		line->stats.baf_on = params->mask & VFE_PARAMS_BAF;
 		vfe_bhist_config(vfe, w, h);
+		if (line->stats.baf_on)
+			vfe_baf_program(vfe, &line->stats.baf, w, h);
 		vfe_pix_ring_start(vfe, &st->ring[VFE_PIX_RING_STATS], &vfe_bhist_ops,
 				   &line->stats.pending, stats_frame, vfe_stats_dma_size());
 		writel_relaxed(BIT(VFE_STATS_WM) | (vfe_stats_has_bg() ? BIT(VFE_BG_WM) : 0) |
 			       (vfe170_3a ? BIT(VFE_HDR_BE_WM) | BIT(VFE_HDR_BHIST_WM) : 0) |
-			       (vfe170_tlbg ? BIT(VFE_TL_BG_WM) : 0),
+			       (vfe170_tlbg ? BIT(VFE_TL_BG_WM) : 0) |
+			       (line->stats.baf_on ? BIT(VFE_BAF_WM) : 0),
 			       vfe->base + VFE_BUS_COMP_MASK(VFE_STATS_COMP_GRP));
 		wmb();
 		writel_relaxed(3, vfe->base + VFE_BUS_WM_CFG(VFE_STATS_WM));
@@ -1912,9 +1967,12 @@ static int vfe_pix_enable(struct vfe_line *line)
 		}
 		if (vfe170_tlbg)
 			writel_relaxed(3, vfe->base + VFE_BUS_WM_CFG(VFE_TL_BG_WM));
+		if (line->stats.baf_on)
+			writel_relaxed(3, vfe->base + VFE_BUS_WM_CFG(VFE_BAF_WM));
 		writel_relaxed(BIT(4) | (vfe_stats_has_bg() ? BIT(3) : 0) |
 			       (vfe170_3a ? BIT(0) | BIT(1) : 0) |
-			       (vfe170_tlbg ? BIT(8) : 0),
+			       (vfe170_tlbg ? BIT(8) : 0) |
+			       (line->stats.baf_on ? BIT(2) : 0),
 			       vfe->base + VFE_MODULE_STATS_EN);
 	}
 
@@ -2353,6 +2411,14 @@ static void vfe_pix_error(struct vfe_device *vfe, u32 status0, u32 status1,
 	bool fault = false;
 	unsigned long flags;
 	unsigned int i;
+	u32 debug0 = 0, comp_err = 0, comp_ovr = 0;
+
+	/* Which client violated: cam_vfe_bus_err_bottom_half() debug_status_0 */
+	if (bus_status0 & VFE_PIX_BUS_FAULT) {
+		debug0 = readl_relaxed(vfe->base + VFE_BUS_WM_DEBUG_STATUS_0);
+		comp_err = readl_relaxed(vfe->base + VFE_BUS_COMP_ERROR_STATUS);
+		comp_ovr = readl_relaxed(vfe->base + VFE_BUS_COMP_OVERWRITE_STATUS);
+	}
 
 	spin_lock_irqsave(&vfe->output_lock, flags);
 	if (output->state == VFE_OUTPUT_ON) {
@@ -2387,6 +2453,10 @@ static void vfe_pix_error(struct vfe_device *vfe, u32 status0, u32 status1,
 			    "VFE%u PIX: %s status0 0x%08x status1 0x%08x bus0 0x%08x\n",
 			    vfe->id, fault ? "fault, capture stopped:" : "error",
 			    status0, status1, bus_status0);
+	if (bus_status0 & VFE_PIX_BUS_FAULT)
+		dev_err_ratelimited(vfe->camss->dev,
+				    "VFE%u PIX: bus debug_status_0 0x%08x comp_error 0x%08x comp_overwrite 0x%08x\n",
+				    vfe->id, debug0, comp_err, comp_ovr);
 }
 
 /*
@@ -2475,9 +2545,6 @@ static irqreturn_t vfe_isr(int irq, void *dev)
 	}
 
 	for (wm = 0; wm < MSM_VFE_IMAGE_MASTERS_NUM; wm++) {
-		/* PIX planes complete through their composite group only */
-		if (pix && vfe->wm_output_map[wm] == VFE_LINE_PIX)
-			continue;
 		if (vfe_bus_status[1] & STATUS1_WM_CLIENT_BUF_DONE(wm))
 			vfe->isr_ops.wm_done(vfe, wm);
 	}
@@ -2554,24 +2621,17 @@ static int vfe_enable(struct vfe_line *line)
 	mutex_lock(&vfe->stream_lock);
 
 	/*
-	 * A global reset is the only stop this backend has and it takes down
-	 * every line, so with the pixel path enabled one line (PIX or RDI)
-	 * owns the VFE at a time. Reserved here, under stream_lock, in either
-	 * start order. ponytail: whole-VFE exclusivity until lines can be
-	 * stopped individually.
+	 * With the pixel path enabled, RDI lines stream beside PIX, as stock
+	 * runs the phase-detect RDI next to the pixel path of one IFE. An RDI
+	 * stops alone (vfe_rdi_disable_shared()); a PIX stop still resets the
+	 * whole VFE.
 	 */
 	if (vfe_line_is_pix(&vfe->line[VFE_LINE_PIX])) {
-		ret = 0;
-		if (READ_ONCE(vfe->wedged))
-			ret = -EIO;
-		else if (vfe->stream_count)
-			ret = -EBUSY;
-		if (ret) {
+		if (READ_ONCE(vfe->wedged)) {
 			mutex_unlock(&vfe->stream_lock);
-			dev_err(vfe->camss->dev, "VFE%u: %s\n", vfe->id,
-				ret == -EIO ? "wedged, reboot required" :
-				"one line streams at a time");
-			return ret;
+			dev_err(vfe->camss->dev, "VFE%u: wedged, reboot required\n",
+				vfe->id);
+			return -EIO;
 		}
 		if (vfe_line_is_pix(line))
 			vfe->pix_active = true;
@@ -2669,7 +2729,8 @@ static void vfe_isr_reg_update(struct vfe_device *vfe, enum vfe_line_id line_id)
  */
 static void vfe_isr_wm_done(struct vfe_device *vfe, u8 wm)
 {
-	struct vfe_line *line = &vfe->line[vfe->wm_output_map[wm]];
+	enum vfe_line_id id;
+	struct vfe_line *line;
 	struct camss_buffer *ready_buf;
 	struct vfe_output *output;
 	unsigned long flags;
@@ -2678,12 +2739,19 @@ static void vfe_isr_wm_done(struct vfe_device *vfe, u8 wm)
 
 	spin_lock_irqsave(&vfe->output_lock, flags);
 
-	if (vfe->wm_output_map[wm] == VFE_LINE_NONE) {
+	id = vfe->wm_output_map[wm];
+	if ((unsigned int)id >= ARRAY_SIZE(vfe->line)) {
 		dev_err_ratelimited(vfe->camss->dev,
 				    "Received wm done for unmapped index\n");
 		goto out_unlock;
 	}
-	output = &vfe->line[vfe->wm_output_map[wm]].output;
+	line = &vfe->line[id];
+
+	/* PIX planes complete through their composite group only */
+	if (vfe_line_is_pix(line))
+		goto out_unlock;
+
+	output = &line->output;
 
 	ready_buf = output->buf[0];
 	if (!ready_buf) {
@@ -2856,12 +2924,73 @@ static int vfe_pix_disable(struct vfe_line *line)
 	return ret;
 }
 
+/* A frame period of the slowest mode, with margin */
+#define VFE_RDI_STOP_TIMEOUT_MS	500
+
+/*
+ * vfe_rdi_disable_shared - Stop an RDI line while another line streams
+ *
+ * The global reset of vfe_disable() would stop the other lines too. Disable
+ * the write master as stock cam_vfe_bus_stop_wm() does and latch it with the
+ * RDI's register update; once that is acknowledged, at the RDI's next frame
+ * boundary, the master writes no more and the buffers can be returned.
+ * Without the acknowledge reset after all: that stops every line, but no
+ * DMA reaches a returned buffer.
+ */
+static int vfe_rdi_disable_shared(struct vfe_line *line)
+{
+	struct vfe_device *vfe = to_vfe(line);
+	struct vfe_output *output = &line->output;
+	unsigned long flags;
+	int ret = 0;
+
+	spin_lock_irqsave(&vfe->output_lock, flags);
+	vfe_wm_stop(vfe, output->wm_idx[0]);
+	reinit_completion(&output->reg_update);
+	output->wait_reg_update = 1;
+	vfe_reg_update(vfe, line->id);
+	spin_unlock_irqrestore(&vfe->output_lock, flags);
+
+	if (!wait_for_completion_timeout(&output->reg_update,
+					 msecs_to_jiffies(VFE_RDI_STOP_TIMEOUT_MS))) {
+		dev_err(vfe->camss->dev, "VFE%u RDI%u: stop not acknowledged, resetting\n",
+			vfe->id, line->id);
+		ret = vfe_reset(vfe);
+	}
+
+	spin_lock_irqsave(&vfe->output_lock, flags);
+	output->wait_reg_update = 0;
+	output->gen2.active_num = 0;
+	spin_unlock_irqrestore(&vfe->output_lock, flags);
+
+	vfe_put_output(line);
+
+	mutex_lock(&vfe->stream_lock);
+	vfe->stream_count--;
+	mutex_unlock(&vfe->stream_lock);
+
+	return ret;
+}
+
+/*
+ * The video nodes stop one at a time (camss-video.c), so stream_count cannot
+ * change between the test and the stop. ponytail: a PIX stop resets the VFE
+ * and with it a still running RDI, which then delivers nothing until its own
+ * stop; stop the RDI first (libcamera does).
+ */
 static int vfe_disable_170(struct vfe_line *line)
 {
+	struct vfe_device *vfe = to_vfe(line);
+	bool shared;
+
 	if (vfe_line_is_pix(line))
 		return vfe_pix_disable(line);
 
-	return vfe_disable(line);
+	mutex_lock(&vfe->stream_lock);
+	shared = vfe_line_is_pix(&vfe->line[VFE_LINE_PIX]) && vfe->stream_count > 1;
+	mutex_unlock(&vfe->stream_lock);
+
+	return shared ? vfe_rdi_disable_shared(line) : vfe_disable(line);
 }
 
 static const struct vfe_isr_ops vfe_isr_ops_170 = {

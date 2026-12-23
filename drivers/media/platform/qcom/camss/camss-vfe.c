@@ -9,6 +9,7 @@
  */
 #include <linux/clk.h>
 #include <linux/completion.h>
+#include <linux/dma-buf.h>
 #include <linux/interrupt.h>
 #include <linux/iommu.h>
 #include <linux/mutex.h>
@@ -980,20 +981,83 @@ int vfe_pm_domain_on(struct vfe_device *vfe)
 	return 0;
 }
 
+static bool vfe_is_camnoc(struct camss_clock *clock)
+{
+	return !strcmp(clock->name, "camnoc_axi") ||
+	       !strcmp(clock->name, "camnoc_rt_axi");
+}
+
+/*
+ * CAMNOC is one clock shared by all VFEs. Stock CPAS re-aggregates every
+ * client's vote on each start and stop before it sets the CAMNOC rate
+ * (cam_cpas_hw.c cam_cpas_util_apply_client_axi_vote(),
+ * cam_cpas_util_set_camnoc_axi_clk_rate(), stop votes 0). Keep the highest
+ * rate any powered VFE needs, so a later start cannot lower it under a
+ * running VFE, and fall back to the remaining need when a VFE powers off.
+ * ponytail: one lock for all camss instances; there is one per SoC.
+ */
+static DEFINE_MUTEX(vfe_camnoc_lock);
+
+static unsigned long vfe_camnoc_max(struct camss *camss)
+{
+	unsigned long rate = 0;
+	int i;
+
+	for (i = 0; i < camss->res->vfe_num; i++)
+		rate = max(rate, camss->vfe[i].camnoc_rate);
+
+	return rate;
+}
+
+static int vfe_camnoc_vote(struct vfe_device *vfe, struct camss_clock *clock,
+			   unsigned long rate)
+{
+	unsigned long max_rate;
+	int ret = 0;
+
+	mutex_lock(&vfe_camnoc_lock);
+	vfe->camnoc_rate = rate;
+	max_rate = vfe_camnoc_max(vfe->camss);
+	if (max_rate)
+		ret = clk_set_rate(clock->clk, max_rate);
+	mutex_unlock(&vfe_camnoc_lock);
+
+	return ret;
+}
+
+static void vfe_camnoc_drop(struct vfe_device *vfe)
+{
+	int i;
+
+	for (i = 0; vfe->camnoc_rate && i < vfe->nclocks; i++)
+		if (vfe_is_camnoc(&vfe->clock[i]))
+			vfe_camnoc_vote(vfe, &vfe->clock[i], 0);
+}
+
 static int vfe_match_clock_names(struct vfe_device *vfe,
 				 struct camss_clock *clock)
 {
 	char vfe_name[7]; /* vfeXXX\0 */
+	char vfe_src_name[12]; /* vfeXXX_src\0 */
 	char vfe_lite_name[12]; /* vfe_liteXXX\0 */
 
 	snprintf(vfe_name, sizeof(vfe_name), "vfe%d", vfe->id);
+	snprintf(vfe_src_name, sizeof(vfe_src_name), "vfe%d_src", vfe->id);
 	snprintf(vfe_lite_name, sizeof(vfe_lite_name), "vfe_lite%d", vfe->id);
 
+	/*
+	 * PIX consumes pixels on the core clock and moves the processed image
+	 * on the source clock. Size both for this VFE. In particular VFE0_src
+	 * starts at 510 MHz on SM7150 and hid the missing VFE1_src selection,
+	 * whose 19.2 MHz default starved every PIX write master.
+	 * Keep the legacy RDI clock matching unchanged.
+	 */
 	return (!strcmp(clock->name, vfe_name) ||
+		(vfe_line_is_pix(&vfe->line[VFE_LINE_PIX]) &&
+		 !strcmp(clock->name, vfe_src_name)) ||
 		!strcmp(clock->name, vfe_lite_name) ||
 		!strcmp(clock->name, "vfe_lite") ||
-		!strcmp(clock->name, "camnoc_axi") ||
-		!strcmp(clock->name, "camnoc_rt_axi"));
+		vfe_is_camnoc(clock));
 }
 
 /*
@@ -1119,11 +1183,16 @@ static int vfe_set_clock_rates(struct vfe_device *vfe)
 				return -EINVAL;
 			}
 
-			ret = clk_set_rate(clock->clk, rate);
+			if (vfe_is_camnoc(clock))
+				ret = vfe_camnoc_vote(vfe, clock, rate);
+			else
+				ret = clk_set_rate(clock->clk, rate);
 			if (ret < 0) {
 				dev_err(dev, "clk set rate failed: %d\n", ret);
 				return ret;
 			}
+			dev_dbg(dev, "VFE%u %s: required %llu Hz, set %ld Hz\n",
+				vfe->id, clock->name, min_rate, rate);
 		}
 	}
 
@@ -1260,6 +1329,7 @@ error_reset:
 	camss_disable_clocks(vfe->nclocks, vfe->clock);
 
 error_pm_runtime_get:
+	vfe_camnoc_drop(vfe);
 	pm_runtime_put_sync(vfe->camss->dev);
 error_domain_off:
 	vfe->res->hw_ops->pm_domain_off(vfe);
@@ -1287,8 +1357,11 @@ void vfe_put(struct vfe_device *vfe)
 			vfe->res->hw_ops->vfe_halt(vfe);
 		}
 		camss_disable_clocks(vfe->nclocks, vfe->clock);
+		vfe_camnoc_drop(vfe);
 		pm_runtime_put_sync(vfe->camss->dev);
 		vfe->res->hw_ops->pm_domain_off(vfe);
+		/* vfe_get() resets it again, or fails, before the next use */
+		WRITE_ONCE(vfe->stop_failed, false);
 	}
 
 	vfe->power_count--;
@@ -1298,12 +1371,55 @@ exit:
 }
 
 /*
+ * vfe_buf_retain - Keep the memory of a buffer the write master may target
+ * @vfe: VFE device
+ * @buf: buffer given to the hardware by a line whose stop failed
+ *
+ * vb2 must get every buffer back at stop and then frees or reuses it, while
+ * the write master may still write it: stock powers the IFE off after a
+ * reset it ignores (cam_vfe_core.c cam_vfe_deinit_hw()), but here another
+ * line can keep the VFE powered. Hold a dma-buf reference for good, as the
+ * PIX path abandons its DMA frames. MMAP buffers keep their pages and IOVA;
+ * DMA-BUF imports keep their pages, but vb2 unmaps their IOVA at detach.
+ * ponytail: until the VFE powers off, a write to such a reused IOVA lands in
+ * another camss buffer; closing that needs the vb2 attachment kept too.
+ *
+ * Return the number of bytes retained
+ */
+static size_t vfe_buf_retain(struct vfe_device *vfe, struct camss_buffer *buf)
+{
+	struct vb2_buffer *vb = &buf->vb.vb2_buf;
+	const struct vb2_mem_ops *mem_ops = vb->vb2_queue->mem_ops;
+	size_t retained = 0;
+	unsigned int i;
+
+	for (i = 0; i < vb->num_planes; i++) {
+		struct vb2_plane *p = &vb->planes[i];
+
+		if (vb->memory == VB2_MEMORY_DMABUF)
+			get_dma_buf(p->dbuf);
+		else if (!mem_ops->get_dmabuf ||
+			 !mem_ops->get_dmabuf(vb, p->mem_priv, O_RDWR)) {
+			dev_crit(vfe->camss->dev,
+				 "VFE%u: cannot retain a buffer the hardware may write\n",
+				 vfe->id);
+			continue;
+		}
+		retained += p->length;
+	}
+
+	return retained;
+}
+
+/*
  * vfe_flush_buffers - Return all vb2 buffers
  * @vid: Video device structure
  * @state: vb2 buffer state of the returned buffers
  *
  * Return all buffers to vb2. This includes queued pending buffers (still
  * unused) and any buffers given to the hardware but again still not used.
+ * If the line's stop failed, the ones given to the hardware are retained
+ * first (vfe_buf_retain()).
  *
  * Return 0 on success or a negative error code otherwise
  */
@@ -1313,7 +1429,11 @@ int vfe_flush_buffers(struct camss_video *vid,
 	struct vfe_line *line = container_of(vid, struct vfe_line, video_out);
 	struct vfe_device *vfe = to_vfe(line);
 	struct vfe_output *output;
+	struct camss_buffer *hw[3];
 	unsigned long flags;
+	size_t retained = 0;
+	bool retain;
+	unsigned int i;
 
 	output = &line->output;
 
@@ -1321,16 +1441,11 @@ int vfe_flush_buffers(struct camss_video *vid,
 
 	vfe_buf_flush_pending(output, state);
 
-	if (output->buf[0])
-		vb2_buffer_done(&output->buf[0]->vb.vb2_buf, state);
-
-	if (output->buf[1])
-		vb2_buffer_done(&output->buf[1]->vb.vb2_buf, state);
-
-	if (output->last_buffer) {
-		vb2_buffer_done(&output->last_buffer->vb.vb2_buf, state);
-		output->last_buffer = NULL;
-	}
+	hw[0] = output->buf[0];
+	hw[1] = output->buf[1];
+	hw[2] = output->last_buffer;
+	retain = output->stop_unconfirmed;
+	output->stop_unconfirmed = false;
 
 	/*
 	 * Fully reset the output state so no stale buffer pointer or active
@@ -1340,9 +1455,27 @@ int vfe_flush_buffers(struct camss_video *vid,
 	 */
 	output->buf[0] = NULL;
 	output->buf[1] = NULL;
+	output->last_buffer = NULL;
 	output->gen2.active_num = 0;
 
 	spin_unlock_irqrestore(&vfe->output_lock, flags);
+
+	for (i = 0; i < ARRAY_SIZE(hw); i++) {
+		if (!hw[i])
+			continue;
+		if (retain)
+			retained += vfe_buf_retain(vfe, hw[i]);
+		vb2_buffer_done(&hw[i]->vb.vb2_buf, state);
+	}
+
+	if (retained) {
+		spin_lock_irqsave(&vfe->output_lock, flags);
+		vfe->quarantined += retained;
+		spin_unlock_irqrestore(&vfe->output_lock, flags);
+		dev_crit(vfe->camss->dev,
+			 "VFE%u line %u: stop not confirmed, %zu bytes of DMA buffers retained\n",
+			 vfe->id, line->id, retained);
+	}
 
 	return 0;
 }
@@ -1387,6 +1520,12 @@ static int vfe_set_stream(struct v4l2_subdev *sd, int enable)
 	int ret;
 
 	if (enable) {
+		if (READ_ONCE(vfe->stop_failed)) {
+			dev_err(vfe->camss->dev,
+				"VFE%u: a stop failed, not used until powered off\n",
+				vfe->id);
+			return -EIO;
+		}
 		line->output.state = VFE_OUTPUT_RESERVED;
 		ret = vfe->res->hw_ops->vfe_enable(line);
 		if (ret < 0)
@@ -1394,9 +1533,13 @@ static int vfe_set_stream(struct v4l2_subdev *sd, int enable)
 				"Failed to enable vfe outputs\n");
 	} else {
 		ret = vfe->res->hw_ops->vfe_disable(line);
-		if (ret < 0)
+		if (ret < 0) {
 			dev_err(vfe->camss->dev,
 				"Failed to disable vfe outputs\n");
+			/* the write master is not confirmed idle */
+			line->output.stop_unconfirmed = true;
+			WRITE_ONCE(vfe->stop_failed, true);
+		}
 	}
 
 	return ret;
@@ -2501,3 +2644,8 @@ bool vfe_is_lite(struct vfe_device *vfe)
 {
 	return vfe->camss->res->vfe_res[vfe->id].vfe.is_lite;
 }
+
+#if IS_ENABLED(CONFIG_VIDEO_QCOM_CAMSS_KUNIT_TEST)
+#include "camss-vfe-clock-test.c"
+#include "camss-vfe-stop-test.c"
+#endif
