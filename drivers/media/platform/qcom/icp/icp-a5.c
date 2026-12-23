@@ -221,7 +221,7 @@ struct icp_a5 {
 	unsigned int powered;
 	int irq;
 	bool irq_requested, irq_enabled;
-	bool started, hfi_ready, wedged, module_held, cx_on, pc_disabled;
+	bool started, hfi_ready, wedged, module_held, cx_on, pc_disabled, bps_reset;
 
 	const char *firmware_name;
 	void *firmware;
@@ -268,6 +268,7 @@ static DEFINE_MUTEX(icp_quarantine_lock);
 
 static void icp_release(struct kref *reference);
 static int icp_halt(struct icp_a5 *icp);
+static void icp_recover(struct icp_ipe_session *session, u32 request_id, int error);
 static void icp_bps_release(struct icp_ipe_session *session);
 static int icp_bps_images_unmap(struct icp_ipe_session *session);
 static int icp_bps_work_unmap(struct icp_ipe_session *session);
@@ -1324,14 +1325,7 @@ int icp_ipe_session_process_keep(struct icp_ipe_session *session, struct dma_buf
 	if (!ret)
 		ret = icp_ipe_job_result_validate(session->job, &result);
 	if (ret && session->frame_submitted) {
-		icp_fail(icp, ret);
-		/* Stop the command producer. Do not reset an AXI master whose
-		 * transactions may still be outstanding in CAMNOC.
-		 */
-		icp_halt(icp);
-		icp->wedged = true;
-		dev_err(icp->dev, "IPE frame %u failed; retaining DMA, clocks and CX vote; system sleep unavailable until reboot\n",
-			request_id);
+		icp_recover(session, request_id, ret);
 		goto unlock;
 	}
 	if (ret)
@@ -1670,6 +1664,7 @@ static int icp_runtime_resume_locked(struct device *dev)
 	const struct firmware *firmware;
 	int ret;
 
+	KUNIT_STATIC_STUB_REDIRECT(icp_runtime_resume_locked, dev);
 	if (icp->wedged)
 		return -EIO;
 	if (!try_module_get(THIS_MODULE))
@@ -1712,6 +1707,58 @@ put_module:
 	return ret;
 }
 
+/*
+ * A frame failed after the firmware got it: an engine or the firmware hangs. As
+ * the stock driver does (cam_icp_mgr_trigger_recovery()), stop the A5, reset
+ * the command DMA and the core of every engine, collapse their domains and
+ * start again with fresh firmware. All sessions end; their owners see that by
+ * icp_ipe_session_retired() and open new ones. When an engine does not confirm
+ * its reset, it may still access memory: then everything is kept until reboot.
+ */
+static void icp_recover(struct icp_ipe_session *failed, u32 request_id, int error)
+{
+	struct icp_a5 *icp = failed->icp;
+	const char *name = failed->is_bps ? "BPS" : "IPE";
+	struct icp_ipe_reset_result reset = {};
+	struct icp_ipe_session *session;
+	int halt, ret = -EOPNOTSUPP;
+
+	lockdep_assert_held(&icp->session_lock);
+	icp_fail(icp, error);
+	halt = icp_halt(icp);
+	/* Hung firmware never reaches WFI; stock then disables the CPU as well. */
+	if (halt && readl(icp->sierra + A5_CONTROL) & (A5_ENABLE | A5_WAKE))
+		ret = halt;
+	else if (icp->ipe_hw && (!failed->is_bps || icp->bps_reset))
+		ret = icp_ipe_hw_stop(icp->ipe_hw, &reset);
+	if (ret) {
+		icp->wedged = true;
+		dev_err(icp->dev, "%s frame %u failed (%d) and the engines did not reset: %d, CDM %#x, TOP %#x; retaining DMA, clocks and CX vote, no system sleep until reboot\n",
+			name, request_id, error, ret, reset.cdm_done, reset.top_done);
+		return;
+	}
+	icp->wedged = false;
+	icp->started = false;
+	icp->hfi_ready = false;
+	icp->pc_disabled = false;
+	list_for_each_entry(session, &icp->sessions, list)
+		session->frame_submitted = false;
+	icp_power_off(icp);
+	ret = icp_retire_sessions(icp);
+	if (!ret) {
+		if (icp->module_held) {
+			icp->module_held = false;
+			module_put(THIS_MODULE);
+		}
+		ret = icp_runtime_resume_locked(icp->dev);
+	}
+	/* Unpowered until the last session closes; the next one starts anew. */
+	if (ret)
+		atomic_cmpxchg(&icp->fault, 0, ret);
+	dev_err(icp->dev, "%s frame %u failed (%d); engines reset, firmware restart: %d\n",
+		name, request_id, error, ret);
+}
+
 static int icp_runtime_suspend_locked(struct device *dev)
 {
 	struct icp_a5 *icp = dev_get_drvdata(dev);
@@ -1729,7 +1776,8 @@ static int icp_runtime_suspend_locked(struct device *dev)
 	ret = icp_halt(icp);
 	if (ret)
 		return ret;
-	if (icp->ipe_hw) {
+	/* A failed restart left the registers without power. */
+	if (icp->ipe_hw && icp->powered) {
 		ret = icp_ipe_hw_stop(icp->ipe_hw, &reset);
 		if (ret) {
 			icp->wedged = true;
@@ -1877,7 +1925,9 @@ static int icp_get_resources(struct icp_a5 *icp, struct platform_device *pdev)
 	struct device *dev = &pdev->dev;
 	struct device_node *node;
 	struct resource region, *sierra, *fw_region;
-	struct device *ipe_domains[ICP_IPE_NUM_CORES];
+	struct device *engine_domains[ICP_ENGINE_MAX];
+	const char *engine_names[ICP_ENGINE_MAX];
+	unsigned int num_engines;
 	unsigned int i;
 	int ret;
 
@@ -1941,9 +1991,18 @@ static int icp_get_resources(struct icp_a5 *icp, struct platform_device *pdev)
 		return ret;
 	if (!icp->domains || icp->domains->num_pds != 3 + soc->num_ipe)
 		return -ENODEV;
-	for (i = 0; i < soc->num_ipe; i++)
-		ipe_domains[i] = icp->domains->pd_devs[2 + i];
-	ret = icp_ipe_hw_get(pdev, ipe_domains, soc->num_ipe, &icp->ipe_hw);
+	for (i = 0; i < soc->num_ipe; i++) {
+		engine_domains[i] = icp->domains->pd_devs[2 + i];
+		engine_names[i] = soc->domain_names[2 + i];
+	}
+	num_engines = soc->num_ipe;
+	/* Without the BPS registers a failed BPS frame stays unrecoverable. */
+	icp->bps_reset = platform_get_resource_byname(pdev, IORESOURCE_MEM, "bps");
+	if (icp->bps_reset) {
+		engine_domains[num_engines] = icp->domains->pd_devs[1];
+		engine_names[num_engines++] = "bps";
+	}
+	ret = icp_ipe_hw_get(pdev, engine_names, engine_domains, num_engines, &icp->ipe_hw);
 	if (ret)
 		return ret;
 	node = of_parse_phandle(dev->of_node, "memory-region", 0);
