@@ -240,12 +240,19 @@ static int mdp_m2m_buf_prepare(struct vb2_buffer *vb)
 
 	v4l2_buf->field = V4L2_FIELD_NONE;
 
-	if (V4L2_TYPE_IS_CAPTURE(vb->type)) {
-		pix_mp = &ctx_get_frame(ctx, vb->type)->format.fmt.pix_mp;
-		for (i = 0; i < pix_mp->num_planes; ++i) {
-			vb2_set_plane_payload(vb, i,
-					      pix_mp->plane_fmt[i].sizeimage);
+	pix_mp = &ctx_get_frame(ctx, vb->type)->format.fmt.pix_mp;
+	for (i = 0; i < pix_mp->num_planes; ++i) {
+		u32 offset = vb->planes[i].data_offset;
+		u32 size = pix_mp->plane_fmt[i].sizeimage;
+
+		if (V4L2_TYPE_IS_CAPTURE(vb->type)) {
+			vb2_set_plane_payload(vb, i, size);
+			continue;
 		}
+		/* Planes of an imported frame can share one dma-buf */
+		if (!IS_ALIGNED(offset, 16) ||
+		    (offset && size + (u64)offset > vb2_plane_size(vb, i)))
+			return -EINVAL;
 	}
 	return 0;
 }
