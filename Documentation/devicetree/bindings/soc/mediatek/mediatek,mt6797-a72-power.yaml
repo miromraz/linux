@@ -1,0 +1,73 @@
+# SPDX-License-Identifier: (GPL-2.0-only OR BSD-2-Clause)
+%YAML 1.2
+---
+$id: http://devicetree.org/schemas/soc/mediatek/mediatek,mt6797-a72-power.yaml#
+$schema: http://devicetree.org/meta-schemas/core.yaml#
+
+title: MediaTek MT6797 Cortex-A72 cluster power sequencer
+
+maintainers:
+  - Miroslav Mraz <miroslav.mraz@techmania.cz>
+
+description:
+  The secure firmware of the MT6797 powers the Cortex-A72 cluster off with its
+  last CPU, but CPU_ON does not end the cluster reset and the isolation from the
+  external supply again. This node describes what the operating system needs to
+  do these steps around CPU hotplug.
+
+properties:
+  compatible:
+    const: mediatek,mt6797-a72-power
+
+  reg:
+    items:
+      - description: MCUCFG2, the configuration registers of the cluster
+      - description:
+          CPU DVFS processor. The firmware uses one of its hardware semaphores
+          to switch the clock of the cluster.
+
+  reg-names:
+    items:
+      - const: mcucfg
+      - const: dvfsp
+
+  clocks:
+    maxItems: 1
+    description: Clock of the CPU DVFS processor.
+
+  resets:
+    maxItems: 1
+    description: PMIC wrapper SPI controller reset, held while the isolation
+      ends.
+
+  mediatek,scpsys:
+    $ref: /schemas/types.yaml#/definitions/phandle
+    description: The syscon holding the SPM registers.
+
+  vproc-supply:
+    description: Supply of the Cortex-A72 cluster.
+
+required:
+  - compatible
+  - reg
+  - reg-names
+  - clocks
+  - resets
+  - mediatek,scpsys
+
+additionalProperties: false
+
+examples:
+  - |
+    #include <dt-bindings/clock/mt6797-clk.h>
+    #include <dt-bindings/reset/mediatek,mt6797-wdt.h>
+
+    power-sequencer@10222000 {
+        compatible = "mediatek,mt6797-a72-power";
+        reg = <0x10222000 0x1000>, <0x11015000 0x1000>;
+        reg-names = "mcucfg", "dvfsp";
+        clocks = <&infrasys CLK_INFRA_DVFS_SPM1>;
+        resets = <&watchdog MT6797_TOPRGU_PWRAP_SPICTL_RST>;
+        mediatek,scpsys = <&mt6797_spm_syscon>;
+        vproc-supply = <&da9214_buckb>;
+    };
