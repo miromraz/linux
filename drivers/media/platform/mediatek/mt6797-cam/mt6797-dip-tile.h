@@ -9,6 +9,7 @@
 #define __MT6797_DIP_TILE_H
 
 #include <linux/types.h>
+#include <linux/media/mediatek/mt6797-dip-config.h>
 
 /**
  * struct mt6797_dip_tile_cfg - what the tile table of a frame depends on
@@ -49,6 +50,11 @@
  * @nbc2_bok: NBC2 runs in bokeh mode
  * @seee_edge: SEEE edge mode
  * @pca_filter: PCA runs one of its two filters, CFC and CNV
+ * @lce_en: LCE and its input LCEI are on
+ * @lce_x: first input column in the picture the luminance grid covers
+ * @lce_y: first input row in that picture
+ * @lce_width: width of that picture
+ * @lce_height: height of that picture
  */
 struct mt6797_dip_tile_cfg {
 	u32 width;
@@ -90,7 +96,19 @@ struct mt6797_dip_tile_cfg {
 	bool nbc2_bok;
 	u32 seee_edge;
 	bool pca_filter;
+
+	bool lce_en;
+	u32 lce_x;
+	u32 lce_y;
+	u32 lce_width;
+	u32 lce_height;
 };
+
+/* Grid cells per pixel, 15 bits of fraction, for @size pixels */
+static inline u32 mt6797_dip_lce_zoom(u32 grid, u32 size)
+{
+	return ((grid - 1) << 15) / (size - 1);
+}
 
 /* Width of the DIP line buffers */
 #define MT6797_DIP_TILE_MAX_WIDTH	768

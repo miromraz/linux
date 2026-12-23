@@ -609,6 +609,7 @@ static int dt_forward(struct dt_ctx *c)
 
 /* Module enables in the first three words after a tile's header */
 #define DT_EN0_IMGI	BIT(0)
+#define DT_EN0_LCEI	BIT(7)
 #define DT_EN0_IMG2O	BIT(11)
 #define DT_EN0_IMG3O	BIT(13)
 #define DT_EN0_UNP	BIT(17)
@@ -623,6 +624,7 @@ static int dt_forward(struct dt_ctx *c)
 #define DT_EN1_NBC2	BIT(1)
 #define DT_EN1_PCA	BIT(3)
 #define DT_EN1_SEEE	BIT(4)
+#define DT_EN1_LCE	BIT(5)
 #define DT_EN1_SL2B	BIT(7)
 #define DT_EN1_SL2C	BIT(8)
 #define DT_EN1_SL2D	BIT(9)
@@ -634,7 +636,7 @@ static int dt_forward(struct dt_ctx *c)
 #define DT_EN2_RMM2	BIT(4)
 
 /* Words of a tile with every module on: 4 of header, 32 of modules */
-#define DT_MAX_WORDS	45
+#define DT_MAX_WORDS	52
 
 /* Tile losses of the enabled modules, as the stock init functions set them */
 static void dt_losses(const struct mt6797_dip_tile_cfg *cfg, int id, u8 *l,
@@ -719,6 +721,10 @@ static int dt_check(const struct mt6797_dip_tile_cfg *cfg)
 	if ((cfg->sl2_en || cfg->nbc_en || cfg->nbc2_en || cfg->seee_en) &&
 	    (!cfg->sl2_hrz_comp || !cfg->sl2_vrz_comp))
 		return -EINVAL;
+	if (cfg->lce_en &&
+	    (cfg->lce_x + cfg->width > cfg->lce_width ||
+	     cfg->lce_y + cfg->height > cfg->lce_height))
+		return -EINVAL;
 	if (cfg->g2c_shade_en && (!cfg->g2c_shade_xmid ||
 				  !cfg->g2c_shade_ymid || !cfg->g2c_shade_var))
 		return -EINVAL;
@@ -774,6 +780,34 @@ static inline u32 dt_inv(s32 xs)
 }
 
 /*
+ * The part of the luminance grid a tile needs, on one axis: the cells around
+ * the pixels @s to @e of @size, with four to spare for the interpolation.
+ */
+struct dt_lce {
+	u32 first, num;		/* cells */
+	u32 bias, ofst;		/* first pixel: cells from @first, fraction */
+};
+
+static void dt_lce_axis(u32 grid, u32 size, u32 s, u32 e, bool hori,
+			struct dt_lce *a)
+{
+	u32 zoom = mt6797_dip_lce_zoom(grid, size), last;
+
+	a->first = max_t(s32, (zoom * s >> 15) - 3, 0);
+	if (hori) {
+		a->first &= ~1;
+		last = ((zoom * e >> 15) + 4) | 1;
+	} else {
+		last = ((zoom * e + BIT(14)) >> 15) + 4;
+	}
+	a->first = min(a->first, grid - 4);
+	a->num = min(last, grid - 1) + 1 - a->first;
+	s = zoom * s - (a->first << 15);
+	a->bias = s >> 15;
+	a->ofst = s & (BIT(15) - 1);
+}
+
+/*
  * One tile's table: the header, then the words of every enabled module with
  * the values the stock tdr functions compute. Returns the number of words.
  */
@@ -791,18 +825,21 @@ static unsigned int dt_tile(const struct dt_ctx *c, bool last, u32 *out)
 	const struct mt6797_dip_tile_cfg *cfg = c->cfg;
 	const struct dt_node *n = c->n;
 	const struct dt_node *f;
+	struct dt_lce lx, ly;
 	unsigned int k = 1;
 	u32 bit;
 
 	out[k++] = DT_EN0_IMGI | DT_EN0_UNP | DT_EN0_UDM | DT_EN0_G2G |
 		   DT_EN0_GGM | DT_EN0_G2C | DT_EN0_C42 |
 		   (cfg->scale ? DT_EN0_IMG2O : DT_EN0_IMG3O) |
+		   (cfg->lce_en ? DT_EN0_LCEI : 0) |
 		   (cfg->pgn_en ? DT_EN0_PGN : 0) |
 		   (cfg->sl2_en ? DT_EN0_SL2 : 0);
 	out[k++] = (cfg->nbc_en ? DT_EN1_NBC | DT_EN1_SL2B : 0) |
 		   (cfg->nbc2_en ? DT_EN1_NBC2 | DT_EN1_SL2C : 0) |
 		   (cfg->pca_en ? DT_EN1_PCA : 0) |
 		   (cfg->seee_en ? DT_EN1_SEEE | DT_EN1_SL2D : 0) |
+		   (cfg->lce_en ? DT_EN1_LCE : 0) |
 		   (cfg->scale ? DT_EN1_CRZ : 0);
 	out[k++] = (cfg->dbs2_en ? DT_EN2_DBS2 : 0) |
 		   (cfg->obc2_en ? DT_EN2_OBC2 : 0) |
@@ -816,6 +853,18 @@ static unsigned int dt_tile(const struct dt_ctx *c, bool last, u32 *out)
 	out[k++] = (DT_BPP * f->in_xs - bit) >> 3;
 	out[k++] = (((bit + DT_BPP * (f->in_xe + 1 - f->in_xs) + 7) >> 3) - 1) |
 		   3 | (c->h - 1) << 16;
+
+	/* LCEI: offset, size. LCE follows G2G, at the columns of UDM's output. */
+	if (cfg->lce_en) {
+		f = &n[N_G2G];
+		dt_lce_axis(MT6797_DIP_LCE_GRID_W, cfg->lce_width,
+			    cfg->lce_x + f->in_xs, cfg->lce_x + f->in_xe, true,
+			    &lx);
+		dt_lce_axis(MT6797_DIP_LCE_GRID_H, cfg->lce_height, cfg->lce_y,
+			    cfg->lce_y + c->h - 1, false, &ly);
+		out[k++] = lx.first + ly.first * MT6797_DIP_LCE_GRID_W;
+		out[k++] = (lx.num - 1) | (ly.num - 1) << 16;
+	}
 
 	/* IMG2O or IMG3O, 2 bytes a pixel: offset, size, crop */
 	f = &n[N_OUT];
@@ -853,6 +902,16 @@ static unsigned int dt_tile(const struct dt_ctx *c, bool last, u32 *out)
 		out[k++] = 0;
 		out[k++] = 0;
 		out[k++] = 0;
+	}
+
+	/* LCE: offset and bias, output size, grid part, edges */
+	if (cfg->lce_en) {
+		f = &n[N_G2G];
+		out[k++] = lx.ofst | lx.bias << 16;
+		out[k++] = ly.ofst | ly.bias << 16;
+		out[k++] = (f->in_xe + 1 - f->in_xs) | c->h << 16;
+		out[k++] = lx.num | ly.num << 16;
+		out[k++] = f->edge;
 	}
 
 	/*
