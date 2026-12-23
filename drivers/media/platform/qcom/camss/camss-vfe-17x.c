@@ -47,6 +47,10 @@ MODULE_PARM_DESC(titan170_tlbg, "Add stock tintless BG (WM13) to the titan170_3a
 bool vfe170_bf;
 module_param_named(titan170_bf, vfe170_bf, bool, 0444);
 MODULE_PARM_DESC(titan170_bf, "Add stock BF/AF statistics (WM14, 5x5 windows) to titan170_3a");
+/* Tells userspace the parameters take CAMSS_PARAMS_BF_EXPERIMENTAL */
+static bool vfe170_bf_params = true;
+module_param_named(titan170_bf_params, vfe170_bf_params, bool, 0444);
+MODULE_PARM_DESC(titan170_bf_params, "BF windows and filters can be set per frame (read only)");
 
 bool vfe170_rs;
 module_param_named(titan170_rs, vfe170_rs, bool, 0444);
