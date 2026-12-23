@@ -14,6 +14,8 @@
 #include <linux/of_address.h>
 #include <linux/of.h>
 #include <linux/platform_device.h>
+#include <linux/ratelimit.h>
+#include <linux/remoteproc.h>
 #include <linux/sort.h>
 #include <linux/of_platform.h>
 #include <linux/rpmsg.h>
@@ -335,6 +337,8 @@ struct fastrpc_channel_ctx {
 	bool secure;
 	bool unsigned_support;
 	bool poll_mode_supported;
+	/* A restart of the hung DSP was requested; it ends this channel */
+	bool restarting;
 	/* Per-channel sequence counter; incremented on every context allocation */
 	atomic_t ctx_seq;
 	u64 dma_mask;
@@ -1458,6 +1462,34 @@ static int fastrpc_wait_for_completion(struct fastrpc_invoke_ctx *ctx,
 	return fastrpc_wait_for_response(ctx, kernel);
 }
 
+/*
+ * A CDSP that leaves a call of the driver itself (process create or release,
+ * memory map) without an answer for 10 s stays deaf for every client. A
+ * remoteproc restart brings it back. Do that for the CDSP only: the ADSP also
+ * runs audio and sensors.
+ */
+static void fastrpc_restart_hung_cdsp(struct fastrpc_channel_ctx *cctx)
+{
+	/* a client that hangs the DSP every time must not restart it forever */
+	static DEFINE_RATELIMIT_STATE(rs, 10 * 60 * HZ, 10);
+
+	if (cctx->domain_id != CDSP_DOMAIN_ID)
+		return;
+
+	/* rpmsg remove clears rpdev under this lock, so its parents stay */
+	guard(spinlock_irqsave)(&cctx->lock);
+	if (!cctx->rpdev || cctx->restarting)
+		return;
+
+	if (!__ratelimit(&rs)) {
+		dev_err(&cctx->rpdev->dev, "CDSP hung again, not restarting it\n");
+		return;
+	}
+
+	cctx->restarting = true;
+	rproc_report_crash(rproc_get_by_child(&cctx->rpdev->dev), RPROC_WATCHDOG);
+}
+
 static int fastrpc_internal_invoke(struct fastrpc_user *fl,  u32 kernel,
 				   u32 handle, u32 sc,
 				   struct fastrpc_invoke_args *args)
@@ -1513,11 +1545,12 @@ static int fastrpc_internal_invoke(struct fastrpc_user *fl,  u32 kernel,
 
 wait:
 	err = fastrpc_wait_for_completion(ctx, kernel);
-	if (err == -ETIMEDOUT)
+	if (err == -ETIMEDOUT) {
 		dev_warn(fl->sctx->dev,
 			 "fastrpc_invoke: TIMEOUT ctxid=0x%llx handle=0x%x nscalars=%d\n",
 			 ctx->ctxid, handle, ctx->nscalars);
-	else if (err == -ERESTARTSYS)
+		fastrpc_restart_hung_cdsp(fl->cctx);
+	} else if (err == -ERESTARTSYS)
 		dev_dbg(fl->sctx->dev,
 			"fastrpc_invoke: INTERRUPTED ctxid=0x%llx handle=0x%x nscalars=%d\n",
 			ctx->ctxid, handle, ctx->nscalars);
