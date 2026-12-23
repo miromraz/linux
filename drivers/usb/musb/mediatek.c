@@ -43,7 +43,12 @@ struct mtk_musb_data {
 	const char *const *clock_names;
 	unsigned int num_clocks;
 	const struct musb_hdrc_config *hdrc_config;
+	bool dma_opt_in;
 };
+
+static bool usb11_dma;
+module_param(usb11_dma, bool, 0444);
+MODULE_PARM_DESC(usb11_dma, "Use the DMA engine of the MT6797 USB11 controller (default: off)");
 
 struct mtk_glue {
 	struct device *dev;
@@ -356,6 +361,20 @@ static int mtk_musb_exit(struct musb *musb)
 	return 0;
 }
 
+#ifdef CONFIG_USB_INVENTRA_DMA
+/* The core falls back to PIO without an error if this returns NULL. */
+static struct dma_controller *mtk_musb_dma_init(struct musb *musb,
+						void __iomem *base)
+{
+	struct mtk_glue *glue = dev_get_drvdata(musb->controller->parent);
+
+	if (glue->data->dma_opt_in && !usb11_dma)
+		return NULL;
+
+	return musbhs_dma_controller_create_noirq(musb, base);
+}
+#endif
+
 static const struct musb_platform_ops mtk_musb_ops = {
 	.quirks = MUSB_DMA_INVENTRA,
 	.init = mtk_musb_init,
@@ -363,7 +382,7 @@ static const struct musb_platform_ops mtk_musb_ops = {
 	.set_toggle = mtk_musb_set_toggle,
 	.exit = mtk_musb_exit,
 #ifdef CONFIG_USB_INVENTRA_DMA
-	.dma_init = musbhs_dma_controller_create_noirq,
+	.dma_init = mtk_musb_dma_init,
 	.dma_exit = musbhs_dma_controller_destroy,
 #endif
 	.clearb = mtk_musb_clearb,
@@ -441,6 +460,7 @@ static const struct mtk_musb_data mt6797_usb11_data = {
 	.clock_names = mt6797_usb11_clock_names,
 	.num_clocks = ARRAY_SIZE(mt6797_usb11_clock_names),
 	.hdrc_config = &mt6797_usb11_hdrc_config,
+	.dma_opt_in = true,
 };
 
 static const struct platform_device_info mtk_dev_info = {
