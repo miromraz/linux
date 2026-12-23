@@ -187,6 +187,7 @@ struct mt6797_cam {
 
 	/* The state below, shared with the interrupt handler. */
 	spinlock_t buf_lock;
+	struct v4l2_rect new_crop;	/* for the next frame, if it has a width */
 	u32 nodes_on;			/* nodes the running stream feeds */
 	u32 ports_on;			/* their DMA ports */
 	u32 wcnt[CAM_NUM_PORTS];
@@ -420,7 +421,8 @@ static void cam_pipe_config(struct mt6797_cam *cam)
 	writel(0, cam->base + CAM_BIN_SPARE);
 }
 
-static void cam_rrz_config(struct mt6797_cam *cam)
+/* What RRZ cuts out and how it scales it. Double buffered, see cam_sof(). */
+static void cam_rrz_crop(struct mt6797_cam *cam)
 {
 	const struct cam_geometry *geo = &cam->geo;
 	const struct v4l2_rect *crop = &geo->crop;
@@ -430,13 +432,21 @@ static void cam_rrz_config(struct mt6797_cam *cam)
 	       FIELD_PREP(CAM_RRZ_CTL_COEF_H, cam_rrz_coef(crop->width, ow)) |
 	       FIELD_PREP(CAM_RRZ_CTL_COEF_V, cam_rrz_coef(crop->height, oh)),
 	       cam->base + CAM_RRZ_CTL);
-	writel(geo->width | geo->height << 16, cam->base + CAM_RRZ_IN_IMG);
-	writel(ow | oh << 16, cam->base + CAM_RRZ_OUT_IMG);
 	writel(cam_rrz_step(crop->width, ow), cam->base + CAM_RRZ_HORI_STEP);
 	writel(cam_rrz_step(crop->height, oh), cam->base + CAM_RRZ_VERT_STEP);
 	writel(crop->left, cam->base + CAM_RRZ_HORI_INT_OFST);
-	writel(0, cam->base + CAM_RRZ_HORI_SUB_OFST);
 	writel(crop->top, cam->base + CAM_RRZ_VERT_INT_OFST);
+}
+
+static void cam_rrz_config(struct mt6797_cam *cam)
+{
+	const struct cam_geometry *geo = &cam->geo;
+	u32 ow = geo->rrzo_width, oh = geo->rrzo_height;
+
+	writel(geo->width | geo->height << 16, cam->base + CAM_RRZ_IN_IMG);
+	writel(ow | oh << 16, cam->base + CAM_RRZ_OUT_IMG);
+	cam_rrz_crop(cam);
+	writel(0, cam->base + CAM_RRZ_HORI_SUB_OFST);
 	writel(0, cam->base + CAM_RRZ_VERT_SUB_OFST);
 	writel((ow - 1) << 16, cam->base + CAM_RMX_CROP);
 	writel(oh, cam->base + CAM_RMX_VSIZE);
@@ -757,6 +767,12 @@ static void cam_sof(struct mt6797_cam *cam)
 
 	cam->next_sequence++;
 	mt6797_cam_params_sof(cam->params);
+	if (cam->new_crop.width) {
+		cam->geo.crop = cam->new_crop;
+		cam->new_crop.width = 0;
+		if (cam->ports_on & BIT(CAM_RRZO))
+			cam_rrz_crop(cam);
+	}
 	cam_frame_done(cam);
 
 	/*
@@ -925,6 +941,7 @@ static int cam_get_geometry(struct mt6797_cam *cam)
 	geo->rrzo_width = fmt->width;
 	geo->rrzo_height = fmt->height;
 	geo->crop = *v4l2_subdev_state_get_crop(state, CAM_PAD_RRZO);
+	cam->new_crop.width = 0;	/* not running yet, the lock isn't needed */
 	v4l2_subdev_unlock_state(state);
 
 	if (!geo->fmt)
@@ -1667,25 +1684,42 @@ static int cam_set_selection(struct v4l2_subdev *sd,
 	const struct v4l2_mbus_framefmt *sink;
 	struct v4l2_mbus_framefmt *format;
 	struct v4l2_rect *r = &sel->r;
+	struct v4l2_rect min = { .width = CAM_MIN_WIDTH, .height = CAM_MIN_HEIGHT };
+	struct v4l2_rect max;
+	struct mt6797_cam *cam = sd_to_cam(sd);
+	bool streaming = sel->which == V4L2_SUBDEV_FORMAT_ACTIVE &&
+			 media_entity_is_streaming(&sd->entity);
 
 	if (sel->pad != CAM_PAD_RRZO || sel->target != V4L2_SEL_TGT_CROP)
 		return -EINVAL;
-	if (sel->which == V4L2_SUBDEV_FORMAT_ACTIVE &&
-	    media_entity_is_streaming(&sd->entity))
-		return -EBUSY;
+
+	sink = v4l2_subdev_state_get_format(state, CAM_PAD_SINK);
+	format = v4l2_subdev_state_get_format(state, CAM_PAD_RRZO);
+	max.width = sink->width;
+	max.height = sink->height;
+	if (streaming) {
+		/* The size of the pictures stays, within the scales of RRZ. */
+		min.width = format->width;
+		min.height = format->height;
+		max.width = min(max.width, 4 * format->width);
+		max.height = min(max.height, 4 * format->height);
+	}
 
 	/* Even positions keep the Bayer order. */
-	sink = v4l2_subdev_state_get_format(state, CAM_PAD_SINK);
-	r->width = clamp_t(u32, ALIGN_DOWN(r->width, 2), CAM_MIN_WIDTH,
-			   sink->width);
-	r->height = clamp_t(u32, ALIGN_DOWN(r->height, 2), CAM_MIN_HEIGHT,
-			    sink->height);
+	r->width = clamp(ALIGN_DOWN(r->width, 2), min.width, max.width);
+	r->height = clamp(ALIGN_DOWN(r->height, 2), min.height, max.height);
 	r->left = clamp_t(s32, r->left, 0, sink->width - r->width) & ~1;
 	r->top = clamp_t(s32, r->top, 0, sink->height - r->height) & ~1;
 	*v4l2_subdev_state_get_crop(state, CAM_PAD_RRZO) = *r;
 
+	if (streaming) {
+		spin_lock_irq(&cam->buf_lock);
+		cam->new_crop = *r;
+		spin_unlock_irq(&cam->buf_lock);
+		return 0;
+	}
+
 	/* RRZO starts unscaled again. */
-	format = v4l2_subdev_state_get_format(state, CAM_PAD_RRZO);
 	format->width = r->width;
 	format->height = r->height;
 	return 0;
