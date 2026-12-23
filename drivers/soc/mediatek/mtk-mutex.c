@@ -949,6 +949,18 @@ struct mtk_mutex *mtk_mutex_get(struct device *dev)
 }
 EXPORT_SYMBOL_GPL(mtk_mutex_get);
 
+/**
+ * mtk_mutex_get_id - Get the hardware index of a mutex
+ * @mutex: mutex returned by mtk_mutex_get()
+ *
+ * Return: index, which also selects the stream events of the mutex
+ */
+unsigned int mtk_mutex_get_id(struct mtk_mutex *mutex)
+{
+	return mutex->id;
+}
+EXPORT_SYMBOL_GPL(mtk_mutex_get_id);
+
 void mtk_mutex_put(struct mtk_mutex *mutex)
 {
 	struct mtk_mutex_ctx *mtx = container_of(mutex, struct mtk_mutex_ctx,

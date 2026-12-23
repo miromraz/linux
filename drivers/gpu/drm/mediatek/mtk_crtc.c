@@ -1226,9 +1226,10 @@ int mtk_crtc_create(struct drm_device *drm_dev, const unsigned int *path,
 	}
 
 	if (mtk_crtc->cmdq_client.chan) {
+		/* The MDP may own the first mutex, so do not count CRTCs here. */
 		ret = of_property_read_u32_index(priv->mutex_node,
 						 "mediatek,gce-events",
-						 i,
+						 mtk_mutex_get_id(mtk_crtc->mutex),
 						 &mtk_crtc->cmdq_event);
 		if (ret) {
 			dev_dbg(dev, "mtk_crtc %d failed to get mediatek,gce-events property\n",
