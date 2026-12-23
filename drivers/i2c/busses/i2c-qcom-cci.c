@@ -8,6 +8,7 @@
 #include <linux/io.h>
 #include <linux/interrupt.h>
 #include <linux/module.h>
+#include <linux/mutex.h>
 #include <linux/of.h>
 #include <linux/platform_device.h>
 #include <linux/pm_runtime.h>
@@ -137,6 +138,9 @@ struct cci {
 	struct clk_bulk_data *clocks;
 	int nclocks;
 	struct clk *cci_clk;
+	/* A queue timeout resets both adapters, even during a combined transfer. */
+	struct mutex xfer_lock;
+	struct completion reset_complete;
 	struct cci_master master[NUM_MASTERS];
 };
 
@@ -149,29 +153,6 @@ static irqreturn_t cci_isr(int irq, void *dev)
 	val = readl(cci->base + CCI_IRQ_STATUS_0);
 	writel(val, cci->base + CCI_IRQ_CLEAR_0);
 	writel(0x1, cci->base + CCI_IRQ_GLOBAL_CLEAR_CMD);
-
-	if (val & CCI_IRQ_STATUS_0_RST_DONE_ACK) {
-		complete(&cci->master[0].irq_complete);
-		if (cci->master[1].master)
-			complete(&cci->master[1].irq_complete);
-		ret = IRQ_HANDLED;
-	}
-
-	if (val & CCI_IRQ_STATUS_0_I2C_M0_RD_DONE ||
-			val & CCI_IRQ_STATUS_0_I2C_M0_Q0_REPORT ||
-			val & CCI_IRQ_STATUS_0_I2C_M0_Q1_REPORT) {
-		cci->master[0].status = 0;
-		complete(&cci->master[0].irq_complete);
-		ret = IRQ_HANDLED;
-	}
-
-	if (val & CCI_IRQ_STATUS_0_I2C_M1_RD_DONE ||
-			val & CCI_IRQ_STATUS_0_I2C_M1_Q0_REPORT ||
-			val & CCI_IRQ_STATUS_0_I2C_M1_Q1_REPORT) {
-		cci->master[1].status = 0;
-		complete(&cci->master[1].irq_complete);
-		ret = IRQ_HANDLED;
-	}
 
 	if (unlikely(val & CCI_IRQ_STATUS_0_I2C_M0_Q0Q1_HALT_ACK)) {
 		reset |= CCI_RESET_CMD_M0_MASK;
@@ -194,6 +175,12 @@ static irqreturn_t cci_isr(int irq, void *dev)
 			cci->master[0].status = -EIO;
 
 		writel(CCI_HALT_REQ_I2C_M0_Q0Q1, cci->base + CCI_HALT_REQ);
+		complete(&cci->master[0].irq_complete);
+		ret = IRQ_HANDLED;
+	} else if (val & (CCI_IRQ_STATUS_0_I2C_M0_RD_DONE |
+			  CCI_IRQ_STATUS_0_I2C_M0_Q0_REPORT |
+			  CCI_IRQ_STATUS_0_I2C_M0_Q1_REPORT)) {
+		complete(&cci->master[0].irq_complete);
 		ret = IRQ_HANDLED;
 	}
 
@@ -205,6 +192,17 @@ static irqreturn_t cci_isr(int irq, void *dev)
 			cci->master[1].status = -EIO;
 
 		writel(CCI_HALT_REQ_I2C_M1_Q0Q1, cci->base + CCI_HALT_REQ);
+		complete(&cci->master[1].irq_complete);
+		ret = IRQ_HANDLED;
+	} else if (val & (CCI_IRQ_STATUS_0_I2C_M1_RD_DONE |
+			  CCI_IRQ_STATUS_0_I2C_M1_Q0_REPORT |
+			  CCI_IRQ_STATUS_0_I2C_M1_Q1_REPORT)) {
+		complete(&cci->master[1].irq_complete);
+		ret = IRQ_HANDLED;
+	}
+
+	if (val & CCI_IRQ_STATUS_0_RST_DONE_ACK) {
+		complete(&cci->reset_complete);
 		ret = IRQ_HANDLED;
 	}
 
@@ -213,7 +211,6 @@ static irqreturn_t cci_isr(int irq, void *dev)
 
 static int cci_halt(struct cci *cci, u8 master_num)
 {
-	struct cci_master *master;
 	u32 val;
 
 	if (master_num >= cci->data->num_masters) {
@@ -221,13 +218,14 @@ static int cci_halt(struct cci *cci, u8 master_num)
 		return -EINVAL;
 	}
 
+	/* Removal can halt one adapter before unregistering the other. */
+	guard(mutex)(&cci->xfer_lock);
 	val = BIT(master_num);
-	master = &cci->master[master_num];
 
-	reinit_completion(&master->irq_complete);
+	reinit_completion(&cci->reset_complete);
 	writel(val, cci->base + CCI_HALT_REQ);
 
-	if (!wait_for_completion_timeout(&master->irq_complete, CCI_TIMEOUT)) {
+	if (!wait_for_completion_timeout(&cci->reset_complete, CCI_TIMEOUT)) {
 		dev_err(cci->dev, "CCI halt timeout\n");
 		return -ETIMEDOUT;
 	}
@@ -372,15 +370,10 @@ static int cci_init(struct cci *cci)
 
 static int cci_reset(struct cci *cci)
 {
-	/*
-	 * we reset the whole controller, here and for implicity use
-	 * master[0].xxx for waiting on it.
-	 */
-	reinit_completion(&cci->master[0].irq_complete);
+	reinit_completion(&cci->reset_complete);
 	writel(CCI_RESET_CMD_MASK, cci->base + CCI_RESET_CMD);
 
-	if (!wait_for_completion_timeout(&cci->master[0].irq_complete,
-					 CCI_TIMEOUT)) {
+	if (!wait_for_completion_timeout(&cci->reset_complete, CCI_TIMEOUT)) {
 		dev_err(cci->dev, "CCI reset timeout\n");
 		return -ETIMEDOUT;
 	}
@@ -395,12 +388,17 @@ static int cci_run_queue(struct cci *cci, u8 master, u8 queue)
 	val = readl(cci->base + CCI_I2C_Mm_Qn_CUR_WORD_CNT(master, queue));
 	writel(val, cci->base + CCI_I2C_Mm_Qn_EXEC_WORD_CNT(master, queue));
 
+	cci->master[master].status = 0;
+	reinit_completion(&cci->reset_complete);
 	reinit_completion(&cci->master[master].irq_complete);
 	val = BIT(master * 2 + queue);
 	writel(val, cci->base + CCI_QUEUE_START);
 
+	/* An error starts a halt and reset. Drain its ACK before unlocking. */
 	if (!wait_for_completion_timeout(&cci->master[master].irq_complete,
-					 CCI_TIMEOUT)) {
+					 CCI_TIMEOUT) ||
+	    (cci->master[master].status &&
+	     !wait_for_completion_timeout(&cci->reset_complete, CCI_TIMEOUT))) {
 		dev_err(cci->dev, "master %d queue %d timeout\n",
 			master, queue);
 		cci_reset(cci);
@@ -528,6 +526,7 @@ static int cci_xfer(struct i2c_adapter *adap, struct i2c_msg msgs[], int num)
 	if (ret < 0)
 		goto err;
 
+	mutex_lock(&cci->xfer_lock);
 	for (i = 0; i < num; i++) {
 		if (msgs[i].flags & I2C_M_RD)
 			ret = cci_i2c_read(cci, cci_master->master,
@@ -542,6 +541,7 @@ static int cci_xfer(struct i2c_adapter *adap, struct i2c_msg msgs[], int num)
 			break;
 	}
 
+	mutex_unlock(&cci->xfer_lock);
 	if (!ret)
 		ret = num;
 
@@ -675,6 +675,11 @@ static int cci_probe(struct platform_device *pdev)
 	cci = devm_kzalloc_obj(dev, *cci);
 	if (!cci)
 		return -ENOMEM;
+
+	ret = devm_mutex_init(dev, &cci->xfer_lock);
+	if (ret)
+		return ret;
+	init_completion(&cci->reset_complete);
 
 	cci->dev = dev;
 	platform_set_drvdata(pdev, cci);
