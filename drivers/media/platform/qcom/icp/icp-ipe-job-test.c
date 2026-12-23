@@ -615,7 +615,91 @@ static void icp_ipe_job_tf_references(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, output->mapped, output->unmapped);
 }
 
+/* Still job: five images and the display buffer, over a synthetic template. */
+static void icp_ipe_job_still_ownership(struct kunit *test)
+{
+	static const size_t bytes[2 + ICP_IPE_NUM_DS] = {
+		4624 * 3468 * 3 / 2, 4624 * 3468 * 3 / 2, ICP_IPE_STILL_DS4_SIZE,
+		ICP_IPE_STILL_DS16_SIZE, ICP_IPE_STILL_DS64_SIZE,
+	};
+	const struct icp_ipe_requirements requirements = { PAGE_SIZE, PAGE_SIZE };
+	struct icp_ipe_ccm_dma_test state = { .next = ICP_IPE_IMAGE_IOVA + SZ_256M };
+	struct icp_ipe_job_test_export *image[2 + ICP_IPE_NUM_DS];
+	struct icp_ipe_still *still = kunit_kzalloc(test, sizeof(*still), GFP_KERNEL);
+	struct icp_ipe_config config = { 4624, 3468, 4624 };
+	struct icp_ipe_iq *iq = kunit_kzalloc(test, sizeof(*iq), GFP_KERNEL);
+	struct device *dev = kunit_device_register(test, "ipe-still-dma");
+	struct dma_buf *ds[ICP_IPE_NUM_DS];
+	struct icp_ipe_job *job = NULL;
+	unsigned int i;
+
+	KUNIT_ASSERT_NOT_NULL(test, still);
+	KUNIT_ASSERT_NOT_NULL(test, iq);
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, dev);
+	still->magic = cpu_to_le32(ICP_IPE_STILL_MAGIC);
+	still->cylpf_base = cpu_to_le32(1);
+	still->grain_base = cpu_to_le32(1);
+	config.still = still;
+	iq->asf_enable = true;
+	iq->asf.params[ICP_IPE_ASF_EN] = 1;
+	iq->asf.params[ICP_IPE_ASF_LAYER_1_EN] = 1;
+	iq->asf.params[ICP_IPE_ASF_LAYER_2_EN] = 1;
+	iq->asf.params[ICP_IPE_ASF_CONTRAST_EN] = 1;
+	iq->asf.params[ICP_IPE_ASF_EDGE_ALIGN_EN] = 1;
+	iq->anr_enable = true;
+	iq->anr.params[0] = 1;
+	for (i = 0; i < ICP_IPE_NUM_DS; i++)
+		iq->anr_dc[i].params[0] = 1;
+	iq->ltm_enable = true;
+	iq->ltm.params[ICP_IPE_LTM_EN] = 1;
+	iq->ltm.params[ICP_IPE_LTM_DC_EN] = 1;
+	iq->ltm.params[ICP_IPE_LTM_IP_EN] = 1;
+	iq->tf_enable = true;
+	iq->tf.params[0] = 1;
+	iq->tf.refinement[27] = 1;
+	for (i = 0; i < ARRAY_SIZE(image); i++) {
+		image[i] = icp_ipe_job_test_export_size(test, PAGE_ALIGN(bytes[i]));
+		KUNIT_ASSERT_NOT_NULL(test, image[i]);
+		image[i]->iova += i * SZ_32M;
+	}
+	for (i = 0; i < ICP_IPE_NUM_DS; i++)
+		ds[i] = image[2 + i]->caller;
+	dev->coherent_dma_mask = DMA_BIT_MASK(32);
+	dev->dma_mask = &dev->coherent_dma_mask;
+	dev_set_drvdata(dev, &state);
+	set_dma_ops(dev, &icp_ipe_ccm_test_dma_ops);
+	if (get_dma_ops(dev) != &icp_ipe_ccm_test_dma_ops) {
+		kunit_skip(test, "fake coherent operations require ARCH_HAS_DMA_OPS");
+		return;
+	}
+	/* The display buffer is the seventh allocation. */
+	state.fail_call = 7;
+	KUNIT_EXPECT_EQ(test, icp_ipe_job_prepare_cached(dev, &config, &requirements, iq,
+			image[0]->caller, image[1]->caller, NULL, NULL, ds, NULL, 0,
+			1, 0, &job), -ENOMEM);
+	KUNIT_EXPECT_EQ(test, state.allocations, state.frees);
+	/* A still needs its pyramid. */
+	KUNIT_EXPECT_EQ(test, icp_ipe_job_prepare_cached(dev, &config, &requirements, iq,
+			image[0]->caller, image[1]->caller, NULL, NULL, NULL, NULL, 0,
+			2, 0, &job), -EINVAL);
+	state.fail_call = 0;
+	KUNIT_ASSERT_EQ(test, icp_ipe_job_prepare_cached(dev, &config, &requirements, iq,
+			image[0]->caller, image[1]->caller, NULL, NULL, ds, NULL, 0,
+			3, 0, &job), 0);
+	/* Seven work buffers and five images. */
+	KUNIT_EXPECT_EQ(test, job->num_regions, 12);
+	KUNIT_EXPECT_EQ(test, icp_ipe_frame_validate(&config, &requirements,
+						     &job->buffers, &job->iq), 0);
+	icp_ipe_job_release(job);
+	KUNIT_EXPECT_EQ(test, state.allocations, state.frees);
+	for (i = 0; i < ARRAY_SIZE(image); i++) {
+		KUNIT_EXPECT_EQ(test, image[i]->attached, image[i]->detached);
+		KUNIT_EXPECT_EQ(test, image[i]->mapped, image[i]->unmapped);
+	}
+}
+
 static struct kunit_case icp_ipe_job_test_cases[] = {
+	KUNIT_CASE(icp_ipe_job_still_ownership),
 	KUNIT_CASE(icp_ipe_job_tf_references),
 	KUNIT_CASE(icp_ipe_job_ccm_ownership),
 	KUNIT_CASE(icp_ipe_job_test_layout),
