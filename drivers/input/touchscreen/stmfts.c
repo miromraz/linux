@@ -595,6 +595,15 @@ sync:
 	input_sync(sdata->input);
 }
 
+static irqreturn_t stmfts_hard_irq_handler(int irq, void *dev)
+{
+	struct stmfts_data *sdata = dev;
+
+	input_set_timestamp(sdata->input, ktime_get());
+
+	return IRQ_WAKE_THREAD;
+}
+
 static irqreturn_t stmfts_irq_handler(int irq, void *dev)
 {
 	struct stmfts_data *sdata = dev;
@@ -1191,7 +1200,8 @@ static int stmfts_probe(struct i2c_client *client)
 	 * the interrupts during their request.
 	 */
 	err = devm_request_threaded_irq(dev, client->irq,
-					NULL, stmfts_irq_handler,
+					stmfts_hard_irq_handler,
+					stmfts_irq_handler,
 					IRQF_ONESHOT | IRQF_NO_AUTOEN,
 					"stmfts_irq", sdata);
 	if (err)
