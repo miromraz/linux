@@ -227,8 +227,8 @@ struct camss_params_gtm {
  * Same 1024-bin layout as BHIST, deliberately a different block ID.
  */
 #define CAMSS_STATS_STOCK_BHIST_EXPERIMENTAL 0x8004
-/* Tintless BG (titan170_tlbg): camss_stats_awb_bg layout, 32x24 regions of
- * 144x144 at (0,0), thresholds 0x3fff. Stock taps it before white balance.
+/* Tintless BG (titan170_tlbg): camss_stats_awb_bg layout, 32x24 regions from
+ * (0,0), thresholds 0x3fff. Stock taps it before white balance.
  */
 #define CAMSS_STATS_TL_BG_EXPERIMENTAL 0x8005
 #define CAMSS_AWB_BG_SCALE_UNVERIFIED 1
