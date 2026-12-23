@@ -212,28 +212,34 @@ static void icp_session_free(struct icp_ipe_session *session)
 	module_put(THIS_MODULE);
 }
 
+/*
+ * Signal under reply_lock: a waiter that timed out meanwhile then finds the
+ * completion signalled, and the next transaction clears it. Signalled after the
+ * unlock, it could wake the next transaction before its own reply.
+ */
+static void icp_finish_reply(struct icp_a5 *icp, int result)
+{
+	lockdep_assert_held(&icp->reply_lock);
+	icp->waiting = false;
+	icp->result = result;
+	complete(&icp->reply);
+}
+
 static void icp_fail(struct icp_a5 *icp, int error)
 {
 	unsigned long flags;
-	bool wake = false;
 
 	atomic_cmpxchg(&icp->fault, 0, error);
 	spin_lock_irqsave(&icp->reply_lock, flags);
-	if (icp->waiting) {
-		icp->waiting = false;
-		icp->result = error;
-		wake = true;
-	}
+	if (icp->waiting)
+		icp_finish_reply(icp, error);
 	spin_unlock_irqrestore(&icp->reply_lock, flags);
-	if (wake)
-		complete(&icp->reply);
 }
 
 static void icp_receive(struct icp_a5 *icp, const void *packet, size_t size)
 {
 	const struct icp_hfi_pkt_hdr *header = packet;
 	unsigned long flags;
-	bool wake = false;
 	int ret;
 
 	if (le32_to_cpu(header->type) == ICP_HFI_MSG_EVENT_NOTIFY) {
@@ -253,16 +259,12 @@ static void icp_receive(struct icp_a5 *icp, const void *packet, size_t size)
 			ret = icp_hfi_match_response(packet, size, icp->expected_type,
 						     icp->expected_cookie);
 		if (ret != -EAGAIN) {
-			icp->waiting = false;
-			icp->result = ret;
-			wake = true;
 			if (ret)
 				atomic_cmpxchg(&icp->fault, 0, ret);
+			icp_finish_reply(icp, ret);
 		}
 	}
 	spin_unlock_irqrestore(&icp->reply_lock, flags);
-	if (wake)
-		complete(&icp->reply);
 }
 
 static int icp_drain(struct icp_a5 *icp, unsigned int queue, unsigned int offset,

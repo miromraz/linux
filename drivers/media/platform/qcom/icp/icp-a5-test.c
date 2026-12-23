@@ -622,6 +622,59 @@ static void icp_dispatch_timeout_race(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, atomic_read(&icp->fault), 0);
 }
 
+static int icp_dispatch_late_reply(void *data)
+{
+	struct icp_a5 *icp = data;
+	struct icp_hfi_ping ack = {
+		.size = cpu_to_le32(sizeof(ack)),
+		.type = cpu_to_le32(ICP_HFI_MSG_SYS_PING_ACK),
+		.user_data = cpu_to_le64(icp->expected_cookie),
+	};
+
+	while (!kthread_should_stop()) {
+		icp_receive(icp, &ack, sizeof(ack));
+		cpu_relax();
+		cond_resched();
+	}
+	return 0;
+}
+
+/*
+ * Whoever sees under reply_lock that a reply has won must also see its signal:
+ * one that is still to come would wake the next transaction. Needs two CPUs to
+ * hit the interval between the two.
+ */
+static void icp_dispatch_reply_signals_under_lock(struct kunit *test)
+{
+	struct icp_a5 *icp = icp_dispatch_test_init(test);
+	unsigned int run, unsignalled = 0;
+	struct task_struct *task;
+	bool waiting;
+
+	if (num_online_cpus() < 2)
+		kunit_skip(test, "needs two CPUs");
+	task = kthread_run(icp_dispatch_late_reply, icp, "icp-late-reply");
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, task);
+	for (run = 0; run < 100000; run++) {
+		reinit_completion(&icp->reply);
+		spin_lock_irq(&icp->reply_lock);
+		icp->waiting = true;
+		spin_unlock_irq(&icp->reply_lock);
+		do {
+			spin_lock_irq(&icp->reply_lock);
+			waiting = icp->waiting;
+			if (!waiting && !completion_done(&icp->reply))
+				unsignalled++;
+			spin_unlock_irq(&icp->reply_lock);
+			cond_resched();
+		} while (waiting);
+		/* The old order signals only now: do not reuse it before. */
+		wait_for_completion(&icp->reply);
+	}
+	kthread_stop(task);
+	KUNIT_EXPECT_EQ(test, unsignalled, 0);
+}
+
 static const struct icp_ipe_config icp_session_test_config = {
 	.width = 64, .height = 64, .stride = 64,
 };
@@ -1958,6 +2011,7 @@ static struct kunit_case icp_dispatch_cases[] = {
 	KUNIT_CASE(icp_dispatch_fault_cancels),
 	KUNIT_CASE(icp_dispatch_malformed_reply),
 	KUNIT_CASE(icp_dispatch_timeout_race),
+	KUNIT_CASE(icp_dispatch_reply_signals_under_lock),
 	KUNIT_CASE(icp_session_roundtrip),
 	KUNIT_CASE(icp_session_destroy_suspend_success),
 	KUNIT_CASE(icp_session_destroy_suspend_busy),
