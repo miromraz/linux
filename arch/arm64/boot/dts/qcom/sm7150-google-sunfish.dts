@@ -522,13 +522,23 @@
 
 		/* Stock turns the USB input off here and on again below 50 C. */
 		conn-thermal {
+			polling-delay-passive = <2000>;
+
 			thermal-sensors = <&pm6150l_adc_tm 0>;
 
 			trips {
-				trip-point0 {
+				conn_alert0: trip-point0 {
 					temperature = <60000>;
 					hysteresis = <10000>;
 					type = "passive";
+				};
+			};
+
+			cooling-maps {
+				/* Switches the USB input off */
+				map0 {
+					trip = <&conn_alert0>;
+					cooling-device = <&pm6150_charger 6 6>;
 				};
 			};
 		};
@@ -600,6 +610,36 @@
 					type = "passive";
 				};
 
+				skin_charge0: charge-point0 {
+					temperature = <39000>;
+					hysteresis = <1000>;
+					type = "passive";
+				};
+
+				skin_charge1: charge-point1 {
+					temperature = <40500>;
+					hysteresis = <1000>;
+					type = "passive";
+				};
+
+				skin_charge2: charge-point2 {
+					temperature = <43000>;
+					hysteresis = <1000>;
+					type = "passive";
+				};
+
+				skin_charge3: charge-point3 {
+					temperature = <44000>;
+					hysteresis = <1000>;
+					type = "passive";
+				};
+
+				skin_charge4: charge-point4 {
+					temperature = <46000>;
+					hysteresis = <1000>;
+					type = "passive";
+				};
+
 				skin-crit {
 					temperature = <58000>;
 					hysteresis = <1000>;
@@ -608,6 +648,31 @@
 			};
 
 			cooling-maps {
+				charge-map0 {
+					trip = <&skin_charge0>;
+					cooling-device = <&pm6150_charger 1 1>;
+				};
+
+				charge-map1 {
+					trip = <&skin_charge1>;
+					cooling-device = <&pm6150_charger 2 2>;
+				};
+
+				charge-map2 {
+					trip = <&skin_charge2>;
+					cooling-device = <&pm6150_charger 3 3>;
+				};
+
+				charge-map3 {
+					trip = <&skin_charge3>;
+					cooling-device = <&pm6150_charger 4 4>;
+				};
+
+				charge-map4 {
+					trip = <&skin_charge4>;
+					cooling-device = <&pm6150_charger 5 5>;
+				};
+
 				map0 {
 					trip = <&skin_alert0>;
 					cooling-device = <&cpu6 4 4>,

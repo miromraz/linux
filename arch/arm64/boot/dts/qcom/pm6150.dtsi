@@ -80,6 +80,7 @@
 			io-channel-names = "usbin_i",
 					   "usbin_v",
 					   "batt-therm";
+			#cooling-cells = <2>;
 			status = "disabled";
 		};
 
