@@ -619,14 +619,14 @@ static void icp_ipe_job_tf_references(struct kunit *test)
 static void icp_ipe_job_still_ownership(struct kunit *test)
 {
 	static const size_t bytes[2 + ICP_IPE_NUM_DS] = {
-		4624 * 3468 * 3 / 2, 4624 * 3468 * 3 / 2, ICP_IPE_STILL_DS4_SIZE,
-		ICP_IPE_STILL_DS16_SIZE, ICP_IPE_STILL_DS64_SIZE,
+		2576 * 1932 * 3 / 2, 2576 * 1932 * 3 / 2, 2688 * 244, 768 * 64, 192 * 16,
 	};
 	const struct icp_ipe_requirements requirements = { PAGE_SIZE, PAGE_SIZE };
 	struct icp_ipe_ccm_dma_test state = { .next = ICP_IPE_IMAGE_IOVA + SZ_256M };
 	struct icp_ipe_job_test_export *image[2 + ICP_IPE_NUM_DS];
 	struct icp_ipe_still *still = kunit_kzalloc(test, sizeof(*still), GFP_KERNEL);
-	struct icp_ipe_config config = { 4624, 3468, 4624 };
+	/* The smallest size: the main sensor's buffers would hide a wrong check. */
+	struct icp_ipe_config config = { 2576, 1932, 2576 };
 	struct icp_ipe_iq *iq = kunit_kzalloc(test, sizeof(*iq), GFP_KERNEL);
 	struct device *dev = kunit_device_register(test, "ipe-still-dma");
 	struct dma_buf *ds[ICP_IPE_NUM_DS];
@@ -639,6 +639,10 @@ static void icp_ipe_job_still_ownership(struct kunit *test)
 	still->magic = cpu_to_le32(ICP_IPE_STILL_MAGIC);
 	still->cylpf_base = cpu_to_le32(1);
 	still->grain_base = cpu_to_le32(1);
+	still->iq[0] = cpu_to_le32(2576);
+	still->iq[1] = cpu_to_le32(1932);
+	put_unaligned_le16(15, still->stripes + ICP_IPE_STILL_HEADER_STRIPES);
+	put_unaligned_le32(6642788, still->stripes + ICP_IPE_STILL_HEADER_WORK);
 	config.still = still;
 	iq->asf_enable = true;
 	iq->asf.params[ICP_IPE_ASF_EN] = 1;
@@ -683,6 +687,17 @@ static void icp_ipe_job_still_ownership(struct kunit *test)
 			image[0]->caller, image[1]->caller, NULL, NULL, NULL, NULL, 0,
 			2, 0, &job), -EINVAL);
 	state.fail_call = 0;
+	/* A template of another size is refused, and so is a size without a template. */
+	still->iq[1] = cpu_to_le32(3468);
+	KUNIT_EXPECT_EQ(test, icp_ipe_job_prepare_cached(dev, &config, &requirements, iq,
+			image[0]->caller, image[1]->caller, NULL, NULL, ds, NULL, 0,
+			2, 0, &job), -EINVAL);
+	still->iq[1] = cpu_to_le32(1932);
+	config.height = 1930;
+	KUNIT_EXPECT_EQ(test, icp_ipe_job_prepare_cached(dev, &config, &requirements, iq,
+			image[0]->caller, image[1]->caller, NULL, NULL, ds, NULL, 0,
+			2, 0, &job), -EINVAL);
+	config.height = 1932;
 	KUNIT_ASSERT_EQ(test, icp_ipe_job_prepare_cached(dev, &config, &requirements, iq,
 			image[0]->caller, image[1]->caller, NULL, NULL, ds, NULL, 0,
 			3, 0, &job), 0);

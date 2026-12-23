@@ -6,27 +6,51 @@
 #include <linux/types.h>
 
 /*
- * One BPS mode: 4624x3468 MIPI RAW10 GRBG still to linear NV12 plus the PD10
- * DS4/DS16/DS64 planes, with the stock module enable set.
+ * BPS stills: MIPI RAW10 to linear NV12 plus the PD10 DS4/DS16/DS64 planes,
+ * with the stock module enable set, in the picture size of each sensor.
  *
  * The builder is pure: it reads a template and typed values and writes the
  * firmware structures into caller memory. All device addresses come from the
  * kernel (struct icp_bps_addrs); no value from userspace is an address.
  */
-#define ICP_BPS_WIDTH		4624
-#define ICP_BPS_HEIGHT		3468
-#define ICP_BPS_RAW_STRIDE	5792
-#define ICP_BPS_FULL_STRIDE	4624
-#define ICP_BPS_DS4_STRIDE	4800
-#define ICP_BPS_DS16_STRIDE	1344
-#define ICP_BPS_DS64_STRIDE	384
+enum icp_still_image {
+	ICP_STILL_RAW,
+	ICP_STILL_NV12,			/* the chroma plane follows the luma rows */
+	ICP_STILL_DS4,
+	ICP_STILL_DS16,
+	ICP_STILL_DS64,
+	ICP_BPS_NUM_IMAGES
+};
 
-/* Minimum image buffer sizes, in bytes */
-#define ICP_BPS_RAW_SIZE	(ICP_BPS_RAW_STRIDE * ICP_BPS_HEIGHT)
-#define ICP_BPS_FULL_SIZE	(ICP_BPS_FULL_STRIDE * ICP_BPS_HEIGHT * 3 / 2)
-#define ICP_BPS_DS4_SIZE	(ICP_BPS_DS4_STRIDE * 436)
-#define ICP_BPS_DS16_SIZE	(ICP_BPS_DS16_STRIDE * 112)
-#define ICP_BPS_DS64_SIZE	(ICP_BPS_DS64_STRIDE * 28)
+/*
+ * One picture size, as the stock camera configures BPS and IPE for it. The tile
+ * layout, the shading grid and the colour order depend on it, so each size has
+ * its own template files. The first one is the main sensor's.
+ */
+struct icp_still_mode {
+	struct icp_still_plane {
+		u16 width, height;
+		u16 stride, rows;	/* bytes, lines (luma) */
+	} image[ICP_BPS_NUM_IMAGES];
+	bool rggb;			/* else GRBG */
+	const char *bps_fw, *ipe_fw;
+};
+
+#define ICP_STILL_NUM_MODES	4
+extern const struct icp_still_mode icp_still_modes[ICP_STILL_NUM_MODES];
+
+/* NULL if there is no such size. */
+const struct icp_still_mode *icp_still_mode_find(u32 width, u32 height);
+/* The nearest size among those with the given colour orders. */
+const struct icp_still_mode *icp_still_mode_nearest(u32 width, u32 height, bool grbg, bool rggb);
+
+/* Minimum buffer size in bytes, all planes included. */
+static inline u32 icp_still_size(const struct icp_still_mode *mode, enum icp_still_image i)
+{
+	u32 size = mode->image[i].stride * mode->image[i].rows;
+
+	return i == ICP_STILL_NV12 ? size * 3 / 2 : size;
+}
 
 /*
  * Program buffers. FW holds the striping output, the firmware's CDM work
@@ -45,7 +69,7 @@
 #define ICP_BPS_IQ_BYTES	684
 #define ICP_BPS_STRIPE_BYTES	9824
 #define ICP_BPS_REG_WORDS	186
-#define ICP_BPS_PROGRAM_BYTES	840
+#define ICP_BPS_PROGRAM_BYTES	840	/* with every module on */
 #define ICP_BPS_DMI_AT		0x1d00
 #define ICP_BPS_NUM_DMI		18
 #define ICP_BPS_LUT_BYTES	4728	/* sum of the DMI transfer lengths */
@@ -54,9 +78,9 @@
 /*
  * Stock-derived words that cannot live in the kernel tree (IQ policy words,
  * striping output, default register and LUT values). Loaded at run time with
- * request_firmware(); made by cameras/bps/make_blobs.py from a stock capture.
+ * request_firmware(), one file per mode; made from stock captures by
+ * cameras/bps/make_blobs.py and kernel-r7/r25-native.py.
  */
-#define ICP_BPS_TEMPLATE_FW	"qcom/sm7125/a52q-bps-still.bin"
 #define ICP_BPS_TEMPLATE_MAGIC	0x54535042	/* "BPST" */
 #define ICP_BPS_TEMPLATE_VERSION 1
 
@@ -299,10 +323,11 @@ struct icp_bps_buffers {
 	void *lut;
 };
 
-int icp_bps_template_check(const void *data, size_t size);
+int icp_bps_template_check(const struct icp_still_mode *mode, const void *data, size_t size);
 int icp_bps_params_check(const struct icp_bps_params *params);
-void icp_bps_config_io(__le32 cfg[ICP_BPS_CONFIG_IO_WORDS]);
-int icp_bps_build(const struct icp_bps_template *tmpl,
+void icp_bps_config_io(const struct icp_still_mode *mode, __le32 cfg[ICP_BPS_CONFIG_IO_WORDS]);
+int icp_bps_build(const struct icp_still_mode *mode,
+		  const struct icp_bps_template *tmpl,
 		  const struct icp_bps_params *params,
 		  const struct icp_bps_addrs *addrs,
 		  const struct icp_bps_buffers *out);

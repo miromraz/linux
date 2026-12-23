@@ -2006,8 +2006,11 @@ static struct icp_bps_test *icp_bps_test_init(struct kunit *test)
 {
 	struct icp_bps_test *t = kunit_kzalloc(test, sizeof(*t), GFP_KERNEL);
 	struct icp_bps_template *tmpl = kunit_kzalloc(test, sizeof(*tmpl), GFP_KERNEL);
+	/* The smallest size: buffers of the main sensor's would not show a wrong check. */
+	const struct icp_still_mode *mode = icp_still_mode_find(2576, 1932);
 	unsigned int i;
 
+	KUNIT_ASSERT_NOT_NULL(test, mode);
 	KUNIT_ASSERT_NOT_NULL(test, t);
 	KUNIT_ASSERT_NOT_NULL(test, tmpl);
 	t->ctx = icp_process_test_init(test);
@@ -2017,7 +2020,7 @@ static struct icp_bps_test *icp_bps_test_init(struct kunit *test)
 		DEFINE_DMA_BUF_EXPORT_INFO(export);
 
 		t->image[i].iova = ICP_IMAGE_IOVA + SZ_128M + i * SZ_32M;
-		t->image[i].size = PAGE_ALIGN(icp_bps_image_size[i]);
+		t->image[i].size = PAGE_ALIGN(icp_still_size(mode, i));
 		export.ops = &icp_process_test_image_ops;
 		export.size = t->image[i].size;
 		export.flags = O_RDWR;
@@ -2026,7 +2029,7 @@ static struct icp_bps_test *icp_bps_test_init(struct kunit *test)
 		KUNIT_ASSERT_FALSE(test, IS_ERR(t->buf[i]));
 	}
 	KUNIT_ASSERT_EQ(test, icp_initialize(&t->ctx->icp), 0);
-	KUNIT_ASSERT_EQ(test, icp_bps_session_create(t->ctx->icp.dev, tmpl, &t->session), 0);
+	KUNIT_ASSERT_EQ(test, icp_bps_session_create(t->ctx->icp.dev, mode, tmpl, &t->session), 0);
 	return t;
 }
 

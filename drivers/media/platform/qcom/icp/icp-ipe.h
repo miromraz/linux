@@ -53,7 +53,8 @@ struct icp_ipe_config {
 	bool tf_enable;
 	/*
 	 * Non-NULL: the stock multi-pass still (ANR over DS64, DS16, DS4 and
-	 * full, TF without history). 4624x3468 only; tf_enable stays false.
+	 * full, TF without history). The sizes of icp_still_modes only, each
+	 * with its own template; tf_enable stays false.
 	 */
 	const struct icp_ipe_still *still;
 	/*
@@ -66,13 +67,12 @@ struct icp_ipe_config {
 
 /*
  * The private still template file (stock-derived, loaded at run time): the
- * firmware IQ settings and striping of a stock 4624x3468 still. Module words of
- * iq are zero and filled from the controls; the stripe dither seeds are
- * rescaled from cylpf_base and grain_base to those of the frame.
+ * firmware IQ settings and striping of a stock still of one picture size. Module
+ * words of iq are zero and filled from the controls; the stripe dither seeds are
+ * rescaled from cylpf_base and grain_base to those of the frame. The striping
+ * has room for 24 stripes; its header holds their number.
  */
 #define ICP_IPE_STILL_MAGIC		0x31455049	/* "IPE1" */
-#define ICP_IPE_STILL_WIDTH		4624
-#define ICP_IPE_STILL_HEIGHT		3468
 #define ICP_IPE_STILL_DISPLAY_WIDTH	1280
 #define ICP_IPE_STILL_DISPLAY_HEIGHT	960
 #define ICP_IPE_STILL_STRIPES		24
@@ -80,9 +80,9 @@ struct icp_ipe_config {
 #define ICP_IPE_STILL_STRIPE_SIZE	628
 #define ICP_IPE_STILL_STRIPE_BYTES	(ICP_IPE_STILL_STRIPE_HEADER + \
 	ICP_IPE_STILL_STRIPES * ICP_IPE_STILL_STRIPE_SIZE)
-#define ICP_IPE_STILL_DS4_SIZE		(4800 * 436)
-#define ICP_IPE_STILL_DS16_SIZE		(1344 * 112)
-#define ICP_IPE_STILL_DS64_SIZE		(384 * 28)
+/* Offsets in the header: __le16 number of stripes, __le32 pixels of work. */
+#define ICP_IPE_STILL_HEADER_STRIPES	16
+#define ICP_IPE_STILL_HEADER_WORK	1688
 struct icp_ipe_still {
 	__le32 magic;
 	__le32 cylpf_base;

@@ -50,26 +50,46 @@ static struct icp_bps_buffers icp_bps_t_buffers(struct kunit *test)
 	return b;
 }
 
+/* A template of @mode with every module on; the registers are numbered from @first. */
+static struct icp_bps_template *icp_bps_t_template(struct kunit *test,
+						   const struct icp_still_mode *mode, u32 first)
+{
+	static const u16 on[] = { BPS_IQ_LIN, BPS_IQ_GTM, BPS_IQ_HNR };
+	struct icp_bps_template *t = kunit_kzalloc(test, sizeof(*t), GFP_KERNEL);
+	unsigned int i;
+
+	KUNIT_ASSERT_NOT_NULL(test, t);
+	KUNIT_ASSERT_NOT_NULL(test, mode);
+	t->magic = cpu_to_le32(ICP_BPS_TEMPLATE_MAGIC);
+	t->version = cpu_to_le32(ICP_BPS_TEMPLATE_VERSION);
+	put_unaligned_le32(mode->image[ICP_STILL_RAW].width, t->iq + BPS_IQ_SIZE);
+	put_unaligned_le32(mode->image[ICP_STILL_RAW].height, t->iq + BPS_IQ_SIZE + 4);
+	for (i = 0; i < ARRAY_SIZE(on); i++)
+		put_unaligned_le32(1, t->iq + on[i]);
+	for (i = 0; i < ICP_BPS_REG_WORDS; i++)
+		t->regs[i] = cpu_to_le32(first + i);
+	return t;
+}
+
 static void icp_bps_structure_test(struct kunit *test)
 {
-	struct icp_bps_template *t = kunit_kzalloc(test, sizeof(*t), GFP_KERNEL);
+	const struct icp_still_mode *mode = &icp_still_modes[0];
+	struct icp_bps_template *t = icp_bps_t_template(test, mode, 0x1000);
 	struct icp_bps_params *p = kunit_kzalloc(test, sizeof(*p), GFP_KERNEL);
 	struct icp_bps_buffers b = icp_bps_t_buffers(test);
 	struct icp_bps_addrs a = icp_bps_t_addrs();
 	const __le32 *f, *cdm, *dmi;
 	unsigned int i, words = 0, lut = 0;
 
-	KUNIT_ASSERT_NOT_NULL(test, t);
 	KUNIT_ASSERT_NOT_NULL(test, p);
-	KUNIT_EXPECT_EQ(test, icp_bps_template_check(t, sizeof(*t)), -EINVAL);
-	t->magic = cpu_to_le32(ICP_BPS_TEMPLATE_MAGIC);
-	t->version = cpu_to_le32(ICP_BPS_TEMPLATE_VERSION);
-	KUNIT_EXPECT_EQ(test, icp_bps_template_check(t, sizeof(*t)), 0);
-	KUNIT_EXPECT_EQ(test, icp_bps_template_check(t, sizeof(*t) - 1), -EINVAL);
-	for (i = 0; i < ICP_BPS_REG_WORDS; i++)
-		t->regs[i] = cpu_to_le32(0x1000 + i);
+	KUNIT_EXPECT_EQ(test, icp_bps_template_check(mode, t, sizeof(*t)), 0);
+	KUNIT_EXPECT_EQ(test, icp_bps_template_check(mode, t, sizeof(*t) - 1), -EINVAL);
+	/* The tile layout of another size would send the engine out of the buffers. */
+	KUNIT_EXPECT_EQ(test, icp_bps_template_check(&icp_still_modes[1], t, sizeof(*t)), -EINVAL);
+	t->magic = 0;
+	KUNIT_EXPECT_EQ(test, icp_bps_template_check(mode, t, sizeof(*t)), -EINVAL);
 
-	KUNIT_ASSERT_EQ(test, icp_bps_build(t, p, &a, &b), 0);
+	KUNIT_ASSERT_EQ(test, icp_bps_build(mode, t, p, &a, &b), 0);
 	f = b.fw + ICP_BPS_FRAME_AT;
 	KUNIT_EXPECT_EQ(test, le32_to_cpu(f[5]), a.full + 4624 * 3468);
 	KUNIT_EXPECT_EQ(test, le32_to_cpu(f[44]), a.fw + ICP_BPS_FRAME_AT + 192);
@@ -104,15 +124,15 @@ static void icp_bps_structure_test(struct kunit *test)
 
 static void icp_bps_reject_test(struct kunit *test)
 {
-	struct icp_bps_template *t = kunit_kzalloc(test, sizeof(*t), GFP_KERNEL);
+	const struct icp_still_mode *mode = &icp_still_modes[0];
+	struct icp_bps_template *t = icp_bps_t_template(test, mode, 0);
 	struct icp_bps_params *p = kunit_kzalloc(test, sizeof(*p), GFP_KERNEL);
 	struct icp_bps_buffers b = icp_bps_t_buffers(test);
 	struct icp_bps_addrs a = icp_bps_t_addrs();
 
-	KUNIT_ASSERT_NOT_NULL(test, t);
 	KUNIT_ASSERT_NOT_NULL(test, p);
 	p->valid = ICP_BPS_SET_ALL + 1;
-	KUNIT_EXPECT_EQ(test, icp_bps_build(t, p, &a, &b), -EINVAL);
+	KUNIT_EXPECT_EQ(test, icp_bps_build(mode, t, p, &a, &b), -EINVAL);
 #define BPS_T_BAD(bit, spoil) do {				\
 		memset(p, 0, sizeof(*p));				\
 		p->wb = (struct icp_bps_wb){ 1024, 1024, 1024, 0 };	\
@@ -128,9 +148,9 @@ static void icp_bps_reject_test(struct kunit *test)
 		p->pdpc.gr = 4096;					\
 		p->pdpc.gb = 0x1ffff;					\
 		p->valid = (bit);					\
-		KUNIT_EXPECT_EQ(test, icp_bps_build(t, p, &a, &b), 0);	\
+		KUNIT_EXPECT_EQ(test, icp_bps_build(mode, t, p, &a, &b), 0);	\
 		(spoil);						\
-		KUNIT_EXPECT_EQ(test, icp_bps_build(t, p, &a, &b), -ERANGE); \
+		KUNIT_EXPECT_EQ(test, icp_bps_build(mode, t, p, &a, &b), -ERANGE); \
 	} while (0)
 	BPS_T_BAD(ICP_BPS_SET_WB, p->wb.b = 0);
 	BPS_T_BAD(ICP_BPS_SET_DEMUX, p->demux.black = 4096);
@@ -166,13 +186,13 @@ static void icp_bps_reject_test(struct kunit *test)
 #undef BPS_T_BAD
 	p->valid = 0;
 	a.ds64 += 4;
-	KUNIT_EXPECT_EQ(test, icp_bps_build(t, p, &a, &b), -ERANGE);
+	KUNIT_EXPECT_EQ(test, icp_bps_build(mode, t, p, &a, &b), -ERANGE);
 	a = icp_bps_t_addrs();
 	a.full = 0xfffff000;
-	KUNIT_EXPECT_EQ(test, icp_bps_build(t, p, &a, &b), -ERANGE);
+	KUNIT_EXPECT_EQ(test, icp_bps_build(mode, t, p, &a, &b), -ERANGE);
 	a = icp_bps_t_addrs();
 	a.work_size = ICP_BPS_WORK_MAX + 1;
-	KUNIT_EXPECT_EQ(test, icp_bps_build(t, p, &a, &b), -ERANGE);
+	KUNIT_EXPECT_EQ(test, icp_bps_build(mode, t, p, &a, &b), -ERANGE);
 }
 
 /*
@@ -181,27 +201,22 @@ static void icp_bps_reject_test(struct kunit *test)
  */
 static void icp_bps_pdpc_ratio_test(struct kunit *test)
 {
-	struct icp_bps_template *t = kunit_kzalloc(test, sizeof(*t), GFP_KERNEL);
+	const struct icp_still_mode *mode = &icp_still_modes[0];
+	struct icp_bps_template *t = icp_bps_t_template(test, mode, 0xa5000000);
 	struct icp_bps_params *p = kunit_kzalloc(test, sizeof(*p), GFP_KERNEL);
 	struct icp_bps_buffers b = icp_bps_t_buffers(test);
 	struct icp_bps_addrs a = icp_bps_t_addrs();
 	/* two earlier register blocks and this one, two header words each */
 	const unsigned int hdr = 3 * 2;
 	const __le32 *cdm;
-	unsigned int i;
 
-	KUNIT_ASSERT_NOT_NULL(test, t);
 	KUNIT_ASSERT_NOT_NULL(test, p);
-	t->magic = cpu_to_le32(ICP_BPS_TEMPLATE_MAGIC);
-	t->version = cpu_to_le32(ICP_BPS_TEMPLATE_VERSION);
-	for (i = 0; i < ICP_BPS_REG_WORDS; i++)
-		t->regs[i] = cpu_to_le32(0xa5000000 + i);
 	p->pdpc = (struct icp_bps_pdpc){
 		.exp_ratio = 2048, .exp_recip = 128,
 		.rg = 2000, .bg = 2500, .gr = 8389, .gb = 0x1ffff,
 	};
 	p->valid = ICP_BPS_SET_PDPC;
-	KUNIT_ASSERT_EQ(test, icp_bps_build(t, p, &a, &b), 0);
+	KUNIT_ASSERT_EQ(test, icp_bps_build(mode, t, p, &a, &b), 0);
 	cdm = b.cdm;
 	cdm += hdr;
 	KUNIT_EXPECT_EQ(test, le32_to_cpu(cdm[62]), 0xa5000000 + 62);
@@ -219,7 +234,8 @@ static void icp_bps_pdpc_ratio_test(struct kunit *test)
  */
 static void icp_bps_gic_scale_test(struct kunit *test)
 {
-	struct icp_bps_template *t = kunit_kzalloc(test, sizeof(*t), GFP_KERNEL);
+	const struct icp_still_mode *mode = &icp_still_modes[0];
+	struct icp_bps_template *t = icp_bps_t_template(test, mode, 0xa5000000);
 	struct icp_bps_params *p = kunit_kzalloc(test, sizeof(*p), GFP_KERNEL);
 	struct icp_bps_buffers b = icp_bps_t_buffers(test);
 	struct icp_bps_addrs a = icp_bps_t_addrs();
@@ -228,22 +244,19 @@ static void icp_bps_gic_scale_test(struct kunit *test)
 	const __le32 *cdm = b.cdm;
 	unsigned int i;
 
-	KUNIT_ASSERT_NOT_NULL(test, t);
 	KUNIT_ASSERT_NOT_NULL(test, p);
 	KUNIT_EXPECT_EQ(test, offsetof(struct icp_bps_params, gic_scale), 3980);
-	for (i = 0; i < ICP_BPS_REG_WORDS; i++)
-		t->regs[i] = cpu_to_le32(0xa5000000 + i);
 	p->gic_scale = (struct icp_bps_gic_scale){ { 64, 100, 1023, 0 } };
 
 	p->valid = ICP_BPS_SET_GIC;
-	KUNIT_ASSERT_EQ(test, icp_bps_build(t, p, &a, &b), 0);
+	KUNIT_ASSERT_EQ(test, icp_bps_build(mode, t, p, &a, &b), 0);
 	KUNIT_EXPECT_EQ(test, le32_to_cpu(cdm[at - 1]), 0x2070);
 	for (i = 0; i < 4; i++)
 		KUNIT_EXPECT_EQ(test, le32_to_cpu(cdm[at + (0x20b4 - 0x2070) / 4 + i]),
 				0xa5000000 + 82 + 17 + i);
 
 	p->valid = ICP_BPS_SET_GIC_SCALE;
-	KUNIT_ASSERT_EQ(test, icp_bps_build(t, p, &a, &b), 0);
+	KUNIT_ASSERT_EQ(test, icp_bps_build(mode, t, p, &a, &b), 0);
 	for (i = 0; i < 22; i++) {
 		u32 want = 0xa5000000 + 82 + i;
 
@@ -256,7 +269,8 @@ static void icp_bps_gic_scale_test(struct kunit *test)
 /* The radius table: 0x2078..0x20b0 and no other word, in the vendor's field layout. */
 static void icp_bps_gic_radius_test(struct kunit *test)
 {
-	struct icp_bps_template *t = kunit_kzalloc(test, sizeof(*t), GFP_KERNEL);
+	const struct icp_still_mode *mode = &icp_still_modes[0];
+	struct icp_bps_template *t = icp_bps_t_template(test, mode, 0xa5000000);
 	struct icp_bps_params *p = kunit_kzalloc(test, sizeof(*p), GFP_KERNEL);
 	struct icp_bps_buffers b = icp_bps_t_buffers(test);
 	struct icp_bps_addrs a = icp_bps_t_addrs();
@@ -270,10 +284,7 @@ static void icp_bps_gic_radius_test(struct kunit *test)
 	};
 	unsigned int i;
 
-	KUNIT_ASSERT_NOT_NULL(test, t);
 	KUNIT_ASSERT_NOT_NULL(test, p);
-	for (i = 0; i < ICP_BPS_REG_WORDS; i++)
-		t->regs[i] = cpu_to_le32(0xa5000000 + i);
 	p->gic_radius = (struct icp_bps_gic_radius){
 		.r_square_init = 6250000, .bx = -2000, .by = -1500,
 		.r_square_scale = 0x3ffc0 / (6250000 >> 10), .r_square_shift = 10,
@@ -281,7 +292,7 @@ static void icp_bps_gic_radius_test(struct kunit *test)
 		.slope = { -1024, -1, 0, 1, 2, 1023 }, .shift = { 1, 2, 3, 4, 5, 15 },
 	};
 	p->valid = ICP_BPS_SET_GIC_RADIUS;
-	KUNIT_ASSERT_EQ(test, icp_bps_build(t, p, &a, &b), 0);
+	KUNIT_ASSERT_EQ(test, icp_bps_build(mode, t, p, &a, &b), 0);
 	for (i = 0; i < 22; i++)
 		KUNIT_EXPECT_EQ(test, le32_to_cpu(cdm[at + i]),
 				i >= 2 && i < 17 ? want[i - 2] : 0xa5000000 + 82 + i);
@@ -335,6 +346,108 @@ static void icp_bps_t_poison(struct icp_bps_template *t, u32 valid)
 		memset(t->iq + BPS_IQ_PDPC_CROSS, 0xa5, 4);
 }
 
+/*
+ * The four sizes against the numbers in the CONFIG_IO and the frame of the stock
+ * photos: bytes per plane (a wrong one sends the engine out of the buffer), the
+ * chroma offset and the colour order.
+ */
+static void icp_bps_modes_test(struct kunit *test)
+{
+	static const struct {
+		u32 width, height, bytes[ICP_BPS_NUM_IMAGES], uv, order, ds4[4], ds64[4];
+	} want[ICP_STILL_NUM_MODES] = {
+		{ 4624, 3468, { 20086656, 24054048, 2092800, 150528, 10752 }, 0xf4b0c0, 1,
+		  { 1156, 868, 4800, 436 }, { 74, 56, 384, 28 } },
+		{ 4000, 3000, { 15024000, 18000000, 1516032, 110592, 9216 }, 0xb71b00, 1,
+		  { 1000, 750, 4032, 376 }, { 64, 48, 384, 24 } },
+		{ 3264, 2448, { 9987840, 11985408, 1005312, 76800, 7680 }, 0x79ec00, 0,
+		  { 816, 612, 3264, 308 }, { 52, 40, 384, 20 } },
+		{ 2576, 1932, { 6244224, 7465248, 655872, 49152, 3072 }, 0x4bf0c0, 1,
+		  { 644, 484, 2688, 244 }, { 42, 32, 192, 16 } },
+	};
+	struct icp_bps_params *p = kunit_kzalloc(test, sizeof(*p), GFP_KERNEL);
+	__le32 *cfg = kunit_kzalloc(test, sizeof(*cfg) * ICP_BPS_CONFIG_IO_WORDS, GFP_KERNEL);
+	struct icp_bps_buffers b = icp_bps_t_buffers(test);
+	struct icp_bps_addrs a = icp_bps_t_addrs();
+	const __le32 *f = b.fw + ICP_BPS_FRAME_AT;
+	unsigned int i, j;
+
+	KUNIT_ASSERT_NOT_NULL(test, p);
+	KUNIT_ASSERT_NOT_NULL(test, cfg);
+	for (i = 0; i < ARRAY_SIZE(want); i++) {
+		const struct icp_still_mode *mode =
+			icp_still_mode_find(want[i].width, want[i].height);
+		struct icp_bps_template *t = icp_bps_t_template(test, mode, 0);
+
+		for (j = 0; j < ICP_BPS_NUM_IMAGES; j++)
+			KUNIT_EXPECT_EQ(test, icp_still_size(mode, j), want[i].bytes[j]);
+		icp_bps_config_io(mode, cfg);
+		KUNIT_EXPECT_EQ(test, le32_to_cpu(cfg[1]), want[i].width);
+		KUNIT_EXPECT_EQ(test, le32_to_cpu(cfg[3]), want[i].order);
+		KUNIT_EXPECT_EQ(test, le32_to_cpu(cfg[21 + 3]), 0);
+		KUNIT_EXPECT_EQ(test, le32_to_cpu(cfg[21 + 16]), want[i].height / 2);
+		for (j = 0; j < 4; j++) {
+			const unsigned int at = j < 2 ? 1 + j : 11 + j;
+
+			KUNIT_EXPECT_EQ(test, le32_to_cpu(cfg[42 + at]), want[i].ds4[j]);
+			KUNIT_EXPECT_EQ(test, le32_to_cpu(cfg[84 + at]), want[i].ds64[j]);
+		}
+		KUNIT_ASSERT_EQ(test, icp_bps_build(mode, t, p, &a, &b), 0);
+		KUNIT_EXPECT_EQ(test, le32_to_cpu(f[5]) - a.full, want[i].uv);
+	}
+	KUNIT_EXPECT_NULL(test, icp_still_mode_find(4624, 2604));
+}
+
+/* What stock leaves out for front (no linearization) and macro (no GTM either). */
+static void icp_bps_modules_off_test(struct kunit *test)
+{
+	static const struct {
+		u32 width, height;
+		u16 list[7][2];		/* type, DMI list offset */
+	} want[] = {
+		{ 3264, 2448, { { 3, 0x30 }, { 4, 0 }, { 5, 0x3c }, { 6, 0x54 }, { 7, 0x60 },
+				{ 8, 0x84 } } },
+		{ 2576, 1932, { { 3, 0x30 }, { 4, 0 }, { 5, 0x3c }, { 7, 0x54 }, { 8, 0x78 } } },
+	};
+	struct icp_bps_params *p = kunit_kzalloc(test, sizeof(*p), GFP_KERNEL);
+	struct icp_bps_buffers b = icp_bps_t_buffers(test);
+	struct icp_bps_addrs a = icp_bps_t_addrs();
+	const __le32 *f = b.fw + ICP_BPS_FRAME_AT, *cdm = b.cdm;
+	unsigned int i, j;
+
+	KUNIT_ASSERT_NOT_NULL(test, p);
+	for (i = 0; i < ARRAY_SIZE(want); i++) {
+		const struct icp_still_mode *mode =
+			icp_still_mode_find(want[i].width, want[i].height);
+		struct icp_bps_template *t = icp_bps_t_template(test, mode, 0x1000);
+
+		put_unaligned_le32(0, t->iq + BPS_IQ_LIN);
+		if (i)
+			put_unaligned_le32(0, t->iq + BPS_IQ_GTM);
+		p->valid = 0;
+		KUNIT_ASSERT_EQ(test, icp_bps_build(mode, t, p, &a, &b), 0);
+		/* 0x2268 is followed by 0x1a68: no run at 0x1868 */
+		KUNIT_EXPECT_EQ(test, le32_to_cpu(cdm[48 + 1]), 0x1a68);
+		KUNIT_EXPECT_EQ(test, le32_to_cpu(cdm[48 + 2]), 0x1000 + 46 + 16);
+		KUNIT_EXPECT_EQ(test, le32_to_cpu(f[51]), 767 << 12);
+		KUNIT_EXPECT_EQ(test, le32_to_cpu(cdm[768 / 4]), 0);
+		for (j = 0; j < ARRAY_SIZE(want[i].list) && want[i].list[j][0]; j++) {
+			KUNIT_EXPECT_EQ(test, le32_to_cpu(f[56 + 6 * j]),
+					a.cdm + ICP_BPS_DMI_AT + want[i].list[j][1]);
+			KUNIT_EXPECT_EQ(test, le32_to_cpu(f[58 + 6 * j]), want[i].list[j][0]);
+		}
+		KUNIT_EXPECT_EQ(test, le32_to_cpu(f[49]), j + 1);
+		KUNIT_EXPECT_EQ(test, le32_to_cpu(f[56 + 6 * j]), 0);
+		/* A caller's settings turn both on. */
+		p->valid = ICP_BPS_SET_LIN | ICP_BPS_SET_GTM;
+		KUNIT_ASSERT_EQ(test, icp_bps_build(mode, t, p, &a, &b), 0);
+		KUNIT_EXPECT_EQ(test, get_unaligned_le32(b.fw + ICP_BPS_IQ_AT + BPS_IQ_LIN), 1);
+		KUNIT_EXPECT_EQ(test, get_unaligned_le32(b.fw + ICP_BPS_IQ_AT + BPS_IQ_GTM), 1);
+		KUNIT_EXPECT_EQ(test, le32_to_cpu(f[49]), 8);
+		KUNIT_EXPECT_EQ(test, le32_to_cpu(cdm[48 + 1]), 0x1868);
+	}
+}
+
 static void icp_bps_stock_test(struct kunit *test)
 {
 	const struct icp_bps_golden *g;
@@ -364,14 +477,24 @@ static void icp_bps_stock_test(struct kunit *test)
 	}
 	g = (const void *)(fw->data + 8);
 
-	icp_bps_config_io(cfg);
 	for (i = 0; i < n; i++, g++) {
+		const struct icp_still_mode *mode;
+
 		memcpy(t, &g->tmpl, sizeof(*t));
-		KUNIT_EXPECT_EQ(test, icp_bps_template_check(t, sizeof(*t)), 0);
-		KUNIT_EXPECT_EQ(test, g->params.valid, ICP_BPS_SET_ALL);
+		mode = icp_still_mode_find(get_unaligned_le32(t->iq + BPS_IQ_SIZE),
+					   get_unaligned_le32(t->iq + BPS_IQ_SIZE + 4));
+		if (!mode) {
+			KUNIT_FAIL(test, "job %u: unknown picture size", i);
+			break;
+		}
+		icp_bps_config_io(mode, cfg);
+		KUNIT_EXPECT_EQ(test, icp_bps_template_check(mode, t, sizeof(*t)), 0);
+		/* Front and macro run without linearization, macro without GTM. */
+		KUNIT_EXPECT_EQ(test, g->params.valid | ICP_BPS_SET_LIN | ICP_BPS_SET_GTM,
+				ICP_BPS_SET_ALL);
 		icp_bps_t_poison(t, g->params.valid);
 		KUNIT_EXPECT_EQ(test,
-				icp_bps_build(t, &g->params, &g->addrs, &b), 0);
+				icp_bps_build(mode, t, &g->params, &g->addrs, &b), 0);
 		KUNIT_EXPECT_MEMEQ(test, cfg, g->config_io, sizeof(g->config_io));
 		KUNIT_EXPECT_MEMEQ(test, b.fw + ICP_BPS_FRAME_AT, g->frame,
 				   sizeof(g->frame));
@@ -382,18 +505,21 @@ static void icp_bps_stock_test(struct kunit *test)
 		KUNIT_EXPECT_MEMEQ(test, b.cdm + ICP_BPS_DMI_AT, g->dmi,
 				   sizeof(g->dmi));
 		for (j = 0, at = 0; j < ICP_BPS_NUM_DMI; j++) {
+			/* (the tables of a module that is off are zero in the blob) */
 			KUNIT_EXPECT_MEMEQ(test, b.lut + bps_dmi[j].at,
 					   g->lut + at, bps_dmi[j].bytes);
 			at += bps_dmi[j].bytes;
 		}
-		kunit_info(test, "stock job %u (request %u) compared\n", i,
-			   g->addrs.request_id);
+		kunit_info(test, "stock job %u (%ux%u, request %u) compared\n", i,
+			   mode->image[0].width, mode->image[0].height, g->addrs.request_id);
 	}
 	release_firmware(fw);
 }
 
 static struct kunit_case icp_bps_job_cases[] = {
 	KUNIT_CASE(icp_bps_structure_test),
+	KUNIT_CASE(icp_bps_modes_test),
+	KUNIT_CASE(icp_bps_modules_off_test),
 	KUNIT_CASE(icp_bps_reject_test),
 	KUNIT_CASE(icp_bps_pdpc_ratio_test),
 	KUNIT_CASE(icp_bps_gic_scale_test),

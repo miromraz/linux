@@ -13,6 +13,8 @@
 #include <linux/build_bug.h>
 #include <linux/errno.h>
 #include <linux/limits.h>
+#include <linux/math.h>
+#include <linux/minmax.h>
 #include <linux/mm.h>
 #include <linux/stddef.h>
 #include <linux/string.h>
@@ -44,8 +46,12 @@ static_assert(offsetof(struct icp_bps_params, gic_scale) == 3980);
 #define BPS_REG_CST		126
 #define BPS_REG_HNR		138
 #define BPS_REG_HNR_2		169
+#define BPS_IQ_LIN		44
 #define BPS_IQ_PDPC_CROSS	68
+#define BPS_IQ_SIZE		108
 #define BPS_IQ_DEMOSAIC		264
+#define BPS_IQ_GTM		420
+#define BPS_IQ_HNR		440
 
 /* Index of the first DMI entry of the patched LUTs */
 #define BPS_DMI_ABF		0
@@ -60,13 +66,27 @@ static_assert(offsetof(struct icp_bps_params, gic_scale) == 3980);
 #define BPS_CDM_DMI		0x01000000U
 #define BPS_CDM_DMI_NEXT	0x00210000U
 
+/* CDM program types with a DMI list; the other modules have registers only. */
+enum {
+	BPS_REGS_ONLY,
+	BPS_LIN = 1,
+	BPS_GIC = 3,
+	BPS_ABF,
+	BPS_LSC,
+	BPS_GTM,
+	BPS_GAMMA,
+	BPS_HNR,
+	BPS_PROGRAM_GENERIC = 20
+};
+
 static const struct {
 	u16 reg;
-	u16 words;
+	u8 words;
+	u8 type;
 } bps_reg_blocks[] = {
-	{ 0x2268, 46 }, { 0x1868, 16 }, { 0x1a68, 10 }, { 0x1aac, 3 },
-	{ 0x1a90, 7 }, { 0x2070, 22 }, { 0x2668, 7 }, { 0x2868, 4 },
-	{ 0x2878, 2 }, { 0x2e68, 9 }, { 0x3468, 12 }, { 0x3c68, 48 },
+	{ 0x2268, 46, BPS_ABF }, { 0x1868, 16, BPS_LIN }, { 0x1a68, 10 }, { 0x1aac, 3 },
+	{ 0x1a90, 7 }, { 0x2070, 22, BPS_GIC }, { 0x2668, 7, BPS_LSC }, { 0x2868, 4 },
+	{ 0x2878, 2 }, { 0x2e68, 9 }, { 0x3468, 12 }, { 0x3c68, 48, BPS_HNR },
 };
 
 static const struct {
@@ -92,16 +112,23 @@ static const struct {
 	u8 first;
 	u8 count;
 } bps_programs[] = {
-	{ 1, 4, 1 },	/* linearization */
-	{ 3, 5, 1 },	/* GIC */
-	{ 4, 0, 4 },	/* ABF */
-	{ 5, 6, 2 },	/* LSC */
-	{ 6, 8, 1 },	/* GTM */
-	{ 7, 9, 3 },	/* gamma */
-	{ 8, 12, 6 },	/* HNR */
+	{ BPS_LIN, 4, 1 }, { BPS_GIC, 5, 1 }, { BPS_ABF, 0, 4 }, { BPS_LSC, 6, 2 },
+	{ BPS_GTM, 8, 1 }, { BPS_GAMMA, 9, 3 }, { BPS_HNR, 12, 6 },
 };
 
-#define BPS_PROGRAM_GENERIC	20
+/* Stock leaves out the registers and tables of a module that is off. */
+static u32 bps_modules_on(const u8 *iq)
+{
+	u32 on = BIT(BPS_REGS_ONLY) | BIT(BPS_GIC) | BIT(BPS_ABF) | BIT(BPS_LSC) | BIT(BPS_GAMMA);
+
+	if (get_unaligned_le32(iq + BPS_IQ_LIN))
+		on |= BIT(BPS_LIN);
+	if (get_unaligned_le32(iq + BPS_IQ_GTM))
+		on |= BIT(BPS_GTM);
+	if (get_unaligned_le32(iq + BPS_IQ_HNR))
+		on |= BIT(BPS_HNR);
+	return on;
+}
 
 /*
  * One ABF register field: a member of struct icp_bps_abf and its place. The
@@ -243,46 +270,105 @@ static const u32 bps_hnr_config_mask[22] = {
 	0x3fff3fff, 0x0fffffff, 0x00007f0f, 0x0007ffff, 0x0003333f,
 };
 
-int icp_bps_template_check(const void *data, size_t size)
+#define ICP_STILL_FW(engine, size)	"qcom/sm7125/a52q-" engine "-still" size ".bin"
+
+/* Every number is from the CONFIG_IO of a stock photo with that camera. */
+const struct icp_still_mode icp_still_modes[ICP_STILL_NUM_MODES] = {
+	{	/* main */
+		.image = {
+			{ 4624, 3468, 5792, 3468 }, { 4624, 3468, 4624, 3468 },
+			{ 1156, 868, 4800, 436 }, { 290, 218, 1344, 112 }, { 74, 56, 384, 28 },
+		},
+		.bps_fw = ICP_STILL_FW("bps", ""), .ipe_fw = ICP_STILL_FW("ipe", ""),
+	}, {	/* ultra-wide */
+		.image = {
+			{ 4000, 3000, 5008, 3000 }, { 4000, 3000, 4000, 3000 },
+			{ 1000, 750, 4032, 376 }, { 250, 188, 1152, 96 }, { 64, 48, 384, 24 },
+		},
+		.bps_fw = ICP_STILL_FW("bps", "-4000x3000"),
+		.ipe_fw = ICP_STILL_FW("ipe", "-4000x3000"),
+	}, {	/* front */
+		.image = {
+			{ 3264, 2448, 4080, 2448 }, { 3264, 2448, 3264, 2448 },
+			{ 816, 612, 3264, 308 }, { 204, 154, 960, 80 }, { 52, 40, 384, 20 },
+		},
+		.rggb = true,
+		.bps_fw = ICP_STILL_FW("bps", "-3264x2448"),
+		.ipe_fw = ICP_STILL_FW("ipe", "-3264x2448"),
+	}, {	/* macro and depth */
+		.image = {
+			{ 2576, 1932, 3232, 1932 }, { 2576, 1932, 2576, 1932 },
+			{ 644, 484, 2688, 244 }, { 162, 122, 768, 64 }, { 42, 32, 192, 16 },
+		},
+		.bps_fw = ICP_STILL_FW("bps", "-2576x1932"),
+		.ipe_fw = ICP_STILL_FW("ipe", "-2576x1932"),
+	},
+};
+
+const struct icp_still_mode *icp_still_mode_find(u32 width, u32 height)
+{
+	unsigned int i;
+
+	for (i = 0; i < ICP_STILL_NUM_MODES; i++)
+		if (icp_still_modes[i].image[ICP_STILL_NV12].width == width &&
+		    icp_still_modes[i].image[ICP_STILL_NV12].height == height)
+			return &icp_still_modes[i];
+	return NULL;
+}
+
+const struct icp_still_mode *icp_still_mode_nearest(u32 width, u32 height, bool grbg, bool rggb)
+{
+	const struct icp_still_mode *best = &icp_still_modes[0];
+	u32 best_error = U32_MAX;
+	unsigned int i;
+
+	for (i = 0; i < ICP_STILL_NUM_MODES; i++) {
+		const struct icp_still_mode *mode = &icp_still_modes[i];
+		const struct icp_still_plane *size = &mode->image[ICP_STILL_NV12];
+		u32 error = abs_diff((u32)size->width, min(width, U16_MAX)) +
+			    abs_diff((u32)size->height, min(height, U16_MAX));
+
+		if ((mode->rggb ? rggb : grbg) && error < best_error) {
+			best = mode;
+			best_error = error;
+		}
+	}
+	return best;
+}
+
+int icp_bps_template_check(const struct icp_still_mode *mode, const void *data, size_t size)
 {
 	const struct icp_bps_template *t = data;
 
 	if (!data || size != sizeof(*t) ||
 	    le32_to_cpu(t->magic) != ICP_BPS_TEMPLATE_MAGIC ||
-	    le32_to_cpu(t->version) != ICP_BPS_TEMPLATE_VERSION)
+	    le32_to_cpu(t->version) != ICP_BPS_TEMPLATE_VERSION ||
+	    get_unaligned_le32(t->iq + BPS_IQ_SIZE) != mode->image[ICP_STILL_RAW].width ||
+	    get_unaligned_le32(t->iq + BPS_IQ_SIZE + 4) != mode->image[ICP_STILL_RAW].height)
 		return -EINVAL;
 	return 0;
 }
 
-void icp_bps_config_io(__le32 cfg[ICP_BPS_CONFIG_IO_WORDS])
+void icp_bps_config_io(const struct icp_still_mode *mode, __le32 cfg[ICP_BPS_CONFIG_IO_WORDS])
 {
 	/* 9 ImageDescriptors of 21 words: format, width, height, ..., planes */
-	static const struct {
-		u16 format, width, height, order, stride, rows, c_rows;
-	} port[] = {
-		{ 2, ICP_BPS_WIDTH, ICP_BPS_HEIGHT, 1,
-		  ICP_BPS_RAW_STRIDE, ICP_BPS_HEIGHT, 0 },
-		{ 20, ICP_BPS_WIDTH, ICP_BPS_HEIGHT, 0,
-		  ICP_BPS_FULL_STRIDE, ICP_BPS_HEIGHT, ICP_BPS_HEIGHT / 2 },
-		{ 10, 1156, 868, 0, ICP_BPS_DS4_STRIDE, 436, 0 },
-		{ 10, 290, 218, 0, ICP_BPS_DS16_STRIDE, 112, 0 },
-		{ 10, 74, 56, 0, ICP_BPS_DS64_STRIDE, 28, 0 },
-	};
+	static const u8 format[] = { 2, 20, 10, 10, 10 };
 	unsigned int i;
 
 	memset(cfg, 0, ICP_BPS_CONFIG_IO_WORDS * sizeof(*cfg));
-	for (i = 0; i < ARRAY_SIZE(port); i++) {
+	for (i = 0; i < ARRAY_SIZE(format); i++) {
+		const struct icp_still_plane *image = &mode->image[i];
 		__le32 *d = cfg + 21 * i;
 
-		d[0] = cpu_to_le32(port[i].format);
-		d[1] = cpu_to_le32(port[i].width);
-		d[2] = cpu_to_le32(port[i].height);
-		d[3] = cpu_to_le32(port[i].order);
-		d[13] = cpu_to_le32(port[i].stride);
-		d[14] = cpu_to_le32(port[i].rows);
-		if (port[i].c_rows) {
-			d[15] = cpu_to_le32(port[i].stride);
-			d[16] = cpu_to_le32(port[i].c_rows);
+		d[0] = cpu_to_le32(format[i]);
+		d[1] = cpu_to_le32(image->width);
+		d[2] = cpu_to_le32(image->height);
+		d[3] = cpu_to_le32(i == ICP_STILL_RAW && !mode->rggb);
+		d[13] = cpu_to_le32(image->stride);
+		d[14] = cpu_to_le32(image->rows);
+		if (i == ICP_STILL_NV12) {
+			d[15] = cpu_to_le32(image->stride);
+			d[16] = cpu_to_le32(image->rows / 2);
 		}
 	}
 }
@@ -484,13 +570,13 @@ static int bps_addr_check(u32 iova, u32 size)
 	return 0;
 }
 
-static int bps_addrs_check(const struct icp_bps_addrs *a)
+static int bps_addrs_check(const struct icp_still_mode *mode, const struct icp_bps_addrs *a)
 {
-	if (bps_addr_check(a->raw, ICP_BPS_RAW_SIZE) ||
-	    bps_addr_check(a->full, ICP_BPS_FULL_SIZE) ||
-	    bps_addr_check(a->ds4, ICP_BPS_DS4_SIZE) ||
-	    bps_addr_check(a->ds16, ICP_BPS_DS16_SIZE) ||
-	    bps_addr_check(a->ds64, ICP_BPS_DS64_SIZE) ||
+	if (bps_addr_check(a->raw, icp_still_size(mode, ICP_STILL_RAW)) ||
+	    bps_addr_check(a->full, icp_still_size(mode, ICP_STILL_NV12)) ||
+	    bps_addr_check(a->ds4, icp_still_size(mode, ICP_STILL_DS4)) ||
+	    bps_addr_check(a->ds16, icp_still_size(mode, ICP_STILL_DS16)) ||
+	    bps_addr_check(a->ds64, icp_still_size(mode, ICP_STILL_DS64)) ||
 	    bps_addr_check(a->fw, ICP_BPS_FW_SIZE) ||
 	    bps_addr_check(a->cdm, ICP_BPS_CDM_SIZE) ||
 	    bps_addr_check(a->lut, ICP_BPS_LUT_SIZE) ||
@@ -775,14 +861,14 @@ static void bps_pack_luts_more(u8 *lut, const struct icp_bps_params *p)
 	}
 }
 
-static void bps_frame(__le32 *f, const struct icp_bps_addrs *a)
+static void bps_frame(const struct icp_still_mode *mode, __le32 *f, const struct icp_bps_addrs *a)
 {
-	unsigned int i;
+	const struct icp_still_plane *nv12 = &mode->image[ICP_STILL_NV12];
 
 	memset(f, 0, ICP_BPS_FRAME_BYTES);
 	f[0] = cpu_to_le32(a->raw);
 	f[4] = cpu_to_le32(a->full);
-	f[5] = cpu_to_le32(a->full + ICP_BPS_FULL_STRIDE * ICP_BPS_HEIGHT);
+	f[5] = cpu_to_le32(a->full + nv12->stride * nv12->rows);
 	f[8] = cpu_to_le32(a->ds4);
 	f[12] = cpu_to_le32(a->ds16);
 	f[16] = cpu_to_le32(a->ds64);
@@ -793,40 +879,77 @@ static void bps_frame(__le32 *f, const struct icp_bps_addrs *a)
 	f[44] = cpu_to_le32(a->fw + ICP_BPS_FRAME_AT + 192);
 	f[45] = cpu_to_le32(a->request_id);
 	f[46] = cpu_to_le32(a->user_arg);
-	/* program array: u32 0, u32 count, 6-word entries */
-	f[49] = cpu_to_le32(ARRAY_SIZE(bps_programs) + 1);
-	f[50] = cpu_to_le32(a->cdm);
-	f[51] = cpu_to_le32((ICP_BPS_PROGRAM_BYTES - 1) << 12);
-	f[52] = cpu_to_le32(BPS_PROGRAM_GENERIC);
-	for (i = 0; i < ARRAY_SIZE(bps_programs); i++) {
-		__le32 *e = &f[56 + 6 * i];
+}
 
-		e[0] = cpu_to_le32(a->cdm + ICP_BPS_DMI_AT +
-				   12 * bps_programs[i].first);
-		e[1] = cpu_to_le32((12 * bps_programs[i].count - 1) << 12);
-		e[2] = cpu_to_le32(bps_programs[i].type);
+/* The program array of the frame: u32 0, u32 count, 6-word entries. */
+static void bps_add_program(__le32 *f, u8 type, u32 iova, u32 bytes)
+{
+	__le32 *e = &f[50 + 6 * le32_to_cpu(f[49])];
+
+	e[0] = cpu_to_le32(iova);
+	e[1] = cpu_to_le32((bytes - 1) << 12);
+	e[2] = cpu_to_le32(type);
+	le32_add_cpu(&f[49], 1);
+}
+
+/* The CDM programs: the registers, then one DMI list per module. */
+static void bps_program(__le32 *f, __le32 *cdm, const u32 *regs, u32 on,
+			const struct icp_bps_addrs *addrs)
+{
+	__le32 *first = cdm + ICP_BPS_DMI_AT / 4, *dmi = first, *p = cdm;
+	u32 list[ICP_BPS_NUM_DMI];
+	unsigned int i, j;
+	u32 skip = 0;
+
+	for (i = 0; i < ARRAY_SIZE(bps_reg_blocks); regs += bps_reg_blocks[i++].words) {
+		if (!(on & BIT(bps_reg_blocks[i].type)))
+			continue;
+		*p++ = cpu_to_le32(BPS_CDM_REG_CONT | bps_reg_blocks[i].words);
+		*p++ = cpu_to_le32(bps_reg_blocks[i].reg);
+		for (j = 0; j < bps_reg_blocks[i].words; j++)
+			*p++ = cpu_to_le32(regs[j]);
 	}
+	for (i = 0; i < ARRAY_SIZE(bps_programs); i++)
+		if (!(on & BIT(bps_programs[i].type)))
+			skip |= GENMASK(bps_programs[i].first + bps_programs[i].count - 1,
+					bps_programs[i].first);
+	for (i = 0; i < ICP_BPS_NUM_DMI; i++) {
+		list[i] = addrs->cdm + (u32)((dmi - cdm) * sizeof(*dmi));
+		if (skip & BIT(i))
+			continue;
+		*dmi = cpu_to_le32(BPS_CDM_DMI | (dmi != first ? BPS_CDM_DMI_NEXT : 0) |
+				   (bps_dmi[i].bytes - 1));
+		dmi[1] = cpu_to_le32(addrs->lut + bps_dmi[i].at);
+		dmi[2] = cpu_to_le32((u32)bps_dmi[i].sel << 24 | bps_dmi[i].cfg);
+		dmi += 3;
+	}
+	bps_add_program(f, BPS_PROGRAM_GENERIC, addrs->cdm, (p - cdm) * sizeof(*p));
+	for (i = 0; i < ARRAY_SIZE(bps_programs); i++)
+		if (on & BIT(bps_programs[i].type))
+			bps_add_program(f, bps_programs[i].type, list[bps_programs[i].first],
+					12 * bps_programs[i].count);
 }
 
 /* Writes nothing on error. */
-int icp_bps_build(const struct icp_bps_template *tmpl,
+int icp_bps_build(const struct icp_still_mode *mode,
+		  const struct icp_bps_template *tmpl,
 		  const struct icp_bps_params *params,
 		  const struct icp_bps_addrs *addrs,
 		  const struct icp_bps_buffers *out)
 {
 	u32 regs[ICP_BPS_REG_WORDS];
 	u8 *fw, *lut;
-	__le32 *cdm, *dmi;
-	unsigned int i, n, at;
+	__le32 *cdm;
+	unsigned int i, at;
 	int ret;
 
-	if (!tmpl || !params || !addrs || !out || !out->fw || !out->cdm ||
+	if (!mode || !tmpl || !params || !addrs || !out || !out->fw || !out->cdm ||
 	    !out->lut)
 		return -EINVAL;
 	ret = icp_bps_params_check(params);
 	if (ret)
 		return ret;
-	ret = bps_addrs_check(addrs);
+	ret = bps_addrs_check(mode, addrs);
 	if (ret)
 		return ret;
 
@@ -835,7 +958,7 @@ int icp_bps_build(const struct icp_bps_template *tmpl,
 	lut = out->lut;
 
 	memcpy(fw, tmpl->striping, ICP_BPS_STRIPE_BYTES);
-	bps_frame((__le32 *)(fw + ICP_BPS_FRAME_AT), addrs);
+	bps_frame(mode, (__le32 *)(fw + ICP_BPS_FRAME_AT), addrs);
 	memcpy(fw + ICP_BPS_IQ_AT, tmpl->iq, ICP_BPS_IQ_BYTES);
 	if (params->valid & ICP_BPS_SET_DEMOSAIC) {
 		const struct icp_bps_demosaic *d = &params->demosaic;
@@ -850,30 +973,26 @@ int icp_bps_build(const struct icp_bps_template *tmpl,
 	if (params->valid & ICP_BPS_SET_PDPC)
 		put_unaligned_le32(params->pdpc.cross,
 				   fw + ICP_BPS_IQ_AT + BPS_IQ_PDPC_CROSS);
+	/*
+	 * Off in stock photos of the front camera (linearization) and the macro
+	 * camera (both), and so in their templates.
+	 */
+	if (params->valid & ICP_BPS_SET_LIN)
+		put_unaligned_le32(1, fw + ICP_BPS_IQ_AT + BPS_IQ_LIN);
+	if (params->valid & ICP_BPS_SET_GTM)
+		put_unaligned_le32(1, fw + ICP_BPS_IQ_AT + BPS_IQ_GTM);
 
 	for (i = 0; i < ICP_BPS_REG_WORDS; i++)
 		regs[i] = le32_to_cpu(tmpl->regs[i]);
 	bps_pack_regs(regs, params);
 	bps_pack_regs_more(regs, params);
 	memset(cdm, 0, ICP_BPS_CDM_SIZE);
-	for (i = 0, n = 0, at = 0; i < ARRAY_SIZE(bps_reg_blocks); i++) {
-		unsigned int j;
-
-		cdm[at++] = cpu_to_le32(BPS_CDM_REG_CONT | bps_reg_blocks[i].words);
-		cdm[at++] = cpu_to_le32(bps_reg_blocks[i].reg);
-		for (j = 0; j < bps_reg_blocks[i].words; j++)
-			cdm[at++] = cpu_to_le32(regs[n++]);
-	}
+	bps_program(fw + ICP_BPS_FRAME_AT, cdm, regs, bps_modules_on(fw + ICP_BPS_IQ_AT), addrs);
 
 	memset(lut, 0, ICP_BPS_LUT_SIZE);
-	dmi = cdm + ICP_BPS_DMI_AT / 4;
 	for (i = 0, at = 0; i < ICP_BPS_NUM_DMI; i++) {
 		memcpy(lut + bps_dmi[i].at, tmpl->lut + at, bps_dmi[i].bytes);
 		at += bps_dmi[i].bytes;
-		*dmi++ = cpu_to_le32(BPS_CDM_DMI | (i ? BPS_CDM_DMI_NEXT : 0) |
-				     (bps_dmi[i].bytes - 1));
-		*dmi++ = cpu_to_le32(addrs->lut + bps_dmi[i].at);
-		*dmi++ = cpu_to_le32((u32)bps_dmi[i].sel << 24 | bps_dmi[i].cfg);
 	}
 	bps_pack_luts(lut, params);
 	bps_pack_luts_more(lut, params);
