@@ -823,6 +823,9 @@
 		/* The driver picks its register tables off this, not the clock. */
 		clock-frequency = <24000000>;
 
+		/* CAMCC_MCLK does not toggle while this is off. */
+		power-domains = <&camcc TITAN_TOP_GDSC>;
+
 		reset-gpios = <&tlmm 43 GPIO_ACTIVE_LOW>;
 
 		pinctrl-names = "default";
@@ -898,6 +901,9 @@
 		 * exactly.
 		 */
 		assigned-clock-rates = <19200000>;
+
+		/* CAMCC_MCLK does not toggle while this is off. */
+		power-domains = <&camcc TITAN_TOP_GDSC>;
 
 		reset-gpios = <&tlmm 68 GPIO_ACTIVE_LOW>;
 
