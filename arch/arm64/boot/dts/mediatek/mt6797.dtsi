@@ -365,7 +365,8 @@
 		 */
 		spm_pcm_memory: spm-pcm-memory {
 			compatible = "shared-dma-pool";
-			size = <0 0x2000>;
+			/* the suspend program and the VCORE scaling program */
+			size = <0 0x4000>;
 			alignment = <0 0x10000>;
 			alloc-ranges = <0 0x40000000 0 0x80000000>;
 			no-map;
