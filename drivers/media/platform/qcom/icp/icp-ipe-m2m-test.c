@@ -396,11 +396,41 @@ static void ipe_t_build(struct kunit *test, struct icp_m2m_ctx *ctx,
 	};
 	struct icp_ipe_frame_buffers buffers = *b;
 
+	if (!config.tf_enable) {
+		memset(buffers.reference_input, 0, sizeof(buffers.reference_input));
+		memset(buffers.reference_output, 0, sizeof(buffers.reference_output));
+	}
 	KUNIT_ASSERT_EQ(test, icp_ipe_frame_build(&config, &requirements, &buffers,
 						  &ctx->iq, 1, 0), 0);
 	KUNIT_EXPECT_EQ(test, icp_ipe_frame_validate(&config, &requirements, &buffers,
 						     &ctx->iq), 0);
 	ipe_t_decode(test, &buffers, e);
+}
+
+/* Set one block of control records, each through its validator. */
+static const u8 *ipe_t_apply(struct kunit *test, struct icp_m2m_ctx *ctx, const u8 *p)
+{
+	const u8 *end = p + 4 + get_unaligned_le32(p);
+
+	for (p += 4; p < end;) {
+		struct v4l2_ctrl *ctrl = ipe_m2m_find(ctx, get_unaligned_le32(p));
+		u32 bytes = get_unaligned_le32(p + 4);
+		void *value = kunit_kmalloc(test, bytes, GFP_KERNEL);
+
+		KUNIT_ASSERT_NOT_NULL(test, ctrl);
+		KUNIT_ASSERT_NOT_NULL(test, value);
+		KUNIT_ASSERT_EQ(test, bytes, ctrl->elems * ctrl->elem_size);
+		memcpy(value, p + 8, bytes);
+		if (ctrl->type == V4L2_CTRL_TYPE_BITMASK)
+			KUNIT_ASSERT_EQ(test, v4l2_ctrl_s_ctrl(ctrl, *(u32 *)value), 0);
+		else
+			KUNIT_ASSERT_EQ_MSG(test,
+					    v4l2_ctrl_s_ctrl_compound(ctrl, ctrl->type, value), 0,
+					    "control %s", ctrl->name);
+		kunit_kfree(test, value);
+		p += 8 + bytes;
+	}
+	return p;
 }
 
 static void ipe_m2m_stock(struct kunit *test)
@@ -438,27 +468,7 @@ static void ipe_m2m_stock(struct kunit *test)
 	for (still = 0; still < n; still++) {
 		struct icp_m2m_ctx *ctx = ipe_m2m_ctx(test);
 		unsigned int i, records, regs = 0, dmis = 0, anr_words[4] = {};
-		const u8 *ctrls_end;
-
-		ctrls_end = p + 4 + get_unaligned_le32(p);
-		for (p += 4; p < ctrls_end;) {
-			struct v4l2_ctrl *ctrl = ipe_m2m_find(ctx, get_unaligned_le32(p));
-			u32 bytes = get_unaligned_le32(p + 4);
-			void *value = kunit_kmalloc(test, bytes, GFP_KERNEL);
-
-			KUNIT_ASSERT_NOT_NULL(test, ctrl);
-			KUNIT_ASSERT_NOT_NULL(test, value);
-			memcpy(value, p + 8, bytes);
-			KUNIT_ASSERT_EQ(test, bytes, ctrl->elems * ctrl->elem_size);
-			if (ctrl->type == V4L2_CTRL_TYPE_BITMASK)
-				KUNIT_ASSERT_EQ(test, v4l2_ctrl_s_ctrl(ctrl, *(u32 *)value), 0);
-			else
-				KUNIT_ASSERT_EQ_MSG(test,
-						    v4l2_ctrl_s_ctrl_compound(ctrl, ctrl->type,
-									      value),
-						    0, "control %s", ctrl->name);
-			p += 8 + bytes;
-		}
+		p = ipe_t_apply(test, ctx, p);
 		ipe_t_build(test, ctx, b, e);
 
 		records = get_unaligned_le32(p);
@@ -526,6 +536,17 @@ static void ipe_m2m_stock(struct kunit *test)
 			}
 		}
 		kunit_info(test, "stock still %u: %u registers, %u tables\n", still, regs, dmis);
+		v4l2_ctrl_handler_free(&ctx->ctrls);
+	}
+	/* The node's own payloads must be accepted and make a valid frame. */
+	n = get_unaligned_le32(p);
+	p += 4;
+	for (still = 0; still < n; still++) {
+		struct icp_m2m_ctx *ctx = ipe_m2m_ctx(test);
+
+		p = ipe_t_apply(test, ctx, p);
+		ipe_t_build(test, ctx, b, e);
+		KUNIT_EXPECT_EQ_MSG(test, e->dmis, 40, "runtime shot %u", still);
 		v4l2_ctrl_handler_free(&ctx->ctrls);
 	}
 	KUNIT_EXPECT_PTR_EQ(test, p, end);
