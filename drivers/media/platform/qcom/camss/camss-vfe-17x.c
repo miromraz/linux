@@ -396,6 +396,7 @@ MODULE_PARM_DESC(titan170_cpu_latency_us,
 #define VFE_BHIST_COUNT		0xbe8
 #define		WM_CFG_LINE_MODE_EN	(1 << WM_CFG_EN)
 
+#define		PACKER_FMT_PLAIN_16_16BPP	(0x5)
 #define		PACKER_FMT_PLAIN_8_LSB_MSB_10	(0xe)
 #define VFE_BUS_WM_BURST_LIMIT(n)		(0x225c + (n) * 0x100)
 
@@ -1403,7 +1404,12 @@ static void vfe_rs_config(struct vfe_device *vfe)
 	writel_relaxed(grid[1], vfe->base + 0xbf0);
 	writel_relaxed(grid[2], vfe->base + 0xbf4);
 	vfe_pix_wm_config(vfe, VFE_RS_WM, 0, 0, VFE_RS_DMA_SIZE);
-	writel_relaxed(0xa, vfe->base + VFE_BUS_WM_PACKER_CFG(VFE_RS_WM));
+	/*
+	 * Stock acquires this port as PLAIN16_16. The PLAIN64 packer of the
+	 * other statistics writes 8 bytes per sum: 110976 instead of 27744.
+	 */
+	writel_relaxed(PACKER_FMT_PLAIN_16_16BPP,
+		       vfe->base + VFE_BUS_WM_PACKER_CFG(VFE_RS_WM));
 	writel_relaxed(VFE_RS_DMA_SIZE,
 		       vfe->base + VFE_BUS_WM_FRAME_INC(VFE_RS_WM));
 }

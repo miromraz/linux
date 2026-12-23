@@ -140,9 +140,43 @@ static void pix_ds_per_stream(struct kunit *test)
 	camss_titan170_pix = pix;
 }
 
+/* Bytes per element a frame mode write master's packer puts in memory */
+static u32 pix_packer_bytes(struct vfe_device *vfe, u8 wm)
+{
+	switch (readl(vfe->base + VFE_BUS_WM_PACKER_CFG(wm))) {
+	case PACKER_FMT_PLAIN_16_16BPP:
+		return 2;
+	case 0xa: /* PLAIN64 */
+		return 8;
+	}
+	return U32_MAX;
+}
+
+/* What a statistics engine writes per frame stays inside its DMA area */
+static void pix_stats_dma_fit(struct kunit *test)
+{
+	struct vfe_device *vfe = kunit_kzalloc(test, sizeof(*vfe), GFP_KERNEL);
+
+	KUNIT_ASSERT_NOT_NULL(test, vfe);
+	vfe->base = (void __iomem *)kunit_kzalloc(test, SZ_64K, GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, (void __force *)vfe->base);
+
+	/* one 16-bit sum per region; the copy reads them as packed __le16 */
+	vfe_rs_config(vfe);
+	KUNIT_EXPECT_EQ(test, pix_packer_bytes(vfe, VFE_RS_WM), sizeof(__le16));
+	KUNIT_EXPECT_LE(test, VFE_RS_COLS * VFE_RS_ROWS * pix_packer_bytes(vfe, VFE_RS_WM),
+			VFE_RS_DMA_SIZE);
+	/* a 64-bit tag, then four 64-bit words per region */
+	vfe_bf_config(vfe);
+	KUNIT_EXPECT_EQ(test, pix_packer_bytes(vfe, VFE_BF_WM), sizeof(__le64));
+	KUNIT_EXPECT_LE(test, (1 + VFE_BF_REGIONS * 4) * pix_packer_bytes(vfe, VFE_BF_WM),
+			VFE_BF_DMA_SIZE);
+}
+
 static struct kunit_case pix_direct_cases[] = {
 	KUNIT_CASE(pix_direct_slots),
 	KUNIT_CASE(pix_ds_per_stream),
+	KUNIT_CASE(pix_stats_dma_fit),
 	{}
 };
 
