@@ -80,16 +80,37 @@ static const struct icp_config_buffer_ops icp_session_test_buffer_ops = {
 };
 
 /* Read actual published ring commands and feed independent Pixel wire replies. */
+/* Record one region of a MAP or UNMAP command; false when it is malformed. */
+static bool icp_session_test_map(struct icp_session_test_context *ctx, u32 opcode,
+				 u32 iova, u32 size)
+{
+	if (iova < ICP_IMAGE_IOVA || iova % PAGE_SIZE || !size || size % PAGE_SIZE ||
+	    (u64)iova + size > (u64)ICP_IMAGE_IOVA + ICP_IMAGE_SIZE)
+		return false;
+	if (opcode == ICP_HFI_OP_MEM_MAP) {
+		if (ctx->maps == ARRAY_SIZE(ctx->map_iova))
+			return false;
+		ctx->map_iova[ctx->maps] = iova;
+		ctx->map_size[ctx->maps++] = size;
+	} else {
+		if (ctx->unmaps == ARRAY_SIZE(ctx->unmap_iova))
+			return false;
+		ctx->unmap_iova[ctx->unmaps] = iova;
+		ctx->unmap_size[ctx->unmaps++] = size;
+	}
+	return true;
+}
+
 static int icp_session_test_responder(void *data)
 {
 	struct icp_session_test_context *ctx = data;
 	struct icp_a5 *icp = &ctx->icp;
-	__le32 command[32];
+	__le32 command[9 + ICP_HFI_MEM_MAP_WORDS(ICP_IPE_JOB_MAX_REGIONS)];
 	u8 reply[72];
 	u32 type, opcode, bytes, reply_type;
 	u64 cookie1, cookie2;
 	bool async;
-	int words;
+	int words, i;
 
 	while (!kthread_should_stop()) {
 		if (READ_ONCE(ctx->ring_full)) {
@@ -205,25 +226,14 @@ static int icp_session_test_responder(void *data)
 					goto bad_command;
 				reply_type = ICP_HFI_MSG_IPEBPS_ASYNC_DIRECT_ACK;
 				if (opcode == ICP_HFI_OP_MEM_MAP || opcode == ICP_HFI_OP_MEM_UNMAP) {
-					if (words != 14 || command[9] || command[10] ||
-					    le32_to_cpu(command[11]) != 1 ||
-					    le32_to_cpu(command[12]) < ICP_IMAGE_IOVA ||
-					    le32_to_cpu(command[12]) % PAGE_SIZE || !command[13] ||
-					    le32_to_cpu(command[13]) % PAGE_SIZE ||
-					    (u64)le32_to_cpu(command[12]) + le32_to_cpu(command[13]) >
-					    (u64)ICP_IMAGE_IOVA + ICP_IMAGE_SIZE)
+					if (words < 14 || command[9] || command[10] ||
+					    words != 12 + 2 * le32_to_cpu(command[11]))
 						goto bad_command;
-					if (opcode == ICP_HFI_OP_MEM_MAP) {
-						if (ctx->maps == ARRAY_SIZE(ctx->map_iova))
+					for (i = 12; i < words; i += 2)
+						if (!icp_session_test_map(ctx, opcode,
+									  le32_to_cpu(command[i]),
+									  le32_to_cpu(command[i + 1])))
 							goto bad_command;
-						ctx->map_iova[ctx->maps] = le32_to_cpu(command[12]);
-						ctx->map_size[ctx->maps++] = le32_to_cpu(command[13]);
-					} else {
-						if (ctx->unmaps == ARRAY_SIZE(ctx->unmap_iova))
-							goto bad_command;
-						ctx->unmap_iova[ctx->unmaps] = le32_to_cpu(command[12]);
-						ctx->unmap_size[ctx->unmaps++] = le32_to_cpu(command[13]);
-					}
 					bytes = 44;
 				} else if (opcode == ICP_HFI_OP_IPE_ABORT ||
 					   opcode == ICP_HFI_OP_BPS_ABORT) {
@@ -1432,13 +1442,14 @@ static void icp_process_roundtrip_with_stale_frame(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, ctx->unmaps, 7);
 	KUNIT_EXPECT_EQ(test, ctx->work_allocations, 5);
 	KUNIT_EXPECT_EQ(test, ctx->work_frees, 5);
-	KUNIT_EXPECT_EQ(test, ctx->commands, 22);
-	KUNIT_EXPECT_EQ(test, ctx->opcodes[14], ICP_HFI_OP_IPE_FRAME_PROCESS);
+	/* One command maps all extents of a job, one unmaps them. */
+	KUNIT_EXPECT_EQ(test, ctx->commands, 10);
+	KUNIT_EXPECT_EQ(test, ctx->opcodes[7], ICP_HFI_OP_MEM_MAP);
+	KUNIT_EXPECT_EQ(test, ctx->opcodes[8], ICP_HFI_OP_IPE_FRAME_PROCESS);
+	KUNIT_EXPECT_EQ(test, ctx->opcodes[9], ICP_HFI_OP_MEM_UNMAP);
 	for (i = 0; i < 7; i++) {
-		KUNIT_EXPECT_EQ(test, ctx->opcodes[7 + i], ICP_HFI_OP_MEM_MAP);
-		KUNIT_EXPECT_EQ(test, ctx->opcodes[15 + i], ICP_HFI_OP_MEM_UNMAP);
-		KUNIT_EXPECT_EQ(test, ctx->unmap_iova[i], ctx->map_iova[7 - i]);
-		KUNIT_EXPECT_EQ(test, ctx->unmap_size[i], ctx->map_size[7 - i]);
+		KUNIT_EXPECT_EQ(test, ctx->unmap_iova[i], ctx->map_iova[1 + i]);
+		KUNIT_EXPECT_EQ(test, ctx->unmap_size[i], ctx->map_size[1 + i]);
 	}
 	for (i = 0; i < 2; i++) {
 		KUNIT_EXPECT_EQ(test, ctx->image[i].mapped, 1);
@@ -1450,9 +1461,9 @@ static void icp_process_roundtrip_with_stale_frame(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, ctx->image[1].released, 1);
 	KUNIT_EXPECT_EQ(test, icp_ipe_session_destroy(session), 0);
 	KUNIT_EXPECT_EQ(test, ctx->unmaps, 8);
-	KUNIT_EXPECT_EQ(test, ctx->opcodes[22], ICP_HFI_OP_IPE_ABORT);
-	KUNIT_EXPECT_EQ(test, ctx->opcodes[23], ICP_HFI_OP_MEM_UNMAP);
-	KUNIT_EXPECT_EQ(test, ctx->opcodes[24], ICP_HFI_OP_IPE_DESTROY);
+	KUNIT_EXPECT_EQ(test, ctx->opcodes[10], ICP_HFI_OP_IPE_ABORT);
+	KUNIT_EXPECT_EQ(test, ctx->opcodes[11], ICP_HFI_OP_MEM_UNMAP);
+	KUNIT_EXPECT_EQ(test, ctx->opcodes[12], ICP_HFI_OP_IPE_DESTROY);
 	KUNIT_EXPECT_EQ(test, ctx->dma_error, 0);
 	KUNIT_EXPECT_EQ(test, ctx->responder_error, 0);
 }

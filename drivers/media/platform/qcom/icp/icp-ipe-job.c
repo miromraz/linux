@@ -521,10 +521,6 @@ int icp_ipe_job_prepare_cached(struct device *dma_dev,
 				  job->iq_enabled ? &job->iq : NULL, request_id, user_arg);
 	if (ret)
 		goto fail;
-	ret = icp_ipe_frame_validate(config, requirements, &job->buffers,
-				     job->iq_enabled ? &job->iq : NULL);
-	if (ret)
-		goto fail;
 	*out = job;
 	return 0;
 fail:

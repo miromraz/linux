@@ -235,6 +235,9 @@ struct icp_hfi_mem_map {
 	__le32 length;
 } __packed;
 
+/* The firmware takes any number of start and length pairs in one command. */
+#define ICP_HFI_MEM_MAP_WORDS(count)	(3 + 2 * (count))
+
 struct icp_hfi_mem_map_done {
 	/* MAP/UNMAP emit these allocated bytes without initializing them. */
 	__le32 unused[3];

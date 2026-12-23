@@ -884,7 +884,8 @@ static int icp_session_command(struct icp_ipe_session *session, u32 opcode,
 			       struct icp_hfi_session_result *result)
 {
 	struct icp_a5 *icp = session->icp;
-	__le32 packet[14];
+	/* The async header, one handle and the longest payload: a job's regions. */
+	__le32 packet[9 + ICP_HFI_MEM_MAP_WORDS(ICP_IPE_JOB_MAX_REGIONS)];
 	u32 command_type, reply_type;
 	bool indirect;
 	u64 cookie;
@@ -1199,25 +1200,27 @@ unlock:
 static int icp_session_job_map(struct icp_ipe_session *session, bool map)
 {
 	const struct icp_ipe_job_region *regions;
-	unsigned int count, index;
+	/* struct icp_hfi_mem_map, with one start and length per region. */
+	__le32 regions_map[ICP_HFI_MEM_MAP_WORDS(ICP_IPE_JOB_MAX_REGIONS)] = {};
+	unsigned int count, i;
 	int ret;
 
 	regions = icp_ipe_job_regions(session->job, &count);
-	while (map ? session->job_mapped < count : session->job_mapped) {
-		struct icp_hfi_mem_map region = { .count = cpu_to_le32(1) };
-
-		index = map ? session->job_mapped++ : session->job_mapped - 1;
-		region.start = cpu_to_le32(regions[index].iova);
-		region.length = cpu_to_le32(regions[index].size);
-		/* A lost MAP reply still leaves this extent potentially FW-owned. */
-		ret = icp_session_command(session, map ? ICP_HFI_OP_MEM_MAP : ICP_HFI_OP_MEM_UNMAP,
-					   &region, sizeof(region), NULL);
-		if (ret)
-			return ret;
-		if (!map)
-			session->job_mapped--;
+	if (!map && !session->job_mapped)
+		return 0;
+	regions_map[2] = cpu_to_le32(count);
+	for (i = 0; i < count; i++) {
+		regions_map[3 + 2 * i] = cpu_to_le32(regions[i].iova);
+		regions_map[4 + 2 * i] = cpu_to_le32(regions[i].size);
 	}
-	return 0;
+	/* A lost MAP reply still leaves these extents potentially FW-owned. */
+	if (map)
+		session->job_mapped = count;
+	ret = icp_session_command(session, map ? ICP_HFI_OP_MEM_MAP : ICP_HFI_OP_MEM_UNMAP,
+				  regions_map, ICP_HFI_MEM_MAP_WORDS(count) * sizeof(__le32), NULL);
+	if (!ret && !map)
+		session->job_mapped = 0;
+	return ret;
 }
 
 int icp_ipe_session_process_keep(struct icp_ipe_session *session, struct dma_buf *input,
