@@ -20,18 +20,13 @@
  *
  * MediaTek's kernel wraps every write to this block in a hardware semaphore of
  * the CPU DVFS processor (0x11015440 for the kernel, +4 for the processor's own
- * firmware, +8 for the secure firmware). This driver does not take it, because
- * nobody else writes these registers while it is bound:
- *
- * - the DVFS processor runs only firmware that the kernel loads, and none is;
- * - the secure firmware takes the semaphore to switch the Cortex-A72 mux when
- *   it powers that cluster on or off. The cluster is powered once, by CPU_ON
- *   during SMP bring-up, before this driver probes, and stays on;
- * - the iDVFS call that sets the Cortex-A72 PLL runs under the clock framework's
- *   prepare lock, like every rate and parent change made here.
- *
- * Loading DVFS firmware or taking the Cortex-A72 cluster down at runtime makes
- * the semaphore necessary.
+ * firmware, +8 for the secure firmware). Of the registers used here only the
+ * mux register is shared: the secure firmware switches the Cortex-A72 mux, with
+ * the semaphore held, when it powers that cluster on or off for CPU hotplug.
+ * Another CPU may switch one of the other muxes at that time, so take the
+ * semaphore for every access to the mux register. The PLL registers have no
+ * other user: the DVFS processor runs only firmware that the kernel loads, and
+ * none is.
  */
 
 #include <dt-bindings/clock/mt6797-clk.h>
@@ -42,8 +37,11 @@
 #include <linux/io.h>
 #include <linux/module.h>
 #include <linux/platform_device.h>
+#include <linux/mfd/syscon.h>
 #include <linux/slab.h>
+#include <linux/of_address.h>
 #include <linux/soc/mediatek/mtk_sip_svc.h>
+#include <linux/regmap.h>
 #include <linux/units.h>
 
 #include "clk-cpumux.h"
@@ -65,6 +63,110 @@
 
 /*
  * Program the post divider, pcw and the change bit of an ARMPLL in a single
+/*
+ * CPU DVFS processor: the slot of the kernel in hardware semaphore 3. Writing 1
+ * takes a free semaphore and gives back one that is held. The first register
+ * enables writes to the block.
+ */
+#define DVFSP_POWERON_CONFIG_EN	0x000
+#define DVFSP_REGWR_EN		0x0b160001
+#define DVFSP_SEMA3_M0		0x440
+#define DVFSP_SEMA_TIMEOUT_US	2000
+
+/* Never freed: the syscon list has no way to remove a regmap. */
+static struct {
+	void __iomem *base;
+	spinlock_t lock;
+	unsigned long flags;
+} mcu_sema;
+
+static void mt6797_mcu_sema_lock(void *unused)
+{
+	unsigned long flags;
+	unsigned int i;
+
+	spin_lock_irqsave(&mcu_sema.lock, flags);
+	mcu_sema.flags = flags;
+
+	writel(DVFSP_REGWR_EN, mcu_sema.base + DVFSP_POWERON_CONFIG_EN);
+	for (i = 0; i < DVFSP_SEMA_TIMEOUT_US / 10; i++) {
+		writel(1, mcu_sema.base + DVFSP_SEMA3_M0);
+		if (readl(mcu_sema.base + DVFSP_SEMA3_M0) & BIT(0))
+			return;
+		udelay(10);
+	}
+	/* The firmware needs a few microseconds. Go on as without it. */
+	WARN_ONCE(1, "mt6797-mcu: hardware semaphore is stuck\n");
+}
+
+static void mt6797_mcu_sema_unlock(void *unused)
+{
+	/* A read right after a write may return the old value, see below. */
+	ndelay(200);
+	if (readl(mcu_sema.base + DVFSP_SEMA3_M0) & BIT(0))
+		writel(1, mcu_sema.base + DVFSP_SEMA3_M0);
+	spin_unlock_irqrestore(&mcu_sema.lock, mcu_sema.flags);
+}
+
+/* Let the muxes, which look this regmap up, access it under the semaphore. */
+static int mt6797_mcu_sema_init(struct platform_device *pdev)
+{
+	static const struct regmap_config config = {
+		.name = "mcumixed",
+		.reg_bits = 32,
+		.val_bits = 32,
+		.reg_stride = 4,
+		.max_register = 0xffc,
+		.lock = mt6797_mcu_sema_lock,
+		.unlock = mt6797_mcu_sema_unlock,
+	};
+	struct resource *res;
+	struct regmap *map;
+	void __iomem *base;
+	struct clk *clk;
+	int ret;
+
+	/* a device tree without it has no Cortex-A72 power sequencer either */
+	res = platform_get_resource(pdev, IORESOURCE_MEM, 1);
+	if (!res)
+		return 0;
+
+	clk = devm_clk_get_enabled(&pdev->dev, "dvfsp");
+	if (IS_ERR(clk))
+		return PTR_ERR(clk);
+	if (mcu_sema.base)
+		return 0;
+
+	base = of_iomap(pdev->dev.of_node, 0);
+	/* shared with the other users of the semaphores, so not requested */
+	mcu_sema.base = ioremap(res->start, resource_size(res));
+	if (!base || !mcu_sema.base) {
+		ret = -ENOMEM;
+		goto unmap;
+	}
+	spin_lock_init(&mcu_sema.lock);
+
+	map = regmap_init_mmio(NULL, base, &config);
+	if (IS_ERR(map)) {
+		ret = PTR_ERR(map);
+		goto unmap;
+	}
+	ret = of_syscon_register_regmap(pdev->dev.of_node, map);
+	if (!ret) {
+		__module_get(THIS_MODULE);
+		return 0;
+	}
+
+	regmap_exit(map);
+unmap:
+	if (mcu_sema.base)
+		iounmap(mcu_sema.base);
+	mcu_sema.base = NULL;
+	if (base)
+		iounmap(base);
+	return ret;
+}
+
  * write. The generic mtk_pll_set_rate_regs() writes the new pcw and then does
  * readl(CON1) | CHG; on MCUMIXED that read can return the stale value (the
  * vendor wraps every 0x1001Axxx write with ndelay(200), see
@@ -379,3 +481,7 @@ module_platform_driver(clk_mt6797_mcu_drv);
 
 MODULE_DESCRIPTION("MediaTek MT6797 MCUMIXED clock driver");
 MODULE_LICENSE("GPL");
+	ret = mt6797_mcu_sema_init(pdev);
+	if (ret)
+		return dev_err_probe(&pdev->dev, ret, "no semaphore\n");
+
