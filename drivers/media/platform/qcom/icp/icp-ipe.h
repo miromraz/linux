@@ -12,6 +12,11 @@
 #define ICP_IPE_NUM_PLANES		2
 #define ICP_IPE_MAX_BATCH		16
 #define ICP_IPE_INPUT_FULL		0
+/* DS4, DS16 and DS64 inputs (BPS pyramid, PD10) and the full-size video output of a still. */
+#define ICP_IPE_INPUT_DS4		1
+#define ICP_IPE_OUTPUT_VIDEO		9
+#define ICP_IPE_NUM_DS			3
+#define ICP_IPE_FORMAT_PD10		10
 #define ICP_IPE_OUTPUT_DISPLAY		8
 /* TF reference ports: fwdefs.h IPE_IO_IMAGES FULL_REF in/out; absent from the config while TF is off. */
 #define ICP_IPE_INPUT_FULL_REF		4
@@ -44,6 +49,38 @@ struct icp_ipe_config {
 	u32 height;
 	u32 stride;
 	bool tf_enable;
+	/*
+	 * Non-NULL: the stock multi-pass still (ANR over DS64, DS16, DS4 and
+	 * full, TF without history). 4624x3468 only; tf_enable stays false.
+	 */
+	const struct icp_ipe_still *still;
+};
+
+/*
+ * The private still template file (stock-derived, loaded at run time): the
+ * firmware IQ settings and striping of a stock 4624x3468 still. Module words of
+ * iq are zero and filled from the controls; the stripe dither seeds are
+ * rescaled from cylpf_base and grain_base to those of the frame.
+ */
+#define ICP_IPE_STILL_MAGIC		0x31455049	/* "IPE1" */
+#define ICP_IPE_STILL_WIDTH		4624
+#define ICP_IPE_STILL_HEIGHT		3468
+#define ICP_IPE_STILL_DISPLAY_WIDTH	1280
+#define ICP_IPE_STILL_DISPLAY_HEIGHT	960
+#define ICP_IPE_STILL_STRIPES		24
+#define ICP_IPE_STILL_STRIPE_HEADER	2292
+#define ICP_IPE_STILL_STRIPE_SIZE	628
+#define ICP_IPE_STILL_STRIPE_BYTES	(ICP_IPE_STILL_STRIPE_HEADER + \
+	ICP_IPE_STILL_STRIPES * ICP_IPE_STILL_STRIPE_SIZE)
+#define ICP_IPE_STILL_DS4_SIZE		(4800 * 436)
+#define ICP_IPE_STILL_DS16_SIZE		(1344 * 112)
+#define ICP_IPE_STILL_DS64_SIZE		(384 * 28)
+struct icp_ipe_still {
+	__le32 magic;
+	__le32 cylpf_base;
+	__le32 grain_base;
+	__le32 iq[646];
+	u8 stripes[ICP_IPE_STILL_STRIPE_BYTES];
 };
 
 /* Firmware returns these separately for each CONFIG_IO transaction. */
@@ -286,6 +323,8 @@ struct icp_ipe_iq {
 	struct icp_ipe_glut glut;
 	struct icp_ipe_asf asf;
 	struct icp_ipe_anr anr;
+	/* ANR over DS4, DS16 and DS64; used by the still only. */
+	struct icp_ipe_anr anr_dc[ICP_IPE_NUM_DS];
 	struct icp_ipe_ltm ltm;
 	struct icp_ipe_tf tf;
 	/*
@@ -329,6 +368,7 @@ struct icp_ipe_iq_program {
 	__le32 padding_tf[4];
 	__le32 tdl_lut[ICP_IPE_TDL_WORDS];
 	__le32 gra_lut[ICP_IPE_GRA_TABLES * ICP_IPE_GRA_ENTRIES];
+	__le32 anr_dc[ICP_IPE_NUM_DS][ICP_IPE_ANR_PROGRAM_WORDS];
 };
 
 struct icp_ipe_image_info {
@@ -523,6 +563,9 @@ struct icp_ipe_frame_buffers {
 	struct icp_ipe_buffer output[ICP_IPE_NUM_PLANES];
 	struct icp_ipe_buffer reference_input[ICP_IPE_NUM_PLANES];
 	struct icp_ipe_buffer reference_output[ICP_IPE_NUM_PLANES];
+	/* Still only: the pyramid inputs and the unused stock display output. */
+	struct icp_ipe_buffer ds[ICP_IPE_NUM_DS];
+	struct icp_ipe_buffer display[ICP_IPE_NUM_PLANES];
 };
 
 static_assert(sizeof(struct icp_ipe_image_info) == 52);
@@ -564,7 +607,8 @@ static_assert(offsetof(struct icp_ipe_iq_program, ltm_lut) == 13952);
 static_assert(offsetof(struct icp_ipe_iq_program, tf) == 16688);
 static_assert(offsetof(struct icp_ipe_iq_program, tdl_lut) == 17088);
 static_assert(offsetof(struct icp_ipe_iq_program, gra_lut) == 20992);
-static_assert(sizeof(struct icp_ipe_iq_program) == 21376);
+static_assert(sizeof(struct icp_ipe_iq_program) == 25516);
+static_assert(sizeof(struct icp_ipe_still) == 19960);
 static_assert(offsetof(struct icp_ipe_iq_settings, ltm) == 2096);
 static_assert(offsetof(struct icp_ipe_iq_settings, anr) == 384);
 static_assert(offsetof(struct icp_ipe_iq_settings, disabled_anr_passes) == 440);
@@ -589,6 +633,9 @@ bool icp_ipe_iq_active(const struct icp_ipe_iq *iq);
 u32 icp_ipe_iq_stripe_asf(const struct icp_ipe_iq *iq);
 void icp_ipe_iq_stripe_params(const struct icp_ipe_iq *iq,
 			      struct icp_ipe_stripe_params *params);
+/* As icp_ipe_stripe_generate_params(), for the geometry of config (still or not). */
+int icp_ipe_stripe_build(const struct icp_ipe_config *config, const struct icp_ipe_iq *iq,
+			 void *data, size_t capacity, struct icp_ipe_stripe_info *info);
 int icp_ipe_frame_build(const struct icp_ipe_config *config,
 			const struct icp_ipe_requirements *requirements,
 			const struct icp_ipe_frame_buffers *buffers,
