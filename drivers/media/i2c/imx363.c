@@ -41,6 +41,9 @@
 #define IMX363_VTS_HFR_MIN		1228
 /* 30 fps at 464 MHz and 3144 clocks per line */
 #define IMX363_VTS_HFR_30FPS		4920
+/* 828 MHz / (2776 * 1240) = 240.5 fps */
+#define IMX363_PPL_240FPS		2776
+#define IMX363_VTS_240FPS		1240
 /* 30.00 fps at 840 MHz and 8832 clocks per line */
 #define IMX363_VTS_4K_30FPS		3170
 
@@ -176,6 +179,9 @@ struct imx363_mode {
 
 	/* Analog crop rectangle */
 	struct v4l2_rect crop;
+
+	/* Image only, without the phase-detect stream */
+	bool no_pd;
 };
 
 /* Preserve the pre-mode initialization; mode tables set the final PLLs. */
@@ -477,6 +483,90 @@ static const struct cci_reg_sequence mode_2016x1136_regs[] = {
 };
 
 /*
+ * The same readout at up to 240 fps: the 240 fps mode of the stock sensor
+ * module data, with its PLLs (828 MHz pixel rate, 918 MHz link). It has no
+ * phase-detect stream.
+ */
+static const struct cci_reg_sequence mode_2016x1136_240fps_regs[] = {
+	{CCI_REG8(0x0112), 0x01},
+	{CCI_REG8(0x0113), 0x0A},
+	{CCI_REG8(0x0114), 0x03},
+	{CCI_REG8(0x0220), 0x00},
+	{CCI_REG8(0x0221), 0x11},
+	{CCI_REG8(0x0340), 0x04},
+	{CCI_REG8(0x0341), 0xD8},
+	{CCI_REG8(0x0342), 0x0A},
+	{CCI_REG8(0x0343), 0xD8},
+	{CCI_REG8(0x0381), 0x01},
+	{CCI_REG8(0x0383), 0x01},
+	{CCI_REG8(0x0385), 0x01},
+	{CCI_REG8(0x0387), 0x01},
+	{CCI_REG8(0x0900), 0x01},
+	{CCI_REG8(0x0901), 0x22},
+	{CCI_REG8(0x30F4), 0x01},
+	{CCI_REG8(0x30F5), 0xCC},
+	{CCI_REG8(0x30F6), 0x01},
+	{CCI_REG8(0x30F7), 0xEA},
+	{CCI_REG8(0x31A0), 0x02},
+	{CCI_REG8(0x31A5), 0x00},
+	{CCI_REG8(0x31A6), 0x00},
+	{CCI_REG8(0x560F), 0xC8},
+	{CCI_REG8(0x5856), 0x04},
+	{CCI_REG8(0x58D0), 0x0E},
+	{CCI_REG8(0x734A), 0x23},
+	{CCI_REG8(0x734F), 0x64},
+	{CCI_REG8(0x7441), 0x5A},
+	{CCI_REG8(0x7914), 0x02},
+	{CCI_REG8(0x7928), 0x08},
+	{CCI_REG8(0x7929), 0x08},
+	{CCI_REG8(0x793F), 0x02},
+	{CCI_REG8(0xBC7B), 0x2C},
+	{CCI_REG8(0x0344), 0x00},
+	{CCI_REG8(0x0345), 0x00},
+	{CCI_REG8(0x0346), 0x01},
+	{CCI_REG8(0x0347), 0x78},
+	{CCI_REG8(0x0348), 0x0F},
+	{CCI_REG8(0x0349), 0xBF},
+	{CCI_REG8(0x034A), 0x0A},
+	{CCI_REG8(0x034B), 0x57},
+	{CCI_REG8(0x034C), 0x07},
+	{CCI_REG8(0x034D), 0xE0},
+	{CCI_REG8(0x034E), 0x04},
+	{CCI_REG8(0x034F), 0x70},
+	{CCI_REG8(0x0408), 0x00},
+	{CCI_REG8(0x0409), 0x00},
+	{CCI_REG8(0x040A), 0x00},
+	{CCI_REG8(0x040B), 0x00},
+	{CCI_REG8(0x040C), 0x07},
+	{CCI_REG8(0x040D), 0xE0},
+	{CCI_REG8(0x040E), 0x04},
+	{CCI_REG8(0x040F), 0x70},
+	{CCI_REG8(0x0301), 0x03},
+	{CCI_REG8(0x0303), 0x02},
+	{CCI_REG8(0x0305), 0x04},
+	{CCI_REG8(0x0306), 0x00},
+	{CCI_REG8(0x0307), 0xCF},
+	{CCI_REG8(0x0309), 0x0A},
+	{CCI_REG8(0x030B), 0x01},
+	{CCI_REG8(0x030D), 0x04},
+	{CCI_REG8(0x030E), 0x01},
+	{CCI_REG8(0x030F), 0x32},
+	{CCI_REG8(0x0310), 0x01},
+	{CCI_REG8(0x0202), 0x04},
+	{CCI_REG8(0x0203), 0xCA},
+	{CCI_REG8(0x0224), 0x01},
+	{CCI_REG8(0x0225), 0xF4},
+	{CCI_REG8(0x0204), 0x00},
+	{CCI_REG8(0x0205), 0x00},
+	{CCI_REG8(0x0216), 0x00},
+	{CCI_REG8(0x0217), 0x00},
+	{CCI_REG8(0x020E), 0x01},
+	{CCI_REG8(0x020F), 0x00},
+	{CCI_REG8(0x0226), 0x01},
+	{CCI_REG8(0x0227), 0x00},
+};
+
+/*
  * 16:9 full-width readout, 4032x2272, for 4K recording: the window of the stock
  * 4032x2272 sensor modes (Y_ADD_STA 376, Y_ADD_END 2647) with the PLL and line
  * length of the full-resolution list above. Stock's 30 fps mode (4) reads the
@@ -598,6 +688,7 @@ static const char * const imx363_supply_name[] = {
 
 enum {
 	IMX363_LINK_FREQ_669MHZ,
+	IMX363_LINK_FREQ_918MHZ,
 };
 
 /*
@@ -610,12 +701,16 @@ enum {
 /* Menu items for LINK_FREQ V4L2 control, for a 24 MHz external clock */
 static const s64 link_freq_menu_items_24[] = {
 	669000000ULL,
+	918000000ULL,
 };
 
 #define REGS(_list) { .num_of_regs = ARRAY_SIZE(_list), .regs = _list, }
 
 static const struct imx363_link_freq_config link_freq_configs_24[] = {
 	[IMX363_LINK_FREQ_669MHZ] = {
+		.reg_list = REGS(mode_4lane_24mhz_init_regs),
+	},
+	[IMX363_LINK_FREQ_918MHZ] = {
 		.reg_list = REGS(mode_4lane_24mhz_init_regs),
 	},
 };
@@ -700,6 +795,30 @@ static const struct imx363_mode supported_modes[] = {
 			.width = IMX363_PIXEL_ARRAY_WIDTH,
 			.height = 2272,
 		},
+	},
+};
+
+/*
+ * Faster variants of the modes above, with the same size. Setting a format
+ * never picks them: they are chosen with V4L2_CID_LINK_FREQ after it.
+ */
+static const struct imx363_mode fast_modes[] = {
+	{
+		.width = 2016,
+		.height = 1136,
+		.pixel_rate = 828000000,
+		.ppl = IMX363_PPL_240FPS,
+		.vts_def = IMX363_VTS_240FPS,
+		.vts_min = IMX363_VTS_240FPS,
+		.reg_list = REGS(mode_2016x1136_240fps_regs),
+		.link_freq_index = IMX363_LINK_FREQ_918MHZ,
+		.crop = {
+			.left = IMX363_PIXEL_ARRAY_LEFT,
+			.top = IMX363_PIXEL_ARRAY_TOP + 376,
+			.width = IMX363_PIXEL_ARRAY_WIDTH,
+			.height = 2272,
+		},
+		.no_pd = true,
 	},
 };
 
@@ -821,6 +940,64 @@ static int imx363_adjust_exposure_range(struct imx363 *imx363)
 					imx363->exposure->step, exposure_def);
 }
 
+/* Select a mode and set the limits and defaults of the controls that follow it. */
+static int imx363_set_mode(struct imx363 *imx363, const struct imx363_mode *mode)
+{
+	s64 h_blank = mode->ppl - mode->width;
+	s32 vblank_def = mode->vts_def - mode->height;
+	int ret;
+
+	imx363->cur_mode = mode;
+
+	ret = __v4l2_ctrl_modify_range(imx363->pixel_rate, mode->pixel_rate,
+				       mode->pixel_rate, 1, mode->pixel_rate);
+	if (ret)
+		return ret;
+
+	/* Update limits and set FPS to default */
+	ret = __v4l2_ctrl_modify_range(imx363->vblank,
+				       mode->vts_min - mode->height,
+				       IMX363_VTS_MAX - mode->height, 1,
+				       vblank_def);
+	if (ret)
+		return ret;
+	ret = __v4l2_ctrl_s_ctrl(imx363->vblank, vblank_def);
+	if (ret)
+		return ret;
+
+	/* The new mode height matters even if VBLANK did not change. */
+	ret = imx363_adjust_exposure_range(imx363);
+	if (ret)
+		return ret;
+
+	return __v4l2_ctrl_modify_range(imx363->hblank, h_blank, h_blank, 1,
+					h_blank);
+}
+
+/* Another link frequency selects the variant of the current size that uses it. */
+static int imx363_set_link_freq(struct imx363 *imx363, u32 index)
+{
+	const struct imx363_mode *cur = imx363->cur_mode;
+	unsigned int i;
+
+	if (cur->link_freq_index == index)
+		return 0;
+
+	for (i = 0; i < ARRAY_SIZE(fast_modes); i++)
+		if (fast_modes[i].link_freq_index == index &&
+		    fast_modes[i].width == cur->width &&
+		    fast_modes[i].height == cur->height)
+			return imx363_set_mode(imx363, &fast_modes[i]);
+
+	for (i = 0; i < ARRAY_SIZE(supported_modes); i++)
+		if (supported_modes[i].link_freq_index == index &&
+		    supported_modes[i].width == cur->width &&
+		    supported_modes[i].height == cur->height)
+			return imx363_set_mode(imx363, &supported_modes[i]);
+
+	return -EINVAL;
+}
+
 static int imx363_set_ctrl(struct v4l2_ctrl *ctrl)
 {
 	struct imx363 *imx363 =
@@ -839,6 +1016,11 @@ static int imx363_set_ctrl(struct v4l2_ctrl *ctrl)
 	}
 	/* Keep idle control changes cached even while runtime PM is active. */
 	if (!imx363->streaming)
+		return ctrl->id == V4L2_CID_LINK_FREQ ?
+		       imx363_set_link_freq(imx363, ctrl->val) : 0;
+
+	/* Part of the mode, which is written before the controls. */
+	if (ctrl->id == V4L2_CID_LINK_FREQ)
 		return 0;
 
 	/*
@@ -998,10 +1180,6 @@ static int imx363_set_pad_format(struct v4l2_subdev *sd,
 	struct imx363 *imx363 = to_imx363(sd);
 	struct v4l2_mbus_framefmt *framefmt;
 	const struct imx363_mode *mode;
-	s32 vblank_def;
-	s32 vblank_min;
-	s64 h_blank;
-	s64 pixel_rate;
 	int ret = 0;
 
 	mutex_lock(&imx363->mutex);
@@ -1020,37 +1198,10 @@ static int imx363_set_pad_format(struct v4l2_subdev *sd,
 		framefmt = v4l2_subdev_state_get_format(sd_state, fmt->pad);
 		*framefmt = fmt->format;
 	} else {
-		imx363->cur_mode = mode;
+		ret = imx363_set_mode(imx363, mode);
+		if (ret)
+			goto out_unlock;
 		ret = __v4l2_ctrl_s_ctrl(imx363->link_freq, mode->link_freq_index);
-		if (ret)
-			goto out_unlock;
-
-		pixel_rate = mode->pixel_rate;
-		ret = __v4l2_ctrl_modify_range(imx363->pixel_rate, pixel_rate,
-					      pixel_rate, 1, pixel_rate);
-		if (ret)
-			goto out_unlock;
-		/* Update limits and set FPS to default */
-		vblank_def = imx363->cur_mode->vts_def -
-			     imx363->cur_mode->height;
-		vblank_min = imx363->cur_mode->vts_min -
-			     imx363->cur_mode->height;
-		ret = __v4l2_ctrl_modify_range(
-			imx363->vblank, vblank_min,
-			IMX363_VTS_MAX - imx363->cur_mode->height, 1,
-			vblank_def);
-		if (ret)
-			goto out_unlock;
-		ret = __v4l2_ctrl_s_ctrl(imx363->vblank, vblank_def);
-		if (ret)
-			goto out_unlock;
-		/* The new mode height matters even if VBLANK did not change. */
-		ret = imx363_adjust_exposure_range(imx363);
-		if (ret)
-			goto out_unlock;
-		h_blank = mode->ppl - mode->width;
-		ret = __v4l2_ctrl_modify_range(imx363->hblank, h_blank,
-					      h_blank, 1, h_blank);
 	}
 
 out_unlock:
@@ -1267,11 +1418,12 @@ static int imx363_set_stream(struct v4l2_subdev *sd, int enable)
 	}
 
 	/*
-	 * HFLIP and VFLIP change the Bayer order of the frames, so they may
-	 * not change while the pipeline is running.
+	 * HFLIP and VFLIP change the Bayer order of the frames and LINK_FREQ the
+	 * mode, so they may not change while the pipeline is running.
 	 */
 	__v4l2_ctrl_grab(imx363->vflip, enable);
 	__v4l2_ctrl_grab(imx363->hflip, enable);
+	__v4l2_ctrl_grab(imx363->link_freq, enable);
 
 	mutex_unlock(&imx363->mutex);
 
@@ -1331,10 +1483,10 @@ static int imx363_identify_module(struct imx363 *imx363)
 }
 
 /*
- * Every mode streams the image on VC0 and the dual-pixel phase-detect data,
- * mode width x mode height / 4 RAW10 samples, on VC1 (stream records of the
- * stock com.qti.sensormodule.metric_imx363.bin; the mode tables carry the
- * 0x31a0/0x734a/0x734f values of its PD modes). The PD lines arrive with data
+ * Every mode but the 240 fps one streams the image on VC0 and the dual-pixel
+ * phase-detect data, mode width x mode height / 4 RAW10 samples, on VC1 (stream
+ * records of the stock com.qti.sensormodule.metric_imx363.bin; the mode tables
+ * carry the 0x31a0/0x734a/0x734f values of its PD modes). The PD lines arrive with data
  * type 0x30, measured on the CSID; the stock record says 0x2b.
  */
 static int imx363_get_frame_desc(struct v4l2_subdev *sd, unsigned int pad,
@@ -1346,17 +1498,18 @@ static int imx363_get_frame_desc(struct v4l2_subdev *sd, unsigned int pad,
 
 	mutex_lock(&imx363->mutex);
 	code = imx363_get_format_code(imx363);
+	fd->num_entries = imx363->cur_mode->no_pd ? 1 : 2;
 	mutex_unlock(&imx363->mutex);
 
 	fd->type = V4L2_MBUS_FRAME_DESC_TYPE_CSI2;
-	fd->num_entries = 2;
 	for (i = 0; i < fd->num_entries; i++) {
 		fd->entry[i].stream = i;
 		fd->entry[i].pixelcode = code;
 		fd->entry[i].bus.csi2.vc = i;
 	}
 	fd->entry[0].bus.csi2.dt = MIPI_CSI2_DT_RAW10;
-	fd->entry[1].bus.csi2.dt = MIPI_CSI2_DT_USER_DEFINED(0);
+	if (fd->num_entries > 1)
+		fd->entry[1].bus.csi2.dt = MIPI_CSI2_DT_USER_DEFINED(0);
 
 	return 0;
 }
@@ -1402,13 +1555,13 @@ static int imx363_init_controls(struct imx363 *imx363)
 	mutex_init(&imx363->mutex);
 	ctrl_hdlr->lock = &imx363->mutex;
 	imx363->link_freq = v4l2_ctrl_new_int_menu(ctrl_hdlr,
-				NULL,
+				&imx363_ctrl_ops,
 				V4L2_CID_LINK_FREQ,
 				__fls(imx363->link_freq_bitmap),
 				__ffs(imx363->link_freq_bitmap),
 				imx363->link_freq_menu_items);
 
-	if (imx363->link_freq)
+	if (imx363->link_freq && hweight_long(imx363->link_freq_bitmap) == 1)
 		imx363->link_freq->flags |= V4L2_CTRL_FLAG_READ_ONLY;
 
 	imx363->hflip = v4l2_ctrl_new_std(ctrl_hdlr, &imx363_ctrl_ops,
