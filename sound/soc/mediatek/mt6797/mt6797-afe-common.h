@@ -23,10 +23,12 @@ enum {
 	MT6797_MEMIF_VUL12,
 	MT6797_MEMIF_DAI,
 	MT6797_MEMIF_MOD_DAI,
+	MT6797_MEMIF_HDMI,
 	MT6797_MEMIF_NUM,
 	MT6797_DAI_ADDA = MT6797_MEMIF_NUM,
 	MT6797_DAI_PCM_1,
 	MT6797_DAI_PCM_2,
+	MT6797_DAI_TDM,
 	MT6797_DAI_HOSTLESS_LPBK,
 	MT6797_DAI_HOSTLESS_SPEECH,
 	MT6797_DAI_NUM,
@@ -37,14 +39,24 @@ enum {
 	MT6797_IRQ_2,
 	MT6797_IRQ_3,
 	MT6797_IRQ_4,
+	MT6797_IRQ_5,
 	MT6797_IRQ_7,
 	MT6797_IRQ_NUM,
 };
 
+/* rates of the HDMI memory interface and the TDM output */
+#define MT6797_TDM_RATES (SNDRV_PCM_RATE_32000 |\
+			  SNDRV_PCM_RATE_44100 |\
+			  SNDRV_PCM_RATE_48000 |\
+			  SNDRV_PCM_RATE_88200 |\
+			  SNDRV_PCM_RATE_96000)
+
 struct clk;
+struct mt6797_tdm_priv;
 
 struct mt6797_afe_private {
 	struct clk **clk;
+	struct mt6797_tdm_priv *tdm;
 };
 
 unsigned int mt6797_general_rate_transform(struct device *dev,
@@ -56,4 +68,5 @@ unsigned int mt6797_rate_transform(struct device *dev,
 int mt6797_dai_adda_register(struct mtk_base_afe *afe);
 int mt6797_dai_pcm_register(struct mtk_base_afe *afe);
 int mt6797_dai_hostless_register(struct mtk_base_afe *afe);
+int mt6797_dai_tdm_register(struct mtk_base_afe *afe);
 #endif
