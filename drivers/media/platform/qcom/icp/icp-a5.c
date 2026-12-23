@@ -1238,6 +1238,7 @@ unlock:
 	status->frame_completed = completed;
 	status->dma_retained = !!session->job;
 	status->dma_uncertain = session->frame_submitted;
+	status->provider_failed = ret && atomic_read(&icp->fault);
 	mutex_unlock(&icp->session_lock);
 	device_unlock(icp->dev);
 	return ret;

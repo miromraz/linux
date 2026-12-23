@@ -1390,6 +1390,7 @@ static void icp_process_roundtrip_with_stale_frame(struct kunit *test)
 	status = (struct icp_ipe_process_status) { true, true, true };
 	KUNIT_EXPECT_EQ(test, icp_ipe_session_process(session, ctx->image[0].caller,
 		ctx->image[0].caller, ctx->frame_request, &status), -EINVAL);
+	KUNIT_EXPECT_FALSE(test, status.provider_failed);
 	KUNIT_EXPECT_FALSE(test, status.frame_completed);
 	KUNIT_EXPECT_FALSE(test, status.dma_retained);
 	KUNIT_EXPECT_FALSE(test, status.dma_uncertain);
@@ -1614,11 +1615,13 @@ static void icp_process_work_growth(struct kunit *test, bool fail)
 			ctx->image[1].caller, iq, ctx->frame_request, &status), -EREMOTEIO);
 		KUNIT_EXPECT_FALSE(test, status.frame_completed);
 		KUNIT_EXPECT_FALSE(test, status.dma_retained);
+		KUNIT_EXPECT_TRUE(test, status.provider_failed);
 		/* The firmware may still use the buffer, and no frame runs any more. */
 		KUNIT_EXPECT_TRUE(test, session->work_mapped);
 		KUNIT_EXPECT_EQ(test, ctx->work_frees, 0);
 		KUNIT_EXPECT_EQ(test, icp_ipe_session_process(session, ctx->image[0].caller,
 			ctx->image[1].caller, ctx->frame_request, &status), -EREMOTEIO);
+		KUNIT_EXPECT_TRUE(test, status.provider_failed);
 		KUNIT_EXPECT_EQ(test, ctx->frames, 1);
 		KUNIT_EXPECT_EQ(test, icp_ipe_session_destroy(session), -EREMOTEIO);
 		KUNIT_EXPECT_EQ(test, ctx->work_frees, 0);
