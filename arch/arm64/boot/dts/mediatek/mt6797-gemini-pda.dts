@@ -12,6 +12,7 @@
 #include <dt-bindings/input/input.h>
 #include <dt-bindings/interrupt-controller/irq.h>
 #include <dt-bindings/leds/common.h>
+#include <dt-bindings/regulator/dlg,da9211-regulator.h>
 
 / {
 	model = "Planet Computers Gemini PDA";
@@ -1121,6 +1122,8 @@
 				regulator-min-microvolt = <1040000>;
 				regulator-max-microvolt = <1200000>;
 				regulator-ramp-delay = <2000>;
+				regulator-allowed-modes = <DA9211_BUCK_MODE_SYNC
+							   DA9211_BUCK_MODE_AUTO>;
 				regulator-always-on;
 				regulator-boot-on;
 			};
@@ -1148,6 +1151,8 @@
 				regulator-min-microvolt = <1000000>;
 				regulator-max-microvolt = <1200000>;
 				regulator-ramp-delay = <2000>;
+				regulator-allowed-modes = <DA9211_BUCK_MODE_SYNC
+							   DA9211_BUCK_MODE_AUTO>;
 				regulator-boot-on;
 				regulator-always-on;
 			};
@@ -1168,6 +1173,7 @@
 		regulator-min-microvolt = <862500>;
 		regulator-max-microvolt = <1156250>;
 		regulator-ramp-delay = <32000>;
+		regulator-allowed-modes = <0 1>;
 	};
 };
 
