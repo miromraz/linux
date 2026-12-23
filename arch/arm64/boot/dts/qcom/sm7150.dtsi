@@ -4036,8 +4036,7 @@
 			      <0 0x0ac48000 0 0x1000>,
 			      <0 0x0ac40000 0 0x1000>,
 			      <0 0x0ac52000 0 0x4000>,
-			      <0 0x0ac4e000 0 0x4000>,
-			      <0 0x0ac6b000 0 0x0a00>;
+			      <0 0x0ac4e000 0 0x4000>;
 			reg-names = "csiphy0",
 				    "csiphy1",
 				    "csiphy2",
@@ -4049,8 +4048,7 @@
 				    "cpas_cdm",
 				    "cpas_top",
 				    "jpeg_dma",
-				    "jpeg_enc",
-				    "lrme";
+				    "jpeg_enc";
 
 			clocks = <&gcc GCC_CAMERA_HF_AXI_CLK>,
 				 <&gcc GCC_CAMERA_SF_AXI_CLK>,
@@ -4106,9 +4104,7 @@
 				 <&camcc CAMCC_IPE_1_AREG_CLK>,
 				 <&camcc CAMCC_IPE_1_AXI_CLK>,
 				 <&camcc CAMCC_JPEG_CLK>,
-				 <&camcc CAMCC_JPEG_CLK_SRC>,
-				 <&camcc CAMCC_LRME_CLK>,
-				 <&camcc CAMCC_LRME_CLK_SRC>;
+				 <&camcc CAMCC_JPEG_CLK_SRC>;
 			clock-names = "cam_hf_axi",
 				      "cam_sf_axi",
 				      "camnoc_axi",
@@ -4163,9 +4159,7 @@
 				      "ipe1_areg",
 				      "ipe1_axi",
 				      "jpeg",
-				      "jpeg_src",
-				      "lrme",
-				      "lrme_src";
+				      "jpeg_src";
 
 			interrupts = <GIC_SPI 477 IRQ_TYPE_EDGE_RISING>,
 				     <GIC_SPI 478 IRQ_TYPE_EDGE_RISING>,
@@ -4181,8 +4175,7 @@
 				     <GIC_SPI 468 IRQ_TYPE_EDGE_RISING>,
 				     <GIC_SPI 463 IRQ_TYPE_EDGE_RISING>,
 				     <GIC_SPI 475 IRQ_TYPE_EDGE_RISING>,
-				     <GIC_SPI 474 IRQ_TYPE_EDGE_RISING>,
-				     <GIC_SPI 476 IRQ_TYPE_EDGE_RISING>;
+				     <GIC_SPI 474 IRQ_TYPE_EDGE_RISING>;
 			interrupt-names = "csiphy0",
 					  "csiphy1",
 					  "csiphy2",
@@ -4197,8 +4190,7 @@
 					  "cdm",
 					  "icp",
 					  "jpeg_dma",
-					  "jpeg_enc",
-					  "lrme";
+					  "jpeg_enc";
 
 			power-domains = <&camcc IFE_0_GDSC>,
 					<&camcc IFE_1_GDSC>,
@@ -4227,9 +4219,7 @@
 				 <&apps_smmu 0xd00 0x460>,
 				 <&apps_smmu 0xd20 0x460>,
 				 <&apps_smmu 0xd40 0x460>,
-				 <&apps_smmu 0x1000 0x0>,
-				 <&apps_smmu 0x11c0 0x0>,
-				 <&apps_smmu 0x1240 0x0>;
+				 <&apps_smmu 0x1000 0x0>;
 
 			interconnects = <&gem_noc MASTER_AMPSS_M0 QCOM_ICC_TAG_ACTIVE_ONLY
 					 &config_noc SLAVE_CAMERA_CFG QCOM_ICC_TAG_ACTIVE_ONLY>,
