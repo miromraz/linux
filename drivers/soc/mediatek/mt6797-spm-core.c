@@ -9,9 +9,10 @@
  *
  * The driver requests and validates the suspend PCM program. With
  * load_verify=1 it also loads that program into the PCM instruction memory
- * (IM) and reads it back. It never starts the program. VCORE and DRAM scaling
- * is in mt6797-spm-vcorefs.c. A read-only debugfs file shows what the SPM and
- * the infrastructure clock gates say is still on.
+ * (IM) and reads it back without starting it. The entry into suspend-to-RAM
+ * is in mt6797-spm-suspend.c, VCORE and DRAM scaling in mt6797-spm-vcorefs.c.
+ * A read-only debugfs file shows what the SPM and the infrastructure clock
+ * gates say is still on.
  */
 
 #include <linux/bitfield.h>
@@ -19,6 +20,7 @@
 #include <linux/debugfs.h>
 #include <linux/dma-mapping.h>
 #include <linux/firmware.h>
+#include <linux/iopoll.h>
 #include <linux/mfd/syscon.h>
 #include <linux/module.h>
 #include <linux/of.h>
@@ -51,6 +53,20 @@ module_param(load_verify, bool, 0444);
 MODULE_PARM_DESC(load_verify,
 		 "Load the suspend PCM program into the SPM and read it back (touches hardware, default off)");
 
+/*
+ * For read_poll_timeout_atomic(), which unlike
+ * regmap_read_poll_timeout_atomic() does not use ktime_get(): the suspend
+ * entry runs with timekeeping suspended.
+ */
+static u32 mt6797_spm_read(struct mt6797_spm *spm, unsigned int reg)
+{
+	u32 val;
+
+	regmap_read(spm->regmap, reg, &val);
+
+	return val;
+}
+
 /* mt_spm_internal.c:371-382 */
 int mt6797_spm_reset_pcm(struct mt6797_spm *spm)
 {
@@ -59,12 +75,53 @@ int mt6797_spm_reset_pcm(struct mt6797_spm *spm)
 
 	regmap_write(spm->regmap, SPM_PCM_CON0,
 		     SPM_REGWR_CFG_KEY | PCM_CK_EN | PCM_SW_RESET);
-	ret = regmap_read_poll_timeout(spm->regmap, SPM_PCM_FSM_STA, val,
+	ret = read_poll_timeout_atomic(mt6797_spm_read, val,
 				       (val & PCM_FSM_STA_MASK) == PCM_FSM_STA_DEF,
-				       1, 5000);
+				       1, 5000, false, spm, SPM_PCM_FSM_STA);
 	regmap_write(spm->regmap, SPM_PCM_CON0, SPM_REGWR_CFG_KEY | PCM_CK_EN);
 	if (ret)
 		dev_err(spm->dev, "PCM reset timed out, FSM_STA %#x\n", val);
+
+	return ret;
+}
+
+/*
+ * Reset the PCM and make the IM fetch @words program words from @addr:
+ * __spm_reset_and_init_pcm() and __spm_kick_im_to_fetch(),
+ * mt_spm_internal.c:371-397 and 434-459.
+ */
+int mt6797_spm_load_im(struct mt6797_spm *spm, u32 addr, unsigned int words,
+		       bool replace)
+{
+	struct regmap *map = spm->regmap;
+	u32 con1, fsm;
+	int ret;
+
+	ret = mt6797_spm_reset_pcm(spm);
+	if (ret)
+		return ret;
+
+	regmap_write(map, SPM_PCM_CON0,
+		     SPM_REGWR_CFG_KEY | PCM_CK_EN | EN_IM_SLEEP_DVS);
+	regmap_read(map, SPM_PCM_CON1, &con1);
+	regmap_write(map, SPM_PCM_CON1, SPM_REGWR_CFG_KEY |
+		     (con1 & (PCM_WDT_WAKE_MODE | PCM_WDT_EN)) |
+		     EVENT_LOCK_EN | SPM_SRAM_ISOINT_B | SPM_SRAM_SLEEP_B |
+		     (replace ? 0 : IM_NONRP_EN) |
+		     MIF_APBEN | SCP_APB_INTERNAL_EN);
+
+	regmap_write(map, SPM_PCM_IM_PTR, addr);
+	regmap_write(map, SPM_PCM_IM_LEN, words - 1);
+	regmap_write(map, SPM_PCM_CON0, SPM_REGWR_CFG_KEY | PCM_CK_EN |
+		     EN_IM_SLEEP_DVS | IM_KICK_L);
+	regmap_write(map, SPM_PCM_CON0, SPM_REGWR_CFG_KEY | PCM_CK_EN |
+		     EN_IM_SLEEP_DVS);
+
+	ret = read_poll_timeout_atomic(mt6797_spm_read, fsm,
+				       FIELD_GET(PCM_FSM_IM_STATE, fsm) == PCM_FSM_IM_READY,
+				       10, 10000, false, spm, SPM_PCM_FSM_STA);
+	if (ret)
+		dev_err(spm->dev, "IM fetch not ready, FSM_STA %#x\n", fsm);
 
 	return ret;
 }
@@ -97,6 +154,18 @@ int mt6797_spm_im_addr(struct mt6797_spm *spm, dma_addr_t dma,
 	*addr = dma;
 
 	return 0;
+}
+
+/* Is a program running, or was one left in control of the power IOs? */
+bool mt6797_spm_pcm_in_use(struct mt6797_spm *spm)
+{
+	u32 fsm = mt6797_spm_read(spm, SPM_PCM_FSM_STA) & PCM_FSM_STA_MASK;
+
+	/* REG1 may survive a PCM reset, so it only counts with a moved FSM */
+	return (fsm & PCM_FSM_PCM_KICK) ||
+	       mt6797_spm_read(spm, SPM_PCM_PWR_IO_EN) ||
+	       (mt6797_spm_read(spm, SPM_PCM_REG1_DATA) == PCM_REG1_VCOREFS &&
+		fsm != PCM_FSM_STA_DEF);
 }
 
 /*
@@ -132,7 +201,7 @@ int mt6797_spm_load_verify(struct mt6797_spm *spm,
 	dev_info(dev, "CONFIG_EN %#x CON0 %#x CON1 %#x IM %#x/%#x PWR_IO_EN %#x R1 %#x FSM %#x\n",
 		 cfg, con0, con1, ptr, im_len, io, r1, fsm);
 
-	if ((fsm & PCM_FSM_PCM_KICK) || io || r1 == PCM_REG1_VCOREFS) {
+	if (mt6797_spm_pcm_in_use(spm)) {
 		dev_err(dev, "PCM is in use, not loading\n");
 		return -EBUSY;
 	}
@@ -159,29 +228,9 @@ int mt6797_spm_load_verify(struct mt6797_spm *spm,
 		regmap_write(map, SPM_POWERON_CONFIG_EN,
 			     SPM_REGWR_CFG_KEY | SPM_BCLK_CG_EN);
 
-	ret = mt6797_spm_reset_pcm(spm);
+	ret = mt6797_spm_load_im(spm, addr, img->code_words, img->replace);
 	if (ret)
 		goto restore;
-
-	regmap_write(map, SPM_PCM_CON0,
-		     SPM_REGWR_CFG_KEY | PCM_CK_EN | EN_IM_SLEEP_DVS);
-	regmap_write(map, SPM_PCM_CON1, SPM_REGWR_CFG_KEY |
-		     (con1 & (PCM_WDT_WAKE_MODE | PCM_WDT_EN)) |
-		     EVENT_LOCK_EN | SPM_SRAM_ISOINT_B | SPM_SRAM_SLEEP_B |
-		     (img->replace ? 0 : IM_NONRP_EN) |
-		     MIF_APBEN | SCP_APB_INTERNAL_EN);
-
-	regmap_write(map, SPM_PCM_IM_PTR, addr);
-	regmap_write(map, SPM_PCM_IM_LEN, img->code_words - 1);
-	regmap_write(map, SPM_PCM_CON0, SPM_REGWR_CFG_KEY | PCM_CK_EN |
-		     EN_IM_SLEEP_DVS | IM_KICK_L);
-	regmap_write(map, SPM_PCM_CON0, SPM_REGWR_CFG_KEY | PCM_CK_EN |
-		     EN_IM_SLEEP_DVS);
-
-	if (regmap_read_poll_timeout(map, SPM_PCM_FSM_STA, fsm,
-				     FIELD_GET(PCM_FSM_IM_STATE, fsm) == PCM_FSM_IM_READY,
-				     10, 10000))
-		dev_warn(dev, "IM fetch not ready, FSM_STA %#x\n", fsm);
 
 	/* The IM host port is defined in the vendor register map but unused. */
 	for (i = 0; i < img->code_words; i++) {
@@ -257,7 +306,7 @@ static const char * const mt6797_pwr_names[32] = {
 };
 
 /* Requests in r13, include/spm_v2/pcm_def_mt6797.h */
-static const char * const mt6797_spm_r13_names[32] = {
+const char * const mt6797_spm_r13_names[32] = {
 	[2] = "MD1_SRCCLKENA", [3] = "MD1_APSRC_REQ", [4] = "CONN_DDR_EN",
 	[5] = "MD2_SRCCLKENA", [6] = "MD32_SRCCLKENA", [7] = "MD32_APSRC_REQ",
 	[8] = "MD_STATE", [13] = "CONN_STATE", [14] = "CONN_SRCCLKENA",
@@ -301,7 +350,7 @@ static const char * const mt6797_infra_cg_names[SPM_STATUS_CG_REGS][32] = {
 	}
 };
 
-static void mt6797_spm_read_status(struct mt6797_spm *spm, u32 *val)
+void mt6797_spm_read_status(struct mt6797_spm *spm, u32 *val)
 {
 	unsigned int i;
 
@@ -362,6 +411,10 @@ static int mt6797_spm_status_show(struct seq_file *s, void *unused)
 
 	mt6797_spm_read_status(spm, val);
 	mt6797_spm_show_status(s, val);
+	if (spm->slept) {
+		seq_puts(s, "\nJust before the last suspend-to-RAM:\n");
+		mt6797_spm_show_status(s, spm->sleep_status);
+	}
 
 	return 0;
 }
@@ -426,9 +479,9 @@ static int mt6797_spm_probe(struct platform_device *pdev)
 		mutex_lock(&mt6797_spm_pcm_lock);
 		ret = mt6797_spm_load_verify(spm, &image);
 		mutex_unlock(&mt6797_spm_pcm_lock);
-	} else {
-		dev_info(dev, "hardware access disabled (load_verify=0)\n");
 	}
+	if (!ret)
+		ret = mt6797_spm_suspend_init(pdev, spm, &image);
 
 out:
 	release_firmware(fw);
