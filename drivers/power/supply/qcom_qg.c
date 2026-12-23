@@ -187,6 +187,10 @@ static int qcom_qg_get_property(struct power_supply *psy,
 	case POWER_SUPPLY_PROP_STATUS: {
 		int capacity;
 
+		/* The charger knows best, it also sees the end of the charge */
+		if (!power_supply_get_property_from_supplier(psy, psp, val))
+			break;
+
 		/*
 		 * power_supply_am_i_supplied() returns -ENODEV (truthy) when no
 		 * supplier is registered, so only a strictly positive result
@@ -276,6 +280,7 @@ static struct power_supply_desc batt_psy_desc = {
 	.properties = qcom_qg_props,
 	.num_properties = ARRAY_SIZE(qcom_qg_props),
 	.get_property = qcom_qg_get_property,
+	.external_power_changed = power_supply_changed,
 };
 
 static int qcom_qg_probe(struct platform_device *pdev)
