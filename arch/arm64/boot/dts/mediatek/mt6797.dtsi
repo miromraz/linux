@@ -2668,7 +2668,9 @@
 			 <&topckgen CLK_TOP_MUX_AUD_INTBUS>,
 			 <&topckgen CLK_TOP_SYSPLL3_D4>,
 			 <&topckgen CLK_TOP_SYSPLL1_D4>,
-			 <&clk26m>;
+			 <&clk26m>,
+			 <&topckgen CLK_TOP_MUX_AUD_1>,
+			 <&topckgen CLK_TOP_MUX_AUD_2>;
 		clock-names = "infra_sys_audio_clk",
 			      "infra_sys_audio_26m",
 			      "mtkaif_26m_clk",
@@ -2676,7 +2678,15 @@
 			      "top_mux_aud_intbus",
 			      "top_sys_pll3_d4",
 			      "top_sys_pll1_d4",
-			      "top_clk26m_clk";
+			      "top_clk26m_clk",
+			      "top_mux_aud_1",
+			      "top_mux_aud_2";
+		assigned-clocks = <&topckgen CLK_TOP_MUX_AUD_1>,
+				  <&topckgen CLK_TOP_MUX_AUD_2>;
+		assigned-clock-parents = <&topckgen CLK_TOP_APLL1_CK>,
+					 <&topckgen CLK_TOP_APLL2_CK>;
+		/* 4096 times 44.1 kHz and 48 kHz */
+		assigned-clock-rates = <180633600>, <196608000>;
 		status = "disabled";
 	};
 
