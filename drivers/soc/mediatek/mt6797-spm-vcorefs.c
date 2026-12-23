@@ -41,82 +41,6 @@
 
 #include "mt6797-spm.h"
 
-/* SPM registers only the VCORE DVFS program needs */
-#define SPM_POWER_ON_VAL0		0x004
-#define SPM_POWER_ON_VAL1		0x008
-#define  POWER_ON_VAL1_DEF		0x00015820
-#define SPM_CLK_CON			0x00c
-#define  CC_SYSCLK1_EN			GENMASK(3, 2)
-#define  SPM_LOCK_INFRA_DCM		BIT(5)
-#define  CC_SRCLKENA_MASK_0		BIT(6)
-#define  CLKSQ1_SEL_CTRL		BIT(12)
-#define  SYSCLK0_SRC_MASK_B		BIT(16)
-#define  CC_SYSCLK1_SRC_MASK_B_MD2	BIT(27)
-#define SPM_AP_STANDBY_CON		0x014
-#define  MD1_REQ_MASK_B			BIT(19)
-#define  MD2_REQ_MASK_B			BIT(20)
-#define  SRCCLKENI_MASK_B		BIT(23)
-#define SPM_PCM_REG_DATA_INI		0x028
-#define SPM_PCM_TIMER_VAL		0x030
-#define  PCM_TIMER_MAX			(0xffffffff - 30 * 32768)
-#define  PCM_RF_SYNC_R0			BIT(16)
-#define  PCM_RF_SYNC_R7			BIT(23)
-#define  PCM_PWRIO_EN_R0		BIT(0)
-#define  PCM_PWRIO_EN_R7		BIT(7)
-#define SPM_PCM_EVENT_VECTOR(n)		(0x040 + 4 * (n))
-#define SPM_SW_INT_CLEAR		0x094
-#define  PCM_SW_INT_ALL			GENMASK(9, 0)
-#define SPM_CPU_WAKEUP_EVENT		0x0b0
-#define SPM_IRQ_MASK			0x0b4
-#define  ISRM_TWAM			BIT(2)
-#define  ISRM_RET_IRQ_AUX		GENMASK(17, 9)
-#define SPM_SRC_REQ			0x0b8
-#define  SPM_DVFS_REQ			BIT(5)
-#define  SPM_DVFS_FORCE_DOWN		BIT(6)
-#define SPM_SRC_MASK			0x0bc
-#define  EMI_BW_DVFS_REQ_MASK		BIT(28)
-#define SPM_SRC2_MASK			0x0c0
-#define  DVFS_HALT_MASK_B		GENMASK(2, 0)
-#define  CPU_MD_DVFS_REQ_MERGE_MASK_B	BIT(8)
-#define  CPU_MD_EMI_DVFS_REQ_PROT_DIS	BIT(26)
-#define SPM_WAKEUP_EVENT_MASK		0x0c4
-#define  WAKEUP_EVENT_MASK_DEF		0xf0f83ebb
-/* PCM timer, AP watchdog and MD32 wake the program (vcorefs.c:92) */
-#define  VCOREFS_WAKE_SRC		(BIT(0) | BIT(3) | BIT(10))
-#define SPM_PCM_REG0_DATA		0x100
-#define SPM_PCM_REG6_DATA		0x118
-/* word address the program is at, mt_spm_internal.c:1157 ("r15") */
-#define SPM_PCM_REG15_DATA		0x13c
-#define  PCM_DVFS_IN_PROGRESS		BIT(22)
-#define  PCM_VCORE_STA			GENMASK(24, 23)
-#define  VCORE_STA_HPM			3
-#define  VCORE_STA_LPM			2
-#define SPM_IRQ_STA			0x158
-#define  ISRS_PCM_RETURN		BIT(3)
-#define  ISRC_ALL			(BIT(2) | ISRS_PCM_RETURN)
-#define SPM_LITTLE_CLK_CON		0x2c4
-#define SPM_DVFS_CON			0x400
-#define  DVFS_CON_ACK			BIT(31)
-#define SPM_MAS_PAUSE_MASK_B		0x408
-#define SPM_MAS_PAUSE2_MASK_B		0x40c
-#define SPM_EMI_BW_MODE			0x450
-#define SPM_WFI_EN_FIRST		0x540
-#define SPM_WFI_EN_LAST			0x56c
-#define SPM_SW_FLAG			0x600
-#define  FLAG_RUN_COMMON_SCENARIO	BIT(10)
-/* R0_SC_DPY_VREF_CH0_EN, _DLL_EN, _2ND_DLL_EN, _DLL_CK_CH0_EN */
-#define  R0_STOCK			(BIT(27) | GENMASK(31, 29))
-#define SPM_SW_RSV(n)			(0x608 + 4 * (n))
-/* SPM_SW_RSV_1[3:0] handshake, include/spm_v2/mt_spm_vcore_dvfs_mt6797.h */
-#define  RSV1_CMD			GENMASK(3, 0)
-#define   CMD_DVFS_NORMAL		0x1
-#define   CMD_CLEAN_DONE		0xa
-#define   CMD_SCREEN_DONE		0xb
-#define   CMD_OFFLOAD			0xf
-#define  RSV1_MD_DVFS_REQ		BIT(4)
-#define SPM_PASR_DPD_1			0x634
-#define SPM_PASR_DPD_2			0x638
-
 /*
  * The CPU DVFS processor (vendor "CSPM", second SPM-like block): the program
  * takes two of its hardware semaphores, mt6797/mt_cpufreq_hybrid.c:282-293.
@@ -128,11 +52,6 @@
 /* INFRACFG_AO 4 GiB mode */
 #define INFRA_MISC			0xf00
 #define  INFRA_MISC_4GB_MODE		BIT(13)
-
-/* PMIC wrapper DVFS command slots, pmic_wrap/mt6797/pwrap_hal.h:256 */
-#define PWRAP_DVFS_ADR(n)		(0x10c + 8 * (n))
-#define PWRAP_DVFS_WDATA(n)		(0x110 + 8 * (n))
-#define PWRAP_DVFS_SLOTS		16
 
 /* MT6351 analog trims the slots rewrite, mach/upmu_hw.h:234-243 */
 #define MT6351_VCORE_ANA_CON1		0x450
