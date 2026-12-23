@@ -32,6 +32,15 @@ properties:
     maxItems: 1
     description: SPM IRQ0, raised by the PCM program.
 
+  clocks:
+    maxItems: 1
+    description: Clock of the SYS_CIRQ, which records interrupts and wakes the
+      SPM while the CPUs and the GIC have no power in the idle state.
+
+  clock-names:
+    items:
+      - const: cirq
+
   memory-region:
     maxItems: 1
     description: Reserved memory for the PCM program, within
@@ -51,12 +60,15 @@ additionalProperties: false
 
 examples:
   - |
+    #include <dt-bindings/clock/mt6797-clk.h>
     #include <dt-bindings/interrupt-controller/arm-gic.h>
     #include <dt-bindings/interrupt-controller/irq.h>
 
     spm {
         compatible = "mediatek,mt6797-spm";
         interrupts = <GIC_SPI 180 IRQ_TYPE_LEVEL_LOW>;
+        clocks = <&infrasys CLK_INFRA_SYS_CIRQ>;
+        clock-names = "cirq";
         memory-region = <&spm_pcm_memory>;
         mediatek,infracfg = <&infrasys>;
     };
