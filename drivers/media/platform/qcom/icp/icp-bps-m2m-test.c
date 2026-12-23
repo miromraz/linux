@@ -70,6 +70,9 @@ static void bps_m2m_ctrl_defaults(struct kunit *test)
 		KUNIT_ASSERT_NOT_NULL(test, c);
 		KUNIT_EXPECT_EQ(test, c->elems * sizeof(u16), icp_bps_ctrls[i].size);
 		KUNIT_EXPECT_EQ(test, bps_m2m_set(ctx, c->id, c->p_cur.p), 0);
+		/* ... and the job sees it, though nothing changed for V4L2 */
+		KUNIT_EXPECT_MEMEQ(test, (u8 *)&ctx->params + icp_bps_ctrls[i].offset,
+				   c->p_cur.p, icp_bps_ctrls[i].size);
 	}
 	v4l2_ctrl_handler_free(&ctx->ctrls);
 }
