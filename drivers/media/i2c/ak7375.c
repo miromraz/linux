@@ -264,13 +264,14 @@ static int ak7375_probe(struct i2c_client *client)
 	if (ret < 0)
 		goto err_cleanup;
 
-	ret = v4l2_async_register_subdev(&ak7375_dev->sd);
-	if (ret < 0)
-		goto err_cleanup;
-
+	/* May defer, so do it before anything can see the sub-device. */
 	ret = ak7375_link_ois(ak7375_dev);
 	if (ret)
-		goto err_subdev_cleanup;
+		goto err_cleanup;
+
+	ret = v4l2_async_register_subdev(&ak7375_dev->sd);
+	if (ret < 0)
+		goto err_put_ois;
 
 	pm_runtime_set_active(&client->dev);
 	pm_runtime_enable(&client->dev);
@@ -278,10 +279,9 @@ static int ak7375_probe(struct i2c_client *client)
 
 	return 0;
 
-err_subdev_cleanup:
-	ak7375_subdev_cleanup(ak7375_dev);
-	return ret;
-
+err_put_ois:
+	if (ak7375_dev->ois)
+		put_device(&ak7375_dev->ois->dev);
 err_cleanup:
 	v4l2_ctrl_handler_free(&ak7375_dev->ctrls_vcm);
 	media_entity_cleanup(&ak7375_dev->sd.entity);
