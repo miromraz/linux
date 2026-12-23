@@ -32,7 +32,7 @@
 #define MSM_VFE_COMPOSITE_IRQ_NUM 4
 
 /* VFE reset acknowledge timeout (polled) */
-#define VFE_RESET_TIMEOUT_US (50 * USEC_PER_MSEC)
+#define VFE_RESET_TIMEOUT_US (500 * USEC_PER_MSEC)
 
 /* VFE halt timeout */
 #define VFE_HALT_TIMEOUT_MS 100
@@ -163,6 +163,8 @@ struct vfe_output {
 	struct camss_buffer *buf[2];
 	struct camss_buffer *last_buffer;
 	struct list_head pending_bufs;
+	/* Its stop failed: buf[] and last_buffer may still be DMA targets */
+	bool stop_unconfirmed;
 
 	unsigned int drop_update_idx;
 
@@ -265,13 +267,17 @@ struct vfe_device {
 	struct completion halt_complete;
 	struct mutex power_lock;
 	int power_count;
+	/* CAMNOC rate this VFE needs while powered, 0 otherwise */
+	unsigned long camnoc_rate;
 	struct mutex stream_lock;
 	int stream_count;
 	/* PIX owns the VFE exclusively (titan170_pix), under stream_lock */
 	bool pix_active;
 	/* A reset was not acknowledged; sticky until reboot (titan170_pix) */
 	bool wedged;
-	/* PIX DMA frames retained after an unconfirmed reset */
+	/* A line stop failed: no stream starts until the VFE powers off */
+	bool stop_failed;
+	/* DMA memory retained after an unconfirmed reset or stop */
 	size_t quarantined;
 	/* CPU wakeup latency limit held while PIX streams (titan170_pix) */
 	struct pm_qos_request pix_qos;

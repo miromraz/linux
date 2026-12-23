@@ -1130,3 +1130,4 @@ static struct kunit_suite icp_hfi_test_suite = {
 };
 
 kunit_test_suite(icp_hfi_test_suite);
+

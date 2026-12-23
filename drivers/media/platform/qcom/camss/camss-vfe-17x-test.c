@@ -100,11 +100,14 @@ struct pix_test {
 	spinlock_t lock;
 
 	struct delayed_work release_work, release2_work;
+	/* the ISR's RDI1 register update acknowledge */
+	struct delayed_work rdi_ack_work;
 	struct kunit *test;
 };
 
 static void pix_test_release_copy(struct work_struct *work);
 static void pix_test_release_copy2(struct work_struct *work);
+static void pix_test_rdi_ack(struct work_struct *work);
 
 static const struct camss_resources pix_test_res = {
 	.csid_num = 1,
@@ -395,12 +398,14 @@ static int pix_test_init(struct kunit *test)
 	spin_lock_init(&t->lock);
 	INIT_DELAYED_WORK(&t->release_work, pix_test_release_copy);
 	INIT_DELAYED_WORK(&t->release2_work, pix_test_release_copy2);
+	INIT_DELAYED_WORK(&t->rdi_ack_work, pix_test_rdi_ack);
 
 	camss_titan170_pix = true;
 	vfe170_bhist = false;
 	vfe170_awbbg = false;
 	vfe170_3a = false;
 	vfe170_tlbg = false;
+	vfe170_baf = false;
 	vfe170_ds = false;
 	vfe170_cpu_latency_us = 30;
 	kunit_activate_static_stub(test, vfe_pix_frame_alloc, pix_test_frame_alloc);
@@ -441,6 +446,7 @@ static void pix_test_exit(struct kunit *test)
 	complete_all(&t->copy2_release);
 	cancel_delayed_work_sync(&t->release_work);
 	cancel_delayed_work_sync(&t->release2_work);
+	cancel_delayed_work_sync(&t->rdi_ack_work);
 	if (t->vfe.pix_active)
 		vfe_pix_disable(&t->vfe.line[VFE_LINE_PIX]);
 	for (unsigned int i = 0; i < VFE_PIX_RINGS; i++) {
@@ -463,6 +469,7 @@ static void pix_test_exit(struct kunit *test)
 	vfe170_awbbg = false;
 	vfe170_3a = false;
 	vfe170_tlbg = false;
+	vfe170_baf = false;
 }
 
 static struct vfe_line *pix_line(struct pix_test *t)
@@ -599,11 +606,39 @@ static void pix_assert_released(struct kunit *test, struct pix_test *t)
 	}
 }
 
-/* PIX first: an RDI start on the same VFE is refused, nothing is touched */
+static void pix_test_rdi_ack(struct work_struct *work)
+{
+	struct pix_test *t = container_of(to_delayed_work(work), struct pix_test,
+					  rdi_ack_work);
+
+	t->vfe.isr_ops.reg_update(&t->vfe, VFE_LINE_RDI1);
+}
+
+/* Start RDI1, as the phase-detect stream, with one queued buffer */
+static int pix_rdi_start(struct pix_test *t)
+{
+	struct vfe_line *rdi = &t->vfe.line[VFE_LINE_RDI1];
+	unsigned long flags;
+
+	/* no upstream link: camss_find_sensor_pad() finds no sensor */
+	rdi->subdev.entity.pads = rdi->pads;
+	spin_lock_irqsave(&t->vfe.output_lock, flags);
+	vfe_buf_add_pending(&rdi->output, &t->buf[2]);
+	spin_unlock_irqrestore(&t->vfe.output_lock, flags);
+
+	return pix_start(t, rdi);
+}
+
+/*
+ * PIX first, then RDI1 beside it (stock runs the phase-detect RDI next to the
+ * pixel path): the RDI stops alone on its register update acknowledge,
+ * without the global reset that would stop PIX; the PIX stop resets.
+ */
 static void pix_test_pix_then_rdi(struct kunit *test)
 {
 	struct pix_test *t = test->priv;
-	struct vfe_line *rdi = &t->vfe.line[VFE_LINE_RDI0];
+	struct vfe_line *rdi = &t->vfe.line[VFE_LINE_RDI1];
+	unsigned int resets;
 
 	t->ack_reset = true;
 	KUNIT_ASSERT_EQ(test, pix_start(t, pix_line(t)), 0);
@@ -612,38 +647,64 @@ static void pix_test_pix_then_rdi(struct kunit *test)
 	KUNIT_EXPECT_TRUE(test, cpu_latency_qos_request_active(&t->vfe.pix_qos));
 	KUNIT_EXPECT_LE(test, cpu_latency_qos_limit(), 30);
 
-	KUNIT_EXPECT_EQ(test, pix_start(t, rdi), -EBUSY);
+	KUNIT_ASSERT_EQ(test, pix_rdi_start(t), 0);
+	KUNIT_EXPECT_EQ(test, t->vfe.stream_count, 2);
+	KUNIT_EXPECT_EQ(test, t->vfe.wm_output_map[VFE_LINE_RDI1], VFE_LINE_RDI1);
+	KUNIT_EXPECT_NE(test, pix_reg(t, VFE_BUS_WM_CFG(VFE_LINE_RDI1)), 0);
+	KUNIT_EXPECT_EQ(test, pix_reg(t, VFE_BUS_WM_IMAGE_ADDR(VFE_LINE_RDI1)), PIX_TEST_VB2(2));
+
+	resets = t->resets;
+	schedule_delayed_work(&t->rdi_ack_work, msecs_to_jiffies(10));
+	KUNIT_EXPECT_EQ(test, pix_stop(t, rdi), 0);
+	KUNIT_EXPECT_EQ(test, t->resets, resets);
+	KUNIT_EXPECT_EQ(test, pix_reg(t, VFE_BUS_WM_CFG(VFE_LINE_RDI1)), 0);
+	KUNIT_EXPECT_EQ(test, t->vfe.wm_output_map[VFE_LINE_RDI1], VFE_LINE_NONE);
+	KUNIT_EXPECT_EQ(test, rdi->output.state, VFE_OUTPUT_OFF);
 	KUNIT_EXPECT_EQ(test, t->vfe.stream_count, 1);
-	KUNIT_EXPECT_EQ(test, t->vfe.wm_output_map[VFE_LINE_RDI0], VFE_LINE_NONE);
+	KUNIT_EXPECT_TRUE(test, t->vfe.pix_active);
 
 	KUNIT_EXPECT_EQ(test, pix_stop(t, pix_line(t)), 0);
+	KUNIT_EXPECT_EQ(test, t->resets, resets + 1);
 	pix_assert_released(test, t);
 	KUNIT_EXPECT_EQ(test, t->frees, t->allocs);
 }
 
-/* One line at a time: a second RDI is refused too */
-static void pix_test_rdi_then_rdi(struct kunit *test)
+/* An RDI stop beside PIX that is never acknowledged falls back to the reset */
+static void pix_test_rdi_stop_unacknowledged(struct kunit *test)
 {
 	struct pix_test *t = test->priv;
+	unsigned int resets;
 
-	t->vfe.stream_count = 1;	/* RDI0 streaming, as left by vfe_enable() */
-	KUNIT_EXPECT_EQ(test, pix_start(t, &t->vfe.line[VFE_LINE_RDI1]), -EBUSY);
-	KUNIT_EXPECT_EQ(test, t->vfe.stream_count, 1);
+	t->ack_reset = true;
+	KUNIT_ASSERT_EQ(test, pix_start(t, pix_line(t)), 0);
+	KUNIT_ASSERT_EQ(test, pix_rdi_start(t), 0);
+
+	resets = t->resets;
+	KUNIT_EXPECT_EQ(test, pix_stop(t, &t->vfe.line[VFE_LINE_RDI1]), 0);
+	KUNIT_EXPECT_EQ(test, t->resets, resets + 1);
 	KUNIT_EXPECT_EQ(test, t->vfe.wm_output_map[VFE_LINE_RDI1], VFE_LINE_NONE);
+	KUNIT_EXPECT_EQ(test, t->vfe.stream_count, 1);
+
+	t->ack_reset = true;
+	KUNIT_EXPECT_EQ(test, pix_stop(t, pix_line(t)), 0);
+	pix_assert_released(test, t);
 }
 
-/* RDI first (stream_count as left by vfe_enable()): PIX is refused */
+/* RDI first (stream_count as left by vfe_enable()): PIX starts beside it */
 static void pix_test_rdi_then_pix(struct kunit *test)
 {
 	struct pix_test *t = test->priv;
 
+	t->ack_reset = true;
 	t->vfe.stream_count = 1;
-	KUNIT_EXPECT_EQ(test, pix_start(t, pix_line(t)), -EBUSY);
+	KUNIT_ASSERT_EQ(test, pix_start(t, pix_line(t)), 0);
+	KUNIT_EXPECT_EQ(test, t->vfe.stream_count, 2);
+	KUNIT_EXPECT_TRUE(test, t->vfe.pix_active);
+	KUNIT_EXPECT_EQ(test, pix_stop(t, pix_line(t)), 0);
 	KUNIT_EXPECT_EQ(test, t->vfe.stream_count, 1);
-	KUNIT_EXPECT_FALSE(test, t->vfe.pix_active);
-	KUNIT_EXPECT_EQ(test, t->allocs, 0);
-	KUNIT_EXPECT_EQ(test, t->vfe.wm_output_map[VFE_PIX_WM_Y], VFE_LINE_NONE);
-	KUNIT_EXPECT_FALSE(test, cpu_latency_qos_request_active(&t->vfe.pix_qos));
+	t->vfe.stream_count = 0;
+	pix_assert_released(test, t);
+	KUNIT_EXPECT_EQ(test, t->frees, t->allocs);
 }
 
 /* A negative titan170_cpu_latency_us streams without a CPU latency request */
@@ -912,6 +973,19 @@ static void pix_test_reset_polled(struct kunit *test)
 	KUNIT_EXPECT_FALSE(test, t->ack_pending);
 	KUNIT_EXPECT_FALSE(test, t->vfe.wedged);
 	KUNIT_EXPECT_EQ(test, t->frees, t->allocs);
+}
+
+/* The Titan170 stock reset value and 500 ms completion timeout. */
+static void pix_test_reset_matches_stock(struct kunit *test)
+{
+	struct pix_test *t = test->priv;
+
+	t->ack_reset = true;
+	KUNIT_EXPECT_EQ(test, vfe_reset(&t->vfe), 0);
+	KUNIT_EXPECT_EQ(test, VFE170_RESET_MASK, 0x3f9f);
+	KUNIT_EXPECT_EQ(test, VFE_RESET_TIMEOUT_US, 500 * USEC_PER_MSEC);
+	KUNIT_EXPECT_EQ(test, t->resets, 1);
+	KUNIT_EXPECT_EQ(test, t->ack_reset, true);
 }
 
 /*
@@ -2191,7 +2265,9 @@ static void pix_test_bg_source_qualification(struct kunit *test)
 		MEDIA_BUS_FMT_SBGGR10_1X10, MEDIA_BUS_FMT_SGBRG10_1X10,
 	};
 	static const u32 sizes[][2] = {
-		{ 2016, 1512 }, { 4032, 3024 }, { 2000, 1128 }, { 3280, 2464 },
+		{ 2016, 1512 }, { 2016, 1136 }, { 4032, 3024 }, { 2000, 1128 },
+		{ 3280, 2464 }, { 3264, 2448 }, { 3268, 2448 },
+		{ 1920, 1080 }, { 1924, 1080 }, { 1920, 1082 },
 	};
 	struct pix_test *t = test->priv;
 	struct vfe_stats *stats = &pix_line(t)->stats;
@@ -2210,7 +2286,8 @@ static void pix_test_bg_source_qualification(struct kunit *test)
 			/* Only the measured RGGB full modes of the two sensors. */
 			bool measured = codes[i] == MEDIA_BUS_FMT_SRGGB10_1X10 &&
 				(sizes[j][0] == 4032 || sizes[j][0] == 2016 ||
-				 sizes[j][0] == 3280);
+				 sizes[j][0] == 3280 || sizes[j][0] == 3264 ||
+				 (sizes[j][0] == 1920 && sizes[j][1] == 1080));
 
 			vfe_bg_capture_snapshot(stats, vfe_bg_source(&t->camss),
 						codes[i], sizes[j][0], sizes[j][1]);
@@ -2400,6 +2477,7 @@ static void pix_test_stock_stats_gate(struct kunit *test)
 
 	vfe170_tlbg = true;
 	KUNIT_EXPECT_EQ(test, vfe_stats_payload_size(), sizeof(struct vfe_bhist_buffer));
+	KUNIT_EXPECT_EQ(test, vfe_stats_dma_size(), VFE_STATS_DMA_SIZE);
 	KUNIT_EXPECT_EQ(test, pix_start(t, pix_line(t)), -EINVAL);
 	vfe170_tlbg = false;
 	vfe170_3a = true;
@@ -2847,6 +2925,41 @@ static void pix_test_stock_scaler_and_replay(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, readl(vfe->base + 0xf44), 0x1f54u);
 	KUNIT_EXPECT_EQ(test, readl(vfe->base + 0x798), 7u);
 	KUNIT_EXPECT_EQ(test, readl(vfe->base + VFE_REG_UPDATE_CMD), BIT(0));
+}
+
+/*
+ * Replayed DMI64 LUTs are low word first (QCIP ABI; camss_iq_replay.py swaps
+ * the high-first CDM buffers). The A52 stock GTM entry, slope 0x03ffa700 and
+ * base 0x1b3e, must reach DATA_HI/DATA_LO as the native GTM path writes it
+ * (GTM RAM = LO[17:0] | HI[25:0] << 18, measured 2026-10-28).
+ */
+static void pix_test_iq_replay_dmi64_halves(struct kunit *test)
+{
+	struct pix_test *t = test->priv;
+	struct vfe_device *vfe = &t->vfe;
+	const struct vfe_iq_lut *gtm = &vfe_iq_luts[4];
+	struct vfe_iq_replay *iq = kunit_kzalloc(test, sizeof(*iq), GFP_KERNEL);
+	struct vfe_pix_params *config = kunit_kzalloc(test, sizeof(*config), GFP_KERNEL);
+
+	KUNIT_ASSERT_NOT_NULL(test, iq);
+	KUNIT_ASSERT_NOT_NULL(test, config);
+	KUNIT_ASSERT_EQ(test, gtm->sel, 24);
+	KUNIT_ASSERT_TRUE(test, gtm->dmi64);
+
+	iq->luts = BIT(4);
+	iq->lut[gtm->offset + gtm->words - 2] = 0x1b3e;
+	iq->lut[gtm->offset + gtm->words - 1] = 0x03ffa700;
+	vfe_pix_iq_upload(vfe, iq);
+	KUNIT_EXPECT_EQ(test, readl(vfe->base + VFE_DMI_DATA_LO), 0x1b3eu);
+	KUNIT_EXPECT_EQ(test, readl(vfe->base + VFE_DMI_DATA_HI), 0x03ffa700u);
+
+	writel(0, vfe->base + VFE_DMI_DATA_LO);
+	writel(0, vfe->base + VFE_DMI_DATA_HI);
+	config->gtm[ARRAY_SIZE(config->gtm) - 2] = 0x1b3e;
+	config->gtm[ARRAY_SIZE(config->gtm) - 1] = 0x03ffa700;
+	vfe_pix_gtm_lut(vfe, config, 0);
+	KUNIT_EXPECT_EQ(test, readl(vfe->base + VFE_DMI_DATA_LO), 0x1b3eu);
+	KUNIT_EXPECT_EQ(test, readl(vfe->base + VFE_DMI_DATA_HI), 0x03ffa700u);
 }
 
 /* Single-IFE DS4/DS16 at 1440x1080 reproduce the stock pyramid words. */
@@ -3325,7 +3438,288 @@ static void pix_test_dma_quarantine_owns_tables(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, t->dma_errors, 0);
 }
 
+static void pix_baf_fixture(struct camss_params_baf *p)
+{
+	static const u16 horizontal[] = {
+		1, 2, 3, 4, 5, 6, 7, 8, 9, 10,
+	};
+	static const u16 vertical[] = {
+		31, 32, 33, 34, 35, 36, 37, 38, 39, 40,
+	};
+	/* A52 stock coring LUT (decoded IFE buffers): 0 0x03081040 0x0b247144 0x40d */
+	static const u8 coring[] = {
+		0, 0, 0, 0, 0, 0, 1, 1, 2, 3, 4, 5, 7, 9, 11, 13, 16,
+	};
+	unsigned int i;
+
+	memset(p, 0, sizeof(*p));
+	p->header.type = CAMSS_PARAMS_BAF_EXPERIMENTAL;
+	p->header.size = sizeof(*p);
+	p->header.flags = V4L2_ISP_PARAMS_FL_BLOCK_ENABLE;
+	p->frame_tag = 0x1122334455667788ULL;
+	p->left = 1008;
+	p->top = 756;
+	p->width = 2015;
+	p->height = 751;
+	p->g_sel = 0;
+	p->gamma_en = 1;
+	p->ch_y = 1;
+	p->y_q11[0] = 435;
+	p->y_q11[1] = 1465;
+	p->y_q11[2] = 148;
+	for (i = 0; i < ARRAY_SIZE(horizontal); i++) {
+		p->horizontal.coefficient[i] = horizontal[i];
+		p->vertical.coefficient[i] = vertical[i];
+	}
+	p->horizontal.shift = 3;
+	p->vertical.shift = 5;
+	p->h_coring.threshold = 1182;
+	p->v_coring.threshold = 2000;
+	p->h_coring.gain = 16;
+	p->v_coring.gain = 17;
+	for (i = 0; i < ARRAY_SIZE(p->h_coring.index); i++) {
+		p->h_coring.index[i] = coring[i];
+		p->v_coring.index[i] = coring[i];
+	}
+	/* Identity 14-bit knots with a 512 delta, as CamX packs a linear LUT. */
+	for (i = 0; i < CAMSS_BAF_GAMMA_ENTRIES; i++)
+		p->gamma[i] = i * 512 | 512 << 14;
+}
+
+static void pix_test_baf_parse_and_program(struct kunit *test)
+{
+	struct pix_test *t = test->priv;
+	struct camss_params_baf input;
+	struct vfe_baf_config config;
+	unsigned int i;
+
+	pix_baf_fixture(&input);
+	KUNIT_ASSERT_EQ(test, sizeof(struct camss_params_baf_filter), (size_t)24);
+	KUNIT_ASSERT_EQ(test, sizeof(struct camss_params_baf_coring), (size_t)32);
+	KUNIT_ASSERT_EQ(test, sizeof(input), (size_t)280);
+	KUNIT_ASSERT_EQ(test, sizeof(struct camss_stats_baf), (size_t)80);
+	KUNIT_ASSERT_EQ(test, vfe_baf_parse(&config, &input), 0);
+	KUNIT_EXPECT_EQ(test, vfe_baf_check(&config, 4032, 3024), 0);
+	KUNIT_EXPECT_EQ(test, config.reg[0], 0x220au);
+	KUNIT_EXPECT_EQ(test, config.reg[1], 1465u << 16 | 435);
+	KUNIT_EXPECT_EQ(test, config.reg[2], 148u);
+	KUNIT_EXPECT_EQ(test, config.reg[7], 0x00020001u);
+	KUNIT_EXPECT_EQ(test, config.reg[8], 0x00040003u);
+	KUNIT_EXPECT_EQ(test, config.reg[9], 0x00060005u);
+	KUNIT_EXPECT_EQ(test, config.reg[10], 0x00080007u);
+	KUNIT_EXPECT_EQ(test, config.reg[11], 0x000a0009u);
+	KUNIT_EXPECT_EQ(test, config.reg[23], 0x0020001fu);
+	KUNIT_EXPECT_EQ(test, config.reg[24], 0x00220021u);
+	KUNIT_EXPECT_EQ(test, config.reg[25], 0x00240023u);
+	KUNIT_EXPECT_EQ(test, config.reg[110], 0x00260025u);
+	KUNIT_EXPECT_EQ(test, config.reg[111], 0x00280027u);
+	KUNIT_EXPECT_EQ(test, config.reg[26], 3 | 5 << 16);
+	KUNIT_EXPECT_EQ(test, config.reg[27], 1182u);
+	KUNIT_EXPECT_EQ(test, config.reg[28], 0u);
+	KUNIT_EXPECT_EQ(test, config.reg[29], 0x03081040u);
+	KUNIT_EXPECT_EQ(test, config.reg[30], 0x0b247144u);
+	KUNIT_EXPECT_EQ(test, config.reg[31], 0x40du);
+	KUNIT_EXPECT_EQ(test, config.reg[37], 2000u);
+	KUNIT_EXPECT_EQ(test, config.reg[39], 0x03081040u);
+	KUNIT_EXPECT_EQ(test, config.reg[40], 0x0b247144u);
+	KUNIT_EXPECT_EQ(test, config.reg[41], 0x40du);
+	KUNIT_EXPECT_EQ(test, config.reg[42], 16u);
+	KUNIT_EXPECT_EQ(test, config.reg[43], 17u);
+
+	writel(0x10, t->vfe.base + VFE_MODULE_STATS_EN);
+	vfe_baf_program(&t->vfe, &config, 4032, 3024);
+	KUNIT_EXPECT_EQ(test, pix_reg(t, 0x0ae4), 0x220au);
+	KUNIT_EXPECT_EQ(test, pix_reg(t, 0x0ae8), 1465u << 16 | 435);
+	KUNIT_EXPECT_EQ(test, pix_reg(t, 0x0aec), 148u);
+	KUNIT_EXPECT_EQ(test, pix_reg(t, 0x0b00), 0x00020001u);
+	KUNIT_EXPECT_EQ(test, pix_reg(t, 0x0b04), 0x00040003u);
+	KUNIT_EXPECT_EQ(test, pix_reg(t, 0x0b08), 0x00060005u);
+	KUNIT_EXPECT_EQ(test, pix_reg(t, 0x0b0c), 0x00080007u);
+	KUNIT_EXPECT_EQ(test, pix_reg(t, 0x0b10), 0x000a0009u);
+	KUNIT_EXPECT_EQ(test, pix_reg(t, 0x0b40), 0x0020001fu);
+	KUNIT_EXPECT_EQ(test, pix_reg(t, 0x0b44), 0x00220021u);
+	KUNIT_EXPECT_EQ(test, pix_reg(t, 0x0b48), 0x00240023u);
+	KUNIT_EXPECT_EQ(test, pix_reg(t, 0x0c9c), 0x00260025u);
+	KUNIT_EXPECT_EQ(test, pix_reg(t, 0x0ca0), 0x00280027u);
+	KUNIT_EXPECT_EQ(test, pix_reg(t, 0x0ca4), 128 | 32 << 16);
+	KUNIT_EXPECT_EQ(test, pix_reg(t, 0x0ca8), 3904 | 2992 << 16);
+	KUNIT_EXPECT_EQ(test, pix_reg(t, 0x0b4c), 3 | 5 << 16);
+	KUNIT_EXPECT_EQ(test, pix_reg(t, 0x0b50), 1182u);
+	KUNIT_EXPECT_EQ(test, pix_reg(t, 0x0b78), 2000u);
+	KUNIT_EXPECT_EQ(test, pix_reg(t, 0x0b8c), 16u);
+	KUNIT_EXPECT_EQ(test, pix_reg(t, 0x0b90), 17u);
+	KUNIT_EXPECT_EQ(test, pix_reg(t, 0x0b60), 0x40du);
+	KUNIT_EXPECT_EQ(test, pix_reg(t, 0x0b94), 2015 | 1007 << 16);
+	KUNIT_EXPECT_EQ(test, pix_reg(t, 0x0b98), 0x30040000u);
+	KUNIT_EXPECT_EQ(test, pix_reg(t, 0x0ba4), 2015u);
+	KUNIT_EXPECT_EQ(test, pix_reg(t, 0x0ba8), 0u);
+	/* vfe_pix_enable() owns STATS_EN; programming leaves it alone. */
+	KUNIT_EXPECT_EQ(test, pix_reg(t, VFE_MODULE_STATS_EN), 0x10u);
+	KUNIT_EXPECT_EQ(test, pix_reg(t, VFE_DMI_CFG), 0u);
+	KUNIT_EXPECT_EQ(test, pix_reg(t, VFE_DMI_DATA_LO), input.gamma[31]);
+	KUNIT_EXPECT_EQ(test, pix_reg(t, VFE_DMI_DATA_HI), 0u);
+
+	for (i = 0; i < CAMSS_BAF_GAMMA_ENTRIES; i++)
+		KUNIT_EXPECT_EQ(test, config.gamma[i], input.gamma[i]);
+}
+
+static void pix_test_baf_invalid_inputs(struct kunit *test)
+{
+	struct camss_params_baf input;
+	struct vfe_baf_config config;
+
+	pix_baf_fixture(&input);
+	input.y_q11[1] = 0x1000;
+	KUNIT_EXPECT_EQ(test, vfe_baf_parse(&config, &input), -ERANGE);
+	pix_baf_fixture(&input);
+	input.horizontal.shift = 16;
+	KUNIT_EXPECT_EQ(test, vfe_baf_parse(&config, &input), -ERANGE);
+	pix_baf_fixture(&input);
+	input.h_coring.threshold = 0x20000;
+	KUNIT_EXPECT_EQ(test, vfe_baf_parse(&config, &input), -ERANGE);
+	pix_baf_fixture(&input);
+	input.gamma[10] |= BIT(28);
+	KUNIT_EXPECT_EQ(test, vfe_baf_parse(&config, &input), -ERANGE);
+	input.gamma_en = 0;
+	KUNIT_EXPECT_EQ(test, vfe_baf_parse(&config, &input), 0);
+	KUNIT_EXPECT_EQ(test, config.reg[0] & BIT(1), 0u);
+	KUNIT_EXPECT_EQ(test, config.gamma[10], 0u);
+	pix_baf_fixture(&input);
+	input._pad2 = 1;
+	KUNIT_EXPECT_EQ(test, vfe_baf_parse(&config, &input), -EINVAL);
+
+	pix_baf_fixture(&input);
+	KUNIT_ASSERT_EQ(test, vfe_baf_parse(&config, &input), 0);
+	config.left = 1007;
+	KUNIT_EXPECT_EQ(test, vfe_baf_check(&config, 4032, 3024), -ERANGE);
+	config.left = 1008;
+	config.width = 2016;
+	KUNIT_EXPECT_EQ(test, vfe_baf_check(&config, 4032, 3024), -ERANGE);
+	config.width = 2015;
+	config.left = 300;
+	KUNIT_EXPECT_EQ(test, vfe_baf_check(&config, 4032, 3024), -ERANGE);
+	config.left = 1008;
+	config.top = 3020;
+	KUNIT_EXPECT_EQ(test, vfe_baf_check(&config, 4032, 3024), -ERANGE);
+	config.left = 1008;
+	config.top = 756;
+	config.width = 2017;
+	KUNIT_EXPECT_EQ(test, vfe_baf_check(&config, 4032, 3024), -ERANGE);
+}
+
+static void pix_test_baf_optional(struct kunit *test)
+{
+	struct pix_test *t = test->priv;
+	struct vfe_line *line = pix_line(t);
+
+	/*
+	 * titan170_baf without a startup BAF block streams the other stats.
+	 * A stale BAF state from an earlier stream must not leak into this one.
+	 */
+	t->ack_reset = true;
+	vfe170_baf = true;
+	vfe170_bhist = true;
+	line->params.active.mask |= VFE_PARAMS_BAF;
+	line->stats.baf_on = true;
+	KUNIT_ASSERT_EQ(test, pix_start(t, line), 0);
+	KUNIT_EXPECT_FALSE(test, line->stats.baf_on);
+	KUNIT_EXPECT_EQ(test, pix_reg(t, VFE_MODULE_STATS_EN) & BIT(2), 0u);
+	KUNIT_EXPECT_EQ(test, pix_reg(t, VFE_BUS_WM_CFG(VFE_BAF_WM)), 0u);
+	KUNIT_EXPECT_EQ(test, pix_reg(t, VFE_BUS_COMP_MASK(VFE_STATS_COMP_GRP)) &
+			BIT(VFE_BAF_WM), 0u);
+	KUNIT_EXPECT_EQ(test, pix_stop(t, line), 0);
+	KUNIT_EXPECT_EQ(test, t->frees, t->allocs);
+}
+
+static void pix_test_baf_serialization(struct kunit *test)
+{
+	static const struct vb2_mem_ops memops = { .vaddr = bhist_test_vaddr };
+	struct pix_test *t = test->priv;
+	static struct camss_params_baf input;
+	static struct vfe_baf_config config;
+	struct vb2_queue queue = { .mem_ops = &memops };
+	struct camss_buffer buf = {};
+	struct vfe_pix_frame frame = {};
+	struct vfe_pix_ring ring = { .line = pix_line(t) };
+	struct vfe_bhist_buffer *dst;
+	struct camss_stats_baf *baf;
+	u8 *raw, *baf_data;
+	u64 q0, q1, q2, q3;
+
+	vfe170_baf = true;
+	vfe170_bhist = true;
+	raw = kunit_kzalloc(test, vfe_stats_dma_size(), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, raw);
+	pix_baf_fixture(&input);
+	KUNIT_ASSERT_EQ(test, vfe_baf_parse(&config, &input), 0);
+	q0 = 0x12345 | 678ULL << 39 | 1ULL << 63;
+	q1 = 0xabcde | 7ULL << 54;
+	q2 = 0x23456 | 890ULL << 39;
+	q3 = 0xbcdef;
+	baf_data = raw + VFE_BAF_OFFSET;
+	put_unaligned_le64(0x1122334455667788ULL, baf_data);
+	put_unaligned_le64(q0, baf_data + 8);
+	put_unaligned_le64(q1, baf_data + 16);
+	put_unaligned_le64(q2, baf_data + 24);
+	put_unaligned_le64(q3, baf_data + 32);
+	frame.cpu = raw;
+	dst = kunit_kmalloc(test, vfe_stats_payload_size(), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, dst);
+	buf.vb.vb2_buf.vb2_queue = &queue;
+	buf.vb.vb2_buf.num_planes = 1;
+	buf.vb.vb2_buf.planes[0].mem_priv = dst;
+	buf.vb.vb2_buf.planes[0].length = vfe_stats_payload_size();
+	pix_line(t)->stats.baf = config;
+	pix_line(t)->stats.baf_on = true;
+	pix_line(t)->stats.bg_mbus_code = MEDIA_BUS_FMT_SGRBG10_1X10;
+	KUNIT_EXPECT_TRUE(test, vfe170_baf);
+	KUNIT_EXPECT_EQ(test, vfe_stats_dma_size(), VFE_STATS_DMA_SIZE + VFE_BAF_DMA_SIZE);
+	KUNIT_EXPECT_EQ(test, get_unaligned_le64(frame.cpu + VFE_BAF_OFFSET),
+			0x1122334455667788ULL);
+	KUNIT_ASSERT_EQ(test, vfe_bhist_copy(NULL, &ring, &frame, &buf), 0);
+	KUNIT_EXPECT_EQ(test, vb2_get_plane_payload(&buf.vb.vb2_buf, 0),
+			vfe_stats_payload_size());
+	KUNIT_EXPECT_EQ(test, sizeof(*baf), VFE_BAF_BLOCK_SIZE);
+	baf = (void *)dst + vfe_stats_payload_size() - VFE_BAF_BLOCK_SIZE;
+	KUNIT_EXPECT_EQ(test, baf->header.type, CAMSS_STATS_BAF_EXPERIMENTAL);
+	KUNIT_EXPECT_EQ(test, baf->header.size, VFE_BAF_BLOCK_SIZE);
+	KUNIT_EXPECT_EQ(test, baf->frame_tag, 0x1122334455667788ULL);
+	KUNIT_EXPECT_EQ(test, baf->left, config.left);
+	KUNIT_EXPECT_EQ(test, baf->top, config.top);
+	KUNIT_EXPECT_EQ(test, baf->width, config.width);
+	KUNIT_EXPECT_EQ(test, baf->height, config.height);
+	KUNIT_EXPECT_EQ(test, baf->region, 1u);
+	KUNIT_EXPECT_EQ(test, baf->region_id, 7u);
+	KUNIT_EXPECT_EQ(test, baf->h_num, 678u);
+	KUNIT_EXPECT_EQ(test, baf->v_num, 890u);
+	KUNIT_EXPECT_EQ(test, baf->h_sum, 0x12345u);
+	KUNIT_EXPECT_EQ(test, baf->h_sharpness, 0xabcdeu);
+	KUNIT_EXPECT_EQ(test, baf->v_sum, 0x23456u);
+	KUNIT_EXPECT_EQ(test, baf->v_sharpness, 0xbcdefu);
+	q1 |= BIT(53);
+	put_unaligned_le64(q1, baf_data + 16);
+	memset(baf, 0xa5, sizeof(*baf));
+	KUNIT_EXPECT_EQ(test, vfe_baf_serialize(baf, baf_data, &config,
+						MEDIA_BUS_FMT_SGRBG10_1X10), -EILSEQ);
+	KUNIT_EXPECT_EQ(test, vfe_bhist_copy(NULL, &ring, &frame, &buf), -EILSEQ);
+
+	/* Stream without BAF: the payload ends before the BAF block. */
+	pix_line(t)->stats.baf_on = false;
+	memset(dst, 0xa5, vfe_stats_payload_size());
+	KUNIT_ASSERT_EQ(test, vfe_bhist_copy(NULL, &ring, &frame, &buf), 0);
+	KUNIT_EXPECT_EQ(test, vb2_get_plane_payload(&buf.vb.vb2_buf, 0),
+			vfe_stats_payload_size() - VFE_BAF_BLOCK_SIZE);
+	KUNIT_EXPECT_EQ(test, dst->data_size,
+			vfe_stats_payload_size() - VFE_BAF_BLOCK_SIZE - 8);
+	buf.vb.vb2_buf.planes[0].length--;
+	KUNIT_EXPECT_EQ(test, vfe_bhist_copy(NULL, &ring, &frame, &buf), -EINVAL);
+}
+
 static struct kunit_case pix_test_cases[] = {
+	KUNIT_CASE(pix_test_baf_parse_and_program),
+	KUNIT_CASE(pix_test_baf_invalid_inputs),
+	KUNIT_CASE(pix_test_baf_optional),
+	KUNIT_CASE(pix_test_baf_serialization),
 	KUNIT_CASE(pix_test_dma_frame_lifetime),
 	KUNIT_CASE(pix_test_dma_sync_original_segments),
 	KUNIT_CASE(pix_test_dma_alloc_failure),
@@ -3346,6 +3740,7 @@ static struct kunit_case pix_test_cases[] = {
 	KUNIT_CASE(pix_test_abf_registers_and_lut),
 	KUNIT_CASE(pix_test_lsc_registers),
 	KUNIT_CASE(pix_test_stock_scaler_and_replay),
+	KUNIT_CASE(pix_test_iq_replay_dmi64_halves),
 	KUNIT_CASE(pix_test_ds_stock_registers),
 	KUNIT_CASE(pix_test_bg_registers_and_lifetime),
 	KUNIT_CASE(pix_test_bg_mode_gate),
@@ -3372,7 +3767,7 @@ static struct kunit_case pix_test_cases[] = {
 	KUNIT_CASE(pix_test_pix_then_rdi),
 	KUNIT_CASE(pix_test_rdi_then_pix),
 	KUNIT_CASE(pix_test_cpu_latency_disabled),
-	KUNIT_CASE(pix_test_rdi_then_rdi),
+	KUNIT_CASE(pix_test_rdi_stop_unacknowledged),
 	KUNIT_CASE(pix_test_arm_driver_frames),
 	KUNIT_CASE(pix_test_copy_order_and_starvation),
 	KUNIT_CASE(pix_test_frame_error),
@@ -3381,6 +3776,7 @@ static struct kunit_case pix_test_cases[] = {
 	KUNIT_CASE(pix_test_start_unwind_and_retry),
 	KUNIT_CASE(pix_test_start_failures),
 	KUNIT_CASE(pix_test_reset_polled),
+	KUNIT_CASE(pix_test_reset_matches_stock),
 	KUNIT_CASE(pix_test_reset_stale_ack),
 	KUNIT_CASE(pix_test_reset_stuck_ack),
 	KUNIT_CASE(pix_test_bus_fault_fails_closed),

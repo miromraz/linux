@@ -71,6 +71,9 @@ struct csid_phy_config {
 	u32 lane_assign;
 	u32 en_vc;
 	u8 need_vc_update;
+	/* Per source port, from the sensor frame descriptor (dt 0: pad format) */
+	u8 vc[MSM_CSID_MAX_SRC_STREAMS];
+	u8 dt[MSM_CSID_MAX_SRC_STREAMS];
 };
 
 struct csid_device;

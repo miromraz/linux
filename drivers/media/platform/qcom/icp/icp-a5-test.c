@@ -26,8 +26,8 @@ struct icp_session_test_context {
 	struct icp_a5 icp;
 	struct task_struct *responder;
 	unsigned int commands, allocations, releases, stale_replies;
-	u32 opcodes[64], types[64];
-	u32 map_iova[16], map_size[16], unmap_iova[16], unmap_size[16];
+	u32 opcodes[96], types[96];
+	u32 map_iova[32], map_size[32], unmap_iova[32], unmap_size[32];
 	unsigned int maps, unmaps, frames, work_allocations, work_frees;
 	u32 next_dma, full_on_map;
 	bool ring_full, stale_frame;
@@ -1008,6 +1008,28 @@ static void icp_session_multiple_owners(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, ctx->responder_error, 0);
 }
 
+/* The IPE vote sums the open sessions and drops when one closes. */
+static void icp_session_ipe_rate_sum(struct kunit *test)
+{
+	struct icp_session_test_context *ctx = icp_session_test_init(test);
+	struct icp_ipe_session *first, *second;
+
+	KUNIT_ASSERT_NOT_NULL(test, ctx);
+	KUNIT_ASSERT_EQ(test, icp_ipe_session_create(ctx->icp.dev, &first), 0);
+	KUNIT_ASSERT_EQ(test, icp_ipe_session_create(ctx->icp.dev, &second), 0);
+	first->work_pixels = 4448 * 3024;
+	second->work_pixels = 2208 * 1512;
+	mutex_lock(&ctx->icp.session_lock);
+	KUNIT_EXPECT_EQ(test, icp_ipe_set_rate(&ctx->icp), 0);
+	mutex_unlock(&ctx->icp.session_lock);
+	KUNIT_EXPECT_EQ(test, ctx->icp.ipe_rate, 600000000UL);
+	KUNIT_EXPECT_EQ(test, icp_ipe_session_destroy(first), 0);
+	KUNIT_EXPECT_EQ(test, ctx->icp.ipe_rate, ICP_IPE_RATE_LOW);
+	KUNIT_EXPECT_EQ(test, icp_ipe_session_destroy(second), 0);
+	KUNIT_EXPECT_EQ(test, ctx->icp.ipe_rate, ICP_IPE_RATE_LOW);
+	KUNIT_EXPECT_EQ(test, ctx->responder_error, 0);
+}
+
 static void icp_session_resume_failure_has_no_command(struct kunit *test)
 {
 	struct icp_session_test_context *ctx = icp_session_test_init(test);
@@ -1407,6 +1429,55 @@ static void icp_process_roundtrip_with_stale_frame(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, ctx->opcodes[23], ICP_HFI_OP_MEM_UNMAP);
 	KUNIT_EXPECT_EQ(test, ctx->opcodes[24], ICP_HFI_OP_IPE_DESTROY);
 	KUNIT_EXPECT_EQ(test, ctx->dma_error, 0);
+	KUNIT_EXPECT_EQ(test, ctx->responder_error, 0);
+}
+
+static void icp_process_tf_first_history_reset(struct kunit *test)
+{
+	struct icp_session_test_context *ctx = icp_process_test_init(test);
+	struct icp_ipe_process_status status = {};
+	struct icp_ipe_requirements requirements;
+	struct icp_ipe_config config = icp_process_test_config;
+	struct icp_ipe_session *session;
+	struct icp_ipe_iq *iq;
+	unsigned int run;
+
+	if (!ctx)
+		return;
+	iq = kunit_kzalloc(test, sizeof(*iq), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, iq);
+	iq->tf_enable = true;
+	iq->tf.params[0] = 1;
+	iq->tf.params[43] = 0;
+	iq->tf.refinement[27] = 1;
+	config.tf_enable = true;
+	KUNIT_ASSERT_EQ(test, icp_initialize(&ctx->icp), 0);
+	KUNIT_ASSERT_EQ(test, icp_ipe_session_create(ctx->icp.dev, &session), 0);
+	KUNIT_ASSERT_EQ(test, icp_ipe_session_configure(session, &config, &requirements), 0);
+	for (run = 0; run < 2; run++) {
+		KUNIT_ASSERT_EQ(test, icp_ipe_session_process_iq(session,
+			ctx->image[0].caller, ctx->image[1].caller,
+			iq, ctx->frame_request, &status), 0);
+		KUNIT_EXPECT_TRUE(test, status.frame_completed);
+		KUNIT_EXPECT_FALSE(test, status.dma_retained);
+		KUNIT_EXPECT_FALSE(test, status.dma_uncertain);
+		KUNIT_EXPECT_PTR_EQ(test, session->job, NULL);
+		KUNIT_EXPECT_EQ(test, session->job_mapped, 0);
+		KUNIT_EXPECT_EQ(test, ctx->maps, run ? 20 : 10);
+		KUNIT_EXPECT_EQ(test, ctx->unmaps, run ? 19 : 9);
+	}
+	KUNIT_EXPECT_EQ(test, session->tf_history.write, 0);
+	KUNIT_EXPECT_TRUE(test, session->tf_history.valid);
+	KUNIT_ASSERT_EQ(test, icp_ipe_session_reset_tf(session), 0);
+	KUNIT_EXPECT_EQ(test, session->tf_history.write, 0);
+	KUNIT_EXPECT_FALSE(test, session->tf_history.valid);
+	KUNIT_ASSERT_EQ(test, icp_ipe_session_process_iq(session, ctx->image[0].caller,
+		ctx->image[1].caller, iq, ctx->frame_request, &status), 0);
+	KUNIT_EXPECT_EQ(test, ctx->maps, 29);
+	KUNIT_EXPECT_EQ(test, ctx->unmaps, 28);
+	icp_process_test_close_images(ctx);
+	KUNIT_EXPECT_EQ(test, icp_ipe_session_destroy(session), 0);
+	KUNIT_EXPECT_EQ(test, ctx->unmaps, 29);
 	KUNIT_EXPECT_EQ(test, ctx->responder_error, 0);
 }
 
@@ -1815,7 +1886,23 @@ static void icp_boot_publishes_after_cpu_start(struct kunit *test)
 				    expected[i].value, "HFI register %#x", expected[i].offset);
 }
 
+/* Stock IPE clock rule: pixels x 30 / 0.73 rounded up to the next stock level. */
+static void icp_ipe_rate_levels(struct kunit *test)
+{
+	KUNIT_EXPECT_EQ(test, icp_ipe_rate(0), 340000000UL);
+	/* 2016x1512, 7 stripes with a 16-pixel fetch margin: 2208 x 1512 */
+	KUNIT_EXPECT_EQ(test, icp_ipe_rate(2208ULL * 1512), 340000000UL);
+	/* 340 MHz x 0.73 / 30 = 8273333.3 pixels */
+	KUNIT_EXPECT_EQ(test, icp_ipe_rate(8273333), 340000000UL);
+	KUNIT_EXPECT_EQ(test, icp_ipe_rate(8273334), 430000000UL);
+	/* 4032x3024, 14 stripes: 4448 x 3024 */
+	KUNIT_EXPECT_EQ(test, icp_ipe_rate(4448ULL * 3024), 600000000UL);
+	/* two such sessions stay at the top level */
+	KUNIT_EXPECT_EQ(test, icp_ipe_rate(2 * 4448ULL * 3024), 600000000UL);
+}
+
 static struct kunit_case icp_dispatch_cases[] = {
+	KUNIT_CASE(icp_ipe_rate_levels),
 	KUNIT_CASE(icp_halt_wfi_withdraws_after_disable),
 	KUNIT_CASE(icp_halt_initial_wfi_timeout_retains_owner),
 	KUNIT_CASE(icp_halt_stuck_control_retains_owner),
@@ -1843,6 +1930,7 @@ static struct kunit_case icp_dispatch_cases[] = {
 	KUNIT_CASE(icp_session_host_unmap_failure_retains_buffer),
 	KUNIT_CASE(icp_session_removed_provider_rejects_calls),
 	KUNIT_CASE(icp_session_multiple_owners),
+	KUNIT_CASE(icp_session_ipe_rate_sum),
 	KUNIT_CASE(icp_session_resume_failure_has_no_command),
 	KUNIT_CASE(icp_session_full_ring_retains_owner),
 	KUNIT_CASE(icp_session_cookie_exhaustion_is_terminal),
@@ -1856,6 +1944,7 @@ static struct kunit_case icp_dispatch_cases[] = {
 	KUNIT_CASE(icp_initialize_ping_failure_has_no_pc_proof),
 	KUNIT_CASE(icp_process_rejects_unqualified_pc_policy),
 	KUNIT_CASE(icp_process_roundtrip_with_stale_frame),
+	KUNIT_CASE(icp_process_tf_first_history_reset),
 	KUNIT_CASE(icp_process_nested_error_quarantines),
 	KUNIT_CASE(icp_process_timeout_quarantines),
 	KUNIT_CASE(icp_process_full_ring_does_not_publish_frame),

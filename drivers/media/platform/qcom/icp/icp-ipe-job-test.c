@@ -159,8 +159,8 @@ static struct icp_ipe_job *icp_ipe_job_test_job(struct kunit *test, struct devic
 static void icp_ipe_job_test_layout(struct kunit *test)
 {
 	static const struct icp_ipe_config configs[] = {
-		{ 128, 96, 128 }, { 1920, 1080, 1920 }, { 2016, 1512, 2048 },
-		{ 3264, 2448, 3264 }, { 4032, 3024, 4032 },
+		{ 128, 96, 128 }, { 1920, 1080, 1920 }, { 2016, 1136, 2016 },
+		{ 2016, 1512, 2048 }, { 3264, 2448, 3264 }, { 4032, 3024, 4032 },
 	};
 	struct icp_ipe_requirements requirements = {};
 	struct icp_ipe_job_sizes sizes;
@@ -291,6 +291,85 @@ static void icp_ipe_job_test_import_failures(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, state->mapped, state->unmapped);
 	KUNIT_EXPECT_EQ(test, state->attached, state->detached);
 	KUNIT_EXPECT_EQ(test, state->released, 0);
+}
+
+static void icp_ipe_job_test_cache_release(void *data)
+{
+	icp_ipe_import_cache_release(data);
+	flush_delayed_fput();
+}
+
+/* Kept imports: one attach/map per (dma_buf, direction), LRU eviction, release. */
+static void icp_ipe_job_test_import_cache(struct kunit *test)
+{
+	struct icp_ipe_job_test_export *state[ICP_IPE_IMPORT_CACHE_SIZE + 1];
+	struct device *dev = kunit_device_register(test, "icp-ipe-job-cache");
+	struct icp_ipe_import_cache *cache;
+	struct icp_ipe_job_import image = {};
+	unsigned int i;
+
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, dev);
+	cache = kunit_kzalloc(test, sizeof(*cache), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, cache);
+	for (i = 0; i < ARRAY_SIZE(state); i++) {
+		state[i] = icp_ipe_job_test_export(test);
+		KUNIT_ASSERT_NOT_NULL(test, state[i]);
+		state[i]->iova += i * SZ_1M;
+	}
+	KUNIT_ASSERT_EQ(test, kunit_add_action_or_reset(test, icp_ipe_job_test_cache_release,
+							cache), 0);
+	/* Frames 1..3 reuse one import; the borrowed image owns nothing. */
+	for (i = 0; i < 3; i++) {
+		KUNIT_ASSERT_EQ(test, icp_ipe_job_import_cached(dev, cache, state[0]->caller,
+			DMA_TO_DEVICE, PAGE_SIZE, jiffies + HZ, &image), 0);
+		KUNIT_EXPECT_EQ(test, image.iova, ICP_IPE_IMAGE_IOVA);
+		KUNIT_EXPECT_PTR_EQ(test, image.dmabuf, NULL);
+		KUNIT_EXPECT_PTR_EQ(test, image.sgt, NULL);
+		icp_ipe_job_import_put(&image);
+	}
+	KUNIT_EXPECT_EQ(test, state[0]->attached, 1);
+	KUNIT_EXPECT_EQ(test, state[0]->mapped, 1);
+	KUNIT_EXPECT_EQ(test, state[0]->unmapped, 0);
+	KUNIT_EXPECT_EQ(test, icp_ipe_job_import_cached(dev, cache, state[0]->caller,
+		DMA_TO_DEVICE, 8 * PAGE_SIZE, jiffies + HZ, &image), -ENOSPC);
+	/* The other direction is a separate attachment. */
+	KUNIT_ASSERT_EQ(test, icp_ipe_job_import_cached(dev, cache, state[0]->caller,
+		DMA_FROM_DEVICE, PAGE_SIZE, jiffies + HZ, &image), 0);
+	KUNIT_EXPECT_EQ(test, state[0]->attached, 2);
+	/* The cache holds its own reference: dropping the caller's frees nothing. */
+	icp_ipe_job_test_drop_caller(state[0]);
+	KUNIT_EXPECT_EQ(test, state[0]->released, 0);
+	/* Filling the cache evicts the least recently used entry first. */
+	for (i = 1; i < ICP_IPE_IMPORT_CACHE_SIZE - 1; i++)
+		KUNIT_ASSERT_EQ(test, icp_ipe_job_import_cached(dev, cache, state[i]->caller,
+			DMA_TO_DEVICE, PAGE_SIZE, jiffies + HZ, &image), 0);
+	KUNIT_EXPECT_EQ(test, state[0]->unmapped, 0);
+	KUNIT_ASSERT_EQ(test, icp_ipe_job_import_cached(dev, cache,
+		state[ICP_IPE_IMPORT_CACHE_SIZE - 1]->caller, DMA_TO_DEVICE, PAGE_SIZE,
+		jiffies + HZ, &image), 0);
+	KUNIT_EXPECT_EQ(test, state[0]->unmapped, 1);
+	KUNIT_EXPECT_EQ(test, state[0]->detached, 1);
+	KUNIT_EXPECT_EQ(test, state[0]->released, 0);
+	KUNIT_ASSERT_EQ(test, icp_ipe_job_import_cached(dev, cache,
+		state[ICP_IPE_IMPORT_CACHE_SIZE]->caller, DMA_TO_DEVICE, PAGE_SIZE,
+		jiffies + HZ, &image), 0);
+	flush_delayed_fput();
+	KUNIT_EXPECT_EQ(test, state[0]->unmapped, 2);
+	KUNIT_EXPECT_EQ(test, state[0]->released, 1);
+	KUNIT_EXPECT_EQ(test, state[1]->unmapped, 0);
+	/* A failed import leaves its slot empty, not a half-mapped entry. */
+	state[1]->map_error = -EIO;
+	KUNIT_EXPECT_EQ(test, icp_ipe_job_import_cached(dev, cache, state[1]->caller,
+		DMA_FROM_DEVICE, PAGE_SIZE, jiffies + HZ, &image), -EIO);
+	KUNIT_EXPECT_EQ(test, state[1]->attached, state[1]->detached);
+	KUNIT_EXPECT_EQ(test, state[1]->mapped, state[1]->unmapped);
+	/* Stream stop: everything left is unmapped, detached and put. */
+	kunit_release_action(test, icp_ipe_job_test_cache_release, cache);
+	for (i = 1; i < ARRAY_SIZE(state); i++) {
+		KUNIT_EXPECT_EQ(test, state[i]->mapped, state[i]->unmapped);
+		KUNIT_EXPECT_EQ(test, state[i]->attached, state[i]->detached);
+	}
+	KUNIT_EXPECT_PTR_EQ(test, cache->entry[0].dmabuf, NULL);
 }
 
 struct icp_ipe_job_test_fence {
@@ -464,13 +543,86 @@ static void icp_ipe_job_ccm_ownership(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, output->released, 1);
 }
 
+static void icp_ipe_job_tf_references(struct kunit *test)
+{
+	const struct icp_ipe_config config = { 128, 96, 128, .tf_enable = true };
+	const struct icp_ipe_requirements requirements = { PAGE_SIZE, PAGE_SIZE };
+	struct icp_ipe_buffer refs[2] = {
+		{ .iova = ICP_IPE_IMAGE_IOVA + 6 * SZ_1M, .size = 8 * PAGE_SIZE },
+		{ .iova = ICP_IPE_IMAGE_IOVA + 8 * SZ_1M, .size = 8 * PAGE_SIZE },
+	};
+	struct icp_ipe_ccm_dma_test state = { .next = ICP_IPE_IMAGE_IOVA + SZ_16M };
+	struct icp_ipe_job_test_export *input = icp_ipe_job_test_export_size(test, 8 * PAGE_SIZE);
+	struct icp_ipe_job_test_export *output = icp_ipe_job_test_export_size(test, 8 * PAGE_SIZE);
+	struct icp_ipe_iq *iq;
+	struct device *dev = kunit_device_register(test, "ipe-tf-dma");
+	struct icp_ipe_job *job, *blocked;
+	int ret;
+
+	KUNIT_ASSERT_NOT_NULL(test, input);
+	KUNIT_ASSERT_NOT_NULL(test, output);
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, dev);
+	iq = kunit_kzalloc(test, sizeof(*iq), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, iq);
+	iq->tf_enable = true;
+	iq->tf.params[0] = 1;
+	iq->tf.params[43] = 0;
+	iq->tf.refinement[27] = 1;
+	output->iova += SZ_1M;
+	dev->coherent_dma_mask = DMA_BIT_MASK(32);
+	dev->dma_mask = &dev->coherent_dma_mask;
+	dev_set_drvdata(dev, &state);
+	set_dma_ops(dev, &icp_ipe_ccm_test_dma_ops);
+	if (get_dma_ops(dev) != &icp_ipe_ccm_test_dma_ops) {
+		kunit_skip(test, "fake coherent operations require ARCH_HAS_DMA_OPS");
+		return;
+	}
+	/* Current-input first frame, followed by separate ping-pong references. */
+	job = NULL;
+	KUNIT_ASSERT_EQ(test, icp_ipe_job_prepare_tf(dev, &config, &requirements, iq,
+		input->caller, output->caller, NULL, &refs[0], 1, 0, &job), 0);
+	KUNIT_ASSERT_NOT_NULL(test, job);
+	KUNIT_EXPECT_EQ(test, job->num_regions, 9);
+	KUNIT_EXPECT_EQ(test, job->buffers.reference_input[0].iova, job->buffers.input[0].iova);
+	KUNIT_EXPECT_EQ(test, icp_ipe_frame_validate(&config, &requirements, &job->buffers, iq), 0);
+	icp_ipe_job_release(job);
+	job = NULL;
+	KUNIT_ASSERT_EQ(test, icp_ipe_job_prepare_tf(dev, &config, &requirements, iq,
+		input->caller, output->caller, &refs[0], &refs[1], 2, 0, &job), 0);
+	KUNIT_ASSERT_NOT_NULL(test, job);
+	KUNIT_EXPECT_EQ(test, job->num_regions, 10);
+	icp_ipe_job_release(job);
+	/* A bad reference is an error, never success with a dangling NULL job. */
+	blocked = ERR_PTR(-ELOOP);
+	refs[1].iova = input->iova;
+	ret = icp_ipe_job_prepare_tf(dev, &config, &requirements, iq, input->caller,
+		output->caller, &refs[0], &refs[1], 3, 0, &blocked);
+	KUNIT_EXPECT_EQ(test, ret, -EINVAL);
+	KUNIT_EXPECT_TRUE(test, IS_ERR(blocked) && PTR_ERR(blocked) == -ELOOP);
+	blocked = ERR_PTR(-ELOOP);
+	refs[1].size = PAGE_SIZE;
+	ret = icp_ipe_job_prepare_tf(dev, &config, &requirements, iq, input->caller,
+		output->caller, NULL, &refs[1], 4, 0, &blocked);
+	KUNIT_EXPECT_EQ(test, ret, -ENOSPC);
+	KUNIT_EXPECT_TRUE(test, IS_ERR(blocked) && PTR_ERR(blocked) == -ELOOP);
+	icp_ipe_job_test_drop_caller(input);
+	icp_ipe_job_test_drop_caller(output);
+	KUNIT_EXPECT_EQ(test, state.allocations, state.frees);
+	KUNIT_EXPECT_EQ(test, input->attached, input->detached);
+	KUNIT_EXPECT_EQ(test, input->mapped, input->unmapped);
+	KUNIT_EXPECT_EQ(test, output->attached, output->detached);
+	KUNIT_EXPECT_EQ(test, output->mapped, output->unmapped);
+}
+
 static struct kunit_case icp_ipe_job_test_cases[] = {
+	KUNIT_CASE(icp_ipe_job_tf_references),
 	KUNIT_CASE(icp_ipe_job_ccm_ownership),
 	KUNIT_CASE(icp_ipe_job_test_layout),
 	KUNIT_CASE(icp_ipe_job_test_regions),
 	KUNIT_CASE(icp_ipe_job_test_result_ranges),
 	KUNIT_CASE(icp_ipe_job_test_import_lifetime),
 	KUNIT_CASE(icp_ipe_job_test_import_failures),
+	KUNIT_CASE(icp_ipe_job_test_import_cache),
 	KUNIT_CASE(icp_ipe_job_test_producer_fences),
 	{}
 };

@@ -2,8 +2,8 @@
 /*
  * IPE memory-to-memory video device: linear NV12 in, linear NV12 out, one
  * IPE frame per job in a session owned by the streaming context. The colour
- * stages (CST, CC, gamma LUT, CV, ASF) are set through private array
- * controls in the integer layouts of struct icp_ipe_iq.
+ * stages (CST, CC, gamma LUT, CV, ASF, ANR, LTM and opt-in full-pass TF) are
+ * set through private array controls in the integer layouts of struct icp_ipe_iq.
  */
 
 #include <linux/dma-buf.h>
@@ -37,6 +37,14 @@
 #define ICP_M2M_CID_ASF_LUT	(ICP_M2M_CID_BASE + 7)
 #define ICP_M2M_CID_ANR_PARAMS	(ICP_M2M_CID_BASE + 8)
 #define ICP_M2M_CID_ANR_REGS	(ICP_M2M_CID_BASE + 9)
+#define ICP_M2M_CID_LTM_PARAMS	(ICP_M2M_CID_BASE + 10)
+#define ICP_M2M_CID_LTM_LUTS	(ICP_M2M_CID_BASE + 11)
+#define ICP_M2M_CID_TF_PARAMS	(ICP_M2M_CID_BASE + 12)
+#define ICP_M2M_CID_TF_REGS	(ICP_M2M_CID_BASE + 13)
+#define ICP_M2M_CID_TF_REFINEMENT	(ICP_M2M_CID_BASE + 14)
+#define ICP_M2M_CID_TF_RESET	(ICP_M2M_CID_BASE + 15)
+#define ICP_M2M_CID_TF_ICA	(ICP_M2M_CID_BASE + 16)
+#define ICP_M2M_CID_INPUT_ICA	(ICP_M2M_CID_BASE + 17)
 
 /* Stage bits of the STAGES control. */
 #define ICP_M2M_STAGE_CCM	BIT(0)
@@ -45,10 +53,13 @@
 #define ICP_M2M_STAGE_GAMMA	BIT(3)
 #define ICP_M2M_STAGE_ASF	BIT(4)
 #define ICP_M2M_STAGE_ANR	BIT(5)
+#define ICP_M2M_STAGE_LTM	BIT(6)
+#define ICP_M2M_STAGE_TF	BIT(7)
 
 /* The stripe generator has profiles for these geometries only. */
 static const struct v4l2_frmsize_discrete icp_m2m_sizes[] = {
-	{ 128, 96 }, { 1920, 1080 }, { 2016, 1512 }, { 3264, 2448 }, { 4032, 3024 },
+	{ 128, 96 }, { 1920, 1080 }, { 2016, 1136 }, { 2016, 1512 },
+	{ 3264, 2448 }, { 4032, 3024 },
 };
 
 struct icp_ipe_m2m {
@@ -68,6 +79,8 @@ struct icp_m2m_ctx {
 	struct v4l2_pix_format fmt;
 	struct icp_ipe_session *session;
 	u32 sequence;
+	bool session_tf;
+	bool tf_reset;
 	/* Control state (under the handler lock) and the copy for one job. */
 	struct icp_ipe_iq iq;
 	struct icp_ipe_iq job_iq;
@@ -219,28 +232,53 @@ static void icp_m2m_work(struct work_struct *work)
 
 	src = v4l2_m2m_next_src_buf(ctx->fh.m2m_ctx);
 	dst = v4l2_m2m_next_dst_buf(ctx->fh.m2m_ctx);
-	if (!ctx->session) {
-		const struct icp_ipe_config config = {
-			.width = ctx->fmt.width, .height = ctx->fmt.height,
-			.stride = ctx->fmt.bytesperline,
-		};
+	mutex_lock(ctx->ctrls.lock);
+	ctx->job_iq = ctx->iq;
+	{
+		bool reset = ctx->tf_reset;
 
-		ret = icp_ipe_session_create(m2m->provider, &ctx->session);
-		if (!ret)
-			ret = icp_ipe_session_configure(ctx->session, &config, &requirements);
-		if (ret && ctx->session) {
-			icp_ipe_session_destroy(ctx->session);
-			ctx->session = NULL;
-		}
-	}
-	if (!ret) {
-		mutex_lock(ctx->ctrls.lock);
-		ctx->job_iq = ctx->iq;
+		ctx->tf_reset = false;
+		/*
+		 * The snapshot is taken; the firmware round trips below touch only
+		 * work-owned state and must not block S_CTRL.
+		 */
 		mutex_unlock(ctx->ctrls.lock);
-		ret = icp_ipe_session_process_iq(ctx->session, icp_m2m_dmabuf(src),
-						 icp_m2m_dmabuf(dst), &ctx->job_iq,
-						 ctx->sequence, &status);
+		if (ctx->session && ctx->session_tf != ctx->job_iq.tf_enable) {
+			ret = icp_ipe_session_destroy(ctx->session);
+			ctx->session = NULL;
+			ctx->session_tf = false;
+		}
+		if (!ctx->session && !ret) {
+			const struct icp_ipe_config config = {
+				.width = ctx->fmt.width, .height = ctx->fmt.height,
+				.stride = ctx->fmt.bytesperline, .tf_enable = ctx->job_iq.tf_enable,
+			};
+
+			ret = icp_ipe_session_create(m2m->provider, &ctx->session);
+			if (!ret)
+				ret = icp_ipe_session_configure(ctx->session, &config, &requirements);
+			if (ret) {
+				if (ctx->session)
+					icp_ipe_session_destroy(ctx->session);
+				ctx->session = NULL;
+			} else {
+				ctx->session_tf = config.tf_enable;
+			}
+		}
+		if (!ret && reset && ctx->session_tf)
+			ret = icp_ipe_session_reset_tf(ctx->session);
 	}
+	/*
+	 * Imported DMA-BUFs stay mapped for the session (the stream): CPU users
+	 * sync through their exporter. MMAP exports of our vmalloc memory have no
+	 * such protocol and keep the per-frame map, whose sync covers them.
+	 */
+	if (!ret)
+		ret = icp_ipe_session_process_keep(ctx->session, icp_m2m_dmabuf(src),
+			icp_m2m_dmabuf(dst), &ctx->job_iq,
+			(src->vb2_buf.memory == VB2_MEMORY_DMABUF ? ICP_IPE_KEEP_INPUT : 0) |
+			(dst->vb2_buf.memory == VB2_MEMORY_DMABUF ? ICP_IPE_KEEP_OUTPUT : 0),
+			ctx->sequence, &status);
 	if (ret)
 		dev_err_ratelimited(m2m->provider, "IPE frame %u failed: %d\n", ctx->sequence, ret);
 	else
@@ -358,6 +396,7 @@ static void icp_m2m_stop_streaming(struct vb2_queue *vq)
 	if (ctx->session) {
 		icp_ipe_session_destroy(ctx->session);
 		ctx->session = NULL;
+		ctx->session_tf = false;
 	}
 }
 
@@ -410,6 +449,8 @@ static void icp_m2m_ctrl_to_iq(struct icp_ipe_iq *iq, const struct v4l2_ctrl *ct
 		iq->glut_enable = *v & ICP_M2M_STAGE_GAMMA;
 		iq->asf_enable = *v & ICP_M2M_STAGE_ASF;
 		iq->anr_enable = *v & ICP_M2M_STAGE_ANR;
+		iq->ltm_enable = *v & ICP_M2M_STAGE_LTM;
+		iq->tf_enable = *v & ICP_M2M_STAGE_TF;
 		break;
 	case ICP_M2M_CID_CCM:
 		for (i = 0; i < 9; i++)
@@ -460,6 +501,29 @@ static void icp_m2m_ctrl_to_iq(struct icp_ipe_iq *iq, const struct v4l2_ctrl *ct
 	case ICP_M2M_CID_ANR_REGS:
 		memcpy(iq->anr.reg, p.p_u32, sizeof(iq->anr.reg));
 		break;
+	case ICP_M2M_CID_LTM_PARAMS:
+		for (i = 0; i < ICP_IPE_LTM_PARAMS; i++)
+			iq->ltm.params[i] = v[i];
+		break;
+	case ICP_M2M_CID_LTM_LUTS:
+		memcpy(iq->ltm.lut, p.p_u32, sizeof(iq->ltm.lut));
+		break;
+	case ICP_M2M_CID_TF_PARAMS:
+		for (i = 0; i < ICP_IPE_TF_PARAMS; i++)
+			iq->tf.params[i] = v[i];
+		break;
+	case ICP_M2M_CID_TF_REGS:
+		memcpy(iq->tf.reg, p.p_u32, sizeof(iq->tf.reg));
+		break;
+	case ICP_M2M_CID_TF_REFINEMENT:
+		memcpy(iq->tf.refinement, p.p_u32, sizeof(iq->tf.refinement));
+		break;
+	case ICP_M2M_CID_TF_ICA:
+		memcpy(iq->tf.ica, p.p_u32, sizeof(iq->tf.ica));
+		break;
+	case ICP_M2M_CID_INPUT_ICA:
+		memcpy(iq->ica1, p.p_u32, sizeof(iq->ica1));
+		break;
 	}
 }
 
@@ -486,6 +550,21 @@ static int icp_m2m_try_ctrl(struct v4l2_ctrl *ctrl)
 	iq->anr_enable = ctrl->id == ICP_M2M_CID_ANR_PARAMS || ctrl->id == ICP_M2M_CID_ANR_REGS;
 	if (ctrl->id != ICP_M2M_CID_ANR_PARAMS)
 		iq->anr.params[0] = 1;
+	iq->ltm_enable = ctrl->id == ICP_M2M_CID_LTM_PARAMS || ctrl->id == ICP_M2M_CID_LTM_LUTS;
+	if (ctrl->id != ICP_M2M_CID_LTM_PARAMS) {
+		iq->ltm.params[0] = 1;
+		iq->ltm.params[ICP_IPE_LTM_DC_EN] = 1;
+	}
+	iq->tf_enable = (ctrl->id >= ICP_M2M_CID_TF_PARAMS && ctrl->id <= ICP_M2M_CID_TF_REFINEMENT) ||
+			ctrl->id == ICP_M2M_CID_TF_ICA;
+	if (iq->tf_enable) {
+		if (ctrl->id != ICP_M2M_CID_TF_PARAMS) {
+			iq->tf.params[0] = 1;
+			iq->tf.params[43] = 256;
+		}
+		if (ctrl->id != ICP_M2M_CID_TF_REFINEMENT)
+			iq->tf.refinement[27] = 1;
+	}
 	ret = icp_ipe_iq_validate(iq);
 	kfree(iq);
 	return ret;
@@ -495,7 +574,10 @@ static int icp_m2m_s_ctrl(struct v4l2_ctrl *ctrl)
 {
 	struct icp_m2m_ctx *ctx = container_of(ctrl->handler, struct icp_m2m_ctx, ctrls);
 
-	icp_m2m_ctrl_to_iq(&ctx->iq, ctrl, ctrl->p_new);
+	if (ctrl->id == ICP_M2M_CID_TF_RESET)
+		ctx->tf_reset = true;
+	else
+		icp_m2m_ctrl_to_iq(&ctx->iq, ctrl, ctrl->p_new);
 	return 0;
 }
 
@@ -516,13 +598,19 @@ static const struct v4l2_ctrl_ops icp_m2m_ctrl_ops = {
  * unity 512; the ASF stage is off, with EN set and registers and tables zero,
  * and has to be loaded before bit 4 of the stages is set. The ANR controls
  * are the arrays of struct icp_ipe_anr, params[14] and reg[327] (both U32); the
- * stage (bit 5 of the stages) has to be loaded first, as ASF.
+ * stage (bit 5 of the stages) has to be loaded first, as ASF. The LTM controls
+ * are struct icp_ipe_ltm, params[23] and lut[684] (both U32); stage bit 6, loaded
+ * first as well. TF adds params[86], reg[94] and refinement[28] U32 controls,
+ * stage bit 7 (off by default), a button that resets only session history, and
+ * the ICA2 reference-fetch settings ica[30] (U32, struct icp_ipe_tf; zero by default).
+ * The input ICA1 settings ica1[30] (U32, same layout) apply while any stage is
+ * on; zero by default, which keeps 8-bit input LSB-aligned.
  */
 static const struct v4l2_ctrl_config icp_m2m_ctrls[] = {
 	{
 		.ops = &icp_m2m_ctrl_ops, .id = ICP_M2M_CID_STAGES,
 		.name = "IPE Colour Stages", .type = V4L2_CTRL_TYPE_BITMASK,
-		.max = 0x3f, .def = ICP_M2M_STAGE_CCM,
+		.max = 0xff, .def = ICP_M2M_STAGE_CCM,
 	}, {
 		.ops = &icp_m2m_ctrl_ops, .id = ICP_M2M_CID_CCM,
 		.name = "IPE Colour Correction", .type = V4L2_CTRL_TYPE_INTEGER,
@@ -559,6 +647,37 @@ static const struct v4l2_ctrl_config icp_m2m_ctrls[] = {
 		.ops = &icp_m2m_ctrl_ops, .id = ICP_M2M_CID_ANR_REGS,
 		.name = "IPE Noise Reduction Registers", .type = V4L2_CTRL_TYPE_U32,
 		.max = U32_MAX, .step = 1, .dims = { ICP_IPE_ANR_REGS },
+	}, {
+		.ops = &icp_m2m_ctrl_ops, .id = ICP_M2M_CID_LTM_PARAMS,
+		.name = "IPE Tone Mapping Parameters", .type = V4L2_CTRL_TYPE_U32,
+		.max = U32_MAX, .step = 1, .dims = { ICP_IPE_LTM_PARAMS },
+	}, {
+		.ops = &icp_m2m_ctrl_ops, .id = ICP_M2M_CID_LTM_LUTS,
+		.name = "IPE Tone Mapping Tables", .type = V4L2_CTRL_TYPE_U32,
+		.max = U32_MAX, .step = 1, .dims = { ICP_IPE_LTM_LUT_WORDS },
+	}, {
+		.ops = &icp_m2m_ctrl_ops, .id = ICP_M2M_CID_TF_PARAMS,
+		.name = "IPE Temporal Filter Parameters", .type = V4L2_CTRL_TYPE_U32,
+		.max = U32_MAX, .step = 1, .dims = { ICP_IPE_TF_PARAMS },
+	}, {
+		.ops = &icp_m2m_ctrl_ops, .id = ICP_M2M_CID_TF_REGS,
+		.name = "IPE Temporal Filter Registers", .type = V4L2_CTRL_TYPE_U32,
+		.max = U32_MAX, .step = 1, .dims = { ICP_IPE_TF_REGS },
+	}, {
+		.ops = &icp_m2m_ctrl_ops, .id = ICP_M2M_CID_TF_REFINEMENT,
+		.name = "IPE Temporal Filter Refinement", .type = V4L2_CTRL_TYPE_U32,
+		.max = U32_MAX, .step = 1, .dims = { ICP_IPE_TF_REFINEMENT },
+	}, {
+		.ops = &icp_m2m_ctrl_ops, .id = ICP_M2M_CID_TF_RESET,
+		.name = "Reset IPE Temporal Filter History", .type = V4L2_CTRL_TYPE_BUTTON,
+	}, {
+		.ops = &icp_m2m_ctrl_ops, .id = ICP_M2M_CID_TF_ICA,
+		.name = "IPE Temporal Filter Reference ICA", .type = V4L2_CTRL_TYPE_U32,
+		.max = U32_MAX, .step = 1, .dims = { ICP_IPE_ICA_WORDS },
+	}, {
+		.ops = &icp_m2m_ctrl_ops, .id = ICP_M2M_CID_INPUT_ICA,
+		.name = "IPE Input ICA", .type = V4L2_CTRL_TYPE_U32,
+		.max = U32_MAX, .step = 1, .dims = { ICP_IPE_ICA_WORDS },
 	},
 };
 
@@ -568,7 +687,11 @@ static int icp_m2m_setup_ctrls(struct icp_m2m_ctx *ctx)
 	struct v4l2_ctrl_handler *hdl = &ctx->ctrls;
 	static const s32 asf_params[ICP_IPE_ASF_PARAMS] = { 1 };
 	static const u32 anr_params[ICP_IPE_ANR_PARAMS] = { 1 };
-	struct v4l2_ctrl *ccm = NULL, *asf = NULL, *anr = NULL;
+	static const u32 ltm_params[ICP_IPE_LTM_PARAMS] = { [0] = 1, [ICP_IPE_LTM_DC_EN] = 1 };
+	struct v4l2_ctrl *ccm = NULL, *asf = NULL, *anr = NULL, *ltm = NULL;
+	struct v4l2_ctrl *tf = NULL, *refine = NULL;
+	u32 tf_params[ICP_IPE_TF_PARAMS] = { 1, [43] = 256 };
+	u32 tf_refinement[ICP_IPE_TF_REFINEMENT] = { [27] = 1 };
 	unsigned int i;
 	int ret;
 
@@ -582,6 +705,12 @@ static int icp_m2m_setup_ctrls(struct icp_m2m_ctx *ctx)
 			asf = ctrl;
 		else if (icp_m2m_ctrls[i].id == ICP_M2M_CID_ANR_PARAMS)
 			anr = ctrl;
+		else if (icp_m2m_ctrls[i].id == ICP_M2M_CID_LTM_PARAMS)
+			ltm = ctrl;
+		else if (icp_m2m_ctrls[i].id == ICP_M2M_CID_TF_PARAMS)
+			tf = ctrl;
+		else if (icp_m2m_ctrls[i].id == ICP_M2M_CID_TF_REFINEMENT)
+			refine = ctrl;
 	}
 	ret = hdl->error;
 	if (!ret) {
@@ -598,6 +727,21 @@ static int icp_m2m_setup_ctrls(struct icp_m2m_ctx *ctx)
 		v4l2_ctrl_lock(anr);
 		ret = __v4l2_ctrl_s_ctrl_compound(anr, V4L2_CTRL_TYPE_U32, anr_params);
 		v4l2_ctrl_unlock(anr);
+	}
+	if (!ret) {
+		v4l2_ctrl_lock(ltm);
+		ret = __v4l2_ctrl_s_ctrl_compound(ltm, V4L2_CTRL_TYPE_U32, ltm_params);
+		v4l2_ctrl_unlock(ltm);
+	}
+	if (!ret) {
+		v4l2_ctrl_lock(tf);
+		ret = __v4l2_ctrl_s_ctrl_compound(tf, V4L2_CTRL_TYPE_U32, tf_params);
+		v4l2_ctrl_unlock(tf);
+	}
+	if (!ret) {
+		v4l2_ctrl_lock(refine);
+		ret = __v4l2_ctrl_s_ctrl_compound(refine, V4L2_CTRL_TYPE_U32, tf_refinement);
+		v4l2_ctrl_unlock(refine);
 	}
 	if (!ret)
 		ret = v4l2_ctrl_handler_setup(hdl);
