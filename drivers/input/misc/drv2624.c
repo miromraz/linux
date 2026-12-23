@@ -824,7 +824,7 @@ static int drv2624_probe(struct i2c_client *client)
 		goto err_disable_vdd;
 	}
 	if (h->enable_gpio)
-		usleep_range(250, 500);	/* datasheet: wait 250us after EN high */
+		usleep_range(1000, 2000);	/* t(on) */
 
 	h->regmap = devm_regmap_init_i2c(client, &drv2624_regmap_config);
 	if (IS_ERR(h->regmap)) {
@@ -938,7 +938,7 @@ static int drv2624_resume(struct device *dev)
 	}
 	if (h->enable_gpio) {
 		gpiod_set_value_cansleep(h->enable_gpio, 1);
-		usleep_range(250, 500);
+		usleep_range(1000, 2000);	/* t(on) */
 	}
 
 	/*
