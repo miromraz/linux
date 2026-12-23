@@ -104,6 +104,7 @@
 #define STMFTS_MASK_KEY_BACK			0x02
 
 #define STMFTS_RESET_TIMEOUT_MS	300
+#define STMFTS_RESET_TRIES	3
 
 #define STMFTS_EVENT_SIZE	8
 #define STMFTS_STACK_DEPTH	32
@@ -952,7 +953,7 @@ static int stmfts_power_on(struct stmfts_data *sdata)
 
 		if (!wait_for_completion_timeout(&sdata->cmd_done,
 						 msecs_to_jiffies(STMFTS_RESET_TIMEOUT_MS))) {
-			dev_err(&sdata->client->dev, "controller not ready after reset");
+			dev_err(&sdata->client->dev, "controller not ready after reset\n");
 			err = -ETIMEDOUT;
 			goto err_disable_irq;
 		}
@@ -1103,7 +1104,11 @@ static void stmfts_panel_work(struct work_struct *work)
 	/* Keep the input device from being opened or closed meanwhile */
 	guard(mutex)(&sdata->input->mutex);
 
-	err = stmfts_power_on(sdata);
+	for (int i = 0; i < STMFTS_RESET_TRIES; i++) {
+		err = stmfts_power_on(sdata);
+		if (err != -ETIMEDOUT)
+			break;
+	}
 	if (err)
 		goto err_out;
 
