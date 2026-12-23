@@ -755,6 +755,26 @@ static int mtk_jpeg_queue_setup(struct vb2_queue *q,
 	return 0;
 }
 
+static int mtk_jpeg_dec_queue_setup(struct vb2_queue *q,
+				    unsigned int *num_buffers,
+				    unsigned int *num_planes,
+				    unsigned int sizes[],
+				    struct device *alloc_ctxs[])
+{
+	int ret;
+
+	ret = mtk_jpeg_queue_setup(q, num_buffers, num_planes, sizes,
+				   alloc_ctxs);
+	if (ret)
+		return ret;
+
+	/* sizes[] is also the lower limit for an import, so leave that alone */
+	if (V4L2_TYPE_IS_OUTPUT(q->type) && q->memory == VB2_MEMORY_MMAP)
+		sizes[0] += MTK_JPEG_DEC_READ_AHEAD;
+
+	return 0;
+}
+
 static int mtk_jpeg_buf_prepare(struct vb2_buffer *vb)
 {
 	struct mtk_jpeg_ctx *ctx = vb2_get_drv_priv(vb->vb2_queue);
@@ -1026,7 +1046,7 @@ static void mtk_jpeg_dec_stop_streaming(struct vb2_queue *q)
 }
 
 static const struct vb2_ops mtk_jpeg_dec_qops = {
-	.queue_setup        = mtk_jpeg_queue_setup,
+	.queue_setup        = mtk_jpeg_dec_queue_setup,
 	.buf_out_validate   = mtk_jpeg_buf_out_validate,
 	.buf_prepare        = mtk_jpeg_buf_prepare,
 	.buf_queue          = mtk_jpeg_dec_buf_queue,
