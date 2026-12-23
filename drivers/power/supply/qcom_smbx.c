@@ -8,11 +8,13 @@
  * hardware found in pmi8998 and related PMICs.
  */
 
+#include <linux/bitfield.h>
 #include <linux/bits.h>
 #include <linux/devm-helpers.h>
 #include <linux/iio/consumer.h>
 #include <linux/interrupt.h>
 #include <linux/kernel.h>
+#include <linux/math64.h>
 #include <linux/minmax.h>
 #include <linux/module.h>
 #include <linux/platform_device.h>
@@ -75,8 +77,14 @@ enum smb_generation {
 #define SMB2_SOC_LT_CHG_RECHARGE_THRESH_SEL_BIT		BIT(2)
 #define SMB2_VBT_LT_CHG_RECHARGE_THRESH_SEL_BIT		BIT(1)
 
-#define SMB5_CHARGE_RCHG_SOC_THRESHOLD_CFG_REG		0x7D
-#define SMB5_CHARGE_RCHG_SOC_THRESHOLD_CFG_MASK		GENMASK(7, 0)
+#define SMB5_RECHG_MASK					GENMASK(2, 1)
+#define SMB5_VBAT_BASED_RECHG_BIT			BIT(2)
+
+#define SMB5_CHGR_NO_SAMPLE_TERM_RCHG_CFG		0x6B
+#define SMB5_NO_OF_SAMPLE_FOR_RCHG			GENMASK(3, 2)
+
+/* Big endian, in units of 194.637 uV */
+#define SMB5_CHGR_ADC_RECHARGE_THRESHOLD		0x7E
 
 #define OTG_CFG						0x153
 #define OTG_EN_SRC_CFG_BIT				BIT(1)
@@ -231,6 +239,9 @@ enum smb_generation {
 #define SMB5_FLOAT_VOLTAGE_MIN_UV			3600000
 #define SMB5_FLOAT_VOLTAGE_MAX_UV			4790000
 #define SMB5_FLOAT_VOLTAGE_STEP_UV			10000
+
+/* Charge again once a full battery is this much below the float voltage */
+#define SMB5_RECHARGE_DELTA_UV				100000
 /* clang-format on */
 
 enum charger_status {
@@ -1108,12 +1119,6 @@ static const struct smb_init_register smb5_init_seq[] = {
 	  .val = 0x17 },
 	/* Configure VBUS for software control */
 	{ .addr = OTG_CFG, .mask = OTG_EN_SRC_CFG_BIT, .val = 0 },
-	/*
-	 * Recharge when State Of Charge drops below 98%.
-	 */
-	{ .addr = SMB5_CHARGE_RCHG_SOC_THRESHOLD_CFG_REG,
-	  .mask = SMB5_CHARGE_RCHG_SOC_THRESHOLD_CFG_MASK,
-	  .val = 250 },
 	/* Enable charging */
 	{ .addr = CHARGING_ENABLE_CMD,
 	  .mask = CHARGING_ENABLE_CMD_BIT,
@@ -1305,6 +1310,30 @@ static int smb_init_hw(struct smb_chip *chip, const struct smb_init_register *in
 	return 0;
 }
 
+/* Let the charger restart by itself when the battery voltage drops */
+static int smb5_set_recharge_voltage(struct smb_chip *chip, int uv)
+{
+	__be16 raw = cpu_to_be16(div_u64((u64)uv * 1000, 194637));
+	int rc;
+
+	rc = regmap_bulk_write(chip->regmap,
+			       chip->base + SMB5_CHGR_ADC_RECHARGE_THRESHOLD,
+			       &raw, sizeof(raw));
+	if (rc)
+		return rc;
+
+	/* Three samples below the threshold, as downstream */
+	rc = regmap_update_bits(chip->regmap,
+				chip->base + SMB5_CHGR_NO_SAMPLE_TERM_RCHG_CFG,
+				SMB5_NO_OF_SAMPLE_FOR_RCHG,
+				FIELD_PREP(SMB5_NO_OF_SAMPLE_FOR_RCHG, 2));
+	if (rc)
+		return rc;
+
+	return regmap_update_bits(chip->regmap, chip->base + CHGR_CFG2,
+				  SMB5_RECHG_MASK, SMB5_VBAT_BASED_RECHG_BIT);
+}
+
 static void smb_restore_charge_enable(void *data)
 {
 	struct smb_chip *chip = data;
@@ -1477,6 +1506,12 @@ static int smb_probe(struct platform_device *pdev)
 				 float_voltage_uv, rc);
 		float_voltage_sel = (rc - SMB5_FLOAT_VOLTAGE_MIN_UV) /
 				    SMB5_FLOAT_VOLTAGE_STEP_UV;
+
+		rc = smb5_set_recharge_voltage(chip,
+					       rc - SMB5_RECHARGE_DELTA_UV);
+		if (rc)
+			return dev_err_probe(chip->dev, rc,
+					     "Couldn't set recharge voltage\n");
 	} else {
 		if (float_voltage_uv < SMB2_FLOAT_VOLTAGE_MIN_UV ||
 		    float_voltage_uv > SMB2_FLOAT_VOLTAGE_MAX_UV)
