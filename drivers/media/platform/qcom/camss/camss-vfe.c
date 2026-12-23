@@ -312,6 +312,14 @@ bool vfe_line_is_pix(struct vfe_line *line)
 	       camss_titan170_pix;
 }
 
+/* Fed by a CSID port that runs beside the pixel path, see camss-csid.c */
+bool vfe_line_is_companion(struct vfe_line *line)
+{
+	struct media_pad *pad = media_pad_remote_pad_first(&line->pads[MSM_VFE_PAD_SINK]);
+
+	return pad && msm_csid_pad_is_companion(pad);
+}
+
 /* TODO: Replace with pix formats */
 const struct camss_formats vfe_formats_pix_845 = {
 	.nformats = ARRAY_SIZE(formats_rdi_845),
@@ -917,6 +925,9 @@ int vfe_disable(struct vfe_line *line)
 
 	mutex_lock(&vfe->stream_lock);
 
+	vfe->companions -= line->companion;
+	line->companion = false;
+
 	if (--vfe->stream_count == 0)
 		ret = vfe_reset(vfe);
 
@@ -1245,6 +1256,7 @@ int vfe_get(struct vfe_device *vfe)
 		mutex_lock(&vfe->stream_lock);
 		vfe->stream_count = 0;
 		vfe->pix_active = false;
+		vfe->companions = 0;
 		mutex_unlock(&vfe->stream_lock);
 
 		vfe->res->hw_ops->hw_version(vfe);

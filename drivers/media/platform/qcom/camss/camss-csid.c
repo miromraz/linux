@@ -1369,8 +1369,9 @@ static int csid_link_setup(struct media_entity *entity,
 
 		/*
 		 * With the pixel path enabled, port 3 is the IPP feeding VFEn
-		 * PIX, and it is exclusive: configure_stream() starts every
-		 * linked port, and PIX must own its VFE alone.
+		 * PIX. It excludes RDI0, the port that captures the image. RDI1
+		 * and RDI2 may be linked beside it, for a second stream of the
+		 * same sensor (phase-detect data on another virtual channel).
 		 */
 		if ((flags & MEDIA_LNK_FL_ENABLED) && csid->res->has_ipp &&
 		    camss_titan170_pix) {
@@ -1380,7 +1381,8 @@ static int csid_link_setup(struct media_entity *entity,
 			if (port == ipp &&
 			    remote->entity != &csid->camss->vfe[csid->id].line[VFE_LINE_PIX].subdev.entity)
 				return -EINVAL;
-			if (csid->phy.en_vc & ~port & (port == ipp ? ~0u : ipp))
+			if ((port == ipp && (csid->phy.en_vc & BIT(0))) ||
+			    (port == BIT(0) && (csid->phy.en_vc & ipp)))
 				return -EBUSY;
 		}
 
@@ -1429,6 +1431,61 @@ static const struct media_entity_operations csid_media_ops = {
 	.link_setup = csid_link_setup,
 	.link_validate = v4l2_subdev_link_validate,
 };
+
+/*
+ * msm_csid_port_vc - CSI-2 virtual channel a source port has to capture
+ *
+ * The sensor stream whose media bus code is the one set on the port's source
+ * pad, or -ENOENT if the sensor describes no such stream or the pad format is
+ * too small for it (the write master would run past the buffer).
+ */
+int msm_csid_port_vc(struct csid_device *csid, u8 port)
+{
+	struct media_pad *pad = camss_find_sensor_pad(&csid->subdev.entity);
+	const struct v4l2_mbus_framefmt *fmt =
+		&csid->fmt[MSM_CSID_PAD_FIRST_SRC + port];
+	struct v4l2_mbus_frame_desc fd = {};
+	unsigned int i;
+
+	if (!pad ||
+	    v4l2_subdev_call(media_entity_to_v4l2_subdev(pad->entity), pad,
+			     get_frame_desc, pad->index, &fd) ||
+	    fd.type != V4L2_MBUS_FRAME_DESC_TYPE_CSI2)
+		return -ENOENT;
+
+	for (i = 0; i < fd.num_entries; i++)
+		if (fd.entry[i].pixelcode == fmt->code) {
+			if (fd.entry[i].flags & V4L2_MBUS_FRAME_DESC_FL_LEN_MAX &&
+			    fd.entry[i].length > fmt->width * fmt->height * 10 / 8)
+				return -ENOENT;
+			return fd.entry[i].bus.csi2.vc;
+		}
+
+	return -ENOENT;
+}
+
+/*
+ * msm_csid_pad_is_companion - Is this an RDI source pad running beside PIX?
+ *
+ * Such a port is configured, started and stopped with the pixel path: its
+ * video node only arms its own VFE line.
+ */
+bool msm_csid_pad_is_companion(const struct media_pad *pad)
+{
+	struct csid_device *csid;
+	unsigned int port;
+
+	if (pad->entity->ops != &csid_media_ops ||
+	    pad->index < MSM_CSID_PAD_FIRST_SRC)
+		return false;
+
+	csid = v4l2_get_subdevdata(media_entity_to_v4l2_subdev(pad->entity));
+	port = pad->index - MSM_CSID_PAD_FIRST_SRC;
+
+	/* port 3 is the IPP */
+	return csid->res->has_ipp && camss_titan170_pix &&
+	       port != 0 && port != 3 && (csid->phy.en_vc & BIT(3));
+}
 
 /*
  * msm_csid_register_entity - Register subdev node for CSID module

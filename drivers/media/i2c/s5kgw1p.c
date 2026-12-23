@@ -20,6 +20,7 @@
 #include <media/v4l2-cci.h>
 #include <media/v4l2-ctrls.h>
 #include <media/v4l2-fwnode.h>
+#include <media/mipi-csi2.h>
 #include <media/v4l2-subdev.h>
 
 #define S5KGW1P_REG_CHIP_ID	CCI_REG16(0x0000)
@@ -65,6 +66,8 @@ struct s5kgw1p_mode {
 	unsigned int num_regs;
 	bool fast_1g;		/* also write s5kgw1p_fast_1g */
 	u8 link_freq_index;
+	/* sparse phase-detect stream on virtual channel 1; 0 = none */
+	u16 pd_width, pd_height;
 	struct v4l2_rect crop;	/* analogue crop, 2x2-binned array units */
 };
 
@@ -91,6 +94,7 @@ static const struct s5kgw1p_mode s5kgw1p_modes[] = {
 	{	/* vendor mode[1]: 2x2 binned full FOV, 30.0 fps (measured) */
 		.width = 4624, .height = 3468, .llp = 13672, .fll = 3512,
 		.fll_def = 3512,
+		.pd_width = 472, .pd_height = 3456,
 		.pixel_rate = 1440000000,
 		.regs = s5kgw1p_mode_regs,
 		.num_regs = ARRAY_SIZE(s5kgw1p_mode_regs),
@@ -112,6 +116,7 @@ static const struct s5kgw1p_mode s5kgw1p_modes[] = {
 	{	/* vendor mode[5]: 2x2 binned 16:9 crop, 30.01 fps */
 		.width = 4624, .height = 2604, .llp = 13696, .fll = 3504,
 		.fll_def = 3504, .pixel_rate = 1440000000,
+		.pd_width = 472, .pd_height = 2604,
 		.regs = s5kgw1p_mode_4624x2604_regs,
 		.num_regs = ARRAY_SIZE(s5kgw1p_mode_4624x2604_regs),
 		/* The complete PLL tuple matches the proven full-FOV mode[1]. */
@@ -120,6 +125,7 @@ static const struct s5kgw1p_mode s5kgw1p_modes[] = {
 	{	/* vendor mode[4]: 2x2 binned 4:3 crop, about 30 fps */
 		.width = 4000, .height = 3000, .llp = 13984, .fll = 3430,
 		.fll_def = 3430, .pixel_rate = 1440000000,
+		.pd_width = 504, .pd_height = 2992,
 		.regs = s5kgw1p_mode_4000x3000_regs,
 		.num_regs = ARRAY_SIZE(s5kgw1p_mode_4000x3000_regs),
 		.link_freq_index = 1,
@@ -512,7 +518,41 @@ static int s5kgw1p_get_mbus_config(struct v4l2_subdev *sd, unsigned int pad,
 	return 0;
 }
 
+/*
+ * The stock mode tables already make the sensor send its phase-detect data as
+ * RAW10 on virtual channel 1 (the sensor module's streamConfiguration). Report
+ * it, so that the receiver can route it; it is 8 bits of depth plus two, not a
+ * Bayer mosaic, hence Y10.
+ */
+static int s5kgw1p_get_frame_desc(struct v4l2_subdev *sd, unsigned int pad,
+				  struct v4l2_mbus_frame_desc *fd)
+{
+	struct s5kgw1p *s = to_s5kgw1p(sd);
+
+	mutex_lock(&s->lock);
+	fd->type = V4L2_MBUS_FRAME_DESC_TYPE_CSI2;
+	fd->num_entries = 1;
+	fd->entry[0].stream = 0;
+	fd->entry[0].pixelcode = s5kgw1p_code(s);
+	fd->entry[0].bus.csi2.vc = 0;
+	fd->entry[0].bus.csi2.dt = MIPI_CSI2_DT_RAW10;
+	if (s->mode->pd_width) {
+		fd->num_entries = 2;
+		fd->entry[1].stream = 1;
+		fd->entry[1].pixelcode = MEDIA_BUS_FMT_Y10_1X10;
+		fd->entry[1].bus.csi2.vc = 1;
+		fd->entry[1].bus.csi2.dt = MIPI_CSI2_DT_RAW10;
+		/* the receiver cannot validate this stream's size on a link */
+		fd->entry[1].flags = V4L2_MBUS_FRAME_DESC_FL_LEN_MAX;
+		fd->entry[1].length = s->mode->pd_width * s->mode->pd_height * 10 / 8;
+	}
+	mutex_unlock(&s->lock);
+
+	return 0;
+}
+
 static const struct v4l2_subdev_pad_ops s5kgw1p_pad_ops = {
+	.get_frame_desc = s5kgw1p_get_frame_desc,
 	.enum_mbus_code = s5kgw1p_enum_mbus_code,
 	.enum_frame_size = s5kgw1p_enum_frame_size,
 	.get_fmt = s5kgw1p_get_fmt,
