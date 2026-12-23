@@ -183,10 +183,8 @@ static const struct reg_sequence rt5514p_dsp_prepare[] = {
 	{0x18002008, 0x00770000},
 	/* LDO_I_limit */
 	{0x18002200, 0x00028704},
-	/* PIN config: DMIC, GPIO5 as GPIO */
-	{0x18002070, 0x00000140},
-	/* GPIO5 low: the SPI bus belongs to us and not to a sensor hub */
-	{0x18002074, 0x00c04000},
+	/* PIN config */
+	{0x18002070, 0x00000040},
 	/* PLL3 = 1.3 MHz RC oscillator * 31 = 40 MHz */
 	{0x18002240, 0x0000001e},
 	/* PLL3 source=RCOSC, fsi=rt_clk */
@@ -469,6 +467,13 @@ static int rt5514p_dsp_enable(struct rt5514_priv *rt5514)
 				     ARRAY_SIZE(rt5514p_dsp_prepare));
 	if (ret)
 		return ret;
+
+	/* GPIO5 low: the SPI bus belongs to us and not to a sensor hub */
+	regmap_update_bits(rt5514->i2c_regmap, RT5514P_GPIO_SEL,
+			   RT5514P_GPIO5_SEL, RT5514P_GPIO5_SEL);
+	regmap_update_bits(rt5514->i2c_regmap, RT5514P_GPIO_CTRL,
+			   RT5514P_GPIO5_OUT | RT5514P_GPIO5_HIGH,
+			   RT5514P_GPIO5_OUT);
 
 	regmap_write(rt5514->i2c_regmap, RT5514P_DSP_WOV_TYPE,
 		     RT5514P_DSP_WOV_HOTWORD);
