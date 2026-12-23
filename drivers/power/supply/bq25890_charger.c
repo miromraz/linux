@@ -142,6 +142,7 @@ struct bq25890_device {
 	enum bq25890_chip_version chip_version;
 	struct bq25890_init_data init_data;
 	struct bq25890_state state;
+	struct gpio_desc *otg_gpio;
 
 	struct mutex lock; /* protect state data */
 };
@@ -1399,6 +1400,7 @@ static int bq25890_vbus_enable(struct regulator_dev *rdev)
 	union power_supply_propval val = {
 		.intval = 0,
 	};
+	int ret;
 
 	/*
 	 * When enabling 5V boost / Vbus output, we need to put the secondary
@@ -1408,7 +1410,13 @@ static int bq25890_vbus_enable(struct regulator_dev *rdev)
 	if (bq->secondary_chrg)
 		power_supply_set_property(bq->secondary_chrg, POWER_SUPPLY_PROP_ONLINE, &val);
 
-	return bq25890_set_otg_cfg(bq, 1);
+	gpiod_set_value_cansleep(bq->otg_gpio, 1);
+
+	ret = bq25890_set_otg_cfg(bq, 1);
+	if (ret)
+		gpiod_set_value_cansleep(bq->otg_gpio, 0);
+
+	return ret;
 }
 
 static int bq25890_vbus_disable(struct regulator_dev *rdev)
@@ -1418,6 +1426,8 @@ static int bq25890_vbus_disable(struct regulator_dev *rdev)
 		.intval = 1,
 	};
 	int ret;
+
+	gpiod_set_value_cansleep(bq->otg_gpio, 0);
 
 	ret = bq25890_set_otg_cfg(bq, 0);
 	if (ret)
@@ -1491,10 +1501,27 @@ static int bq25890_register_regulator(struct bq25890_device *bq)
 		.dev = bq->dev,
 		.driver_data = bq,
 	};
+	struct fwnode_handle *vbus __free(fwnode_handle) =
+		device_get_named_child_node(bq->dev, "usb-otg-vbus");
 	struct regulator_dev *reg;
 
 	if (pdata)
 		cfg.init_data = pdata->regulator_init_data;
+
+	if (vbus) {
+		/*
+		 * Not cfg.ena_gpiod: with that one the core no longer calls
+		 * the enable operation, and boost mode needs both.
+		 */
+		bq->otg_gpio = devm_fwnode_gpiod_get(bq->dev, vbus, "enable",
+						     GPIOD_OUT_LOW,
+						     "bq25890-otg");
+		if (PTR_ERR_OR_ZERO(bq->otg_gpio) == -ENOENT)
+			bq->otg_gpio = NULL;
+		if (IS_ERR(bq->otg_gpio))
+			return dev_err_probe(bq->dev, PTR_ERR(bq->otg_gpio),
+					     "getting OTG GPIO\n");
+	}
 
 	reg = devm_regulator_register(bq->dev, &bq25890_vbus_desc, &cfg);
 	if (IS_ERR(reg)) {
