@@ -41,6 +41,8 @@ struct icp_session_test_context {
 	int responder_error;
 	unsigned int pm_suspends;
 	int pm_suspend_error;
+	unsigned int engine_stops, restarts;
+	int engine_error, restart_error;
 };
 
 static bool icp_session_test_frame(struct icp_session_test_context *ctx, u32 iova);
@@ -1621,6 +1623,104 @@ static void icp_process_timeout_quarantines(struct kunit *test)
 	icp_process_failure_retains_images(test, ICP_TEST_TIMEOUT);
 }
 
+static int icp_process_test_engine_stop(struct icp_ipe_hw *hw, struct icp_ipe_reset_result *result)
+{
+	struct icp_session_test_context *ctx = kunit_get_current_test()->priv;
+
+	ctx->engine_stops++;
+	result->cdm_done = ctx->engine_error ? 0 : 7;
+	result->top_done = 7;
+	return ctx->engine_error;
+}
+
+static int icp_process_test_firmware_restart(struct device *dev)
+{
+	struct icp_a5 *icp = dev_get_drvdata(dev);
+	struct icp_session_test_context *ctx = container_of(icp, typeof(*ctx), icp);
+
+	ctx->restarts++;
+	/* As icp_boot(): the firmware forgets everything and starts empty queues. */
+	if (!ctx->restart_error) {
+		atomic_set(&icp->fault, 0);
+		icp->hfi_ready = true;
+		icp->pc_disabled = true;
+	}
+	return ctx->restart_error;
+}
+
+/* The engines confirm their reset: the buffers come back and the next session works. */
+static void icp_process_failure_recovers_case(struct kunit *test, int engine_error,
+					      int restart_error)
+{
+	struct icp_session_test_context *ctx = icp_process_test_init(test);
+	struct icp_ipe_process_status status = {};
+	struct icp_ipe_requirements requirements;
+	struct icp_ipe_session *session, *other, *next;
+
+	if (!ctx)
+		return;
+	test->priv = ctx;
+	kunit_activate_static_stub(test, icp_ipe_hw_stop, icp_process_test_engine_stop);
+	kunit_activate_static_stub(test, icp_runtime_resume_locked,
+				   icp_process_test_firmware_restart);
+	KUNIT_ASSERT_EQ(test, icp_initialize(&ctx->icp), 0);
+	ctx->icp.ipe_hw = kunit_kzalloc(test, SZ_4K, GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, ctx->icp.ipe_hw);
+	ctx->engine_error = engine_error;
+	ctx->restart_error = restart_error;
+	KUNIT_ASSERT_EQ(test, icp_ipe_session_create(ctx->icp.dev, &session), 0);
+	KUNIT_ASSERT_EQ(test, icp_ipe_session_create(ctx->icp.dev, &other), 0);
+	KUNIT_ASSERT_EQ(test, icp_ipe_session_configure(session, &icp_process_test_config,
+		&requirements), 0);
+	ctx->fail_opcode = ICP_HFI_OP_IPE_FRAME_PROCESS;
+	ctx->failure = ICP_TEST_PAYLOAD_ERROR;
+	KUNIT_EXPECT_EQ(test, icp_ipe_session_process(session, ctx->image[0].caller,
+		ctx->image[1].caller, ctx->frame_request, &status), -EREMOTEIO);
+	KUNIT_EXPECT_FALSE(test, status.frame_completed);
+	KUNIT_EXPECT_EQ(test, ctx->engine_stops, 1);
+	KUNIT_EXPECT_EQ(test, ctx->restarts, engine_error ? 0 : 1);
+	KUNIT_EXPECT_EQ(test, status.dma_retained, !!engine_error);
+	KUNIT_EXPECT_EQ(test, status.dma_uncertain, !!engine_error);
+	KUNIT_EXPECT_EQ(test, status.provider_failed, engine_error || restart_error);
+	KUNIT_EXPECT_EQ(test, ctx->icp.wedged, !!engine_error);
+	KUNIT_EXPECT_EQ(test, icp_ipe_session_retired(session), !engine_error);
+	KUNIT_EXPECT_EQ(test, icp_ipe_session_retired(other), !engine_error);
+	KUNIT_EXPECT_EQ(test, ctx->work_allocations == ctx->work_frees, !engine_error);
+	ctx->fail_opcode = U32_MAX;
+	if (!engine_error && !restart_error) {
+		KUNIT_EXPECT_EQ(test, ctx->icp.active_sessions, 0);
+		KUNIT_EXPECT_EQ(test, icp_ipe_session_destroy(session), 0);
+		KUNIT_ASSERT_EQ(test, icp_ipe_session_create(ctx->icp.dev, &next), 0);
+		KUNIT_ASSERT_EQ(test, icp_ipe_session_configure(next, &icp_process_test_config,
+			&requirements), 0);
+		KUNIT_EXPECT_EQ(test, icp_ipe_session_process(next, ctx->image[0].caller,
+			ctx->image[1].caller, ctx->frame_request, &status), 0);
+		KUNIT_EXPECT_TRUE(test, status.frame_completed);
+		KUNIT_EXPECT_EQ(test, icp_ipe_session_destroy(next), 0);
+		KUNIT_EXPECT_EQ(test, icp_ipe_session_destroy(other), 0);
+		KUNIT_EXPECT_TRUE(test, list_empty(&ctx->icp.sessions));
+	}
+	icp_process_test_close_images(ctx);
+	KUNIT_EXPECT_EQ(test, ctx->image[0].released, engine_error ? 0 : 1);
+	KUNIT_EXPECT_EQ(test, ctx->responder_error, 0);
+	ctx->icp.ipe_hw = NULL;
+}
+
+static void icp_process_failure_recovers(struct kunit *test)
+{
+	icp_process_failure_recovers_case(test, 0, 0);
+}
+
+static void icp_process_failed_reset_keeps_images(struct kunit *test)
+{
+	icp_process_failure_recovers_case(test, -ETIMEDOUT, 0);
+}
+
+static void icp_process_failed_restart_reports(struct kunit *test)
+{
+	icp_process_failure_recovers_case(test, 0, -ENOENT);
+}
+
 static void icp_process_full_ring_does_not_publish_frame(struct kunit *test)
 {
 	struct icp_session_test_context *ctx = icp_process_test_init(test);
@@ -2240,6 +2340,9 @@ static struct kunit_case icp_dispatch_cases[] = {
 	KUNIT_CASE(icp_process_tf_first_history_reset),
 	KUNIT_CASE(icp_process_nested_error_quarantines),
 	KUNIT_CASE(icp_process_timeout_quarantines),
+	KUNIT_CASE(icp_process_failure_recovers),
+	KUNIT_CASE(icp_process_failed_reset_keeps_images),
+	KUNIT_CASE(icp_process_failed_restart_reports),
 	KUNIT_CASE(icp_bps_roundtrip),
 	KUNIT_CASE(icp_bps_nested_error_quarantines),
 	KUNIT_CASE(icp_bps_timeout_quarantines),
