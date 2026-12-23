@@ -38,6 +38,7 @@ config VIDEO_QCOM_ICP_HW_TEST
 	help
 	  Build a private, synthetic 128x96 NV12 IPE smoke client. It runs once
 	  only when the qcom-icp enable and hw_test module parameters are both set.
+	  The fail_frames parameter gives up on running frames to test recovery.
 	  A failed transaction can retain its buffers and power until a cold
 	  reset; this is not an image-engine recovery mechanism.
 
