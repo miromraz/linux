@@ -2371,6 +2371,8 @@ static void pix_test_bg_serialization(struct kunit *test)
 
 	vfe170_awbbg = true;
 	vfe170_tlbg = true;
+	/* Room for the BAF block, which this stream does not carry. */
+	vfe170_baf = true;
 	dst = kunit_kmalloc(test, vfe_stats_payload_size(), GFP_KERNEL);
 	src = kunit_kzalloc(test, vfe_stats_dma_size(), GFP_KERNEL);
 	KUNIT_ASSERT_NOT_NULL(test, dst);
@@ -2444,7 +2446,9 @@ static void pix_test_bg_serialization(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, sat->regions[3071].sat_r_cnt, 11);
 	KUNIT_EXPECT_EQ(test, sat->regions[3071].sat_gb_cnt, 14);
 	KUNIT_EXPECT_PTR_EQ(test, (void *)&sat->regions[VFE_BG_REGIONS],
-			    (void *)dst + vfe_stats_payload_size());
+			    (void *)dst + vfe_stats_payload_size() - VFE_BAF_BLOCK_SIZE);
+	KUNIT_EXPECT_EQ(test, vb2_get_plane_payload(&buf.vb.vb2_buf, 0),
+			vfe_stats_payload_size() - VFE_BAF_BLOCK_SIZE);
 	vfe_bg_capture_snapshot(&pix_line(t)->stats, VFE_BG_SOURCE_SC7180,
 				MEDIA_BUS_FMT_SRGGB10_1X10, PIX_TEST_W, PIX_TEST_H);
 	KUNIT_ASSERT_EQ(test, vfe_bhist_copy(NULL, &ring, &frame, &buf), 0);
