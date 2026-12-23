@@ -76,6 +76,14 @@ properties:
     items:
       - const: calibration-data
 
+  "#thermal-sensor-cells":
+    description:
+      With one cell, sensor 0 is the maximum of all sensing points. On SoCs
+      whose controller has several banks, sensor n is bank n - 1. The banks of
+      the MT6797 are 0 for the Cortex-A72 CPUs, 1 for the GPU, 2 for the SoC
+      and 3 to 5 for the two Cortex-A53 clusters and the interconnect, which
+      share a sensing point.
+
 required:
   - reg
   - interrupts
