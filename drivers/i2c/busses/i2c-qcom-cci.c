@@ -679,7 +679,18 @@ static int __maybe_unused cci_resume_runtime(struct device *dev)
 	if (ret)
 		return ret;
 
-	return cci_init(cci);
+	/*
+	 * A client may have been powered up while we were suspended, and the
+	 * transfer that resumes us is its first. Reset the controller before
+	 * it, as the vendor driver does; without this the first transfer to a
+	 * freshly powered sensor can end in a queue timeout. cci_reset() also
+	 * writes the IRQ mask and timings; fall back to that if it times out.
+	 */
+	ret = cci_reset(cci);
+	if (ret == -ETIMEDOUT)
+		ret = cci_init(cci);
+
+	return ret;
 }
 
 static const struct dev_pm_ops qcom_cci_pm = {
