@@ -79,6 +79,11 @@
 #define STMFTS5_EV_DEBUG			0xe0
 #define STMFTS5_EV_ERROR			0xf0
 
+/* FTS5 errors that need a reset */
+#define STMFTS5_ERROR_HARD_FAULT		0x02
+#define STMFTS5_ERROR_WATCHDOG			0x06
+#define STMFTS5_ERROR_ESD			0xf0
+
 /* multi touch related event masks */
 #define STMFTS_MASK_EVENT_ID			0x0f
 #define STMFTS_MASK_TOUCH_ID			0xf0
@@ -536,6 +541,43 @@ static void stmfts_parse_events(struct stmfts_data *sdata)
 	}
 }
 
+/* The controller came out of a reset that stmfts_power_on() did not wait for */
+static void stmfts5_restore(struct stmfts_data *sdata)
+{
+	int err;
+
+	dev_warn(&sdata->client->dev, "controller was reset\n");
+
+	stmfts_release_contacts(sdata);
+
+	if (!sdata->running)
+		return;
+
+	err = sdata->ops->set_scan(sdata, true);
+	if (err)
+		dev_err(&sdata->client->dev,
+			"failed to restore scanning: %d\n", err);
+}
+
+/* stmfts5_restore() does the rest once the controller is ready again */
+static bool stmfts5_reset_on_error(struct stmfts_data *sdata, u8 error)
+{
+	if (error != STMFTS5_ERROR_HARD_FAULT &&
+	    error != STMFTS5_ERROR_WATCHDOG && error != STMFTS5_ERROR_ESD)
+		return false;
+
+	if (!sdata->powered || !sdata->reset_gpio)
+		return false;
+
+	stmfts_release_contacts(sdata);
+
+	gpiod_set_value_cansleep(sdata->reset_gpio, 1);
+	msleep(20);
+	gpiod_set_value_cansleep(sdata->reset_gpio, 0);
+
+	return true;
+}
+
 static void stmfts5_parse_events(struct stmfts_data *sdata)
 {
 	unsigned long reported = 0;
@@ -550,6 +592,8 @@ static void stmfts5_parse_events(struct stmfts_data *sdata)
 
 		case STMFTS5_EV_CONTROLLER_READY:
 			complete(&sdata->cmd_done);
+			if (sdata->powered)
+				stmfts5_restore(sdata);
 			continue;
 		}
 
@@ -586,6 +630,8 @@ static void stmfts5_parse_events(struct stmfts_data *sdata)
 				 "error code: 0x%x%x%x%x%x%x",
 				 event[6], event[5], event[4],
 				 event[3], event[2], event[1]);
+			if (stmfts5_reset_on_error(sdata, event[1]))
+				return;
 			break;
 
 		default:
@@ -697,15 +743,15 @@ static int stmfts_input_open(struct input_dev *dev)
 	 * A panel follower whose panel is off starts scanning from
 	 * stmfts_panel_work() once the panel is back on.
 	 */
-	if (sdata->powered) {
-		err = sdata->ops->set_scan(sdata, true);
-		if (err) {
-			pm_runtime_put_sync(&sdata->client->dev);
-			return err;
-		}
-	}
-
 	scoped_guard(mutex, &sdata->mutex) {
+		if (sdata->powered) {
+			err = sdata->ops->set_scan(sdata, true);
+			if (err) {
+				pm_runtime_put_sync(&sdata->client->dev);
+				return err;
+			}
+		}
+
 		sdata->running = true;
 
 		if (sdata->hover_enabled && sdata->ops->set_hover) {
@@ -733,14 +779,15 @@ static void stmfts_input_close(struct input_dev *dev)
 	struct stmfts_data *sdata = input_get_drvdata(dev);
 	int err;
 
-	if (sdata->powered) {
-		err = sdata->ops->set_scan(sdata, false);
-		if (err)
-			dev_warn(&sdata->client->dev,
-				 "failed to disable touchscreen: %d\n", err);
-	}
-
 	scoped_guard(mutex, &sdata->mutex) {
+		if (sdata->powered) {
+			err = sdata->ops->set_scan(sdata, false);
+			if (err)
+				dev_warn(&sdata->client->dev,
+					 "failed to disable touchscreen: %d\n",
+					 err);
+		}
+
 		sdata->running = false;
 
 		if (sdata->hover_enabled && sdata->ops->set_hover) {
