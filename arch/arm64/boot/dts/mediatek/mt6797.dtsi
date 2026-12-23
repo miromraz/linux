@@ -877,6 +877,10 @@
 	 * the 676 MHz OPP on /2. The vendor kernel instead keeps the PLL at
 	 * 676 MHz and halves it in the ARMPLLDIV clock divider, which the MCUMIXED
 	 * clock driver does not model.
+	 *
+	 * opp-suspend marks the 1.00 V OPP of each bin. That is the voltage at
+	 * which the vendor powers the cluster off and on again, with the PLL at
+	 * about 750 MHz and the SRAM at 1.10 V.
 	 */
 	cluster2_opp: opp-table-cluster2 {
 		compatible = "operating-points-v2";
@@ -1210,6 +1214,7 @@
 			opp-supported-hw = <0x7f29 0x2>,
 					   <0x0042 0x2>,
 					   <0x0010 0x2>;
+			opp-suspend;
 		};
 		opp-1495000000-2 {
 			opp-hz = /bits/ 64 <1495000000>;
@@ -1232,6 +1237,7 @@
 			opp-microvolt = <1000000>;
 			opp-supported-hw = <0x7f29 0x1>,
 					   <0x0052 0x1>;
+			opp-suspend;
 		};
 		opp-1404000000-2 {
 			opp-hz = /bits/ 64 <1404000000>;
@@ -1249,6 +1255,7 @@
 			opp-hz = /bits/ 64 <1339000000>;
 			opp-microvolt = <1000000>;
 			opp-supported-hw = <0x0084 0x2>;
+			opp-suspend;
 		};
 		opp-1339000000-2 {
 			opp-hz = /bits/ 64 <1339000000>;
@@ -1265,6 +1272,7 @@
 			opp-hz = /bits/ 64 <1274000000>;
 			opp-microvolt = <1000000>;
 			opp-supported-hw = <0x0084 0x1>;
+			opp-suspend;
 		};
 		opp-1261000000-1 {
 			opp-hz = /bits/ 64 <1261000000>;
@@ -1307,6 +1315,7 @@
 			opp-hz = /bits/ 64 <1092000000>;
 			opp-microvolt = <1000000>;
 			opp-supported-hw = <0x8000 0x3>;
+			opp-suspend;
 		};
 		opp-1066000000-1 {
 			opp-hz = /bits/ 64 <1066000000>;
@@ -2001,9 +2010,10 @@
 
 	mcumixed: clock-controller@1001a000 {
 		compatible = "mediatek,mt6797-mcumixed";
-		reg = <0 0x1001a000 0 0x1000>;
-		clocks = <&clk26m>;
-		clock-names = "clk26m";
+		reg = <0 0x1001a000 0 0x1000>,
+		      <0 0x11015000 0 0x1000>;
+		clocks = <&clk26m>, <&infrasys CLK_INFRA_DVFS_SPM1>;
+		clock-names = "clk26m", "dvfsp";
 		#clock-cells = <1>;
 	};
 
@@ -2123,6 +2133,17 @@
 		clocks = <&infrasys CLK_INFRA_AUXADC>;
 		clock-names = "main";
 		#io-channel-cells = <1>;
+		status = "disabled";
+	};
+
+	a72_power: power-sequencer@10222000 {
+		compatible = "mediatek,mt6797-a72-power";
+		reg = <0 0x10222000 0 0x1000>,
+		      <0 0x11015000 0 0x1000>;
+		reg-names = "mcucfg", "dvfsp";
+		clocks = <&infrasys CLK_INFRA_DVFS_SPM1>;
+		resets = <&watchdog MT6797_TOPRGU_PWRAP_SPICTL_RST>;
+		mediatek,scpsys = <&mt6797_spm_syscon>;
 		status = "disabled";
 	};
 

@@ -481,7 +481,13 @@
  * unit the bootloader powers the cluster up before booting Linux (buck B, the
  * B SRAM LDO and the SPM/MCUCFG sequence), so the kernel brings both cores
  * online with plain PSCI at boot-time SMP; cpufreq then scales the cluster.
+ * After that a72_power does the same steps for CPU hotplug.
  */
+&a72_power {
+	vproc-supply = <&da9214_buckb>;
+	status = "okay";
+};
+
 &cpu8 {
 	cpu-supply = <&da9214_buckb>;
 	mem-supply = <&cpu_big_sram>;
