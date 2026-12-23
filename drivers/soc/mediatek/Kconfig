@@ -67,7 +67,13 @@ config MTK_MT6797_SPM
 	help
 	  Say M here to build the driver for the System Power Manager (SPM)
 	  of the MediaTek MT6797. It loads and validates the SPM PCM
-	  firmware. It does not implement any low-power state yet.
+	  firmware and offers suspend-to-RAM with it. Suspend-to-idle stays
+	  the default of the system.
+
+config MTK_MT6797_SPM_SUSPEND
+	def_bool MTK_MT6797_SPM
+	depends on MTK_MT6797_SPM && MTK_MT6797_CPU_HOTPLUG
+	depends on ARM64 && ARM_PSCI_FW && ARM_GIC_V3 && SUSPEND
 
 config MTK_MT6797_VCOREFS
 	bool "MediaTek MT6797 VCORE and DRAM frequency scaling"

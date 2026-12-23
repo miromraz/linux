@@ -151,6 +151,8 @@ struct mt6797_spm {
 	struct regmap *regmap;
 	struct regmap *infracfg;
 	struct dentry *debugfs;
+	u32 sleep_status[SPM_STATUS_REGS];
+	bool slept;
 };
 
 /* The one PCM is shared by every program loaded by this module. */
@@ -159,8 +161,26 @@ extern struct mutex mt6797_spm_pcm_lock;
 int mt6797_spm_reset_pcm(struct mt6797_spm *spm);
 int mt6797_spm_im_addr(struct mt6797_spm *spm, dma_addr_t dma, size_t len,
 		       u32 *addr);
+int mt6797_spm_load_im(struct mt6797_spm *spm, u32 addr, unsigned int words,
+		       bool replace);
+bool mt6797_spm_pcm_in_use(struct mt6797_spm *spm);
 int mt6797_spm_load_verify(struct mt6797_spm *spm,
 			   const struct mt6797_pcm_image *img);
+void mt6797_spm_read_status(struct mt6797_spm *spm, u32 *val);
+extern const char * const mt6797_spm_r13_names[32];
+
+#ifdef CONFIG_MTK_MT6797_SPM_SUSPEND
+int mt6797_spm_suspend_init(struct platform_device *pdev,
+			    struct mt6797_spm *spm,
+			    const struct mt6797_pcm_image *img);
+#else
+static inline int mt6797_spm_suspend_init(struct platform_device *pdev,
+					  struct mt6797_spm *spm,
+					  const struct mt6797_pcm_image *img)
+{
+	return 0;
+}
+#endif
 
 extern struct platform_driver mt6797_vcorefs_driver;
 
