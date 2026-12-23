@@ -147,4 +147,15 @@ config MTK_SOCINFO
 	  information about the SoC to the userspace including the
 	  manufacturer name, marketing name and soc name.
 
+config MTK_MT6797_SYSTRACKER
+	tristate "MediaTek MT6797 bus access tracker"
+	depends on ARCH_MEDIATEK || COMPILE_TEST
+	depends on HAS_IOMEM
+	help
+	  Debug aid for accesses to peripheral registers that never complete.
+	  The tracker ends such an access with a bus error, so that there is
+	  an oops with the address instead of a silent hang.
+
+	  The driver does nothing unless its parameter "enable" is set.
+
 endmenu
