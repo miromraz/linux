@@ -459,7 +459,7 @@ static struct cpuidle_driver sodi_driver = {
 			.target_residency = SODI_MIN_US,
 			.flags = CPUIDLE_FLAG_RCU_IDLE,
 			.name = "SODI",
-			.desc = "cluster off, DRAM in self-refresh",
+			.desc = "cluster off, DRAM self-refresh",
 		},
 	},
 	.state_count = 2,
