@@ -511,6 +511,10 @@ session_process_buf(struct venus_inst *inst, struct vb2_v4l2_buffer *vbuf)
 	unsigned int type = vb->type;
 	struct hfi_frame_data fdata;
 
+	if (type == V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE && inst->hold_src &&
+	    inst->hold_src(inst, vbuf))
+		return 0;
+
 	memset(&fdata, 0, sizeof(fdata));
 	fdata.alloc_len = buf->size;
 	fdata.device_addr = buf->dma_addr;
