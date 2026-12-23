@@ -104,6 +104,10 @@ static_assert(ICP_DEBUG_OFF + ICP_DEBUG_WORDS * sizeof(u32) <= ICP_HFI_SIZE);
 #define ICP_MAX_CLOCKS		20
 #define ICP_MAX_DOMAINS		(ICP_IPE_NUM_CORES + 3)
 
+static uint fw_debug;
+module_param(fw_debug, uint, 0644);
+MODULE_PARM_DESC(fw_debug, "Firmware log mask for the kernel log (low 1, medium 2, high 4, error 8, fatal 16, perf 32)");
+
 struct icp_soc {
 	const char * const *clock_names;	/* TOP, then BPS, then each IPE */
 	unsigned int num_clocks;
@@ -356,6 +360,16 @@ static void icp_receive(struct icp_a5 *icp, const void *packet, size_t size)
 		complete(&icp->reply);
 }
 
+/* A firmware log line: a header, then text that need not end in NUL. */
+static void icp_log(struct icp_a5 *icp, const void *packet, size_t size)
+{
+	const struct icp_hfi_msg_debug *msg = packet;
+
+	if (fw_debug && size > sizeof(*msg) && le32_to_cpu(msg->type) == ICP_HFI_MSG_SYS_DEBUG)
+		dev_info(icp->dev, "A5: %.*s\n", (int)(size - sizeof(*msg)),
+			 (const char *)(msg + 1));
+}
+
 static int icp_drain(struct icp_a5 *icp, unsigned int queue, unsigned int offset,
 		     unsigned int words)
 {
@@ -370,6 +384,8 @@ static int icp_drain(struct icp_a5 *icp, unsigned int queue, unsigned int offset
 			return ret;
 		if (queue == ICP_HFI_Q_MSG)
 			icp_receive(icp, packet, ret * sizeof(u32));
+		else
+			icp_log(icp, packet, ret * sizeof(u32));
 	}
 	return -EOVERFLOW;
 }
@@ -383,6 +399,10 @@ static irqreturn_t icp_irq_thread(int irq, void *data)
 	status = readl(icp->sierra + A5_INT_STATUS);
 	writel(status, icp->sierra + A5_INT_CLEAR);
 	if (status & A5_WATCHDOG_IRQS) {
+		icp_drain(icp, ICP_HFI_Q_DBG, ICP_DEBUG_OFF, ICP_DEBUG_WORDS);
+		/* The firmware's failure reason: a size word, then text. */
+		dev_err(icp->dev, "A5 watchdog %#x: %.256s\n", status,
+			(const char *)icp->shared + ICP_SFR_OFF + sizeof(u32));
 		icp_fail(icp, -EIO);
 		return IRQ_HANDLED;
 	}
@@ -1544,6 +1564,18 @@ static int icp_initialize(struct icp_a5 *icp)
 	mutex_unlock(&icp->command_lock);
 	if (ret)
 		return ret;
+	if (fw_debug) {
+		const u32 debug[] = { ICP_HFI_PROP_DEBUG_CFG, fw_debug, ICP_HFI_DEBUG_QUEUE };
+
+		ret = icp_hfi_set_property_pack(ubwc, sizeof(ubwc), debug, ARRAY_SIZE(debug));
+		if (ret < 0)
+			return ret;
+		mutex_lock(&icp->command_lock);
+		ret = icp_send(icp, ubwc, ret);
+		mutex_unlock(&icp->command_lock);
+		if (ret)
+			return ret;
+	}
 	/* This handler must run with zero outstanding jobs on a fresh boot.
 	 * A later disable while jobs exist can leave IPE collapse enabled.
 	 */

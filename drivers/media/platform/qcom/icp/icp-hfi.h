@@ -38,6 +38,8 @@
 /* SET_PROPERTY identifiers from downstream hfi_sys_defs.h. */
 #define ICP_HFI_PROP_SYS_SUPPORTED	0x4
 #define ICP_HFI_API_VERSION		0x01000034
+#define ICP_HFI_PROP_DEBUG_CFG		0x1
+#define ICP_HFI_DEBUG_QUEUE		0x1	/* log to the debug queue */
 #define ICP_HFI_PROP_UBWC_CFG		0x2
 #define ICP_HFI_PROP_IPE_BPS_PC		0x5
 /* IPE_BPS_PC core mask, vendor ICP_PWR_CLP_*. */
