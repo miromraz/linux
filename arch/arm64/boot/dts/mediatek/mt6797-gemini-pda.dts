@@ -252,6 +252,70 @@
 		};
 	};
 
+	/*
+	 * Two NTCs on the main board, near the SoC (NTC6301) and near the modem
+	 * power amplifier (NTC6302). Each is an NTCG104EF104F, 100 kOhm at 25
+	 * degrees, with 390 kOhm to 1.8 V, as in mtk_ts_bts.c, mtk_ts_btsmdpa.c
+	 * and the thermal policy of the vendor. The tables give millivolts. The
+	 * ADC ends at 1500 mV, so it cannot see less than about -28 degrees.
+	 */
+	board_thermal: board-thermal {
+		compatible = "generic-adc-thermal";
+		#thermal-sensor-cells = <0>;
+		io-channels = <&auxadc 0>;
+		io-channel-names = "sensor-channel";
+		temperature-lookup-table = <(-30000) 1524>, <(-25000) 1439>, <(-20000) 1340>,
+					    <(-15000) 1228>, <(-10000) 1108>, <(-5000) 983>,
+					    <0 858>, <5000 739>, <10000 629>,
+					    <15000 529>, <20000 442>, <25000 367>,
+					    <30000 304>, <35000 251>, <40000 207>,
+					    <45000 171>, <50000 141>, <55000 117>,
+					    <60000 97>, <65000 81>, <70000 67>,
+					    <75000 57>, <80000 48>, <85000 40>,
+					    <90000 34>, <95000 29>, <100000 25>,
+					    <105000 21>, <110000 18>, <115000 16>,
+					    <120000 14>, <125000 12>;
+	};
+
+	pa_thermal: pa-thermal {
+		compatible = "generic-adc-thermal";
+		#thermal-sensor-cells = <0>;
+		io-channels = <&auxadc 1>;
+		io-channel-names = "sensor-channel";
+		temperature-lookup-table = <(-30000) 1524>, <(-25000) 1439>, <(-20000) 1340>,
+					    <(-15000) 1228>, <(-10000) 1108>, <(-5000) 983>,
+					    <0 858>, <5000 739>, <10000 629>,
+					    <15000 529>, <20000 442>, <25000 367>,
+					    <30000 304>, <35000 251>, <40000 207>,
+					    <45000 171>, <50000 141>, <55000 117>,
+					    <60000 97>, <65000 81>, <70000 67>,
+					    <75000 57>, <80000 48>, <85000 40>,
+					    <90000 34>, <95000 29>, <100000 25>,
+					    <105000 21>, <110000 18>, <115000 16>,
+					    <120000 14>, <125000 12>;
+	};
+
+	pmic_thermal: pmic-thermal {
+		compatible = "generic-adc-thermal";
+		#thermal-sensor-cells = <0>;
+		io-channels = <&pmic_adc MT6351_AUXADC_CHIP_TEMP>;
+		io-channel-names = "sensor-channel";
+	};
+
+	thermal-zones {
+		board-thermal {
+			thermal-sensors = <&board_thermal>;
+		};
+
+		modem-pa-thermal {
+			thermal-sensors = <&pa_thermal>;
+		};
+
+		pmic-thermal {
+			thermal-sensors = <&pmic_thermal>;
+		};
+	};
+
 	backlight: backlight {
 		compatible = "pwm-backlight";
 		pwms = <&disp_pwm 0 500000>;
@@ -398,6 +462,10 @@
 };
 
 &afe {
+	status = "okay";
+};
+
+&auxadc {
 	status = "okay";
 };
 
