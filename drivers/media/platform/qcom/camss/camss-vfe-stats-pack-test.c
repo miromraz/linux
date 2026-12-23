@@ -65,9 +65,26 @@ static void stats_bf_roi_stock(struct kunit *test)
 				stock[i].word + (stock[i].right ? 2028ULL << 41 : 0));
 }
 
+/* The stock startup window 0 and the bounds of per-frame windows */
+static void stats_bf_window(struct kunit *test)
+{
+	KUNIT_EXPECT_EQ(test, vfe_stats_pack_bf_window(0, 1852, 1388, 184, 140),
+			1852ULL << 41 | 1388ULL << 27 | 183ULL << 14 | 139);
+	KUNIT_EXPECT_TRUE(test, vfe_stats_bf_window_valid(1852, 1388, 184, 140));
+	KUNIT_EXPECT_TRUE(test, vfe_stats_bf_window_valid(4348, 3258, 276, 210));
+	KUNIT_EXPECT_FALSE(test, vfe_stats_bf_window_valid(4350, 0, 276, 210));
+	KUNIT_EXPECT_FALSE(test, vfe_stats_bf_window_valid(0, 3260, 276, 210));
+	KUNIT_EXPECT_FALSE(test, vfe_stats_bf_window_valid(1, 0, 276, 210));
+	KUNIT_EXPECT_FALSE(test, vfe_stats_bf_window_valid(0, 0, 275, 210));
+	KUNIT_EXPECT_FALSE(test, vfe_stats_bf_window_valid(0, 0, 0, 210));
+	KUNIT_EXPECT_FALSE(test, vfe_stats_bf_window_valid(0, 0, 276, 1));
+	KUNIT_EXPECT_FALSE(test, vfe_stats_bf_window_valid(0, 0, 4098, 210));
+}
+
 static struct kunit_case stats_pack_cases[] = {
 	KUNIT_CASE(stats_grid_stock),
 	KUNIT_CASE(stats_bf_roi_stock),
+	KUNIT_CASE(stats_bf_window),
 	{}
 };
 

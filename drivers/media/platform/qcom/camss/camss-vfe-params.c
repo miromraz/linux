@@ -9,6 +9,7 @@
 #include <kunit/static_stub.h>
 #include "camss.h"
 #include "camss-vfe.h"
+#include "camss-vfe-stats-pack.h"
 #include "camss-vfe-17x-trace.h"
 
 bool vfe170_params_live;
@@ -273,6 +274,7 @@ static int params_parse_into(struct vfe_pix_params *parsed, const void *data, si
 			h->type == CAMSS_PARAMS_BPC_EXPERIMENTAL ? VFE_PARAMS_BPC :
 			h->type == CAMSS_PARAMS_ABF_EXPERIMENTAL ? VFE_PARAMS_ABF :
 			h->type == CAMSS_PARAMS_GTM_EXPERIMENTAL ? VFE_PARAMS_GTM :
+			h->type == CAMSS_PARAMS_BF_EXPERIMENTAL ? VFE_PARAMS_BF :
 			h->type < 32 ? BIT(h->type) : 0;
 		if (h->size < sizeof(*h) ||
 		    h->size > remaining || h->size % 8 || !mask ||
@@ -299,6 +301,28 @@ static int params_parse_into(struct vfe_pix_params *parsed, const void *data, si
 				parsed->gtm[2 * i + 1] = (u32)p->slope[i] & 0x3ffffff;
 			}
 			parsed->gtm_enabled = enable;
+			break;
+		}
+		case CAMSS_PARAMS_BF_EXPERIMENTAL: {
+			const struct camss_params_bf *p = (const void *)h;
+
+			BUILD_BUG_ON(CAMSS_BF_REGIONS != VFE_BF_REGIONS ||
+				     ARRAY_SIZE(vfe_bf_param_regs) !=
+				     ARRAY_SIZE(parsed->bf_reg));
+			if (!enable || h->size != sizeof(*p))
+				return -EINVAL;
+			for (i = 0; i < CAMSS_BF_REGIONS; i++) {
+				const u16 *roi = p->roi[i];
+
+				if (!vfe_stats_bf_window_valid(roi[0], roi[1],
+							       roi[2], roi[3]))
+					return -ERANGE;
+				parsed->bf_roi[i] = vfe_stats_pack_bf_window(i,
+						roi[0], roi[1], roi[2], roi[3]);
+			}
+			memcpy(parsed->bf_reg, p->filter, sizeof(p->filter));
+			memcpy(parsed->bf_reg + ARRAY_SIZE(p->filter),
+			       p->threshold, sizeof(p->threshold));
 			break;
 		}
 		case CAMSS_PARAMS_ABF_EXPERIMENTAL: {
@@ -617,6 +641,10 @@ static void params_merge(struct vfe_pix_params *dst,
 		memcpy(dst->abf, update->abf, sizeof(dst->abf));
 		memcpy(dst->abf_lut, update->abf_lut, sizeof(dst->abf_lut));
 	}
+	if (update->mask & VFE_PARAMS_BF) {
+		memcpy(dst->bf_roi, update->bf_roi, sizeof(dst->bf_roi));
+		memcpy(dst->bf_reg, update->bf_reg, sizeof(dst->bf_reg));
+	}
 	if (update->mask & VFE_PARAMS_BPC)
 		memcpy(dst->bpc, update->bpc, sizeof(dst->bpc));
 	if (update->mask & VFE_PARAMS_DEMUX)
@@ -695,6 +723,7 @@ static void params_upload_work(struct work_struct *work)
 	banks |= !!(p->staged.mask & VFE_PARAMS_LSC) << 2;
 	banks |= !!(p->staged.mask & VFE_PARAMS_ABF) << VFE_BANK_ABF;
 	banks |= !!(p->staged.mask & VFE_PARAMS_GTM) << VFE_BANK_GTM;
+	banks |= !!(p->staged.mask & VFE_PARAMS_BF) << VFE_BANK_BF;
 	if (p->staged.mask & VFE_PARAMS_IQ)
 		banks |= p->staged.iq.classes;
 	p->staged_bank = p->active_bank ^ banks;

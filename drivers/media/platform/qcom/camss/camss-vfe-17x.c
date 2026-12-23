@@ -47,6 +47,10 @@ MODULE_PARM_DESC(titan170_tlbg, "Add stock tintless BG (WM13) to the titan170_3a
 bool vfe170_bf;
 module_param_named(titan170_bf, vfe170_bf, bool, 0444);
 MODULE_PARM_DESC(titan170_bf, "Add stock BF/AF statistics (WM14, 5x5 windows) to titan170_3a");
+/* Tells userspace the parameters take CAMSS_PARAMS_BF_EXPERIMENTAL */
+static bool vfe170_bf_params = true;
+module_param_named(titan170_bf_params, vfe170_bf_params, bool, 0444);
+MODULE_PARM_DESC(titan170_bf_params, "BF windows and filters can be set per frame (read only)");
 
 bool vfe170_rs;
 module_param_named(titan170_rs, vfe170_rs, bool, 0444);
@@ -1313,24 +1317,45 @@ static const struct vfe_pix_ring_ops vfe_bhist_ops = {
 	.copy = vfe_bhist_copy,
 };
 
+/* ROI and gamma LUTs of one bank; NULL \a rois is the static stock grid. */
+static void vfe_bf_lut(struct vfe_device *vfe, const u64 *rois, u8 bank)
+{
+	unsigned int i;
+
+	writel(DMI_CFG_AUTO_INC_EN | (0x40 + bank), vfe->base + VFE_DMI_CFG);
+	writel(0, vfe->base + VFE_DMI_ADDR);
+	for (i = 0; i < VFE_BF_ROI_ENTRIES; i++) {
+		u64 roi = !i || i > VFE_BF_REGIONS ? 0 :
+			rois ? rois[i - 1] : vfe_stats_pack_bf_roi(i - 1);
+
+		vfe_dmi64_write(vfe, lower_32_bits(roi), upper_32_bits(roi));
+	}
+	writel(DMI_CFG_AUTO_INC_EN | (0x42 + bank), vfe->base + VFE_DMI_CFG);
+	writel(0, vfe->base + VFE_DMI_ADDR);
+	for (i = 0; i < ARRAY_SIZE(vfe_bf_gamma); i++)
+		writel(vfe_bf_gamma[i], vfe->base + VFE_DMI_DATA_LO);
+	writel(0, vfe->base + VFE_DMI_CFG);
+}
+
+/* The per-frame part of the profile, see struct camss_params_bf */
+static void vfe_bf_registers(struct vfe_device *vfe,
+			     const struct vfe_pix_params *params, u8 bank)
+{
+	unsigned int i;
+
+	for (i = 0; i < ARRAY_SIZE(vfe_bf_param_regs); i++)
+		writel_relaxed(params->bf_reg[i],
+			       vfe->base + vfe_bf_param_regs[i]);
+	writel_relaxed(VFE_BF_CFG | (bank ? VFE_BF_CFG_BANK1 : 0),
+		       vfe->base + 0xae4);
+}
+
 /* Static stock BF profile: ROI and gamma LUTs in bank 0, registers, WM14. */
 static void vfe_bf_config(struct vfe_device *vfe)
 {
 	unsigned int i;
 
-	writel(DMI_CFG_AUTO_INC_EN | 0x40, vfe->base + VFE_DMI_CFG);
-	writel(0, vfe->base + VFE_DMI_ADDR);
-	for (i = 0; i < VFE_BF_ROI_ENTRIES; i++) {
-		u64 roi = i && i <= VFE_BF_REGIONS ?
-			vfe_stats_pack_bf_roi(i - 1) : 0;
-
-		vfe_dmi64_write(vfe, lower_32_bits(roi), upper_32_bits(roi));
-	}
-	writel(DMI_CFG_AUTO_INC_EN | 0x42, vfe->base + VFE_DMI_CFG);
-	writel(0, vfe->base + VFE_DMI_ADDR);
-	for (i = 0; i < ARRAY_SIZE(vfe_bf_gamma); i++)
-		writel(vfe_bf_gamma[i], vfe->base + VFE_DMI_DATA_LO);
-	writel(0, vfe->base + VFE_DMI_CFG);
+	vfe_bf_lut(vfe, NULL, 0);
 	for (i = 0; i < ARRAY_SIZE(vfe_bf_stock); i++)
 		writel_relaxed(vfe_bf_stock[i].val, vfe->base + vfe_bf_stock[i].off);
 	vfe_pix_wm_config(vfe, VFE_BF_WM, 0, 0, VFE_BF_DMA_SIZE);
@@ -2056,6 +2081,12 @@ static int vfe_pix_enable(struct vfe_line *line)
 			       vfe->base + VFE_MODULE_STATS_EN);
 	}
 
+	/* Startup BF windows and filters replace the static profile. */
+	if (vfe170_bf && params->mask & VFE_PARAMS_BF) {
+		vfe_bf_lut(vfe, params->bf_roi, 0);
+		vfe_bf_registers(vfe, params, 0);
+	}
+
 	/* The replay follows every driver default, including statistics. */
 	if (params->mask & VFE_PARAMS_IQ) {
 		vfe_pix_iq_upload(vfe, &params->iq);
@@ -2133,6 +2164,8 @@ void vfe170_params_upload(struct vfe_line *line, const struct vfe_pix_params *co
 		vfe_pix_abf_lut(to_vfe(line), config, (bank >> VFE_BANK_ABF) & 1);
 	if (config->mask & VFE_PARAMS_GTM)
 		vfe_pix_gtm_lut(to_vfe(line), config, (bank >> VFE_BANK_GTM) & 1);
+	if (vfe170_bf && config->mask & VFE_PARAMS_BF)
+		vfe_bf_lut(to_vfe(line), config->bf_roi, (bank >> VFE_BANK_BF) & 1);
 	/* Its named banks were checked against ownership by the caller. */
 	if (config->mask & VFE_PARAMS_IQ)
 		vfe_pix_iq_upload(to_vfe(line), &config->iq);
@@ -2228,6 +2261,8 @@ int vfe170_params_commit(struct vfe_line *line, const struct vfe_pix_params *con
 			lens |= LENS_EN_LINEAR;
 		writel_relaxed(lens, vfe->base + VFE_MODULE_LENS_EN);
 	}
+	if (vfe170_bf && config->mask & VFE_PARAMS_BF)
+		vfe_bf_registers(vfe, config, (bank >> VFE_BANK_BF) & 1);
 	if (config->mask & VFE_PARAMS_ABF) {
 		vfe_pix_abf_registers(vfe, config, (bank >> VFE_BANK_ABF) & 1);
 		lens = readl_relaxed(vfe->base + VFE_MODULE_LENS_EN);

@@ -14,7 +14,8 @@
 	sizeof(struct camss_ife_params_gamma_64) + sizeof(struct camss_params_bls) + \
 	sizeof(struct camss_params_linearization) + sizeof(struct camss_params_lsc) + \
 	VFE_IQ_BLOCK_MAX + sizeof(struct camss_params_demux) + sizeof(struct camss_params_bpc) + \
-	sizeof(struct camss_params_abf) + sizeof(struct camss_params_gtm))
+	sizeof(struct camss_params_abf) + sizeof(struct camss_params_gtm) + \
+	sizeof(struct camss_params_bf))
 #define VFE_IQ_BLOCK_MAX (sizeof(struct camss_params_iq_replay) + \
 	CAMSS_IQ_REPLAY_MAX_REGS * sizeof(struct camss_iq_reg) + \
 	CAMSS_IQ_REPLAY_MAX_LUTS * sizeof(struct camss_iq_lut) + \
@@ -29,8 +30,9 @@
 #define VFE_PARAMS_BPC BIT(15)
 #define VFE_PARAMS_ABF BIT(16)
 #define VFE_PARAMS_GTM BIT(17)
+#define VFE_PARAMS_BF BIT(18)
 #define VFE_PARAMS_DMI (BIT(CAMSS_IFE_PARAMS_GAMMA_64) | VFE_PARAMS_LINEARIZATION | \
-	VFE_PARAMS_LSC | VFE_PARAMS_ABF | VFE_PARAMS_GTM)
+	VFE_PARAMS_LSC | VFE_PARAMS_ABF | VFE_PARAMS_GTM | VFE_PARAMS_BF)
 
 /* Bank ownership bits, shared by typed blocks and the IQ replay. */
 #define VFE_BANK_GAMMA 0
@@ -38,6 +40,7 @@
 #define VFE_BANK_LSC 2
 #define VFE_BANK_ABF 3
 #define VFE_BANK_GTM 4
+#define VFE_BANK_BF 5
 
 /* One allowlisted DMI LUT: bank-0 select, bank-1 select step, owner. */
 struct vfe_iq_lut {
@@ -64,6 +67,8 @@ struct vfe_iq_replay {
 /* Validated, immutable register values; no userspace pointers. */
 struct vfe_pix_params {
 	u32 mask;
+	u64 bf_roi[CAMSS_BF_REGIONS];
+	u32 bf_reg[12]; /* vfe_bf_param_regs */
 	u16 wb[3]; /* G B R, Q7 */
 	u16 ccm[9]; /* row-major G B R, signed 12-bit */
 	u16 qfactor;
