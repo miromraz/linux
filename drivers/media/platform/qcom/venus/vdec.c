@@ -1385,10 +1385,13 @@ static void vdec_stop_streaming(struct vb2_queue *q)
 
 	mutex_lock(&inst->lock);
 
-	if (q->type == V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE)
+	if (q->type == V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE) {
 		ret = vdec_stop_capture(inst);
-	else
+		/* The deferred buffers are returned to vb2 as well */
+		INIT_LIST_HEAD(&inst->delayed_process);
+	} else {
 		ret = vdec_stop_output(inst);
+	}
 
 	venus_helper_buffers_done(inst, q->type, VB2_BUF_STATE_ERROR);
 
