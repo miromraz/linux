@@ -921,8 +921,7 @@ static void icp_ipe_iq_program_build(struct icp_ipe_iq_program *program, u64 iov
 		icp_ipe_gra_lut_build(program, iova, &iq->gra);
 	if (iq->asf_enable)
 		icp_ipe_asf_lut_build(program, iova, &iq->asf);
-	if (iq->anr_enable)
-	{
+	if (iq->anr_enable) {
 		unsigned int i;
 
 		icp_ipe_anr_build(program->anr, &iq->anr);

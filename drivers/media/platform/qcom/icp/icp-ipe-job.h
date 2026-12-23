@@ -99,7 +99,8 @@ int icp_ipe_job_prepare_tf(struct device *dma_dev,
 			u32 request_id, u64 user_arg, struct icp_ipe_job **out);
 /*
  * As above; ds holds the DS4, DS16 and DS64 images of a still (config->still),
- * NULL otherwise. The images named in keep (ICP_IPE_KEEP_*, icp.h) are borrowed from cache. */
+ * NULL otherwise. The images named in keep (ICP_IPE_KEEP_*, icp.h) are borrowed from cache.
+ */
 int icp_ipe_job_prepare_cached(struct device *dma_dev,
 			       const struct icp_ipe_config *config,
 			       const struct icp_ipe_requirements *requirements,
