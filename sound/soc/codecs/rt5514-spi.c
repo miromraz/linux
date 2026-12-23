@@ -22,6 +22,7 @@
 #include <linux/pm_qos.h>
 #include <linux/sysfs.h>
 #include <linux/clk.h>
+#include <linux/unaligned.h>
 #include <sound/core.h>
 #include <sound/pcm.h>
 #include <sound/pcm_params.h>
@@ -36,13 +37,35 @@
 
 static struct spi_device *rt5514_spi;
 
+struct rt5514_spi_data {
+	u32 base, limit, wp;	/* registers with the addresses of the buffer */
+	u32 flag;		/* set by the DSP when it heard the hotword */
+	u32 skip;		/* bytes at the start of the buffer to drop */
+};
+
+static const struct rt5514_spi_data rt5514_data = {
+	.base = RT5514_BUFFER_VOICE_BASE,
+	.limit = RT5514_BUFFER_VOICE_LIMIT,
+	.wp = RT5514_BUFFER_VOICE_WP,
+};
+
+static const struct rt5514_spi_data rt5514p_data = {
+	.base = RT5514P_BUFFER_VOICE_BASE,
+	.limit = RT5514P_BUFFER_VOICE_LIMIT,
+	.wp = RT5514P_BUFFER_VOICE_WP,
+	.flag = RT5514P_HOTWORD_FLAG,
+	.skip = 32000,	/* 1 s */
+};
+
 struct rt5514_dsp {
 	struct device *dev;
+	const struct rt5514_spi_data *data;
 	struct delayed_work copy_work;
 	struct mutex dma_lock;
 	struct snd_pcm_substream *substream;
 	unsigned int buf_base, buf_limit, buf_rp;
 	size_t buf_size, get_size, dma_offset;
+	bool streaming;
 	int irq;
 };
 
@@ -72,6 +95,20 @@ static struct snd_soc_dai_driver rt5514_spi_dai = {
 	},
 };
 
+/*
+ * The address area x1800XXXX is the register address, and it cannot
+ * support spi burst read perfectly. So we use the spi burst read
+ * individually to make sure the data correctly.
+ */
+static u32 rt5514_spi_read_reg(u32 reg)
+{
+	u8 buf[8] = { };
+
+	rt5514_spi_burst_read(reg, buf, sizeof(buf));
+
+	return get_unaligned_le32(buf);
+}
+
 static void rt5514_spi_copy_work(struct work_struct *work)
 {
 	struct rt5514_dsp *rt5514_dsp =
@@ -79,7 +116,6 @@ static void rt5514_spi_copy_work(struct work_struct *work)
 	struct snd_pcm_runtime *runtime;
 	size_t period_bytes, truncated_bytes = 0;
 	unsigned int cur_wp, remain_data;
-	u8 buf[8];
 
 	guard(mutex)(&rt5514_dsp->dma_lock);
 	if (!rt5514_dsp->substream) {
@@ -99,10 +135,7 @@ static void rt5514_spi_copy_work(struct work_struct *work)
 			period_bytes;
 
 	if (rt5514_dsp->get_size >= rt5514_dsp->buf_size) {
-		rt5514_spi_burst_read(RT5514_BUFFER_VOICE_WP, (u8 *)&buf,
-			sizeof(buf));
-		cur_wp = buf[0] | buf[1] << 8 | buf[2] << 16 |
-					buf[3] << 24;
+		cur_wp = rt5514_spi_read_reg(rt5514_dsp->data->wp);
 
 		if (cur_wp >= rt5514_dsp->buf_rp)
 			remain_data = (cur_wp - rt5514_dsp->buf_rp);
@@ -152,48 +185,58 @@ static void rt5514_spi_copy_work(struct work_struct *work)
 
 static void rt5514_schedule_copy(struct rt5514_dsp *rt5514_dsp)
 {
-	u8 buf[8];
+	const struct rt5514_spi_data *data = rt5514_dsp->data;
 
-	if (!rt5514_dsp->substream)
+	/* The DSP goes on listening while the sound is read */
+	if (!rt5514_dsp->substream || rt5514_dsp->streaming)
 		return;
 
 	rt5514_dsp->get_size = 0;
 
-	/**
-	 * The address area x1800XXXX is the register address, and it cannot
-	 * support spi burst read perfectly. So we use the spi burst read
-	 * individually to make sure the data correctly.
-	 */
-	rt5514_spi_burst_read(RT5514_BUFFER_VOICE_BASE, (u8 *)&buf,
-		sizeof(buf));
-	rt5514_dsp->buf_base = buf[0] | buf[1] << 8 | buf[2] << 16 |
-				buf[3] << 24;
-
-	rt5514_spi_burst_read(RT5514_BUFFER_VOICE_LIMIT, (u8 *)&buf,
-		sizeof(buf));
-	rt5514_dsp->buf_limit = buf[0] | buf[1] << 8 | buf[2] << 16 |
-				buf[3] << 24;
-
-	rt5514_spi_burst_read(RT5514_BUFFER_VOICE_WP, (u8 *)&buf,
-		sizeof(buf));
-	rt5514_dsp->buf_rp = buf[0] | buf[1] << 8 | buf[2] << 16 |
-				buf[3] << 24;
-
-	if (rt5514_dsp->buf_rp % 8)
-		rt5514_dsp->buf_rp = (rt5514_dsp->buf_rp / 8) * 8;
-
+	rt5514_dsp->buf_base = rt5514_spi_read_reg(data->base);
+	rt5514_dsp->buf_limit = round_up(rt5514_spi_read_reg(data->limit), 8);
+	rt5514_dsp->buf_rp = round_down(rt5514_spi_read_reg(data->wp), 8);
 	rt5514_dsp->buf_size = rt5514_dsp->buf_limit - rt5514_dsp->buf_base;
 
+	/* The oldest sound in the ring is still noise from the microphones */
+	if (data->skip && data->skip < rt5514_dsp->buf_size) {
+		rt5514_dsp->buf_rp += data->skip;
+		if (rt5514_dsp->buf_rp >= rt5514_dsp->buf_limit)
+			rt5514_dsp->buf_rp -= rt5514_dsp->buf_size;
+		rt5514_dsp->buf_size -= data->skip;
+	}
+
 	if (rt5514_dsp->buf_base && rt5514_dsp->buf_limit &&
-		rt5514_dsp->buf_rp && rt5514_dsp->buf_size)
+		rt5514_dsp->buf_rp && rt5514_dsp->buf_size) {
+		rt5514_dsp->streaming = true;
 		schedule_delayed_work(&rt5514_dsp->copy_work, 0);
+	}
+}
+
+/* Has the DSP heard the hotword since the last call? */
+static bool rt5514_spi_triggered(struct rt5514_dsp *rt5514_dsp)
+{
+	u32 flag = rt5514_dsp->data->flag;
+	u8 clear[8] = { };
+
+	if (!flag)
+		return rt5514_spi_read_reg(RT5514_IRQ_CTRL) &
+		       RT5514_IRQ_STATUS_BIT;
+
+	if (rt5514_spi_read_reg(flag) != 1)
+		return false;
+
+	rt5514_spi_burst_write(flag, clear, sizeof(clear));
+
+	return true;
 }
 
 static irqreturn_t rt5514_spi_irq(int irq, void *data)
 {
 	struct rt5514_dsp *rt5514_dsp = data;
 
-	rt5514_schedule_copy(rt5514_dsp);
+	if (!rt5514_dsp->data->flag || rt5514_spi_triggered(rt5514_dsp))
+		rt5514_schedule_copy(rt5514_dsp);
 
 	return IRQ_HANDLED;
 }
@@ -213,15 +256,14 @@ static int rt5514_spi_hw_params(struct snd_soc_component *component,
 {
 	struct rt5514_dsp *rt5514_dsp =
 		snd_soc_component_get_drvdata(component);
-	u8 buf[8];
 
 	guard(mutex)(&rt5514_dsp->dma_lock);
 	rt5514_dsp->substream = substream;
 	rt5514_dsp->dma_offset = 0;
+	rt5514_dsp->streaming = false;
 
 	/* Read IRQ status and schedule copy accordingly. */
-	rt5514_spi_burst_read(RT5514_IRQ_CTRL, (u8 *)&buf, sizeof(buf));
-	if (buf[0] & RT5514_IRQ_STATUS_BIT)
+	if (rt5514_spi_triggered(rt5514_dsp))
 		rt5514_schedule_copy(rt5514_dsp);
 
 	return 0;
@@ -263,6 +305,7 @@ static int rt5514_spi_pcm_probe(struct snd_soc_component *component)
 		return -ENOMEM;
 
 	rt5514_dsp->dev = &rt5514_spi->dev;
+	rt5514_dsp->data = spi_get_device_match_data(rt5514_spi) ?: &rt5514_data;
 	mutex_init(&rt5514_dsp->dma_lock);
 	INIT_DELAYED_WORK(&rt5514_dsp->copy_work, rt5514_spi_copy_work);
 	snd_soc_component_set_drvdata(component, rt5514_dsp);
@@ -488,19 +531,13 @@ static int rt5514_resume(struct device *dev)
 {
 	struct rt5514_dsp *rt5514_dsp = dev_get_drvdata(dev);
 	int irq = to_spi_device(dev)->irq;
-	u8 buf[8];
 
 	if (device_may_wakeup(dev))
 		disable_irq_wake(irq);
 
-	if (rt5514_dsp) {
-		if (rt5514_dsp->substream) {
-			rt5514_spi_burst_read(RT5514_IRQ_CTRL, (u8 *)&buf,
-				sizeof(buf));
-			if (buf[0] & RT5514_IRQ_STATUS_BIT)
-				rt5514_schedule_copy(rt5514_dsp);
-		}
-	}
+	if (rt5514_dsp && rt5514_dsp->substream &&
+	    rt5514_spi_triggered(rt5514_dsp))
+		rt5514_schedule_copy(rt5514_dsp);
 
 	return 0;
 }
@@ -510,7 +547,8 @@ static const struct dev_pm_ops rt5514_pm_ops = {
 };
 
 static const struct of_device_id rt5514_of_match[] = {
-	{ .compatible = "realtek,rt5514", },
+	{ .compatible = "realtek,rt5514", .data = &rt5514_data },
+	{ .compatible = "realtek,rt5514p", .data = &rt5514p_data },
 	{},
 };
 MODULE_DEVICE_TABLE(of, rt5514_of_match);
