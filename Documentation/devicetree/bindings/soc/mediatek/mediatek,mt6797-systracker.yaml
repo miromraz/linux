@@ -1,0 +1,42 @@
+# SPDX-License-Identifier: GPL-2.0-only OR BSD-2-Clause
+%YAML 1.2
+---
+$id: http://devicetree.org/schemas/soc/mediatek/mediatek,mt6797-systracker.yaml#
+$schema: http://devicetree.org/meta-schemas/core.yaml#
+
+title: MediaTek MT6797 bus access tracker
+
+maintainers:
+  - Miroslav Mraz <miroslav.mraz@techmania.cz>
+
+description:
+  The tracker watches the accesses of the CPUs to the peripheral bus. It records
+  the ones in flight and can end an access that gets no answer with a bus error.
+
+properties:
+  compatible:
+    const: mediatek,mt6797-systracker
+
+  reg:
+    maxItems: 1
+
+  interrupts:
+    maxItems: 1
+
+required:
+  - compatible
+  - reg
+  - interrupts
+
+additionalProperties: false
+
+examples:
+  - |
+    #include <dt-bindings/interrupt-controller/arm-gic.h>
+    #include <dt-bindings/interrupt-controller/irq.h>
+
+    systracker@10208000 {
+        compatible = "mediatek,mt6797-systracker";
+        reg = <0x10208000 0x1000>;
+        interrupts = <GIC_SPI 140 IRQ_TYPE_LEVEL_LOW>;
+    };
