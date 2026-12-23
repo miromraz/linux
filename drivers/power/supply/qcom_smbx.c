@@ -10,16 +10,19 @@
 
 #include <linux/bitfield.h>
 #include <linux/bits.h>
+#include <linux/cleanup.h>
 #include <linux/iio/consumer.h>
 #include <linux/interrupt.h>
 #include <linux/kernel.h>
 #include <linux/math64.h>
 #include <linux/minmax.h>
 #include <linux/module.h>
+#include <linux/mutex.h>
 #include <linux/platform_device.h>
 #include <linux/pm_wakeirq.h>
 #include <linux/of.h>
 #include <linux/power_supply.h>
+#include <linux/property.h>
 #include <linux/regmap.h>
 #include <linux/string.h>
 #include <linux/types.h>
@@ -232,6 +235,16 @@ enum smb_generation {
 #define BATT_TEMP_COLD_DDEGC				100
 #define BATT_TEMP_COLD_RECOVER_DDEGC			150
 #define BATT_TEMP_POLL_MS				10000
+
+/*
+ * Limits that depend on the battery: poll interval, how far below the end of a
+ * voltage range to enter the next one, how far below that end to go back, and
+ * how far above the last range to stop.
+ */
+#define BATT_LIMIT_POLL_MS				10000
+#define BATT_LIMIT_HEADROOM_UV				30000
+#define BATT_LIMIT_HYST_UV				150000
+#define BATT_OV_MARGIN_UV				40000
 #define SMB2_FLOAT_VOLTAGE_MIN_UV			3487500
 #define SMB2_FLOAT_VOLTAGE_MAX_UV			4920000
 #define SMB2_FLOAT_VOLTAGE_STEP_UV			7500
@@ -289,6 +302,17 @@ struct smb_init_register {
  * @usb_in_v_chan:	USB_IN voltage measurement channel
  * @batt_therm_chan:	Pack thermistor channel, NULL if the board has none
  * @batt_derate:	Pack is outside the fast charge temperature window
+ * @batt_uv:		Last battery voltage from the fuel gauge, 0 if unknown
+ * @batt_limit_work:	Worker to update the limits below
+ * @limit_celsius:	Bounds of the battery temperature ranges, NULL without limits
+ * @limit_uv:		Upper bounds of the battery voltage ranges
+ * @limit_ua:		Charge current by temperature and voltage range
+ * @num_limit_temp:	Number of temperature ranges
+ * @num_limit_volt:	Number of voltage ranges
+ * @limit_volt_idx:	Current voltage range, used by @batt_limit_work only
+ * @fcc_lock:		Protects the two members below and their registers
+ * @fcc_request_ua:	Fast charge current wanted for the input
+ * @fcc_limit_ua:	Fast charge current allowed by the battery, 0 to stop
  * @chg_psy:		Charger power supply instance
  */
 struct smb_chip {
@@ -310,6 +334,19 @@ struct smb_chip {
 	struct iio_channel *usb_in_v_chan;
 	struct iio_channel *batt_therm_chan;
 	bool batt_derate;
+
+	int batt_uv;
+	struct delayed_work batt_limit_work;
+	u32 *limit_celsius;
+	u32 *limit_uv;
+	u32 *limit_ua;
+	int num_limit_temp;
+	int num_limit_volt;
+	int limit_volt_idx;
+
+	struct mutex fcc_lock;
+	unsigned int fcc_request_ua;
+	unsigned int fcc_limit_ua;
 
 	struct power_supply *chg_psy;
 };
@@ -395,27 +432,46 @@ static int smb_apsd_get_charger_type(struct smb_chip *chip, int *val)
 	return 0;
 }
 
-/*
- * power_supply_for_each_psy() callback: 1 for a battery this charger supplies
- * that reads 40 mV or more above the float voltage, else 0.
- */
-static int smb5_batt_is_ov(struct power_supply *psy, void *data)
+/* power_supply_for_each_psy() callback: read a battery this charger supplies */
+static int smb_read_batt_voltage(struct power_supply *psy, void *data)
 {
 	struct smb_chip *chip = data;
 	union power_supply_propval vbat;
-	u32 fv;
 
 	if (psy->desc->type != POWER_SUPPLY_TYPE_BATTERY ||
 	    match_string((const char * const *)psy->supplied_from,
 			 psy->num_supplies, chip->chg_psy->desc->name) < 0)
 		return 0;
 
-	if (power_supply_get_property(psy, POWER_SUPPLY_PROP_VOLTAGE_NOW, &vbat) ||
-	    regmap_read(chip->regmap, chip->base + FLOAT_VOLTAGE_CFG, &fv))
+	if (power_supply_get_property(psy, POWER_SUPPLY_PROP_VOLTAGE_NOW, &vbat))
+		return 0;
+
+	return vbat.intval;
+}
+
+/*
+ * The battery driver may ask for the status of the charger, so the property
+ * getters use the last known voltage and never call into the battery.
+ */
+static int smb_update_batt_voltage(struct smb_chip *chip)
+{
+	int uv = max(power_supply_for_each_psy(chip, smb_read_batt_voltage), 0);
+
+	WRITE_ONCE(chip->batt_uv, uv);
+	return uv;
+}
+
+/* The battery reads 40 mV or more above the float voltage */
+static int smb5_batt_is_ov(struct smb_chip *chip)
+{
+	u32 fv;
+
+	if (regmap_read(chip->regmap, chip->base + FLOAT_VOLTAGE_CFG, &fv))
 		return 0;
 
 	/* SMB5 encodes 3.6 V to 4.79 V in 10 mV steps, from zero */
-	return vbat.intval >= 3600000 + (int)fv * 10000 + 40000;
+	return READ_ONCE(chip->batt_uv) >=
+	       3600000 + (int)fv * 10000 + BATT_OV_MARGIN_UV;
 }
 
 /* Return 1 when in overvoltage state, else 0 or -errno */
@@ -449,13 +505,9 @@ static int smbx_ov_status(struct smb_chip *chip)
 	/*
 	 * SMB5 has been seen to raise BAT_OV with the battery below the float
 	 * voltage and to carry on charging. Like downstream, believe it only
-	 * when the fuel gauge agrees, and not at all without one. Properties
-	 * can be read before probe has stored the power supply.
+	 * when the fuel gauge agrees, and not at all without one.
 	 */
-	if (!chip->chg_psy)
-		return 0;
-
-	return power_supply_for_each_psy(chip, smb5_batt_is_ov);
+	return smb5_batt_is_ov(chip);
 }
 
 static int smb_get_prop_status(struct smb_chip *chip, int *val)
@@ -608,6 +660,40 @@ static int smb_set_current_limit(struct smb_chip *chip, unsigned int val)
 			    val_raw);
 }
 
+/*
+ * Program the lower one of the input's and the battery's current. With battery
+ * limits also switch charging: on after the current is set, and off for zero or
+ * when the current could not be set.
+ */
+static int smb_update_charging(struct smb_chip *chip)
+{
+	unsigned int val = min(chip->fcc_request_ua, chip->fcc_limit_ua);
+	int rc = 0, rc2;
+
+	lockdep_assert_held(&chip->fcc_lock);
+
+	if (!chip->limit_ua)
+		return regmap_write(chip->regmap,
+				    chip->base + FAST_CHARGE_CURRENT_CFG,
+				    val / chip->current_step_size_ua);
+
+	if (val >= chip->current_step_size_ua) {
+		rc = regmap_write(chip->regmap,
+				  chip->base + FAST_CHARGE_CURRENT_CFG,
+				  val / chip->current_step_size_ua);
+		rc = rc ?: regmap_set_bits(chip->regmap,
+					   chip->base + CHARGING_ENABLE_CMD,
+					   CHARGING_ENABLE_CMD_BIT);
+		if (!rc)
+			return 0;
+	}
+
+	rc2 = regmap_clear_bits(chip->regmap, chip->base + CHARGING_ENABLE_CMD,
+				CHARGING_ENABLE_CMD_BIT);
+
+	return rc ?: rc2;
+}
+
 static int smb_set_fast_charge_current(struct smb_chip *chip, unsigned int val)
 {
 	/*
@@ -628,8 +714,147 @@ static int smb_set_fast_charge_current(struct smb_chip *chip, unsigned int val)
 		return -EINVAL;
 	}
 
-	return regmap_write(chip->regmap, chip->base + FAST_CHARGE_CURRENT_CFG,
-			    val / chip->current_step_size_ua);
+	guard(mutex)(&chip->fcc_lock);
+	chip->fcc_request_ua = val;
+
+	return smb_update_charging(chip);
+}
+
+/*
+ * Look up the charge current for the present battery temperature and voltage.
+ * Returns 0, that is no charging, outside of all ranges and when one of the two
+ * is not known.
+ */
+static unsigned int smb_batt_limit_ua(struct smb_chip *chip, int batt_uv)
+{
+	int last = chip->num_limit_volt - 1;
+	int idx = chip->limit_volt_idx;
+	int rc, row, millidegc;
+
+	rc = iio_read_channel_processed(chip->batt_therm_chan, &millidegc);
+	if (rc < 0) {
+		dev_err(chip->dev, "Couldn't read pack temperature: %d\n", rc);
+		return 0;
+	}
+
+	for (row = chip->num_limit_temp; row >= 0; row--)
+		if (millidegc >= (int)chip->limit_celsius[row] * 1000)
+			break;
+	if (row < 0 || row == chip->num_limit_temp)
+		return 0;
+
+	if (!batt_uv || batt_uv >= (int)chip->limit_uv[last] + BATT_OV_MARGIN_UV)
+		return 0;
+
+	while (idx < last &&
+	       batt_uv >= (int)chip->limit_uv[idx] - BATT_LIMIT_HEADROOM_UV)
+		idx++;
+	/* The voltage sags when the current drops to the next range's limit */
+	while (idx > 0 &&
+	       batt_uv < (int)chip->limit_uv[idx - 1] - BATT_LIMIT_HYST_UV)
+		idx--;
+	chip->limit_volt_idx = idx;
+
+	return chip->limit_ua[row * chip->num_limit_volt + idx];
+}
+
+static int smb_set_batt_limit(struct smb_chip *chip, unsigned int limit_ua)
+{
+	int rc;
+
+	guard(mutex)(&chip->fcc_lock);
+	WRITE_ONCE(chip->fcc_limit_ua, limit_ua);
+
+	rc = smb_update_charging(chip);
+	if (rc) {
+		dev_err(chip->dev, "Couldn't set battery limit: %d\n", rc);
+		WRITE_ONCE(chip->fcc_limit_ua, 0);
+	}
+
+	return rc;
+}
+
+/*
+ * With battery limits this always runs, so that charging starts with a valid
+ * current whenever an input appears. Without them it only keeps the battery
+ * voltage for smb5_batt_is_ov() while there is an input.
+ */
+static void smb_batt_limit_work(struct work_struct *work)
+{
+	struct smb_chip *chip = container_of(work, struct smb_chip,
+					     batt_limit_work.work);
+	int batt_uv = smb_update_batt_voltage(chip);
+	unsigned int old_ua, limit_ua;
+	int usb_online = 0;
+
+	if (chip->limit_ua) {
+		old_ua = READ_ONCE(chip->fcc_limit_ua);
+		limit_ua = smb_batt_limit_ua(chip, batt_uv);
+		if (smb_set_batt_limit(chip, limit_ua))
+			limit_ua = 0;
+		if (!limit_ua != !old_ua)
+			power_supply_changed(chip->chg_psy);
+	} else {
+		smb_get_prop_usb_online(chip, &usb_online);
+		if (!usb_online)
+			return;
+	}
+
+	schedule_delayed_work(&chip->batt_limit_work,
+			      msecs_to_jiffies(BATT_LIMIT_POLL_MS));
+}
+
+static int smb_init_batt_limits(struct smb_chip *chip)
+{
+	struct fwnode_handle *battery __free(fwnode_handle) =
+		fwnode_find_reference(dev_fwnode(chip->dev),
+				      "monitored-battery", 0);
+	int temps, volts, rc;
+
+	chip->fcc_limit_ua = UINT_MAX;
+
+	if (IS_ERR(battery) ||
+	    !fwnode_property_present(battery, "charge-limit-microamp"))
+		return 0;
+
+	/* No charging before the battery is watched, nor when probe fails */
+	rc = regmap_clear_bits(chip->regmap, chip->base + CHARGING_ENABLE_CMD,
+			       CHARGING_ENABLE_CMD_BIT);
+	if (rc)
+		return rc;
+
+	temps = fwnode_property_count_u32(battery, "charge-limit-celsius");
+	volts = fwnode_property_count_u32(battery, "charge-limit-microvolt");
+	if (temps < 2 || volts < 1 ||
+	    fwnode_property_count_u32(battery, "charge-limit-microamp") !=
+	    (temps - 1) * volts)
+		return -EINVAL;
+
+	chip->limit_celsius = devm_kcalloc(chip->dev, temps, sizeof(u32),
+					   GFP_KERNEL);
+	chip->limit_uv = devm_kcalloc(chip->dev, volts, sizeof(u32), GFP_KERNEL);
+	chip->limit_ua = devm_kcalloc(chip->dev, (temps - 1) * volts,
+				      sizeof(u32), GFP_KERNEL);
+	if (!chip->limit_celsius || !chip->limit_uv || !chip->limit_ua)
+		return -ENOMEM;
+
+	rc = fwnode_property_read_u32_array(battery, "charge-limit-celsius",
+					    chip->limit_celsius, temps);
+	rc = rc ?: fwnode_property_read_u32_array(battery,
+						  "charge-limit-microvolt",
+						  chip->limit_uv, volts);
+	rc = rc ?: fwnode_property_read_u32_array(battery,
+						  "charge-limit-microamp",
+						  chip->limit_ua,
+						  (temps - 1) * volts);
+	if (rc)
+		return rc;
+
+	chip->num_limit_temp = temps - 1;
+	chip->num_limit_volt = volts;
+	chip->fcc_limit_ua = 0;
+
+	return 0;
 }
 
 /*
@@ -793,6 +1018,9 @@ static void smb_status_change_work(struct work_struct *work)
 	struct smb_chip *chip;
 
 	chip = container_of(work, struct smb_chip, status_change_work.work);
+
+	/* Do not wait for the next poll, the input has changed */
+	mod_delayed_work(system_percpu_wq, &chip->batt_limit_work, 0);
 
 	if (!smb5_pd_apply(chip)) {
 		power_supply_changed(chip->chg_psy);
@@ -1013,6 +1241,9 @@ static int smb_property_is_writable(struct power_supply *psy,
 static irqreturn_t smb_handle_batt_overvoltage(int irq, void *data)
 {
 	struct smb_chip *chip = data;
+
+	if (chip->gen == SMB5)
+		smb_update_batt_voltage(chip);
 
 	if (smbx_ov_status(chip) == 1) {
 		/* The hardware stops charging automatically */
@@ -1290,6 +1521,10 @@ static int smb_init_hw(struct smb_chip *chip, const struct smb_init_register *in
 	int rc, i;
 
 	for (i = 0; i < len; i++) {
+		/* With battery limits charging starts in smb_update_charging() */
+		if (chip->limit_ua && init_seq[i].addr == CHARGING_ENABLE_CMD)
+			continue;
+
 		dev_dbg(chip->dev, "%d: Writing 0x%02x to 0x%02x\n", i,
 			init_seq[i].val, init_seq[i].addr);
 		rc = regmap_update_bits(chip->regmap,
@@ -1329,11 +1564,18 @@ static int smb5_set_recharge_voltage(struct smb_chip *chip, int uv)
 				  SMB5_RECHG_MASK, SMB5_VBAT_BASED_RECHG_BIT);
 }
 
+/* From here on nobody watches the battery: stop charging if it has limits */
 static void smb_stop_works(void *data)
 {
 	struct smb_chip *chip = data;
+	int i;
 
 	disable_delayed_work_sync(&chip->status_change_work);
+	disable_delayed_work_sync(&chip->batt_limit_work);
+
+	for (i = 0; chip->limit_ua && i < 3; i++)
+		if (!smb_set_batt_limit(chip, 0))
+			break;
 }
 
 static void smb_restore_charge_enable(void *data)
@@ -1402,10 +1644,20 @@ static int smb_probe(struct platform_device *pdev)
 		return dev_err_probe(chip->dev, -ENODEV,
 				     "failed to locate the regmap\n");
 
+	rc = devm_mutex_init(chip->dev, &chip->fcc_lock);
+	if (rc)
+		return rc;
+
 	rc = device_property_read_u32(chip->dev, "reg", &chip->base);
 	if (rc < 0)
 		return dev_err_probe(chip->dev, rc,
 				     "Couldn't read base address\n");
+
+	/* Early, because it stops charging: nothing may fail before that */
+	rc = smb_init_batt_limits(chip);
+	if (rc)
+		return dev_err_probe(chip->dev, rc,
+				     "Couldn't set up battery charge limits\n");
 
 	chip->usb_in_v_chan = devm_iio_channel_get(chip->dev, "usbin_v");
 	if (IS_ERR(chip->usb_in_v_chan))
@@ -1427,6 +1679,9 @@ static int smb_probe(struct platform_device *pdev)
 		return -EPROBE_DEFER;
 	if (IS_ERR(chip->batt_therm_chan))
 		chip->batt_therm_chan = NULL;
+	if (chip->limit_ua && !chip->batt_therm_chan)
+		return dev_err_probe(chip->dev, -EINVAL,
+				     "Battery limits need a thermistor\n");
 
 	match_data = (const struct smb_match_data *)device_get_match_data(chip->dev);
 
@@ -1467,10 +1722,12 @@ static int smb_probe(struct platform_device *pdev)
 
 	/*
 	 * Registering the power supply makes smb_external_power_changed()
-	 * reachable, but the work needs a complete probe.
+	 * reachable, but the works need a complete probe.
 	 */
 	INIT_DELAYED_WORK(&chip->status_change_work, smb_status_change_work);
+	INIT_DELAYED_WORK(&chip->batt_limit_work, smb_batt_limit_work);
 	disable_delayed_work(&chip->status_change_work);
+	disable_delayed_work(&chip->batt_limit_work);
 
 	chip->chg_psy =
 		devm_power_supply_register(chip->dev, desc, &supply_config);
@@ -1478,7 +1735,7 @@ static int smb_probe(struct platform_device *pdev)
 		return dev_err_probe(chip->dev, PTR_ERR(chip->chg_psy),
 				     "failed to register power supply\n");
 
-	/* Uses the power supply: stop it before that goes away */
+	/* Both works use the power supply: stop them before it goes away */
 	rc = devm_add_action_or_reset(chip->dev, smb_stop_works, chip);
 	if (rc)
 		return rc;
@@ -1578,12 +1835,41 @@ skip_float_voltage:
 		return dev_err_probe(chip->dev, rc,
 				     "Couldn't write fast AICL rerun time");
 
-	/* Initialise charger state */
+	/* Initialise charger state, which also starts the battery limits */
+	if (chip->gen == SMB5 || chip->limit_ua)
+		enable_delayed_work(&chip->batt_limit_work);
 	enable_delayed_work(&chip->status_change_work);
 	schedule_delayed_work(&chip->status_change_work, 0);
 
 	return 0;
 }
+
+static int smb_resume(struct device *dev)
+{
+	struct smb_chip *chip = dev_get_drvdata(dev);
+
+	enable_delayed_work(&chip->batt_limit_work);
+	schedule_delayed_work(&chip->batt_limit_work, 0);
+
+	return 0;
+}
+
+/* Nobody watches the battery during system sleep: do not charge it then */
+static int smb_suspend(struct device *dev)
+{
+	struct smb_chip *chip = dev_get_drvdata(dev);
+	int rc = 0;
+
+	disable_delayed_work_sync(&chip->batt_limit_work);
+	if (chip->limit_ua)
+		rc = smb_set_batt_limit(chip, 0);
+	if (rc)
+		smb_resume(dev);
+
+	return rc;
+}
+
+static DEFINE_SIMPLE_DEV_PM_OPS(smb_pm_ops, smb_suspend, smb_resume);
 
 static const struct of_device_id smb_match_id_table[] = {
 	{ .compatible = "qcom,pmi8998-charger", .data = &pmi8998_match_data },
@@ -1599,6 +1885,7 @@ static struct platform_driver qcom_spmi_smb = {
 	.driver = {
 		.name = "qcom-smbx-charger",
 		.of_match_table = smb_match_id_table,
+		.pm = pm_sleep_ptr(&smb_pm_ops),
 		},
 };
 
