@@ -220,6 +220,7 @@ struct drv2624_data {
 	u8 gain;		/* DIG_MEM_GAIN value currently programmed */
 	bool parked;		/* chip is in Waveform Sequencer park state */
 	bool rtp_wave;		/* chip has RTP square wave + RTP period loaded */
+	bool active;		/* an effect is playing */
 };
 
 static const struct regmap_config drv2624_regmap_config = {
@@ -356,6 +357,7 @@ static void drv2624_worker(struct work_struct *work)
 		error = drv2624_wait_idle(h);
 		if (error)
 			dev_err(dev, "stop failed: %d\n", error);
+		h->active = false;
 		/*
 		 * If the RTP path swapped in the square wave + RTP period,
 		 * restore the click's sine wave + open-loop period so the next
@@ -373,6 +375,19 @@ static void drv2624_worker(struct work_struct *work)
 			dev_err(dev, "re-park failed: %d\n", error);
 		else
 			h->parked = true;
+		return;
+	}
+
+	/*
+	 * ff-memless also calls play() for each envelope step and gain change.
+	 * Those only change the level, they are not new clicks.
+	 */
+	if (h->active) {
+		if (!h->parked) {
+			error = regmap_write(h->regmap, DRV2624_REG_RTP_INPUT, mag);
+			if (error)
+				dev_err(dev, "RTP_INPUT write failed: %d\n", error);
+		}
 		return;
 	}
 
@@ -428,6 +443,8 @@ static void drv2624_worker(struct work_struct *work)
 		dev_err(dev, "GO write failed: %d\n", error);
 		return;
 	}
+
+	h->active = true;
 
 	/* (d) if the effect outlives the click, hand over to RTP. */
 	mod_delayed_work(system_dfl_wq, &h->handover,
@@ -522,6 +539,7 @@ static void drv2624_close(struct input_dev *input)
 	/* Stop any active playback by clearing GO (datasheet Table 8-15). */
 	regmap_write(h->regmap, DRV2624_REG_GO, 0);
 	drv2624_wait_idle(h);
+	h->active = false;
 	if (!drv2624_park_seq(h, DRV2624_ROM_EFFECT_CLICK))
 		h->parked = true;
 }
@@ -731,6 +749,7 @@ static int drv2624_hw_init(struct drv2624_data *h)
 	}
 	/* Init leaves the click's sine wave + period programmed. */
 	h->rtp_wave = false;
+	h->active = false;
 
 	/* Build and upload the waveform library to chip RAM. */
 	error = drv2624_upload_rom(h);
