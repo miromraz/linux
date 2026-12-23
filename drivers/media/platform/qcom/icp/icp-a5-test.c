@@ -2124,6 +2124,9 @@ static void icp_ipe_rate_levels(struct kunit *test)
 	/* 340 MHz x 0.73 pixels x 6 bytes */
 	KUNIT_EXPECT_EQ(test, icp_ipe_bw(340000000), 1489200);
 	KUNIT_EXPECT_EQ(test, icp_ipe_bw(600000000), 2628000);
+	/* The camera NoC clock of each SoC. */
+	KUNIT_EXPECT_STREQ(test, icp_sm7150.clock_names[icp_sm7150.camnoc_clock], "camnoc_axi");
+	KUNIT_EXPECT_STREQ(test, icp_sm7125.clock_names[icp_sm7125.camnoc_clock], "camnoc_axi");
 	/* SM7125 levels, and the clock table split of its single IPE. */
 	KUNIT_EXPECT_EQ(test, icp_ipe_rate(&icp_sm7125, 0), 360000000UL);
 	KUNIT_EXPECT_EQ(test, icp_ipe_rate(&icp_sm7125, 4448ULL * 3024), 600000000UL);
