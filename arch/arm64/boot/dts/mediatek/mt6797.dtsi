@@ -2740,8 +2740,6 @@
 			reg-names = "mac";
 			interrupts = <GIC_SPI 126 IRQ_TYPE_LEVEL_LOW>;
 			interrupt-names = "host";
-			phys = <&u2port0 PHY_TYPE_USB2>,
-			       <&u3port0 PHY_TYPE_USB3>;
 			clocks = <&infrasys CLK_INFRA_SSUSB_SYS>,
 				 <&infrasys CLK_INFRA_SSUSB_REF>,
 				 <&infrasys CLK_INFRA_SSUSB_BUS>;
