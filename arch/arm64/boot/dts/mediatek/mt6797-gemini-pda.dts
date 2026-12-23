@@ -449,6 +449,7 @@
 		mediatek,audio-codec = <&mt6351_codec>;
 		mediatek,accdet = <&accdet>;
 		mediatek,btcvsd = <&btcvsd>;
+		mediatek,hdmi-codec = <&sii9022>;
 		aux-devs = <&speaker_amp1>, <&speaker_amp2>;
 		audio-routing = "Speaker Amp 1 IN", "Headphone L",
 				"Speaker Amp 2 IN", "Headphone R",
@@ -525,6 +526,8 @@
 };
 
 &afe {
+	pinctrl-names = "default";
+	pinctrl-0 = <&tdm_pins>;
 	status = "okay";
 };
 
@@ -1107,13 +1110,14 @@
 	 * low; the transmitter's own hot-plug input reports the sink.
 	 * IOVCC is not switched by the vendor kernel and is not described.
 	 */
-	hdmi-bridge@39 {
+	sii9022: hdmi-bridge@39 {
 		compatible = "sil,sii9022";
 		reg = <0x39>;
 		interrupt-parent = <&pio>;
 		interrupts = <1 IRQ_TYPE_LEVEL_LOW>;
 		reset-gpios = <&pio 57 GPIO_ACTIVE_LOW>;
 		cvcc12-supply = <&hdmi_1v2>;
+		#sound-dai-cells = <0>;
 
 		ports {
 			#address-cells = <1>;
@@ -1578,6 +1582,16 @@
 			pinmux = <MT6797_GPIO89__FUNC_GPIO89>;
 			input-enable;
 			bias-pull-down;
+		};
+	};
+
+	/* I2S to the SiI9022, which gets data on SD0 only */
+	tdm_pins: tdm-pins {
+		pins-tdm {
+			pinmux = <MT6797_GPIO135__FUNC_TDM_LRCK>,
+				 <MT6797_GPIO136__FUNC_TDM_BCK>,
+				 <MT6797_GPIO137__FUNC_TDM_MCK>,
+				 <MT6797_GPIO138__FUNC_TDM_DATA0>;
 		};
 	};
 
