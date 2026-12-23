@@ -1419,8 +1419,13 @@ static inline void do_trace_initcall_level(const char *level)
 }
 #endif /* !TRACEPOINTS_ENABLED */
 
+int trial_crumb_start(char kind, const char *name);
+void trial_crumb_end(int i);
+
 int __init_or_module do_one_initcall(initcall_t fn)
 {
+	char crumb[64];
+	int slot;
 	int count = preempt_count();
 	char msgbuf[64];
 	int ret;
@@ -1428,8 +1433,11 @@ int __init_or_module do_one_initcall(initcall_t fn)
 	if (initcall_blacklisted(fn))
 		return -EPERM;
 
+	snprintf(crumb, sizeof(crumb), "%ps", fn);
+	slot = trial_crumb_start('i', crumb);
 	do_trace_initcall_start(fn);
 	ret = fn();
+	trial_crumb_end(slot);
 	do_trace_initcall_finish(fn, ret);
 
 	msgbuf[0] = 0;

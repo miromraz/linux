@@ -42,6 +42,92 @@ struct pm8916_wdt {
 	u32 baseaddr;
 };
 
+/*
+ * Debug only: name of the event that is still running, kept in the two timer
+ * registers, because they survive a reset. S1 = 64 + h / 128, S2 = h % 128,
+ * h = FNV-1a(kind:name) ^ salt, modulo 8064. S1 = 127: nothing runs, S2 = mark.
+ */
+static struct { u32 h; u32 seq; } crumb_open[48];
+static DEFINE_RAW_SPINLOCK(crumb_lock);
+static struct pm8916_wdt *crumb_wdt;
+static u32 crumb_seq;
+static unsigned int crumb_salt;
+module_param(crumb_salt, uint, 0444);
+static bool crumb_log;
+module_param(crumb_log, bool, 0644);
+static unsigned int crumb_mark;
+
+static void crumb_write(void)
+{
+	u32 best = 0, v = 63 * 128 + (crumb_mark & 127);
+	int i;
+
+	if (!crumb_wdt)
+		return;
+	for (i = 0; i < ARRAY_SIZE(crumb_open); i++)
+		if (crumb_open[i].seq > best) {
+			best = crumb_open[i].seq;
+			v = crumb_open[i].h;
+		}
+	regmap_write(crumb_wdt->regmap, crumb_wdt->baseaddr + PON_PMIC_WD_RESET_S1_TIMER, 64 + v / 128);
+	regmap_write(crumb_wdt->regmap, crumb_wdt->baseaddr + PON_PMIC_WD_RESET_S2_TIMER, v % 128);
+}
+
+int trial_crumb_start(char kind, const char *name);
+int trial_crumb_start(char kind, const char *name)
+{
+	u32 h = 2166136261u;
+	unsigned long flags;
+	const char *p;
+	int i;
+
+	h = (h ^ kind) * 16777619;
+	h = (h ^ ':') * 16777619;
+	for (p = name; p && *p; p++)
+		h = (h ^ (u8)*p) * 16777619;
+	h = (h ^ crumb_salt) * 16777619;
+	h = (h ^ (h >> 16)) % 8064;
+	if (crumb_log)
+		printk(KERN_DEBUG "crumb %c:%s %02x %02x\n", kind, name, 64 + h / 128, h % 128);
+
+	raw_spin_lock_irqsave(&crumb_lock, flags);
+	for (i = 0; i < ARRAY_SIZE(crumb_open) && crumb_open[i].seq; i++)
+		;
+	if (i < ARRAY_SIZE(crumb_open)) {
+		crumb_open[i].h = h;
+		crumb_open[i].seq = ++crumb_seq;
+		crumb_write();
+	}
+	raw_spin_unlock_irqrestore(&crumb_lock, flags);
+	return i;
+}
+
+void trial_crumb_end(int i);
+void trial_crumb_end(int i)
+{
+	unsigned long flags;
+
+	raw_spin_lock_irqsave(&crumb_lock, flags);
+	if (i < ARRAY_SIZE(crumb_open)) {
+		crumb_open[i].seq = 0;
+		crumb_write();
+	}
+	raw_spin_unlock_irqrestore(&crumb_lock, flags);
+}
+
+static int crumb_mark_set(const char *val, const struct kernel_param *kp)
+{
+	unsigned long flags;
+	int ret = param_set_uint(val, kp);
+
+	raw_spin_lock_irqsave(&crumb_lock, flags);
+	crumb_write();
+	raw_spin_unlock_irqrestore(&crumb_lock, flags);
+	return ret;
+}
+static const struct kernel_param_ops crumb_mark_ops = { .set = crumb_mark_set, .get = param_get_uint };
+module_param_cb(crumb_mark, &crumb_mark_ops, &crumb_mark, 0644);
+
 static int pm8916_wdt_start(struct watchdog_device *wdev)
 {
 	struct pm8916_wdt *wdt = watchdog_get_drvdata(wdev);
@@ -235,7 +321,10 @@ static int pm8916_wdt_probe(struct platform_device *pdev)
 	watchdog_init_timeout(&wdt->wdev, 0, dev);
 	pm8916_wdt_configure_timers(&wdt->wdev);
 
-	return devm_watchdog_register_device(dev, &wdt->wdev);
+	err = devm_watchdog_register_device(dev, &wdt->wdev);
+	if (!err)
+		crumb_wdt = wdt;
+	return err;
 }
 
 static int pm8916_wdt_suspend(struct device *dev)

@@ -1538,8 +1538,12 @@ static void __init clk_unprepare_unused_subtree(struct clk_core *core)
 	}
 }
 
+int trial_crumb_start(char kind, const char *name);
+void trial_crumb_end(int i);
+
 static void __init clk_disable_unused_subtree(struct clk_core *core)
 {
+	int slot;
 	struct clk_core *child;
 	unsigned long flags;
 
@@ -1564,6 +1568,7 @@ static void __init clk_disable_unused_subtree(struct clk_core *core)
 	 * sequence.  call .disable_unused if available, otherwise fall
 	 * back to .disable
 	 */
+	slot = trial_crumb_start('c', core->name);
 	if (clk_core_is_enabled(core)) {
 		trace_clk_disable(core);
 		if (core->ops->disable_unused)
@@ -1572,6 +1577,7 @@ static void __init clk_disable_unused_subtree(struct clk_core *core)
 			core->ops->disable(core->hw);
 		trace_clk_disable_complete(core);
 	}
+	trial_crumb_end(slot);
 
 unlock_out:
 	clk_enable_unlock(flags);

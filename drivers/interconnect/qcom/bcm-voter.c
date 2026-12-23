@@ -396,6 +396,9 @@ EXPORT_SYMBOL_GPL(qcom_icc_bcm_voter_commit);
  * the SoC out of CX collapse and AOSS sleep. Vote (12, 0) while awake, as the
  * downstream kernel does, and nothing in the sleep set.
  */
+static bool alc = true;	/* debug only */
+module_param(alc, bool, 0444);
+
 static void bcm_voter_clear_alc(struct bcm_voter *voter)
 {
 	struct tcs_cmd cmd;
@@ -403,7 +406,7 @@ static void bcm_voter_clear_alc(struct bcm_voter *voter)
 	int ret;
 
 	addr = cmd_db_read_addr("ALC");
-	if (!addr)
+	if (!addr || !alc)
 		return;
 
 	/* The active vote also becomes the wake vote in the RPMh cache. */

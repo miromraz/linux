@@ -1236,18 +1236,25 @@ static void __device_links_queue_sync_state(struct device *dev,
  * @dont_lock_dev parameter is useful when this function is called from a
  * context where a device lock is already held.
  */
+int trial_crumb_start(char kind, const char *name);
+void trial_crumb_end(int i);
+
 static void device_links_flush_sync_list(struct list_head *list,
 					 struct device *dont_lock_dev)
 {
 	struct device *dev, *tmp;
 
 	list_for_each_entry_safe(dev, tmp, list, links.defer_sync) {
+		int slot;
+
 		list_del_init(&dev->links.defer_sync);
 
 		if (dev != dont_lock_dev)
 			device_lock(dev);
 
+		slot = trial_crumb_start('s', dev_name(dev));
 		dev_sync_state(dev);
+		trial_crumb_end(slot);
 
 		if (dev != dont_lock_dev)
 			device_unlock(dev);

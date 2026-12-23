@@ -650,8 +650,12 @@ static int call_driver_probe(struct device *dev, const struct device_driver *drv
 	return ret;
 }
 
+int trial_crumb_start(char kind, const char *name);
+void trial_crumb_end(int i);
+
 static int really_probe(struct device *dev, const struct device_driver *drv)
 {
+	int slot;
 	bool test_remove = IS_ENABLED(CONFIG_DEBUG_TEST_DRIVER_REMOVE) &&
 			   !drv->suppress_bind_attrs;
 	int ret, link_ret;
@@ -704,7 +708,9 @@ re_probe:
 			goto probe_failed;
 	}
 
+	slot = trial_crumb_start('p', dev_name(dev));
 	ret = call_driver_probe(dev, drv);
+	trial_crumb_end(slot);
 	if (ret) {
 		/*
 		 * If fw_devlink_best_effort is active (denoted by -EAGAIN), the

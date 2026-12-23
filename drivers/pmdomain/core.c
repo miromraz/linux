@@ -873,8 +873,12 @@ void pm_genpd_inc_rejected(struct generic_pm_domain *genpd,
 }
 EXPORT_SYMBOL_GPL(pm_genpd_inc_rejected);
 
+int trial_crumb_start(char kind, const char *name);
+void trial_crumb_end(int i);
+
 static int _genpd_power_on(struct generic_pm_domain *genpd, bool timed)
 {
+	int slot;
 	unsigned int state_idx = genpd->state_idx;
 	ktime_t time_start;
 	s64 elapsed_ns;
@@ -893,7 +897,9 @@ static int _genpd_power_on(struct generic_pm_domain *genpd, bool timed)
 
 	timed = timed && genpd->gd && !genpd->states[state_idx].fwnode;
 	if (!timed) {
+		slot = trial_crumb_start('+', dev_name(&genpd->dev));
 		ret = genpd->power_on(genpd);
+		trial_crumb_end(slot);
 		if (ret)
 			goto err;
 
@@ -901,7 +907,9 @@ static int _genpd_power_on(struct generic_pm_domain *genpd, bool timed)
 	}
 
 	time_start = ktime_get();
+	slot = trial_crumb_start('+', dev_name(&genpd->dev));
 	ret = genpd->power_on(genpd);
+	trial_crumb_end(slot);
 	if (ret)
 		goto err;
 
@@ -926,6 +934,7 @@ err:
 
 static int _genpd_power_off(struct generic_pm_domain *genpd, bool timed)
 {
+	int slot;
 	unsigned int state_idx = genpd->state_idx;
 	ktime_t time_start;
 	s64 elapsed_ns;
@@ -944,7 +953,9 @@ static int _genpd_power_off(struct generic_pm_domain *genpd, bool timed)
 
 	timed = timed && genpd->gd && !genpd->states[state_idx].fwnode;
 	if (!timed) {
+		slot = trial_crumb_start('-', dev_name(&genpd->dev));
 		ret = genpd->power_off(genpd);
+		trial_crumb_end(slot);
 		if (ret)
 			goto busy;
 
@@ -952,7 +963,9 @@ static int _genpd_power_off(struct generic_pm_domain *genpd, bool timed)
 	}
 
 	time_start = ktime_get();
+	slot = trial_crumb_start('-', dev_name(&genpd->dev));
 	ret = genpd->power_off(genpd);
+	trial_crumb_end(slot);
 	if (ret)
 		goto busy;
 

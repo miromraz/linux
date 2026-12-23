@@ -6811,8 +6811,12 @@ err_class:
 /* init early to allow our consumers to complete system booting */
 core_initcall(regulator_init);
 
+int trial_crumb_start(char kind, const char *name);
+void trial_crumb_end(int i);
+
 static int regulator_late_cleanup(struct device *dev, void *data)
 {
+	int slot;
 	struct regulator_dev *rdev = dev_to_rdev(dev);
 	struct regulation_constraints *c = rdev->constraints;
 	int ret;
@@ -6837,7 +6841,9 @@ static int regulator_late_cleanup(struct device *dev, void *data)
 		 * wrong.
 		 */
 		rdev_info(rdev, "disabling\n");
+		slot = trial_crumb_start('r', rdev_get_name(rdev));
 		ret = _regulator_do_disable(rdev);
+		trial_crumb_end(slot);
 		if (ret != 0)
 			rdev_err(rdev, "couldn't disable: %pe\n", ERR_PTR(ret));
 	} else {
