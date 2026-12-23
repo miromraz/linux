@@ -6,6 +6,7 @@
 #include <linux/clk.h>
 #include <linux/dma-mapping.h>
 #include <linux/mailbox_controller.h>
+#include <linux/module.h>
 #include <linux/of.h>
 #include <linux/pm_runtime.h>
 #include <linux/soc/mediatek/mtk-cmdq.h>
@@ -24,6 +25,12 @@
 #include "mtk_ddp_comp.h"
 #include "mtk_drm_drv.h"
 #include "mtk_plane.h"
+
+#if IS_REACHABLE(CONFIG_MTK_CMDQ)
+static bool use_gce = true;
+module_param_named(gce, use_gce, bool, 0444);
+MODULE_PARM_DESC(gce, "Update the planes through the GCE if the device tree has channels for it");
+#endif
 
 /*
  * struct mtk_crtc - MediaTek specific crtc structure.
@@ -1220,7 +1227,7 @@ int mtk_crtc_create(struct drm_device *drm_dev, const unsigned int *path,
 	mtk_crtc->cmdq_client.client.knows_txdone = true;
 	mtk_crtc->cmdq_client.client.rx_callback = ddp_cmdq_cb;
 	/* Without a GCE mailbox the CRTC writes its registers by CPU. */
-	if (of_property_present(mtk_crtc->mmsys_dev->of_node, "mboxes"))
+	if (use_gce && of_property_present(mtk_crtc->mmsys_dev->of_node, "mboxes"))
 		mtk_crtc->cmdq_client.chan =
 			mbox_request_channel(&mtk_crtc->cmdq_client.client, i);
 	else
