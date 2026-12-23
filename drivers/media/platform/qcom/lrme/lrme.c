@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /*
- * Titan 170 low resolution motion estimation (LRME) on SM7125: a V4L2 mem2mem
- * device that turns a frame pair into block motion vectors, see
+ * Titan 170 low resolution motion estimation (LRME) on SM7125 and SM7150: a
+ * V4L2 mem2mem device that turns a frame pair into block motion vectors, see
  * include/uapi/linux/qcom-lrme.h.
  *
  * Power, reset, interrupt and GO handling follow the downstream cam_lrme
@@ -66,34 +66,30 @@
 #define LRME_RESET_TIMEOUT_MS	3000
 #define LRME_JOB_TIMEOUT_MS	1000
 
-/* The downstream "svs" clock level, the one cam_lrme votes. */
-#define LRME_CLK_RATE		216000000
-
-static const char * const lrme_clocks[] = {
-	"gcc_hf_axi", "soc_ahb", "cpas_ahb", "camnoc_axi", "lrme",
+/* The downstream "svs" level, the one cam_lrme votes. */
+struct lrme_soc {
+	unsigned long core_rate;	/* cam_lrme node */
+	u32 ahb_kbps;			/* cam_ahb of the CPAS node */
 };
-#define LRME_CLK_CORE		4
 
-/*
- * cam_lrme_soc_enable_resources() votes, in kBps: the "svs" AHB level of the
- * atoll CPAS node and 7.2 MB/s on the camera NoC and to memory.
- */
-static const struct {
-	const char *name;
-	u32 avg;
-	u32 peak;
-} lrme_paths[] = {
-	{ "ahb", 0, 125000 },
-	{ "memory", 7200, 7200 },
-	{ "camnoc", 7200, 7200 },
+enum { LRME_PATH_AHB, LRME_PATH_MEMORY, LRME_PATH_CAMNOC, LRME_PATHS };
+
+static const char * const lrme_paths[LRME_PATHS] = {
+	"ahb", "memory", "camnoc",
 };
+
+/* cam_lrme_soc_enable_resources(), on the camera NoC and to memory. */
+#define LRME_AXI_KBPS		7200
 
 struct lrme {
 	struct device *dev;
 	void __iomem *base;
 	int irq;
-	struct clk_bulk_data clks[ARRAY_SIZE(lrme_clocks)];
-	struct icc_path *paths[ARRAY_SIZE(lrme_paths)];
+	const struct lrme_soc *soc;
+	struct clk *core;		/* also in clks */
+	struct clk_bulk_data *clks;
+	int num_clks;
+	struct icc_path *paths[LRME_PATHS];
 
 	struct completion reset_done;
 	struct completion done;
@@ -170,7 +166,7 @@ static void lrme_bw_off(struct lrme *l)
 {
 	unsigned int i;
 
-	for (i = 0; i < ARRAY_SIZE(lrme_paths); i++)
+	for (i = 0; i < LRME_PATHS; i++)
 		icc_set_bw(l->paths[i], 0, 0);
 }
 
@@ -180,7 +176,7 @@ static int lrme_runtime_suspend(struct device *dev)
 
 	lrme_irq_masks(l, false);
 	disable_irq(l->irq);
-	clk_bulk_disable_unprepare(ARRAY_SIZE(l->clks), l->clks);
+	clk_bulk_disable_unprepare(l->num_clks, l->clks);
 	lrme_bw_off(l);
 	return 0;
 }
@@ -192,13 +188,12 @@ static int lrme_runtime_resume(struct device *dev)
 	unsigned int i;
 	int ret;
 
-	for (i = 0; i < ARRAY_SIZE(lrme_paths); i++) {
-		ret = icc_set_bw(l->paths[i], lrme_paths[i].avg,
-				 lrme_paths[i].peak);
-		if (ret)
-			goto bw_off;
-	}
-	ret = clk_bulk_prepare_enable(ARRAY_SIZE(l->clks), l->clks);
+	ret = icc_set_bw(l->paths[LRME_PATH_AHB], 0, l->soc->ahb_kbps);
+	for (i = LRME_PATH_MEMORY; !ret && i < LRME_PATHS; i++)
+		ret = icc_set_bw(l->paths[i], LRME_AXI_KBPS, LRME_AXI_KBPS);
+	if (ret)
+		goto bw_off;
+	ret = clk_bulk_prepare_enable(l->num_clks, l->clks);
 	if (ret)
 		goto bw_off;
 
@@ -589,17 +584,18 @@ static int lrme_get_resources(struct lrme *l, struct platform_device *pdev)
 	if (ret)
 		return ret;
 
-	for (i = 0; i < ARRAY_SIZE(lrme_clocks); i++)
-		l->clks[i].id = lrme_clocks[i];
-	ret = devm_clk_bulk_get(dev, ARRAY_SIZE(l->clks), l->clks);
-	if (ret)
-		return ret;
-	ret = clk_set_rate(l->clks[LRME_CLK_CORE].clk, LRME_CLK_RATE);
+	l->core = devm_clk_get(dev, "lrme");
+	if (IS_ERR(l->core))
+		return PTR_ERR(l->core);
+	l->num_clks = devm_clk_bulk_get_all(dev, &l->clks);
+	if (l->num_clks < 0)
+		return l->num_clks;
+	ret = clk_set_rate(l->core, l->soc->core_rate);
 	if (ret)
 		return ret;
 
-	for (i = 0; i < ARRAY_SIZE(lrme_paths); i++) {
-		l->paths[i] = devm_of_icc_get(dev, lrme_paths[i].name);
+	for (i = 0; i < LRME_PATHS; i++) {
+		l->paths[i] = devm_of_icc_get(dev, lrme_paths[i]);
 		if (IS_ERR(l->paths[i]))
 			return PTR_ERR(l->paths[i]);
 	}
@@ -624,6 +620,7 @@ static int lrme_probe(struct platform_device *pdev)
 	if (!l)
 		return -ENOMEM;
 	l->dev = dev;
+	l->soc = of_device_get_match_data(dev);
 	platform_set_drvdata(pdev, l);
 	init_completion(&l->reset_done);
 	init_completion(&l->done);
@@ -646,7 +643,7 @@ static int lrme_probe(struct platform_device *pdev)
 		 readl(l->base + LRME_WE_HW_VERSION),
 		 readl(l->base + LRME_TOP_HW_VERSION),
 		 readl(l->base + LRME_TOP_TITAN_VERSION),
-		 clk_get_rate(l->clks[LRME_CLK_CORE].clk));
+		 clk_get_rate(l->core));
 	pm_runtime_put_sync(dev);
 
 	ret = v4l2_device_register(dev, &l->v4l2_dev);
@@ -717,8 +714,19 @@ static const struct dev_pm_ops lrme_pm_ops = {
 	RUNTIME_PM_OPS(lrme_runtime_suspend, lrme_runtime_resume, NULL)
 };
 
+static const struct lrme_soc lrme_sm7125 = {
+	.core_rate = 216000000,
+	.ahb_kbps = 125000,
+};
+
+static const struct lrme_soc lrme_sm7150 = {
+	.core_rate = 300000000,
+	.ahb_kbps = 150000,
+};
+
 static const struct of_device_id lrme_of_match[] = {
-	{ .compatible = "qcom,sm7125-lrme" },
+	{ .compatible = "qcom,sm7125-lrme", .data = &lrme_sm7125 },
+	{ .compatible = "qcom,sm7150-lrme", .data = &lrme_sm7150 },
 	{ }
 };
 MODULE_DEVICE_TABLE(of, lrme_of_match);
@@ -735,5 +743,5 @@ static struct platform_driver lrme_driver = {
 };
 module_platform_driver(lrme_driver);
 
-MODULE_DESCRIPTION("Qualcomm SM7125 low resolution motion estimation");
+MODULE_DESCRIPTION("Qualcomm Titan 170 low resolution motion estimation");
 MODULE_LICENSE("GPL");

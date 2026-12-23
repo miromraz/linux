@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: (GPL-2.0-only WITH Linux-syscall-note) OR BSD-2-Clause */
 /*
- * Qualcomm Titan 170 low resolution motion estimation (SM7125), mem2mem node
+ * Qualcomm Titan 170 low resolution motion estimation, mem2mem node
  * "qcom-lrme".
  *
  * OUTPUT_MPLANE: V4L2_PIX_FMT_QCOM_LRME_PD10, two planes of one frame pair:
