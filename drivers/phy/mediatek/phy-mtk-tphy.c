@@ -977,13 +977,18 @@ static int u2_phy_instance_chg_det_enter(struct phy *phy,
 					 struct mtk_phy_instance *instance)
 {
 	void __iomem *com = instance->u2_banks.com;
-	u32 line_state;
+	u32 line_state, dtm1;
 
 	/* Clocks and supplies are only up once the controller powered the port */
 	if (!phy->power_count)
 		return -EAGAIN;
 
 	if (instance->chg_det)
+		return -EBUSY;
+
+	/* In the host role the port feeds VBUS itself, there is no charger */
+	dtm1 = readl(com + U3P_U2PHYDTM1);
+	if ((dtm1 & P2C_FORCE_IDDIG) && !(dtm1 & P2C_RG_IDDIG))
 		return -EBUSY;
 
 	/*
