@@ -1715,6 +1715,9 @@
 };
 
 &uart0 {
+	/* The second clock is the one of the DMA engine, which is not used here. */
+	clocks = <&infrasys CLK_INFRA_UART0>;
+	/delete-property/ clock-names;
 	pinctrl-names = "default";
 	pinctrl-0 = <&uart0_gemini_pins>;
 	status = "okay";
