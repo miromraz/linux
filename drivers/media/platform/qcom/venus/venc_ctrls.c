@@ -67,6 +67,21 @@ static int venc_calc_bpframes(u32 gop_size, u32 conseq_b, u32 *bf, u32 *pf)
 	return 0;
 }
 
+/* Set a property of a running session. The core may be suspended by now. */
+static int venc_set_property(struct venus_inst *inst, u32 ptype, void *pdata)
+{
+	int ret;
+
+	ret = venc_pm_get(inst);
+	if (ret)
+		return ret;
+
+	ret = hfi_session_set_property(inst, ptype, pdata);
+	venc_pm_put(inst, true);
+
+	return ret;
+}
+
 static int dynamic_bitrate_update(struct venus_inst *inst, u32 bitrate,
 				  u32 layer_id)
 {
@@ -77,7 +92,7 @@ static int dynamic_bitrate_update(struct venus_inst *inst, u32 bitrate,
 		u32 ptype = HFI_PROPERTY_CONFIG_VENC_TARGET_BITRATE;
 		struct hfi_bitrate brate = { .bitrate = bitrate, .layer_id = layer_id };
 
-		ret = hfi_session_set_property(inst, ptype, &brate);
+		ret = venc_set_property(inst, ptype, &brate);
 	}
 	mutex_unlock(&inst->lock);
 
@@ -225,7 +240,7 @@ static int venc_op_s_ctrl(struct v4l2_ctrl *ctrl)
 			else
 				en.enable = 1;
 			ptype = HFI_PROPERTY_CONFIG_VENC_SYNC_FRAME_SEQUENCE_HEADER;
-			ret = hfi_session_set_property(inst, ptype, &en);
+			ret = venc_set_property(inst, ptype, &en);
 			if (ret) {
 				mutex_unlock(&inst->lock);
 				return ret;
@@ -262,7 +277,7 @@ static int venc_op_s_ctrl(struct v4l2_ctrl *ctrl)
 		mutex_lock(&inst->lock);
 		if (inst->streamon_out && inst->streamon_cap) {
 			ptype = HFI_PROPERTY_CONFIG_VENC_REQUEST_SYNC_FRAME;
-			ret = hfi_session_set_property(inst, ptype, &en);
+			ret = venc_set_property(inst, ptype, &en);
 
 			if (ret) {
 				mutex_unlock(&inst->lock);
@@ -294,7 +309,7 @@ static int venc_op_s_ctrl(struct v4l2_ctrl *ctrl)
 		if (inst->streamon_out && inst->streamon_cap) {
 			ptype = HFI_PROPERTY_CONFIG_VENC_MARKLTRFRAME;
 			ltr_mark.mark_frame = ctrl->val;
-			ret = hfi_session_set_property(inst, ptype, &ltr_mark);
+			ret = venc_set_property(inst, ptype, &ltr_mark);
 			if (ret) {
 				mutex_unlock(&inst->lock);
 				return ret;
@@ -309,7 +324,7 @@ static int venc_op_s_ctrl(struct v4l2_ctrl *ctrl)
 			ltr_use.ref_ltr = ctrl->val;
 			ltr_use.use_constrnt = true;
 			ltr_use.frames = 0;
-			ret = hfi_session_set_property(inst, ptype, &ltr_use);
+			ret = venc_set_property(inst, ptype, &ltr_use);
 			if (ret) {
 				mutex_unlock(&inst->lock);
 				return ret;
