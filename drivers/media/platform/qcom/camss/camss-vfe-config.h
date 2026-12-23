@@ -231,10 +231,15 @@ struct camss_params_gtm {
  * (0,0), thresholds 0x3fff. Stock taps it before white balance.
  */
 #define CAMSS_STATS_TL_BG_EXPERIMENTAL 0x8005
+/* The AWB_BG grid of the same frame, camss_stats_awb_bg layout, with the pixels
+ * above the high thresholds in the saturated fields instead of the normal ones.
+ * The AWB_BG block keeps the totals of both.
+ */
+#define CAMSS_STATS_AWB_BG_SAT_EXPERIMENTAL 0x8007
 #define CAMSS_AWB_BG_SCALE_UNVERIFIED 1
 
 /* Compatible field layout with the October 7 IFE region proposal. Saturated
- * fields are zero when saturation statistics are disabled (initial mode).
+ * fields are zero except in CAMSS_STATS_AWB_BG_SAT_EXPERIMENTAL.
  */
 struct camss_ife_bg_region_stats {
 	__u32 r_sum, b_sum, gr_sum, gb_sum;
