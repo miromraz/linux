@@ -37,6 +37,7 @@
 #include <linux/regulator/consumer.h>
 #include <linux/reset.h>
 #include <linux/soc/mediatek/mtk_sip_svc.h>
+#include <linux/suspend.h>
 
 #include <uapi/linux/psci.h>
 
@@ -310,6 +311,16 @@ static int __init mt6797_cpu_hotplug_init(void)
 
 	if (!of_machine_is_compatible("mediatek,mt6797"))
 		return 0;
+
+#ifdef CONFIG_SUSPEND
+	/*
+	 * With a suspend-to-RAM driver the PM core would prefer that over
+	 * suspend-to-idle. It is not proven enough here for that, so leave the
+	 * choice to mem_sleep_default= or /sys/power/mem_sleep.
+	 */
+	if (mem_sleep_default == PM_SUSPEND_MAX)
+		mem_sleep_default = PM_SUSPEND_TO_IDLE;
+#endif
 
 	ret = cpuhp_setup_state_nocalls(CPUHP_BP_PREPARE_DYN,
 					"soc/mt6797:prepare",
