@@ -134,6 +134,7 @@
 #define REG_BYTES			4
 #define SVSB_DC_SIGNED_BIT		BIT(15)
 #define SVSB_DET_CLK_EN			BIT(31)
+#define SVS_NUM_TS			6
 #define SVSB_TEMP_LOWER_BOUND		0xb2
 #define SVSB_TEMP_UPPER_BOUND		0x64
 
@@ -1959,15 +1960,76 @@ static bool svs_common_parse_efuse(struct svs_platform *svsp,
 	return true;
 }
 
+/**
+ * svs_parse_thermal_efuse - get the temperature line of the thermal sensors
+ * @svsp: svs platform
+ * @slope_base: slope of a sensor without a fused correction
+ * @num_mcu: number of TSMCU sensors
+ * @bts: offset of each TSMCU sensor, and of TSABB in the last entry
+ * @mts: slope, the same for all sensors
+ *
+ * Return: false if the fuses have no usable calibration.
+ */
+static bool svs_parse_thermal_efuse(struct svs_platform *svsp, int slope_base,
+				    int num_mcu, int bts[SVS_NUM_TS], int *mts)
+{
+	int o_vts[SVS_NUM_TS] = {}, adc_ge_t, adc_oe_t, oe, gain, degc_cali;
+	int o_slope = slope_base, x_roomt, temp0, temp1, temp2, i;
+	const u32 *fuse = svsp->tefuse;
+	bool valid;
+
+	adc_ge_t = (fuse[1] >> 22) & GENMASK(9, 0);
+	adc_oe_t = (fuse[1] >> 12) & GENMASK(9, 0);
+
+	o_vts[0] = (fuse[0] >> 17) & GENMASK(8, 0);
+	o_vts[1] = (fuse[0] >> 8) & GENMASK(8, 0);
+	o_vts[2] = fuse[1] & GENMASK(8, 0);
+	o_vts[3] = (fuse[2] >> 23) & GENMASK(8, 0);
+	if (num_mcu > 4)
+		o_vts[4] = (fuse[2] >> 5) & GENMASK(8, 0);
+	o_vts[SVS_NUM_TS - 1] = (fuse[2] >> 14) & GENMASK(8, 0);
+
+	degc_cali = (fuse[0] >> 1) & GENMASK(5, 0);
+
+	/* The slope is only fused if the ID bit is set */
+	if (fuse[1] & BIT(9)) {
+		int slope = ((fuse[0] >> 26) & GENMASK(5, 0)) * 10;
+
+		o_slope += fuse[0] & BIT(7) ? -slope : slope;
+	}
+
+	valid = fuse[0] & BIT(0) && adc_ge_t >= 265 && adc_ge_t <= 758 &&
+		adc_oe_t >= 265 && adc_oe_t <= 758 && degc_cali >= 1;
+	for (i = 0; i < SVS_NUM_TS; i++)
+		valid &= o_vts[i] <= 484;
+	if (!valid) {
+		dev_err(svsp->dev, "bad thermal efuse, no mon mode\n");
+		return false;
+	}
+
+	gain = 10000 + ((adc_ge_t - 512) * 10000) / 4096;
+	oe = adc_oe_t - 512;
+
+	*mts = ((10000 * 100000 / gain) * 15 / 18 * 10) / o_slope;
+
+	for (i = 0; i < SVS_NUM_TS; i++) {
+		x_roomt = ((((o_vts[i] + 3350 - oe) * 10000) / 4096) * 10000) / gain;
+		temp0 = degc_cali * 10 / 2;
+		temp1 = ((10000 * 100000 / 4096 / gain) * oe + x_roomt * 10) * 15 / 18;
+		temp2 = temp1 * 100 / o_slope;
+		bts[i] = (temp0 + temp2 - 250) * 4 / 10;
+	}
+
+	return true;
+}
+
 static bool svs_mt8183_efuse_parsing(struct svs_platform *svsp,
 				     const struct svs_platform_data *pdata)
 {
 	struct svs_bank *svsb;
 	const struct svs_bank_pdata *bdata;
-	int format[6], x_roomt[6], o_vtsmcu[5], o_vtsabb, tb_roomt = 0;
-	int adc_ge_t, adc_oe_t, ge, oe, gain, degc_cali, adc_cali_en_t;
-	int o_slope, o_slope_sign, ts_id;
-	u32 idx, i, ft_pgm, mts, temp0, temp1, temp2;
+	int bts[SVS_NUM_TS], mts;
+	u32 idx, i, ft_pgm;
 
 	for (i = 0; i < svsp->efuse_max; i++)
 		if (svsp->efuse[i])
@@ -2022,62 +2084,8 @@ static bool svs_mt8183_efuse_parsing(struct svs_platform *svsp,
 		}
 	}
 
-	/* Thermal efuse parsing */
-	adc_ge_t = (svsp->tefuse[1] >> 22) & GENMASK(9, 0);
-	adc_oe_t = (svsp->tefuse[1] >> 12) & GENMASK(9, 0);
-
-	o_vtsmcu[0] = (svsp->tefuse[0] >> 17) & GENMASK(8, 0);
-	o_vtsmcu[1] = (svsp->tefuse[0] >> 8) & GENMASK(8, 0);
-	o_vtsmcu[2] = svsp->tefuse[1] & GENMASK(8, 0);
-	o_vtsmcu[3] = (svsp->tefuse[2] >> 23) & GENMASK(8, 0);
-	o_vtsmcu[4] = (svsp->tefuse[2] >> 5) & GENMASK(8, 0);
-	o_vtsabb = (svsp->tefuse[2] >> 14) & GENMASK(8, 0);
-
-	degc_cali = (svsp->tefuse[0] >> 1) & GENMASK(5, 0);
-	adc_cali_en_t = svsp->tefuse[0] & BIT(0);
-	o_slope_sign = (svsp->tefuse[0] >> 7) & BIT(0);
-
-	ts_id = (svsp->tefuse[1] >> 9) & BIT(0);
-	if (!ts_id) {
-		o_slope = 1534;
-	} else {
-		o_slope = (svsp->tefuse[0] >> 26) & GENMASK(5, 0);
-		if (!o_slope_sign)
-			o_slope = 1534 + o_slope * 10;
-		else
-			o_slope = 1534 - o_slope * 10;
-	}
-
-	if (adc_cali_en_t == 0 ||
-	    adc_ge_t < 265 || adc_ge_t > 758 ||
-	    adc_oe_t < 265 || adc_oe_t > 758 ||
-	    o_vtsmcu[0] < -8 || o_vtsmcu[0] > 484 ||
-	    o_vtsmcu[1] < -8 || o_vtsmcu[1] > 484 ||
-	    o_vtsmcu[2] < -8 || o_vtsmcu[2] > 484 ||
-	    o_vtsmcu[3] < -8 || o_vtsmcu[3] > 484 ||
-	    o_vtsmcu[4] < -8 || o_vtsmcu[4] > 484 ||
-	    o_vtsabb < -8 || o_vtsabb > 484 ||
-	    degc_cali < 1 || degc_cali > 63) {
-		dev_err(svsp->dev, "bad thermal efuse, no mon mode\n");
+	if (!svs_parse_thermal_efuse(svsp, 1534, 5, bts, &mts))
 		goto remove_mt8183_svsb_mon_mode;
-	}
-
-	ge = ((adc_ge_t - 512) * 10000) / 4096;
-	oe = (adc_oe_t - 512);
-	gain = (10000 + ge);
-
-	format[0] = (o_vtsmcu[0] + 3350 - oe);
-	format[1] = (o_vtsmcu[1] + 3350 - oe);
-	format[2] = (o_vtsmcu[2] + 3350 - oe);
-	format[3] = (o_vtsmcu[3] + 3350 - oe);
-	format[4] = (o_vtsmcu[4] + 3350 - oe);
-	format[5] = (o_vtsabb + 3350 - oe);
-
-	for (i = 0; i < 6; i++)
-		x_roomt[i] = (((format[i] * 10000) / 4096) * 10000) / gain;
-
-	temp0 = (10000 * 100000 / gain) * 15 / 18;
-	mts = (temp0 * 10) / o_slope;
 
 	for (idx = 0; idx < svsp->bank_max; idx++) {
 		svsb = &svsp->banks[idx];
@@ -2086,28 +2094,21 @@ static bool svs_mt8183_efuse_parsing(struct svs_platform *svsp,
 
 		switch (bdata->sw_id) {
 		case SVSB_SWID_CPU_LITTLE:
-			tb_roomt = x_roomt[3];
+			svsb->bts = bts[3];
 			break;
 		case SVSB_SWID_CPU_BIG:
-			tb_roomt = x_roomt[4];
+			svsb->bts = bts[4];
 			break;
 		case SVSB_SWID_CCI:
-			tb_roomt = x_roomt[3];
+			svsb->bts = bts[3];
 			break;
 		case SVSB_SWID_GPU:
-			tb_roomt = x_roomt[1];
+			svsb->bts = bts[1];
 			break;
 		default:
 			dev_err(svsb->dev, "unknown sw_id: %u\n", bdata->sw_id);
 			goto remove_mt8183_svsb_mon_mode;
 		}
-
-		temp0 = (degc_cali * 10 / 2);
-		temp1 = ((10000 * 100000 / 4096 / gain) *
-			 oe + tb_roomt * 10) * 15 / 18;
-		temp2 = temp1 * 100 / o_slope;
-
-		svsb->bts = (temp0 + temp2 - 250) * 4 / 10;
 	}
 
 	return true;
