@@ -32,17 +32,22 @@
 #include <dt-bindings/clock/mt6797-clk.h>
 #include <linux/arm-smccc.h>
 #include <linux/bitops.h>
+#include <linux/clk.h>
 #include <linux/clk-provider.h>
+#include <linux/cpuhotplug.h>
 #include <linux/delay.h>
 #include <linux/io.h>
-#include <linux/module.h>
-#include <linux/platform_device.h>
 #include <linux/mfd/syscon.h>
-#include <linux/slab.h>
+#include <linux/module.h>
 #include <linux/of_address.h>
-#include <linux/soc/mediatek/mtk_sip_svc.h>
+#include <linux/platform_device.h>
 #include <linux/regmap.h>
+#include <linux/slab.h>
+#include <linux/soc/mediatek/mtk_sip_svc.h>
 #include <linux/units.h>
+
+#include <asm/cputype.h>
+#include <asm/smp_plat.h>
 
 #include "clk-cpumux.h"
 #include "clk-mtk.h"
@@ -58,11 +63,6 @@
  */
 #define MT6797_MCU_PLL_FMIN	(1000UL * MHZ)
 
-/* CON1 bit 31 is the PLL "change" bit. */
-#define MT6797_MCU_PCW_CHG_BIT	31
-
-/*
- * Program the post divider, pcw and the change bit of an ARMPLL in a single
 /*
  * CPU DVFS processor: the slot of the kernel in hardware semaphore 3. Writing 1
  * takes a free semaphore and gives back one that is held. The first register
@@ -167,6 +167,11 @@ unmap:
 	return ret;
 }
 
+/* CON1 bit 31 is the PLL "change" bit. */
+#define MT6797_MCU_PCW_CHG_BIT	31
+
+/*
+ * Program the post divider, pcw and the change bit of an ARMPLL in a single
  * write. The generic mtk_pll_set_rate_regs() writes the new pcw and then does
  * readl(CON1) | CHG; on MCUMIXED that read can return the stale value (the
  * vendor wraps every 0x1001Axxx write with ndelay(200), see
@@ -268,8 +273,13 @@ static const struct mtk_pll_data mcu_plls[] = {
  * until the first .set_rate -- the cache starts at 0 (reported honestly, rather
  * than inventing a boot rate) and the mediatek-cpufreq driver programs a real
  * OPP at policy .init, so a CPU clock backing a live A72 policy is never read
- * back as 0. The only thing that changes the rate under Linux is .set_rate, so
- * from then on the cache mirrors the hardware.
+ * back as 0. While a Cortex-A72 is online only .set_rate changes the rate, so
+ * the cache mirrors the hardware.
+ *
+ * With the last Cortex-A72 the firmware powers the PLL off, and the next CPU_ON
+ * starts it at about 750 MHz. The hotplug callback below then programs the
+ * cached rate again. If that fails it sets the cache back to 0: the clock is
+ * CLK_GET_RATE_NOCACHE to let the clock core notice.
  */
 struct mt6797_armpll_b {
 	struct clk_hw	hw;
@@ -337,12 +347,88 @@ static const struct clk_ops mt6797_armpll_b_ops = {
 	.set_rate	= mt6797_armpll_b_set_rate,
 };
 
+/* The Cortex-A72 cores are cpu@200 and cpu@201. */
+#define MT6797_ARMPLL_B_CLUSTER	2
+
+static struct {
+	struct mt6797_armpll_b *pll;
+	struct clk *pll_clk, *mux, *park;
+	int state;
+} armpll_b_hotplug;
+
+static bool mt6797_cpu_is_a72(unsigned int cpu)
+{
+	return MPIDR_AFFINITY_LEVEL(cpu_logical_map(cpu), 1) ==
+	       MT6797_ARMPLL_B_CLUSTER;
+}
+
+/*
+ * Runs on the new CPU. If it is the first of its cluster, set the PLL to the
+ * rate it had before the cluster was powered off, parked on clk26m as cpufreq
+ * does it. The clock core would skip a clk_set_rate() to the cached rate. The
+ * voltage has not changed: this must not touch a regulator, because on resume
+ * from suspend the CPUs come back before the I2C buses.
+ */
+static int mt6797_armpll_b_cpu_online(unsigned int cpu)
+{
+	struct mt6797_armpll_b *pll = armpll_b_hotplug.pll;
+	unsigned int other;
+	int ret;
+
+	if (!pll->rate || !mt6797_cpu_is_a72(cpu))
+		return 0;
+
+	for_each_online_cpu(other)
+		if (other != cpu && mt6797_cpu_is_a72(other))
+			return 0;
+
+	ret = clk_set_parent(armpll_b_hotplug.mux, armpll_b_hotplug.park);
+	if (!ret)
+		ret = mt6797_armpll_b_set_rate(&pll->hw, pll->rate, 0);
+	if (clk_set_parent(armpll_b_hotplug.mux, armpll_b_hotplug.pll_clk))
+		pr_err("mt6797-mcu: Cortex-A72 clock left on clk26m\n");
+	if (ret) {
+		pr_err("mt6797-mcu: cannot restore the Cortex-A72 PLL: %d\n",
+		       ret);
+		pll->rate = 0;
+		clk_get_rate(armpll_b_hotplug.pll_clk);
+	}
+
+	return 0;
+}
+
+static int mt6797_armpll_b_hotplug_init(struct device *dev,
+					struct clk_hw_onecell_data *clk_data)
+{
+	struct clk_hw *pll = clk_data->hws[CLK_MCU_ARMPLL_B];
+	struct clk_hw *mux = clk_data->hws[CLK_MCU_ARMPLLDIV_B];
+
+	armpll_b_hotplug.pll = to_armpll_b(pll);
+	armpll_b_hotplug.pll_clk = devm_clk_hw_get_clk(dev, pll, "hotplug");
+	if (IS_ERR(armpll_b_hotplug.pll_clk))
+		return PTR_ERR(armpll_b_hotplug.pll_clk);
+	armpll_b_hotplug.mux = devm_clk_hw_get_clk(dev, mux, "hotplug");
+	if (IS_ERR(armpll_b_hotplug.mux))
+		return PTR_ERR(armpll_b_hotplug.mux);
+	armpll_b_hotplug.park = devm_clk_get(dev, "clk26m");
+	if (IS_ERR(armpll_b_hotplug.park))
+		return PTR_ERR(armpll_b_hotplug.park);
+
+	armpll_b_hotplug.state =
+		cpuhp_setup_state_nocalls(CPUHP_AP_ONLINE_DYN,
+					  "clk/mt6797-armpll-b:online",
+					  mt6797_armpll_b_cpu_online, NULL);
+
+	return min(armpll_b_hotplug.state, 0);
+}
+
 static int mt6797_register_armpll_b(struct device *dev,
 				    struct clk_hw_onecell_data *clk_data)
 {
 	static const struct clk_init_data init = {
 		.name		= "armpll_b",
 		.ops		= &mt6797_armpll_b_ops,
+		.flags		= CLK_GET_RATE_NOCACHE,
 		.num_parents	= 0,
 	};
 	struct mt6797_armpll_b *armpll;
@@ -413,6 +499,10 @@ static int clk_mt6797_mcu_probe(struct platform_device *pdev)
 	struct clk_hw_onecell_data *clk_data;
 	int ret;
 
+	ret = mt6797_mcu_sema_init(pdev);
+	if (ret)
+		return dev_err_probe(&pdev->dev, ret, "no semaphore\n");
+
 	clk_data = mtk_alloc_clk_data(MT6797_MCU_NR_CLK);
 	if (!clk_data)
 		return -ENOMEM;
@@ -432,14 +522,24 @@ static int clk_mt6797_mcu_probe(struct platform_device *pdev)
 	if (ret)
 		goto unregister_plls;
 
-	ret = of_clk_add_hw_provider(node, of_clk_hw_onecell_get, clk_data);
+	/*
+	 * Before the provider: cpufreq waits for these clocks, so its hotplug
+	 * callback comes later than this one and finds the PLL restored.
+	 */
+	ret = mt6797_armpll_b_hotplug_init(&pdev->dev, clk_data);
 	if (ret)
 		goto unregister_cpumuxes;
+
+	ret = of_clk_add_hw_provider(node, of_clk_hw_onecell_get, clk_data);
+	if (ret)
+		goto remove_hp_state;
 
 	platform_set_drvdata(pdev, clk_data);
 
 	return 0;
 
+remove_hp_state:
+	cpuhp_remove_state_nocalls(armpll_b_hotplug.state);
 unregister_cpumuxes:
 	mtk_clk_unregister_cpumuxes(cpu_muxes, ARRAY_SIZE(cpu_muxes), clk_data);
 unregister_plls:
@@ -456,6 +556,7 @@ static void clk_mt6797_mcu_remove(struct platform_device *pdev)
 	struct device_node *node = pdev->dev.of_node;
 
 	of_clk_del_provider(node);
+	cpuhp_remove_state_nocalls(armpll_b_hotplug.state);
 	mtk_clk_unregister_cpumuxes(cpu_muxes, ARRAY_SIZE(cpu_muxes), clk_data);
 	mtk_clk_unregister_plls(mcu_plls, ARRAY_SIZE(mcu_plls), clk_data);
 	mtk_free_clk_data(clk_data);
@@ -481,7 +582,3 @@ module_platform_driver(clk_mt6797_mcu_drv);
 
 MODULE_DESCRIPTION("MediaTek MT6797 MCUMIXED clock driver");
 MODULE_LICENSE("GPL");
-	ret = mt6797_mcu_sema_init(pdev);
-	if (ret)
-		return dev_err_probe(&pdev->dev, ret, "no semaphore\n");
-
