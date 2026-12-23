@@ -4,6 +4,7 @@
 
 #include <linux/bitfield.h>
 #include <linux/bitops.h>
+#include <linux/cleanup.h>
 #include <linux/err.h>
 #include <linux/i2c.h>
 #include <linux/interrupt.h>
@@ -71,6 +72,7 @@ struct fusb301 {
 	struct usb_role_switch *role_sw;
 	struct regulator *vbus;
 	bool vbus_on;
+	bool vbus_late;
 	int irq;
 	/* serialises status updates with a change of the port type */
 	struct mutex lock;
@@ -83,6 +85,40 @@ struct fusb301 {
 	unsigned int sink_current_ua;
 };
 
+static int fusb301_vbus_get(struct fusb301 *fusb)
+{
+	struct device_node *np __free(device_node) =
+		of_get_child_by_name(fusb->dev->of_node, "connector");
+	struct regulator *vbus;
+
+	vbus = devm_of_regulator_get_optional(fusb->dev, np, "vbus");
+	if (IS_ERR(vbus)) {
+		if (PTR_ERR(vbus) == -ENODEV)
+			return 0;
+
+		/*
+		 * The supply can be the boost output of a charger, which waits
+		 * for our power supply in turn. Polling retries, so ask again
+		 * when a partner needs VBUS.
+		 */
+		if (PTR_ERR(vbus) == -EPROBE_DEFER && fusb->irq <= 0) {
+			dev_dbg(fusb->dev, "VBUS supply is not ready yet\n");
+			if (fusb->vbus_late)
+				return -EPROBE_DEFER;
+			fusb->vbus_late = true;
+			return 0;
+		}
+
+		return dev_err_probe(fusb->dev, PTR_ERR(vbus),
+				     "failed to get VBUS supply\n");
+	}
+
+	fusb->vbus = vbus;
+	fusb->vbus_late = false;
+
+	return 0;
+}
+
 /*
  * As a Type-C source (DFP, Attached.SRC) the FUSB301 does not switch VBUS
  * itself; the board gates it with an external supply. Enable that supply only
@@ -91,6 +127,12 @@ struct fusb301 {
 static int fusb301_vbus_set(struct fusb301 *fusb, bool on)
 {
 	int ret;
+
+	if (on && fusb->vbus_late) {
+		ret = fusb301_vbus_get(fusb);
+		if (ret)
+			return ret;
+	}
 
 	if (!fusb->vbus || fusb->vbus_on == on)
 		return 0;
@@ -479,17 +521,9 @@ static int fusb301_probe(struct i2c_client *client)
 	fusb->pwr_opmode = ret;
 	fusb->irq = client->irq;
 
-	fusb->vbus = devm_of_regulator_get_optional(dev,
-						    to_of_node(fusb->connector),
-						    "vbus");
-	if (IS_ERR(fusb->vbus)) {
-		ret = PTR_ERR(fusb->vbus);
-		if (ret != -ENODEV) {
-			dev_err_probe(dev, ret, "failed to get VBUS supply\n");
-			goto err_put_connector;
-		}
-		fusb->vbus = NULL;
-	}
+	ret = fusb301_vbus_get(fusb);
+	if (ret)
+		goto err_put_connector;
 
 	/*
 	 * The USB controller behind the connector learns its host/device role
