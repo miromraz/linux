@@ -473,6 +473,11 @@ static void icp_m2m_work(struct work_struct *work)
 	if (ret) {
 		dev_err_ratelimited(m2m->provider, "IPE frame %u failed: %d\n", ctx->sequence, ret);
 		ctx->history = 0;
+		/* The session may have ended with the firmware: the next job opens a new one. */
+		if (ctx->session)
+			icp_ipe_session_destroy(ctx->session);
+		ctx->session = NULL;
+		ctx->session_tf = false;
 	} else {
 		state = VB2_BUF_STATE_DONE;
 	}

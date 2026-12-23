@@ -234,7 +234,7 @@ static int icp_replay_match(const void *buf, size_t size, u32 type, u32 opcode,
 
 /* One transaction with the session's cookie; session_lock held. */
 static int icp_replay_cmd(struct icp_a5 *icp, u32 type, u32 opcode, u64 session_cookie,
-			  u32 handle, const void *payload, size_t size, bool *published)
+			  u32 handle, const void *payload, size_t size)
 {
 	struct icp_hfi_session_result result;
 	__le32 packet[14];
@@ -256,7 +256,7 @@ static int icp_replay_cmd(struct icp_a5 *icp, u32 type, u32 opcode, u64 session_
 			 NULL : &rc;
 	dma_wmb();
 	ret = icp_transaction_reply(icp, packet, bytes, reply, opcode, session_cookie,
-				    cookie, &result, NULL, published);
+				    cookie, &result, NULL, NULL);
 	icp->replay_rc = NULL;
 	if (ret)
 		dev_err(icp->dev, "replay opcode %u failed: %d, rc %#x\n", opcode, ret, rc);
@@ -273,7 +273,7 @@ static int icp_replay_mem_map(struct icp_a5 *icp, u32 opcode, u64 cookie, u32 ha
 	};
 
 	return icp_replay_cmd(icp, ICP_HFI_CMD_IPEBPS_ASYNC_DIRECT, opcode, cookie, handle,
-			      &region, sizeof(region), NULL);
+			      &region, sizeof(region));
 }
 
 static int icp_replay_alloc(struct icp_a5 *icp, struct icp_replay_mem *m, u32 iova, u32 len)
@@ -329,7 +329,6 @@ static int icp_replay_submit(struct icp_a5 *icp, const struct icp_replay *r,
 	const __le32 abort[4] = {};
 	const __le64 destroy = 0;
 	const u8 *data = r->data;
-	bool published = false;
 	__le32 address = 0, config_address;
 	size_t total = 0, pos = 0;
 	u64 session, cookie;
@@ -386,7 +385,7 @@ static int icp_replay_submit(struct icp_a5 *icp, const struct icp_replay *r,
 		return ret;
 	ret = icp_replay_cmd(icp, ICP_HFI_CMD_IPEBPS_ASYNC_INDIRECT,
 			     bps ? ICP_HFI_OP_BPS_CONFIG_IO : ICP_HFI_OP_IPE_CONFIG_IO,
-			     session, handle, &config_address, sizeof(config_address), NULL);
+			     session, handle, &config_address, sizeof(config_address));
 	for (i = 0; !ret && i < r->num_bufs; i++)
 		if (icp_replay_window(mem[i].iova, mem[i].size) == ICP_REPLAY_SHARED)
 			ret = icp_replay_mem_map(icp, ICP_HFI_OP_MEM_MAP, session, handle, &mem[i]);
@@ -394,13 +393,9 @@ static int icp_replay_submit(struct icp_a5 *icp, const struct icp_replay *r,
 		return ret;
 
 	ret = icp_replay_cmd(icp, ICP_HFI_CMD_IPEBPS_ASYNC_INDIRECT, le32_to_cpu(r->hdr->opcode),
-			     session, handle, &address, sizeof(address), &published);
-	if (ret) {
-		/* As a failed session frame: the engine may still own the DMA. */
-		if (published)
-			icp->wedged = true;
+			     session, handle, &address, sizeof(address));
+	if (ret)
 		return ret;
-	}
 	dma_rmb();
 	*out = kvmalloc(total, GFP_KERNEL);
 	if (*out) {
@@ -415,7 +410,7 @@ static int icp_replay_submit(struct icp_a5 *icp, const struct icp_replay *r,
 
 	ret = icp_replay_cmd(icp, ICP_HFI_CMD_IPEBPS_ASYNC_DIRECT,
 			     bps ? ICP_HFI_OP_BPS_ABORT : ICP_HFI_OP_IPE_ABORT,
-			     session, handle, abort, sizeof(abort), NULL);
+			     session, handle, abort, sizeof(abort));
 	for (i = 0; !ret && i < r->num_bufs; i++)
 		if (icp_replay_window(mem[i].iova, mem[i].size) == ICP_REPLAY_SHARED)
 			ret = icp_replay_mem_map(icp, ICP_HFI_OP_MEM_UNMAP, session, handle,
@@ -425,7 +420,7 @@ static int icp_replay_submit(struct icp_a5 *icp, const struct icp_replay *r,
 	if (!ret)
 		ret = icp_replay_cmd(icp, ICP_HFI_CMD_IPEBPS_ASYNC_DIRECT,
 				     bps ? ICP_HFI_OP_BPS_DESTROY : ICP_HFI_OP_IPE_DESTROY,
-				     session, handle, &destroy, sizeof(destroy), NULL);
+				     session, handle, &destroy, sizeof(destroy));
 	if (ret)
 		return ret;
 	return *out ? 0 : -ENOMEM;
@@ -458,10 +453,9 @@ static int icp_replay_run(struct icp_a5 *icp, const struct icp_replay *r,
 
 	ret = icp_replay_submit(icp, r, mem, out, out_len);
 	if (ret) {
-		/* Stop the A5 before its memory goes; the next resume reboots it. */
+		/* Stop the A5 and the engines before their memory goes; the next resume reboots. */
 		icp_fail(icp, ret);
-		if (icp_halt(icp))
-			icp->wedged = true;
+		icp_stop(icp);
 	}
 	if (icp->wedged) {
 		dev_err(icp->dev, "replay: DMA retained/uncertain, keeping buffers until reboot\n");

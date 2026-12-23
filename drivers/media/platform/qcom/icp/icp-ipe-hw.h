@@ -18,7 +18,8 @@ struct icp_ipe_reset_result {
 	u32 top_done;
 };
 
-int icp_ipe_hw_get(struct platform_device *pdev,
+/* names are the cores' register regions. The BPS has the same reset registers. */
+int icp_ipe_hw_get(struct platform_device *pdev, const char * const *names,
 		   struct device * const *domains, unsigned int num_cores,
 		   struct icp_ipe_hw **out);
 void icp_ipe_hw_put(struct icp_ipe_hw *hw);
@@ -30,9 +31,9 @@ void icp_ipe_hw_put(struct icp_ipe_hw *hw);
  * Start and stop reset every core, even for a single-core image request.
  *
  * A zero return establishes only fresh CDM/TOP reset acknowledgments. It does
- * not establish AXI drain or authorize releasing a failed/outstanding job's DMA
- * mappings. Such jobs and the complete owner must remain retained when no
- * independent DMA-stop proof exists. The result is valid even on partial error.
+ * not establish AXI drain: a failed job's DMA mappings may go only after the
+ * parent has also switched the core's own power domain off. The result is valid
+ * even on partial error.
  */
 int icp_ipe_hw_start(struct icp_ipe_hw *hw, struct icp_ipe_reset_result *result);
 int icp_ipe_hw_reset(struct icp_ipe_hw *hw, u32 cores,

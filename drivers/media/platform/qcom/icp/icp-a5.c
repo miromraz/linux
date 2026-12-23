@@ -216,7 +216,7 @@ struct icp_a5 {
 	const struct icp_soc *soc;
 	void __iomem *sierra;
 	struct resource *mmio;
-	struct resource *firmware_mmio[3];
+	struct resource *firmware_mmio[2];
 	struct clk_bulk_data clocks[ICP_MAX_CLOCKS];
 	struct dev_pm_domain_list *domains;
 	struct icc_path *ahb, *memory, *camnoc;
@@ -235,7 +235,7 @@ struct icp_a5 {
 	bool have_sgt;
 	struct platform_device *context;
 	struct iommu_domain *domain;
-	struct icp_ipe_hw *ipe_hw;
+	struct icp_ipe_hw *ipe_hw, *bps_hw;
 	unsigned int mapped;
 	struct icp_hfi_qtbl *queues;
 	const struct icp_config_buffer_ops *buffer_ops;
@@ -270,7 +270,8 @@ static LIST_HEAD(icp_quarantine);
 static DEFINE_MUTEX(icp_quarantine_lock);
 
 static void icp_release(struct kref *reference);
-static int icp_halt(struct icp_a5 *icp);
+static int icp_stop(struct icp_a5 *icp);
+static int icp_require_cold_domains(struct device * const *domains, unsigned int num);
 static void icp_bps_release(struct icp_ipe_session *session);
 static int icp_bps_images_unmap(struct icp_ipe_session *session);
 static int icp_bps_work_unmap(struct icp_ipe_session *session);
@@ -1019,7 +1020,7 @@ static int icp_retire_sessions(struct icp_a5 *icp)
 	return error;
 }
 
-/* Called while session_lock is held; removal must not leave refs for a rebind. */
+/* Called while session_lock is held; the refs must not outlive the sessions. */
 static void icp_drop_session_pm(struct icp_a5 *icp)
 {
 	struct icp_ipe_session *session;
@@ -1030,6 +1031,28 @@ static void icp_drop_session_pm(struct icp_a5 *icp)
 		session->pm_held = false;
 		pm_runtime_put_noidle(icp->dev);
 	}
+}
+
+/*
+ * After a failure of the firmware or of a frame: end every session and collapse
+ * the hardware, as the vendor's recovery does, so that the next open boots the
+ * firmware anew. The caller holds the device lock and session_lock, which is
+ * dropped for the suspend. No session can come or go under the device lock.
+ */
+static void icp_recover(struct icp_a5 *icp)
+{
+	int ret, fault = atomic_read(&icp->fault);
+
+	if (!icp->started || icp->wedged || !fault)
+		return;
+	dev_err(icp->dev, "ICP failed: %d; ending all sessions and restarting it\n", fault);
+	icp_drop_session_pm(icp);
+	mutex_unlock(&icp->session_lock);
+	ret = pm_runtime_suspend(icp->dev);
+	mutex_lock(&icp->session_lock);
+	/* -EAGAIN: another user holds the device and collapses it with its last put. */
+	if (ret < 0 && ret != -EAGAIN)
+		dev_err(icp->dev, "ICP restart failed: %d\n", ret);
 }
 
 static int icp_session_create(struct device *provider, const atomic_t *cancelled,
@@ -1062,6 +1085,10 @@ static int icp_session_create(struct device *provider, const atomic_t *cancelled
 		ret = -ENODEV;
 		goto free;
 	}
+	/* The firmware may have died with sessions open and no frame running. */
+	mutex_lock(&icp->session_lock);
+	icp_recover(icp);
+	mutex_unlock(&icp->session_lock);
 	ret = pm_runtime_resume_and_get(provider);
 	if (ret < 0)
 		goto free;
@@ -1314,13 +1341,7 @@ int icp_ipe_session_process_keep(struct icp_ipe_session *session, struct dma_buf
 		ret = icp_ipe_job_result_validate(session->job, &result);
 	if (ret && session->frame_submitted) {
 		icp_fail(icp, ret);
-		/* Stop the command producer. Do not reset an AXI master whose
-		 * transactions may still be outstanding in CAMNOC.
-		 */
-		icp_halt(icp);
-		icp->wedged = true;
-		dev_err(icp->dev, "IPE frame %u failed; retaining DMA, clocks and CX vote; system sleep unavailable until reboot\n",
-			request_id);
+		dev_err(icp->dev, "IPE frame %u failed: %d\n", request_id, ret);
 		goto unlock;
 	}
 	if (ret)
@@ -1336,6 +1357,8 @@ int icp_ipe_session_process_keep(struct icp_ipe_session *session, struct dma_buf
 	if (session->format.tf_enable)
 		icp_ipe_tf_history_complete(&session->tf_history);
 unlock:
+	/* On success the session and its job are gone from the hardware. */
+	icp_recover(icp);
 	status->frame_completed = completed;
 	status->dma_retained = !!session->job;
 	status->dma_uncertain = session->frame_submitted;
@@ -1538,6 +1561,11 @@ static int icp_boot(struct icp_a5 *icp)
 		icp_boot_error(icp, "initialization", response, ret ?: -EPROTO);
 		return ret ?: -EPROTO;
 	}
+	/*
+	 * A crashed firmware leaves its watchdog expired, and it keeps running while
+	 * another camera block holds TITAN_TOP. The new firmware has rearmed it by now.
+	 */
+	writel(A5_WATCHDOG_IRQS, icp->sierra + A5_INT_CLEAR);
 	enable_irq(icp->irq);
 	icp->irq_enabled = true;
 	writel(A5_HOST_IRQ | A5_WATCHDOG_IRQS, icp->sierra + A5_INT_ENABLE);
@@ -1550,6 +1578,13 @@ static int icp_initialize(struct icp_a5 *icp)
 		.size = cpu_to_le32(sizeof(init)), .type = cpu_to_le32(ICP_HFI_CMD_SYS_INIT),
 	};
 	const u32 properties[] = { ICP_HFI_PROP_UBWC_CFG, 0x73, 0x1cf };
+	/*
+	 * By default the firmware dumps the engine state into the frame's CDM buffer
+	 * when a frame fails. For that it maps the whole image region, which fails
+	 * over our MEM_MAPs, and then frees the mapping it did not get: a data abort,
+	 * where the plain answer is an error reply. Nothing here reads such a dump.
+	 */
+	const u32 dump[] = { ICP_HFI_PROP_FW_DUMP_CFG, ICP_HFI_FW_DUMP_DISABLED };
 	const u32 pc_policy[] = { ICP_HFI_PROP_IPE_BPS_PC, 0, icp->soc->pc_cores };
 	__le32 ubwc[6];
 	__le32 pc[6];
@@ -1565,6 +1600,14 @@ static int icp_initialize(struct icp_a5 *icp)
 	icp->hfi_ready = true;
 	ret = icp_hfi_set_property_pack(ubwc, sizeof(ubwc), properties,
 					ARRAY_SIZE(properties));
+	if (ret < 0)
+		return ret;
+	mutex_lock(&icp->command_lock);
+	ret = icp_send(icp, ubwc, ret);
+	mutex_unlock(&icp->command_lock);
+	if (ret)
+		return ret;
+	ret = icp_hfi_set_property_pack(ubwc, sizeof(ubwc), dump, ARRAY_SIZE(dump));
 	if (ret < 0)
 		return ret;
 	mutex_lock(&icp->command_lock);
@@ -1616,7 +1659,7 @@ static void icp_halt_disable_cpu(struct icp_a5 *icp)
 	writel(control & ~(A5_ENABLE | A5_WAKE), icp->sierra + A5_CONTROL);
 }
 
-/* CPU stop only: image-engine DMA has its own completion/quarantine contract. */
+/* CPU stop only: icp_stop() also ends image-engine DMA. */
 static int icp_halt(struct icp_a5 *icp)
 {
 	const struct icp_hfi_pkt_hdr prep = {
@@ -1642,7 +1685,7 @@ static int icp_halt(struct icp_a5 *icp)
 	writel(readl(icp->sierra + A5_RESET), icp->sierra + A5_RESET);
 	writel(0, icp->sierra + HFI_INIT_REQUEST);
 	control = readl(icp->sierra + A5_CONTROL);
-	if (ret || control & (A5_ENABLE | A5_WAKE)) {
+	if (control & (A5_ENABLE | A5_WAKE)) {
 		icp->wedged = true;
 		dev_err(icp->dev, "A5 halt failed: PC_PREP %d, WFI poll %d, status %#x, control %#x\n",
 			prep_ret, ret, status, control);
@@ -1651,9 +1694,40 @@ static int icp_halt(struct icp_a5 *icp)
 	icp->started = false;
 	icp->hfi_ready = false;
 	icp->pc_disabled = false;
-	if (prep_ret)
-		dev_warn(icp->dev, "PC_PREP failed (%d); WFI and CPU disable confirmed\n", prep_ret);
+	/* A crashed firmware does not idle. The vendor disables it all the same. */
+	if (prep_ret || ret)
+		dev_warn(icp->dev, "A5 disabled: PC_PREP %d, WFI poll %d, status %#x\n",
+			 prep_ret, ret, status);
 	return 0;
+}
+
+/*
+ * Stop the firmware first, so that it cannot start another frame, then reset the
+ * engines it drove. After a failure that includes the BPS, as in the vendor's
+ * recovery.
+ */
+static int icp_stop(struct icp_a5 *icp)
+{
+	struct { const char *name; struct icp_ipe_hw *hw; } engines[] = {
+		{ "IPE", icp->ipe_hw },
+		{ "BPS", atomic_read(&icp->fault) ? icp->bps_hw : NULL },
+	};
+	struct icp_ipe_reset_result reset;
+	unsigned int i;
+	int ret;
+
+	ret = icp_halt(icp);
+	for (i = 0; !ret && i < ARRAY_SIZE(engines); i++) {
+		if (!engines[i].hw)
+			continue;
+		ret = icp_ipe_hw_stop(engines[i].hw, &reset);
+		if (ret) {
+			icp->wedged = true;
+			dev_err(icp->dev, "%s stop reset failed: %d, CDM done %#x, TOP done %#x\n",
+				engines[i].name, ret, reset.cdm_done, reset.top_done);
+		}
+	}
+	return ret;
 }
 
 static int icp_runtime_resume_locked(struct device *dev)
@@ -1708,30 +1782,29 @@ put_module:
 static int icp_runtime_suspend_locked(struct device *dev)
 {
 	struct icp_a5 *icp = dev_get_drvdata(dev);
-	struct icp_ipe_reset_result reset;
+	struct icp_ipe_session *session;
 	int ret;
 
-	if (icp_has_inflight_frame(icp)) {
-		icp->wedged = true;
-		return -EBUSY;
-	}
 	if (icp->wedged)
 		return -EBUSY;
-	if (icp->active_sessions && !icp->removing && !icp->system_suspending)
+	if (icp->active_sessions && !icp->removing && !icp->system_suspending &&
+	    !atomic_read(&icp->fault))
 		return -EBUSY;
-	ret = icp_halt(icp);
+	ret = icp_stop(icp);
 	if (ret)
 		return ret;
-	if (icp->ipe_hw) {
-		ret = icp_ipe_hw_stop(icp->ipe_hw, &reset);
+	icp_power_off(icp);
+	/* An unfinished frame's buffers are free once its engine has no power. */
+	if (icp_has_inflight_frame(icp)) {
+		ret = icp_require_cold_domains(&icp->domains->pd_devs[1], 1 + icp->soc->num_ipe);
 		if (ret) {
 			icp->wedged = true;
-			dev_err(icp->dev, "IPE stop reset failed: %d, CDM done %#x, TOP done %#x\n",
-				ret, reset.cdm_done, reset.top_done);
+			dev_err(icp->dev, "BPS/IPE still powered after a failed frame: %d\n", ret);
 			return ret;
 		}
+		list_for_each_entry(session, &icp->sessions, list)
+			session->frame_submitted = false;
 	}
-	icp_power_off(icp);
 	ret = icp_retire_sessions(icp);
 	if (ret)
 		return ret;
@@ -1829,6 +1902,7 @@ static void icp_free_resources(struct icp_a5 *icp)
 		dma_free_coherent(icp->dev, ICP_DMA_SIZE, icp->shared, icp->shared_dma);
 	if (icp->firmware)
 		memunmap(icp->firmware);
+	icp_ipe_hw_put(icp->bps_hw);
 	icp_ipe_hw_put(icp->ipe_hw);
 	if (icp->domains)
 		dev_pm_domain_detach_list(icp->domains);
@@ -1859,8 +1933,10 @@ static int icp_get_resources(struct icp_a5 *icp, struct platform_device *pdev)
 		const char *name;
 		resource_size_t size;
 	} firmware_regions[] = {
-		{ "qgic", 0x6000 }, { "csr", 0x3000 }, { "bps", 0x3000 },
+		{ "qgic", 0x6000 }, { "csr", 0x3000 },
 	};
+	static const char * const ipe_regions[] = { "ipe0", "ipe1" };
+	static const char * const bps_region = "bps";
 	static_assert(ARRAY_SIZE(firmware_regions) == ARRAY_SIZE(icp->firmware_mmio));
 	const struct icp_soc *soc = icp->soc;
 	const struct dev_pm_domain_attach_data domains = {
@@ -1891,9 +1967,7 @@ static int icp_get_resources(struct icp_a5 *icp, struct platform_device *pdev)
 	icp->sierra = ioremap(sierra->start, resource_size(sierra));
 	if (!icp->sierra)
 		return -ENOMEM;
-	/* Firmware owns these registers even when the host never maps them.
-	 * In particular, the fresh-boot PC policy initializes BPS as well as IPE.
-	 */
+	/* Firmware owns these registers even when the host never maps them. */
 	for (i = 0; i < ARRAY_SIZE(firmware_regions); i++) {
 		fw_region = platform_get_resource_byname(pdev, IORESOURCE_MEM,
 						 firmware_regions[i].name);
@@ -1936,7 +2010,10 @@ static int icp_get_resources(struct icp_a5 *icp, struct platform_device *pdev)
 		return -ENODEV;
 	for (i = 0; i < soc->num_ipe; i++)
 		ipe_domains[i] = icp->domains->pd_devs[2 + i];
-	ret = icp_ipe_hw_get(pdev, ipe_domains, soc->num_ipe, &icp->ipe_hw);
+	ret = icp_ipe_hw_get(pdev, ipe_regions, ipe_domains, soc->num_ipe, &icp->ipe_hw);
+	if (ret)
+		return ret;
+	ret = icp_ipe_hw_get(pdev, &bps_region, &icp->domains->pd_devs[1], 1, &icp->bps_hw);
 	if (ret)
 		return ret;
 	node = of_parse_phandle(dev->of_node, "memory-region", 0);

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /* Titan 170 IPE register ownership and bounded CDM/TOP reset. */
 
+#include <kunit/static_stub.h>
 #include <linux/device.h>
 #include <linux/err.h>
 #include <linux/io.h>
@@ -132,6 +133,7 @@ int icp_ipe_hw_start(struct icp_ipe_hw *hw, struct icp_ipe_reset_result *result)
 
 int icp_ipe_hw_stop(struct icp_ipe_hw *hw, struct icp_ipe_reset_result *result)
 {
+	KUNIT_STATIC_STUB_REDIRECT(icp_ipe_hw_stop, hw, result);
 	return hw ? icp_ipe_hw_reset(hw, GENMASK(hw->num_cores - 1, 0), result) : -EINVAL;
 }
 
@@ -153,11 +155,10 @@ void icp_ipe_hw_put(struct icp_ipe_hw *hw)
 	kfree(hw);
 }
 
-int icp_ipe_hw_get(struct platform_device *pdev,
+int icp_ipe_hw_get(struct platform_device *pdev, const char * const *names,
 		   struct device * const *domains, unsigned int num_cores,
 		   struct icp_ipe_hw **out)
 {
-	static const char * const names[] = { "ipe0", "ipe1" };
 	struct icp_ipe_hw *hw;
 	struct regmap_config config = icp_ipe_regmap_config;
 	struct resource *region;

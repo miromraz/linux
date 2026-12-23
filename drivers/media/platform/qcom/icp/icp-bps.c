@@ -235,8 +235,8 @@ int icp_bps_session_create(struct device *provider,
 
 /*
  * One frame. The caller keeps all five buffers queued until this returns. On a
- * frame without a clean ACK the imports and work memory stay owned by the
- * (now wedged) provider until reboot, as for the IPE.
+ * frame without a clean ACK every session ends and the ICP restarts, as for the
+ * IPE.
  */
 int icp_bps_session_process(struct icp_ipe_session *session,
 			    struct dma_buf * const images[ICP_BPS_NUM_IMAGES],
@@ -334,11 +334,7 @@ int icp_bps_session_process(struct icp_ipe_session *session,
 				    NULL, NULL, &session->frame_submitted);
 	if (ret && session->frame_submitted) {
 		icp_fail(icp, ret);
-		/* As for the IPE: no reset under possibly outstanding AXI transactions. */
-		icp_halt(icp);
-		icp->wedged = true;
-		dev_err(icp->dev, "BPS frame %u failed: %d; retaining DMA, clocks and CX vote; system sleep unavailable until reboot\n",
-			request_id, ret);
+		dev_err(icp->dev, "BPS frame %u failed: %d\n", request_id, ret);
 		goto unlock;
 	}
 	icp_bps_vote(icp, false);
@@ -353,6 +349,7 @@ int icp_bps_session_process(struct icp_ipe_session *session,
 release:
 	icp_bps_images_put(bps);
 unlock:
+	icp_recover(icp);
 	status->frame_completed = completed;
 	status->dma_retained = session->bps && session->bps->image[0].dmabuf;
 	status->dma_uncertain = session->frame_submitted;

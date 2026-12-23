@@ -14,6 +14,7 @@ enum icp_session_test_failure {
 	ICP_TEST_PAYLOAD_ERROR,
 	ICP_TEST_SHORT_REPLY,
 	ICP_TEST_TIMEOUT,
+	ICP_TEST_WATCHDOG,
 };
 
 struct icp_process_test_image {
@@ -143,15 +144,19 @@ static int icp_session_test_responder(void *data)
 			put_unaligned_le32(4, reply + 16);
 			put_unaligned_le32(0x01000034, reply + 20);
 		} else if (type == ICP_HFI_CMD_SYS_SET_PROPERTY) {
-			if (words != 6 || le32_to_cpu(command[2]) != 1)
+			if (words < 5 || le32_to_cpu(command[2]) != 1)
 				goto bad_command;
 			opcode = le32_to_cpu(command[3]);
 			if (ctx->commands == 1) {
-				if (opcode != 2 || le32_to_cpu(command[4]) != 0x73 ||
+				if (words != 6 || opcode != 2 || le32_to_cpu(command[4]) != 0x73 ||
 				    le32_to_cpu(command[5]) != 0x1cf)
 					goto bad_command;
 			} else if (ctx->commands == 2) {
-				if (opcode != 5 || command[4] || le32_to_cpu(command[5]) != 0x30001)
+				/* No hang dump: it crashes the firmware over our MEM_MAPs. */
+				if (words != 5 || opcode != 8 || command[4])
+					goto bad_command;
+			} else if (ctx->commands == 3) {
+				if (words != 6 || opcode != 5 || command[4] || le32_to_cpu(command[5]) != 0x30001)
 					goto bad_command;
 			} else {
 				goto bad_command;
@@ -160,7 +165,7 @@ static int icp_session_test_responder(void *data)
 			ctx->opcodes[ctx->commands++] = opcode;
 			continue; /* SET_PROPERTY has no individual completion. */
 		} else if (type == ICP_HFI_CMD_SYS_PING) {
-			if (words != 4 || ctx->commands != 3)
+			if (words != 4 || ctx->commands != 4)
 				goto bad_command;
 			opcode = type;
 			bytes = 16;
@@ -169,6 +174,10 @@ static int icp_session_test_responder(void *data)
 			if (!cookie1)
 				goto bad_command;
 			put_unaligned_le64(cookie1, reply + 8);
+		} else if (type == ICP_HFI_CMD_SYS_PC_PREP) {
+			opcode = type;
+			bytes = sizeof(struct icp_hfi_msg_pc_prep_done);
+			reply_type = ICP_HFI_MSG_SYS_PC_PREP_DONE;
 		} else if (type == ICP_HFI_CMD_IPEBPS_CREATE_HANDLE) {
 			async = true;
 			ctx->handle_type = le32_to_cpu(command[2]);
@@ -274,6 +283,10 @@ static int icp_session_test_responder(void *data)
 		if (opcode == ctx->fail_opcode) {
 			if (ctx->failure == ICP_TEST_TIMEOUT)
 				continue;
+			if (ctx->failure == ICP_TEST_WATCHDOG) {
+				icp_fail(icp, -EIO);
+				continue;
+			}
 			if (ctx->failure == ICP_TEST_REMOTE_ERROR)
 				put_unaligned_le32(1, reply + (opcode ? 28 : 8));
 			if (ctx->failure == ICP_TEST_PAYLOAD_ERROR)
@@ -1178,6 +1191,10 @@ static void icp_session_force_sleep_retires_handles(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, atomic_read(&ctx->icp.dev->power.usage_count), 0);
 }
 
+static void icp_test_cpu_stays_on(struct icp_a5 *icp)
+{
+}
+
 static void icp_session_failed_sleep_restores_refs(struct kunit *test)
 {
 	struct icp_session_test_context *ctx = icp_session_test_init(test);
@@ -1192,7 +1209,9 @@ static void icp_session_failed_sleep_restores_refs(struct kunit *test)
 	pm_runtime_put_noidle(ctx->icp.dev);
 	ctx->icp.started = true;
 	atomic_set(&ctx->icp.fault, -EIO);
-	/* Mock WFI stays clear: real bounded halt polling must refuse release. */
+	/* An A5 that stays enabled must refuse release. */
+	writel(A5_ENABLE, ctx->icp.sierra + A5_CONTROL);
+	kunit_activate_static_stub(test, icp_halt_disable_cpu, icp_test_cpu_stays_on);
 	KUNIT_EXPECT_EQ(test, icp_system_suspend(ctx->icp.dev), -EBUSY);
 	KUNIT_EXPECT_TRUE(test, ctx->icp.wedged);
 	KUNIT_EXPECT_FALSE(test, session->dead);
@@ -1341,13 +1360,15 @@ static void icp_initialize_pc_policy_order(struct kunit *test)
 	/* Fresh software fixture: no handles/jobs. The real ring initializer runs. */
 	KUNIT_ASSERT_EQ(test, icp_initialize(&ctx->icp), 0);
 	KUNIT_EXPECT_TRUE(test, ctx->icp.pc_disabled);
-	KUNIT_ASSERT_EQ(test, ctx->commands, 4);
+	KUNIT_ASSERT_EQ(test, ctx->commands, 5);
 	KUNIT_EXPECT_EQ(test, ctx->types[0], ICP_HFI_CMD_SYS_INIT);
 	KUNIT_EXPECT_EQ(test, ctx->types[1], ICP_HFI_CMD_SYS_SET_PROPERTY);
 	KUNIT_EXPECT_EQ(test, ctx->opcodes[1], 2);
 	KUNIT_EXPECT_EQ(test, ctx->types[2], ICP_HFI_CMD_SYS_SET_PROPERTY);
-	KUNIT_EXPECT_EQ(test, ctx->opcodes[2], 5);
-	KUNIT_EXPECT_EQ(test, ctx->types[3], ICP_HFI_CMD_SYS_PING);
+	KUNIT_EXPECT_EQ(test, ctx->opcodes[2], ICP_HFI_PROP_FW_DUMP_CFG);
+	KUNIT_EXPECT_EQ(test, ctx->types[3], ICP_HFI_CMD_SYS_SET_PROPERTY);
+	KUNIT_EXPECT_EQ(test, ctx->opcodes[3], 5);
+	KUNIT_EXPECT_EQ(test, ctx->types[4], ICP_HFI_CMD_SYS_PING);
 	KUNIT_EXPECT_EQ(test, ctx->responder_error, 0);
 }
 
@@ -1360,7 +1381,7 @@ static void icp_initialize_ping_failure_has_no_pc_proof(struct kunit *test)
 	ctx->failure = ICP_TEST_SHORT_REPLY;
 	KUNIT_EXPECT_EQ(test, icp_initialize(&ctx->icp), -EPROTO);
 	KUNIT_EXPECT_FALSE(test, ctx->icp.pc_disabled);
-	KUNIT_EXPECT_EQ(test, ctx->commands, 4);
+	KUNIT_EXPECT_EQ(test, ctx->commands, 5);
 	KUNIT_EXPECT_EQ(test, ctx->responder_error, 0);
 }
 
@@ -1443,10 +1464,10 @@ static void icp_process_roundtrip_with_stale_frame(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, ctx->work_allocations, 5);
 	KUNIT_EXPECT_EQ(test, ctx->work_frees, 5);
 	/* One command maps all extents of a job, one unmaps them. */
-	KUNIT_EXPECT_EQ(test, ctx->commands, 10);
-	KUNIT_EXPECT_EQ(test, ctx->opcodes[7], ICP_HFI_OP_MEM_MAP);
-	KUNIT_EXPECT_EQ(test, ctx->opcodes[8], ICP_HFI_OP_IPE_FRAME_PROCESS);
-	KUNIT_EXPECT_EQ(test, ctx->opcodes[9], ICP_HFI_OP_MEM_UNMAP);
+	KUNIT_EXPECT_EQ(test, ctx->commands, 11);
+	KUNIT_EXPECT_EQ(test, ctx->opcodes[8], ICP_HFI_OP_MEM_MAP);
+	KUNIT_EXPECT_EQ(test, ctx->opcodes[9], ICP_HFI_OP_IPE_FRAME_PROCESS);
+	KUNIT_EXPECT_EQ(test, ctx->opcodes[10], ICP_HFI_OP_MEM_UNMAP);
 	for (i = 0; i < 7; i++) {
 		KUNIT_EXPECT_EQ(test, ctx->unmap_iova[i], ctx->map_iova[1 + i]);
 		KUNIT_EXPECT_EQ(test, ctx->unmap_size[i], ctx->map_size[1 + i]);
@@ -1461,9 +1482,9 @@ static void icp_process_roundtrip_with_stale_frame(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, ctx->image[1].released, 1);
 	KUNIT_EXPECT_EQ(test, icp_ipe_session_destroy(session), 0);
 	KUNIT_EXPECT_EQ(test, ctx->unmaps, 8);
-	KUNIT_EXPECT_EQ(test, ctx->opcodes[10], ICP_HFI_OP_IPE_ABORT);
-	KUNIT_EXPECT_EQ(test, ctx->opcodes[11], ICP_HFI_OP_MEM_UNMAP);
-	KUNIT_EXPECT_EQ(test, ctx->opcodes[12], ICP_HFI_OP_IPE_DESTROY);
+	KUNIT_EXPECT_EQ(test, ctx->opcodes[11], ICP_HFI_OP_IPE_ABORT);
+	KUNIT_EXPECT_EQ(test, ctx->opcodes[12], ICP_HFI_OP_MEM_UNMAP);
+	KUNIT_EXPECT_EQ(test, ctx->opcodes[13], ICP_HFI_OP_IPE_DESTROY);
 	KUNIT_EXPECT_EQ(test, ctx->dma_error, 0);
 	KUNIT_EXPECT_EQ(test, ctx->responder_error, 0);
 }
@@ -1541,7 +1562,6 @@ static void icp_process_failure_retains_images(struct kunit *test,
 	KUNIT_EXPECT_TRUE(test, status.dma_uncertain);
 	KUNIT_ASSERT_NOT_NULL(test, session->job);
 	KUNIT_EXPECT_TRUE(test, session->frame_submitted);
-	KUNIT_EXPECT_TRUE(test, ctx->icp.wedged);
 	KUNIT_EXPECT_EQ(test, session->job_mapped, 7);
 	KUNIT_EXPECT_EQ(test, ctx->work_frees, 0);
 	icp_process_test_close_images(ctx);
@@ -1677,20 +1697,17 @@ static void icp_cold_test_unregister_device(void *data)
 	root_device_unregister(data);
 }
 
-static void icp_cold_domains_follow_genpd_state(struct kunit *test)
+/* The BPS and both IPEs, each alone in a real power domain that is off. */
+static struct icp_cold_test_domain *icp_cold_test_domains(struct kunit *test,
+							   struct device *domains[3])
 {
 	static const char * const names[] = { "icp-cold-bps", "icp-cold-ipe0", "icp-cold-ipe1" };
 	struct icp_cold_test_domain *entries;
-	struct device *domains[3], *missing;
 	unsigned int i;
 
-	if (!IS_ENABLED(CONFIG_PM_GENERIC_DOMAINS)) {
-		kunit_skip(test, "requires the actual genpd core");
-		return;
-	}
-	entries = kunit_kcalloc(test, ARRAY_SIZE(domains), sizeof(*entries), GFP_KERNEL);
+	entries = kunit_kcalloc(test, ARRAY_SIZE(names), sizeof(*entries), GFP_KERNEL);
 	KUNIT_ASSERT_NOT_NULL(test, entries);
-	for (i = 0; i < ARRAY_SIZE(domains); i++) {
+	for (i = 0; i < ARRAY_SIZE(names); i++) {
 		/* genpd attachment must happen before a device binds to a driver. */
 		entries[i].dev = root_device_register(names[i]);
 		KUNIT_ASSERT_NOT_ERR_OR_NULL(test, entries[i].dev);
@@ -1704,6 +1721,19 @@ static void icp_cold_domains_follow_genpd_state(struct kunit *test)
 		entries[i].attached = true;
 		domains[i] = entries[i].dev;
 	}
+	return entries;
+}
+
+static void icp_cold_domains_follow_genpd_state(struct kunit *test)
+{
+	struct icp_cold_test_domain *entries;
+	struct device *domains[3], *missing;
+
+	if (!IS_ENABLED(CONFIG_PM_GENERIC_DOMAINS)) {
+		kunit_skip(test, "requires the actual genpd core");
+		return;
+	}
+	entries = icp_cold_test_domains(test, domains);
 	KUNIT_EXPECT_EQ(test, icp_require_cold_domains(domains, 3), 0);
 	/* Exercise actual genpd runtime transitions, without power-controller MMIO. */
 	pm_runtime_enable(domains[2]);
@@ -1795,18 +1825,19 @@ static void icp_halt_wfi_withdraws_after_disable(struct kunit *test)
 	KUNIT_EXPECT_FALSE(test, ctx->icp.wedged);
 }
 
-static void icp_halt_initial_wfi_timeout_retains_owner(struct kunit *test)
+/* A crashed firmware never idles (seen on the phone: status 0x200). */
+static void icp_halt_without_wfi_disables_cpu(struct kunit *test)
 {
 	struct icp_halt_test_context *ctx = icp_halt_test_init(test, "icp-halt");
 
 	KUNIT_ASSERT_NOT_NULL(test, ctx);
 	writel(0x200, ctx->icp.sierra + A5_STATUS);
-	KUNIT_EXPECT_EQ(test, icp_halt(&ctx->icp), -EBUSY);
+	KUNIT_EXPECT_EQ(test, icp_halt(&ctx->icp), 0);
 	icp_halt_test_expect_disable(test, ctx);
-	KUNIT_EXPECT_TRUE(test, ctx->icp.started);
-	KUNIT_EXPECT_TRUE(test, ctx->icp.hfi_ready);
-	KUNIT_EXPECT_TRUE(test, ctx->icp.pc_disabled);
-	KUNIT_EXPECT_TRUE(test, ctx->icp.wedged);
+	KUNIT_EXPECT_FALSE(test, ctx->icp.started);
+	KUNIT_EXPECT_FALSE(test, ctx->icp.hfi_ready);
+	KUNIT_EXPECT_FALSE(test, ctx->icp.pc_disabled);
+	KUNIT_EXPECT_FALSE(test, ctx->icp.wedged);
 }
 
 static void icp_halt_stuck_control_retains_owner(struct kunit *test)
@@ -2077,7 +2108,6 @@ static void icp_bps_failure_retains(struct kunit *test, enum icp_session_test_fa
 	KUNIT_EXPECT_FALSE(test, status.frame_completed);
 	KUNIT_EXPECT_TRUE(test, status.dma_retained);
 	KUNIT_EXPECT_TRUE(test, status.dma_uncertain);
-	KUNIT_EXPECT_TRUE(test, ctx->icp.wedged);
 	icp_bps_test_close(t);
 	KUNIT_EXPECT_EQ(test, icp_ipe_session_destroy(t->session), expected);
 	mutex_lock(&ctx->icp.session_lock);
@@ -2107,10 +2137,308 @@ static void icp_bps_timeout_quarantines(struct kunit *test)
 	icp_bps_failure_retains(test, ICP_TEST_TIMEOUT, -ETIMEDOUT);
 }
 
+/* The failed frame's hardware: the real suspend runs, only registers are faked. */
+struct icp_recover_test {
+	struct icp_session_test_context *ctx;
+	struct dev_pm_domain_list domains;
+	struct device *pd_devs[4];
+	struct icp_cold_test_domain *entries;
+	unsigned int resets[2], boots;	/* IPE, BPS */
+	int reset_error;
+	bool cpu_on_at_reset, freed_before_reset;
+};
+
+static int icp_recover_test_reset(struct icp_ipe_hw *hw, struct icp_ipe_reset_result *result)
+{
+	struct icp_recover_test *t = kunit_get_current_test()->priv;
+	struct icp_session_test_context *ctx = t->ctx;
+
+	t->resets[(void *)hw == &t->resets[1]]++;
+	t->cpu_on_at_reset |= !!(readl(ctx->icp.sierra + A5_CONTROL) & A5_ENABLE);
+	t->freed_before_reset |= ctx->work_frees || ctx->releases;
+	*result = (struct icp_ipe_reset_result) {};
+	return t->reset_error;
+}
+
+/* The real resume needs the SoC: model a firmware that booted, then really talk to it. */
+static int icp_recover_test_resume(struct device *dev)
+{
+	struct icp_recover_test *t = kunit_get_current_test()->priv;
+	struct icp_a5 *icp = &t->ctx->icp;
+
+	t->boots++;
+	t->ctx->commands = 0;
+	t->ctx->fail_opcode = U32_MAX;
+	atomic_set(&icp->fault, 0);
+	writel(A5_ENABLE, icp->sierra + A5_CONTROL);
+	icp->started = true;
+	return icp_initialize(icp);
+}
+
+static const struct dev_pm_ops icp_recover_test_pm_ops = {
+	.runtime_suspend = icp_runtime_suspend,
+	.runtime_resume = icp_recover_test_resume,
+};
+
+/* A running ICP, whose firmware never reaches WFI once it has failed. */
+static struct icp_recover_test *icp_recover_test_init(struct kunit *test,
+						      struct icp_session_test_context *ctx)
+{
+	struct icp_recover_test *t;
+
+	if (!ctx)
+		return NULL;
+	if (!IS_ENABLED(CONFIG_PM_GENERIC_DOMAINS)) {
+		kunit_skip(test, "requires the actual genpd core");
+		return NULL;
+	}
+	t = kunit_kzalloc(test, sizeof(*t), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, t);
+	t->ctx = ctx;
+	t->entries = icp_cold_test_domains(test, &t->pd_devs[1]);
+	t->domains.pd_devs = t->pd_devs;
+	t->domains.num_pds = ARRAY_SIZE(t->pd_devs);
+	ctx->icp.domains = &t->domains;
+	ctx->icp.ipe_hw = (void *)&t->resets[0];
+	ctx->icp.bps_hw = (void *)&t->resets[1];
+	ctx->icp.started = true;
+	writel(A5_ENABLE, ctx->icp.sierra + A5_CONTROL);
+	test->priv = t;
+	kunit_activate_static_stub(test, icp_ipe_hw_stop, icp_recover_test_reset);
+	ctx->icp.dev->driver->pm = &icp_recover_test_pm_ops;
+	pm_runtime_put_noidle(ctx->icp.dev);
+	return t;
+}
+
+/* Both sessions ended, nothing of them is left, and the ICP is off. */
+static void icp_recover_test_expect_off(struct kunit *test, struct icp_recover_test *t)
+{
+	struct icp_session_test_context *ctx = t->ctx;
+	struct icp_ipe_session *session;
+
+	KUNIT_EXPECT_FALSE(test, ctx->icp.wedged);
+	KUNIT_EXPECT_FALSE(test, ctx->icp.started);
+	KUNIT_EXPECT_TRUE(test, pm_runtime_status_suspended(ctx->icp.dev));
+	KUNIT_EXPECT_EQ(test, atomic_read(&ctx->icp.dev->power.usage_count), 0);
+	KUNIT_EXPECT_EQ(test, t->resets[0], 1);
+	KUNIT_EXPECT_EQ(test, t->resets[1], 1);
+	KUNIT_EXPECT_FALSE(test, t->cpu_on_at_reset);
+	KUNIT_EXPECT_FALSE(test, t->freed_before_reset);
+	KUNIT_EXPECT_EQ(test, ctx->work_frees, ctx->work_allocations);
+	KUNIT_EXPECT_EQ(test, ctx->icp.active_sessions, 0);
+	list_for_each_entry(session, &ctx->icp.sessions, list) {
+		KUNIT_EXPECT_TRUE(test, session->dead);
+		KUNIT_EXPECT_FALSE(test, session->frame_submitted);
+		KUNIT_EXPECT_PTR_EQ(test, session->job, NULL);
+		KUNIT_EXPECT_PTR_EQ(test, session->config.cpu, NULL);
+	}
+}
+
+static void icp_recover_ipe_frame(struct kunit *test, enum icp_session_test_failure failure,
+				  int expected)
+{
+	struct icp_session_test_context *ctx = icp_process_test_init(test);
+	struct icp_ipe_session *session, *preview;
+	struct icp_ipe_process_status status = {};
+	struct icp_ipe_requirements requirements;
+	struct icp_recover_test *t;
+
+	t = icp_recover_test_init(test, ctx);
+	if (!t)
+		return;
+	KUNIT_ASSERT_EQ(test, icp_initialize(&ctx->icp), 0);
+	KUNIT_ASSERT_EQ(test, icp_ipe_session_create(ctx->icp.dev, &preview), 0);
+	KUNIT_ASSERT_EQ(test, icp_ipe_session_configure(preview, &icp_process_test_config,
+		&requirements), 0);
+	KUNIT_ASSERT_EQ(test, icp_ipe_still_session_create(ctx->icp.dev, &session), 0);
+	KUNIT_ASSERT_EQ(test, icp_ipe_session_configure(session, &icp_process_test_config,
+		&requirements), 0);
+	ctx->fail_opcode = ICP_HFI_OP_IPE_FRAME_PROCESS;
+	ctx->failure = failure;
+	KUNIT_EXPECT_EQ(test, icp_ipe_session_process(session, ctx->image[0].caller,
+		ctx->image[1].caller, ctx->frame_request, &status), expected);
+	KUNIT_EXPECT_FALSE(test, status.frame_completed);
+	KUNIT_EXPECT_FALSE(test, status.dma_retained);
+	KUNIT_EXPECT_FALSE(test, status.dma_uncertain);
+	icp_recover_test_expect_off(test, t);
+	KUNIT_EXPECT_EQ(test, ctx->image[0].detached, 1);
+	KUNIT_EXPECT_EQ(test, ctx->image[1].detached, 1);
+	/* The other session gets an error too. Both can still be closed. */
+	KUNIT_EXPECT_EQ(test, icp_ipe_session_process(preview, ctx->image[0].caller,
+		ctx->image[1].caller, ctx->frame_request, &status), -ENODEV);
+	KUNIT_EXPECT_EQ(test, icp_ipe_session_destroy(preview), 0);
+	/* The next open works although the failed session is still there. */
+	KUNIT_ASSERT_EQ(test, icp_ipe_session_create(ctx->icp.dev, &preview), 0);
+	KUNIT_EXPECT_EQ(test, t->boots, 1);
+	KUNIT_EXPECT_EQ(test, icp_ipe_session_destroy(session), 0);
+	KUNIT_ASSERT_EQ(test, icp_ipe_session_configure(preview, &icp_process_test_config,
+		&requirements), 0);
+	KUNIT_EXPECT_EQ(test, icp_ipe_session_process(preview, ctx->image[0].caller,
+		ctx->image[1].caller, ctx->frame_request, &status), 0);
+	KUNIT_EXPECT_TRUE(test, status.frame_completed);
+	KUNIT_EXPECT_EQ(test, icp_ipe_session_destroy(preview), 0);
+	KUNIT_EXPECT_TRUE(test, list_empty(&ctx->icp.sessions));
+	KUNIT_EXPECT_EQ(test, t->boots, 1);
+	KUNIT_EXPECT_EQ(test, t->resets[0], 2);
+	/* A clean stop leaves the BPS alone. */
+	KUNIT_EXPECT_EQ(test, t->resets[1], 1);
+	icp_process_test_close_images(ctx);
+	KUNIT_EXPECT_EQ(test, ctx->image[0].released, 1);
+	KUNIT_EXPECT_EQ(test, ctx->image[1].released, 1);
+	KUNIT_EXPECT_EQ(test, ctx->work_frees, ctx->work_allocations);
+	KUNIT_EXPECT_EQ(test, ctx->dma_error, 0);
+	KUNIT_EXPECT_EQ(test, ctx->responder_error, 0);
+}
+
+static void icp_recover_ipe_error_reply(struct kunit *test)
+{
+	icp_recover_ipe_frame(test, ICP_TEST_PAYLOAD_ERROR, -EREMOTEIO);
+}
+
+static void icp_recover_ipe_timeout(struct kunit *test)
+{
+	icp_recover_ipe_frame(test, ICP_TEST_TIMEOUT, -ETIMEDOUT);
+}
+
+static void icp_recover_ipe_watchdog(struct kunit *test)
+{
+	icp_recover_ipe_frame(test, ICP_TEST_WATCHDOG, -EIO);
+}
+
+static void icp_recover_bps_watchdog(struct kunit *test)
+{
+	struct icp_bps_params *p = kunit_kzalloc(test, sizeof(*p), GFP_KERNEL);
+	struct icp_ipe_process_status status = {};
+	struct icp_session_test_context *ctx;
+	struct icp_ipe_session *session;
+	struct icp_recover_test *t;
+	struct icp_bps_test *b;
+	unsigned int i;
+
+	KUNIT_ASSERT_NOT_NULL(test, p);
+	b = icp_bps_test_init(test);
+	if (!b)
+		return;
+	ctx = b->ctx;
+	t = icp_recover_test_init(test, ctx);
+	if (!t)
+		return;
+	ctx->fail_opcode = ICP_HFI_OP_BPS_FRAME_PROCESS;
+	ctx->failure = ICP_TEST_WATCHDOG;
+	KUNIT_EXPECT_EQ(test, icp_bps_session_process(b->session, b->buf, p, 1, &status), -EIO);
+	KUNIT_EXPECT_FALSE(test, status.dma_retained);
+	KUNIT_EXPECT_FALSE(test, status.dma_uncertain);
+	icp_recover_test_expect_off(test, t);
+	for (i = 0; i < ICP_BPS_NUM_IMAGES; i++)
+		KUNIT_EXPECT_EQ(test, b->image[i].detached, 1);
+	KUNIT_EXPECT_EQ(test, icp_bps_session_process(b->session, b->buf, p, 2, &status),
+			-ENODEV);
+	KUNIT_EXPECT_EQ(test, icp_ipe_session_destroy(b->session), 0);
+	KUNIT_ASSERT_EQ(test, icp_ipe_session_create(ctx->icp.dev, &session), 0);
+	KUNIT_EXPECT_EQ(test, t->boots, 1);
+	KUNIT_EXPECT_EQ(test, icp_ipe_session_destroy(session), 0);
+	icp_bps_test_close(b);
+	for (i = 0; i < ICP_BPS_NUM_IMAGES; i++)
+		KUNIT_EXPECT_EQ(test, b->image[i].released, 1);
+	KUNIT_EXPECT_EQ(test, ctx->responder_error, 0);
+}
+
+/* Without proof that the engine stopped, its buffers stay owned as before. */
+static void icp_recover_unconfirmed(struct kunit *test, bool cpu, bool reset, bool power)
+{
+	struct icp_session_test_context *ctx = icp_process_test_init(test);
+	struct icp_ipe_session *session, *next;
+	struct icp_ipe_process_status status = {};
+	struct icp_ipe_requirements requirements;
+	struct icp_recover_test *t;
+
+	t = icp_recover_test_init(test, ctx);
+	if (!t)
+		return;
+	if (cpu)
+		kunit_activate_static_stub(test, icp_halt_disable_cpu, icp_test_cpu_stays_on);
+	if (reset)
+		t->reset_error = -ETIMEDOUT;
+	if (power) {
+		pm_runtime_enable(t->pd_devs[2]);
+		t->entries[1].runtime_enabled = true;
+		KUNIT_ASSERT_EQ(test, pm_runtime_resume_and_get(t->pd_devs[2]), 0);
+	}
+	KUNIT_ASSERT_EQ(test, icp_initialize(&ctx->icp), 0);
+	KUNIT_ASSERT_EQ(test, icp_ipe_session_create(ctx->icp.dev, &session), 0);
+	KUNIT_ASSERT_EQ(test, icp_ipe_session_configure(session, &icp_process_test_config,
+		&requirements), 0);
+	ctx->fail_opcode = ICP_HFI_OP_IPE_FRAME_PROCESS;
+	ctx->failure = ICP_TEST_WATCHDOG;
+	KUNIT_EXPECT_EQ(test, icp_ipe_session_process(session, ctx->image[0].caller,
+		ctx->image[1].caller, ctx->frame_request, &status), -EIO);
+	KUNIT_EXPECT_TRUE(test, status.dma_retained);
+	KUNIT_EXPECT_TRUE(test, status.dma_uncertain);
+	KUNIT_EXPECT_TRUE(test, ctx->icp.wedged);
+	KUNIT_EXPECT_EQ(test, ctx->work_frees, 0);
+	KUNIT_EXPECT_EQ(test, ctx->image[0].detached, 0);
+	KUNIT_EXPECT_NE(test, icp_ipe_session_create(ctx->icp.dev, &next), 0);
+	KUNIT_EXPECT_NE(test, icp_ipe_session_destroy(session), 0);
+	KUNIT_EXPECT_EQ(test, ctx->work_frees, 0);
+	KUNIT_EXPECT_EQ(test, t->boots, 0);
+	KUNIT_EXPECT_EQ(test, ctx->responder_error, 0);
+}
+
+static void icp_recover_cpu_stuck_keeps_buffers(struct kunit *test)
+{
+	icp_recover_unconfirmed(test, true, false, false);
+}
+
+static void icp_recover_reset_failure_keeps_buffers(struct kunit *test)
+{
+	icp_recover_unconfirmed(test, false, true, false);
+}
+
+static void icp_recover_powered_engine_keeps_buffers(struct kunit *test)
+{
+	icp_recover_unconfirmed(test, false, false, true);
+}
+
+/* The firmware dies between frames: the next open ends the old sessions and boots. */
+static void icp_recover_idle_at_next_open(struct kunit *test)
+{
+	struct icp_session_test_context *ctx = icp_session_test_init(test);
+	struct icp_ipe_requirements requirements;
+	struct icp_ipe_session *old, *next;
+	struct icp_recover_test *t;
+
+	t = icp_recover_test_init(test, ctx);
+	if (!t)
+		return;
+	KUNIT_ASSERT_EQ(test, icp_initialize(&ctx->icp), 0);
+	KUNIT_ASSERT_EQ(test, icp_ipe_session_create(ctx->icp.dev, &old), 0);
+	KUNIT_ASSERT_EQ(test, icp_ipe_session_configure(old, &icp_session_test_config,
+							&requirements), 0);
+	icp_fail(&ctx->icp, -EIO);
+	/* While somebody else holds the device it cannot collapse. */
+	pm_runtime_get_noresume(ctx->icp.dev);
+	KUNIT_EXPECT_EQ(test, icp_ipe_session_create(ctx->icp.dev, &next), -EIO);
+	KUNIT_EXPECT_EQ(test, t->boots, 0);
+	KUNIT_EXPECT_EQ(test, ctx->releases, 0);
+	KUNIT_EXPECT_FALSE(test, ctx->icp.wedged);
+	pm_runtime_put_noidle(ctx->icp.dev);
+	KUNIT_ASSERT_EQ(test, icp_ipe_session_create(ctx->icp.dev, &next), 0);
+	KUNIT_EXPECT_EQ(test, t->boots, 1);
+	KUNIT_EXPECT_EQ(test, t->resets[0], 1);
+	KUNIT_EXPECT_EQ(test, t->resets[1], 1);
+	KUNIT_EXPECT_TRUE(test, old->dead);
+	KUNIT_EXPECT_EQ(test, ctx->releases, 1);
+	KUNIT_EXPECT_EQ(test, icp_ipe_session_destroy(old), 0);
+	KUNIT_EXPECT_FALSE(test, next->dead);
+	KUNIT_EXPECT_EQ(test, icp_ipe_session_destroy(next), 0);
+	KUNIT_EXPECT_EQ(test, kref_read(&ctx->icp.reference), 1);
+	KUNIT_EXPECT_EQ(test, ctx->responder_error, 0);
+}
+
 static struct kunit_case icp_dispatch_cases[] = {
 	KUNIT_CASE(icp_ipe_rate_levels),
 	KUNIT_CASE(icp_halt_wfi_withdraws_after_disable),
-	KUNIT_CASE(icp_halt_initial_wfi_timeout_retains_owner),
+	KUNIT_CASE(icp_halt_without_wfi_disables_cpu),
 	KUNIT_CASE(icp_halt_stuck_control_retains_owner),
 	KUNIT_CASE(icp_halt_already_stopped_is_unchanged),
 	KUNIT_CASE(icp_boot_publishes_after_cpu_start),
@@ -2159,6 +2487,14 @@ static struct kunit_case icp_dispatch_cases[] = {
 	KUNIT_CASE(icp_process_full_ring_does_not_publish_frame),
 	KUNIT_CASE(icp_process_completed_frame_unmap_failure),
 	KUNIT_CASE(icp_cold_domains_follow_genpd_state),
+	KUNIT_CASE(icp_recover_ipe_error_reply),
+	KUNIT_CASE(icp_recover_ipe_timeout),
+	KUNIT_CASE(icp_recover_ipe_watchdog),
+	KUNIT_CASE(icp_recover_bps_watchdog),
+	KUNIT_CASE(icp_recover_cpu_stuck_keeps_buffers),
+	KUNIT_CASE(icp_recover_reset_failure_keeps_buffers),
+	KUNIT_CASE(icp_recover_powered_engine_keeps_buffers),
+	KUNIT_CASE(icp_recover_idle_at_next_open),
 	{}
 };
 

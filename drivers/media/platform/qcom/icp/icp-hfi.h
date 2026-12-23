@@ -47,6 +47,7 @@
 #define ICP_HFI_PC_IPE0			0x00010000
 #define ICP_HFI_PC_IPE1			0x00020000
 #define ICP_HFI_PROP_FW_DUMP_CFG	0x8
+#define ICP_HFI_FW_DUMP_DISABLED	0x0
 #define ICP_HFI_FW_DUMP_ON_FAILURE	0x1
 
 /* Async opcodes. */

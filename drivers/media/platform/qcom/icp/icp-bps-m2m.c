@@ -338,11 +338,16 @@ static void icp_bps_work(struct work_struct *work)
 	if (!ret)
 		ret = icp_bps_session_process(ctx->session, images, &ctx->job_params,
 					      ctx->sequence + 1, &status);
-	if (ret)
+	if (ret) {
 		dev_err_ratelimited(m2m->provider, "BPS frame %u failed: %d\n",
 				    ctx->sequence, ret);
-	else
+		/* The session may have ended with the firmware: the next job opens a new one. */
+		if (ctx->session)
+			icp_ipe_session_destroy(ctx->session);
+		ctx->session = NULL;
+	} else {
 		state = VB2_BUF_STATE_DONE;
+	}
 	v4l2_m2m_buf_copy_metadata(src, dst);
 	src->sequence = ctx->sequence;
 	dst->sequence = ctx->sequence++;
