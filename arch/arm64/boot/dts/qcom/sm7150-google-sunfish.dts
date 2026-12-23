@@ -446,6 +446,214 @@
 			};
 		};
 	};
+
+	thermal-zones {
+		charge-thermal {
+			thermal-sensors = <&pm6150l_adc_tm 1>;
+
+			trips {
+				trip-point0 {
+					temperature = <125000>;
+					hysteresis = <1000>;
+					type = "passive";
+				};
+			};
+		};
+
+		/* Stock turns the USB input off here and on again below 50 C. */
+		conn-thermal {
+			thermal-sensors = <&pm6150l_adc_tm 0>;
+
+			trips {
+				trip-point0 {
+					temperature = <60000>;
+					hysteresis = <10000>;
+					type = "passive";
+				};
+			};
+		};
+
+		rf-pa0-thermal {
+			thermal-sensors = <&pm6150_adc_tm 1>;
+
+			trips {
+				trip-point0 {
+					temperature = <125000>;
+					hysteresis = <1000>;
+					type = "passive";
+				};
+			};
+		};
+
+		rf-pa1-thermal {
+			thermal-sensors = <&pm6150_adc_tm 2>;
+
+			trips {
+				trip-point0 {
+					temperature = <125000>;
+					hysteresis = <1000>;
+					type = "passive";
+				};
+			};
+		};
+
+		/*
+		 * Phone surface temperature. The steps are those of the stock
+		 * thermal-engine: CPU6/7 1708.8 MHz at 43 C, 1324.8 MHz and GPU
+		 * 565 MHz at 45 C, CPU0-5 1248 MHz at 48 C, 1017.6 / 1094.4 /
+		 * 430 MHz at 49 C, 768 / 806.4 / 267 MHz at 50 C. Stock shuts
+		 * the phone down at 58 C.
+		 */
+		skin-thermal {
+			polling-delay-passive = <1000>;
+
+			thermal-sensors = <&pm6150l_adc_tm 3>;
+
+			trips {
+				skin_alert0: trip-point0 {
+					temperature = <43000>;
+					hysteresis = <1000>;
+					type = "passive";
+				};
+
+				skin_alert1: trip-point1 {
+					temperature = <45000>;
+					hysteresis = <1000>;
+					type = "passive";
+				};
+
+				skin_alert2: trip-point2 {
+					temperature = <48000>;
+					hysteresis = <1000>;
+					type = "passive";
+				};
+
+				skin_alert3: trip-point3 {
+					temperature = <49000>;
+					hysteresis = <1000>;
+					type = "passive";
+				};
+
+				skin_alert4: trip-point4 {
+					temperature = <50000>;
+					hysteresis = <1000>;
+					type = "passive";
+				};
+
+				skin-crit {
+					temperature = <58000>;
+					hysteresis = <1000>;
+					type = "critical";
+				};
+			};
+
+			cooling-maps {
+				map0 {
+					trip = <&skin_alert0>;
+					cooling-device = <&cpu6 4 4>,
+									 <&cpu7 4 4>;
+				};
+
+				map1 {
+					trip = <&skin_alert1>;
+					cooling-device = <&cpu6 6 6>,
+									 <&cpu7 6 6>;
+				};
+
+				map2 {
+					trip = <&skin_alert1>;
+					cooling-device = <&gpu 2 2>;
+				};
+
+				map3 {
+					trip = <&skin_alert2>;
+					cooling-device = <&cpu0 5 5>,
+									 <&cpu1 5 5>,
+									 <&cpu2 5 5>,
+									 <&cpu3 5 5>,
+									 <&cpu4 5 5>,
+									 <&cpu5 5 5>;
+				};
+
+				map4 {
+					trip = <&skin_alert2>;
+					cooling-device = <&cpu6 6 6>,
+									 <&cpu7 6 6>;
+				};
+
+				map5 {
+					trip = <&skin_alert2>;
+					cooling-device = <&gpu 2 2>;
+				};
+
+				map6 {
+					trip = <&skin_alert3>;
+					cooling-device = <&cpu0 6 6>,
+									 <&cpu1 6 6>,
+									 <&cpu2 6 6>,
+									 <&cpu3 6 6>,
+									 <&cpu4 6 6>,
+									 <&cpu5 6 6>;
+				};
+
+				map7 {
+					trip = <&skin_alert3>;
+					cooling-device = <&cpu6 8 8>,
+									 <&cpu7 8 8>;
+				};
+
+				map8 {
+					trip = <&skin_alert3>;
+					cooling-device = <&gpu 3 3>;
+				};
+
+				map9 {
+					trip = <&skin_alert4>;
+					cooling-device = <&cpu0 7 7>,
+									 <&cpu1 7 7>,
+									 <&cpu2 7 7>,
+									 <&cpu3 7 7>,
+									 <&cpu4 7 7>,
+									 <&cpu5 7 7>;
+				};
+
+				map10 {
+					trip = <&skin_alert4>;
+					cooling-device = <&cpu6 10 10>,
+									 <&cpu7 10 10>;
+				};
+
+				map11 {
+					trip = <&skin_alert4>;
+					cooling-device = <&gpu 5 5>;
+				};
+			};
+		};
+
+		wifi-thermal {
+			thermal-sensors = <&pm6150l_adc_tm 2>;
+
+			trips {
+				trip-point0 {
+					temperature = <125000>;
+					hysteresis = <1000>;
+					type = "passive";
+				};
+			};
+		};
+
+		xo-thermal {
+			thermal-sensors = <&pm6150_adc_tm 0>;
+
+			trips {
+				trip-point0 {
+					temperature = <125000>;
+					hysteresis = <1000>;
+					type = "passive";
+				};
+			};
+		};
+	};
 };
 
 &apps_rsc {
@@ -1332,6 +1540,57 @@
 	firmware-name = "qcom/sm7150/google/sunfish/npu.mdt";
 };
 
+&pm6150_adc {
+	channel@4c {
+		reg = <ADC5_XO_THERM_100K_PU>;
+		label = "xo_therm";
+		qcom,ratiometric;
+		qcom,hw-settle-time = <200>;
+		qcom,pre-scaling = <1 1>;
+	};
+
+	channel@4e {
+		reg = <ADC5_AMUX_THM2_100K_PU>;
+		label = "rf_pa0_therm";
+		qcom,ratiometric;
+		qcom,hw-settle-time = <200>;
+		qcom,pre-scaling = <1 1>;
+	};
+
+	channel@4f {
+		reg = <ADC5_AMUX_THM3_100K_PU>;
+		label = "rf_pa1_therm";
+		qcom,ratiometric;
+		qcom,hw-settle-time = <200>;
+		qcom,pre-scaling = <1 1>;
+	};
+};
+
+&pm6150_adc_tm {
+	status = "okay";
+
+	xo-therm@0 {
+		reg = <0>;
+		io-channels = <&pm6150_adc ADC5_XO_THERM_100K_PU>;
+		qcom,ratiometric;
+		qcom,hw-settle-time-us = <200>;
+	};
+
+	rf-pa0-therm@1 {
+		reg = <1>;
+		io-channels = <&pm6150_adc ADC5_AMUX_THM2_100K_PU>;
+		qcom,ratiometric;
+		qcom,hw-settle-time-us = <200>;
+	};
+
+	rf-pa1-therm@2 {
+		reg = <2>;
+		io-channels = <&pm6150_adc ADC5_AMUX_THM3_100K_PU>;
+		qcom,ratiometric;
+		qcom,hw-settle-time-us = <200>;
+	};
+};
+
 &pm6150_charger {
 	monitored-battery = <&battery>;
 	/*
@@ -1480,6 +1739,75 @@
 	status = "okay";
 };
 
+&pm6150l_adc {
+	pinctrl-0 = <&skin_therm_default>;
+	pinctrl-names = "default";
+
+	channel@4d {
+		reg = <ADC5_AMUX_THM1_100K_PU>;
+		label = "conn_therm";
+		qcom,ratiometric;
+		qcom,hw-settle-time = <200>;
+		qcom,pre-scaling = <1 1>;
+	};
+
+	channel@4e {
+		reg = <ADC5_AMUX_THM2_100K_PU>;
+		label = "charge_therm";
+		qcom,ratiometric;
+		qcom,hw-settle-time = <200>;
+		qcom,pre-scaling = <1 1>;
+	};
+
+	channel@4f {
+		reg = <ADC5_AMUX_THM3_100K_PU>;
+		label = "wifi_therm";
+		qcom,ratiometric;
+		qcom,hw-settle-time = <200>;
+		qcom,pre-scaling = <1 1>;
+	};
+
+	channel@55 {
+		reg = <ADC5_GPIO4_100K_PU>;
+		label = "skin_therm";
+		qcom,ratiometric;
+		qcom,hw-settle-time = <200>;
+		qcom,pre-scaling = <1 1>;
+	};
+};
+
+&pm6150l_adc_tm {
+	status = "okay";
+
+	conn-therm@0 {
+		reg = <0>;
+		io-channels = <&pm6150l_adc ADC5_AMUX_THM1_100K_PU>;
+		qcom,ratiometric;
+		qcom,hw-settle-time-us = <200>;
+	};
+
+	charge-therm@1 {
+		reg = <1>;
+		io-channels = <&pm6150l_adc ADC5_AMUX_THM2_100K_PU>;
+		qcom,ratiometric;
+		qcom,hw-settle-time-us = <200>;
+	};
+
+	wifi-therm@2 {
+		reg = <2>;
+		io-channels = <&pm6150l_adc ADC5_AMUX_THM3_100K_PU>;
+		qcom,ratiometric;
+		qcom,hw-settle-time-us = <200>;
+	};
+
+	skin-therm@3 {
+		reg = <3>;
+		io-channels = <&pm6150l_adc ADC5_GPIO4_100K_PU>;
+		qcom,ratiometric;
+		qcom,hw-settle-time-us = <200>;
+	};
+};
+
 &pm6150l_flash {
 	status = "okay";
 
@@ -1509,6 +1837,12 @@
 		bias-disable;
 		output-low;
 		power-source = <1>;
+	};
+
+	skin_therm_default: skin-therm-default-state {
+		pins = "gpio10";
+		function = PMIC_GPIO_FUNC_NORMAL;
+		bias-high-impedance;
 	};
 
 	/* Enable line for camera_ldo, the rear focus-coil (cam_vaf) rail. */
