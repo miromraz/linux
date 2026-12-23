@@ -223,6 +223,53 @@ int icp_a5_load_elf(void *dst, size_t dst_size, const u8 *elf, size_t size)
 }
 
 /*
+ * BPS replies (A52 firmware): header, then status and, for CONFIG_IO, the CDM
+ * work buffer size. Only those two words are consumed; the replay that ran the
+ * captured stock job accepted the same.
+ */
+static int icp_hfi_match_bps_response(const u8 *data, size_t size, u32 type, u32 opcode,
+				      u64 cookie1, u64 cookie2,
+				      struct icp_hfi_session_result *result)
+{
+	bool indirect = opcode == ICP_HFI_OP_BPS_CONFIG_IO ||
+			opcode == ICP_HFI_OP_BPS_FRAME_PROCESS;
+	bool abort = opcode == ICP_HFI_OP_BPS_ABORT;
+	bool done = abort || opcode == ICP_HFI_OP_BPS_DESTROY;
+	const size_t header = sizeof(struct icp_hfi_async_ack);
+	struct icp_hfi_session_result value = {};
+	u32 error;
+
+	if (type != (indirect ? ICP_HFI_MSG_IPEBPS_ASYNC_INDIRECT_ACK :
+				ICP_HFI_MSG_IPEBPS_ASYNC_DIRECT_ACK))
+		return -EINVAL;
+	if (size < sizeof(struct icp_hfi_pkt_hdr) || size > U32_MAX ||
+	    size % 4 || get_unaligned_le32(data) != size)
+		return -EPROTO;
+	if (get_unaligned_le32(data + 4) != type)
+		return -EAGAIN;
+	if (size < header)
+		return -EPROTO;
+	if (get_unaligned_le32(data + 8) != opcode ||
+	    get_unaligned_le64(data + 12) != cookie1 ||
+	    get_unaligned_le64(data + 20) != cookie2)
+		return -EAGAIN;
+	error = get_unaligned_le32(data + 28);
+	if (error && (!abort || error != ICP_HFI_ERR_ABORTED))
+		return -EREMOTEIO;
+	if (!done) {
+		if (size < header + (opcode == ICP_HFI_OP_BPS_CONFIG_IO ? 8 : 4))
+			return -EPROTO;
+		if (get_unaligned_le32(data + header))
+			return -EREMOTEIO;
+		if (opcode == ICP_HFI_OP_BPS_CONFIG_IO)
+			value.cdm_size = get_unaligned_le32(data + header + 4);
+	}
+	if (result)
+		*result = value;
+	return 0;
+}
+
+/*
  * Match both opaque host arguments before accepting a session result. Pixel's
  * CONFIG_IO result is nested after a command status, not at the ACK payload's
  * first word. MEM_MAP and MEM_UNMAP allocate a payload without writing it;
@@ -241,6 +288,9 @@ int icp_hfi_match_session_response(const void *buf, size_t size, u32 type,
 
 	if (!result || !cookie1 || !cookie2)
 		return -EINVAL;
+	if (opcode >= ICP_HFI_OP_BPS_CONFIG_IO && opcode <= ICP_HFI_OP_BPS_DESTROY)
+		return icp_hfi_match_bps_response(data, size, type, opcode, cookie1,
+						  cookie2, result);
 	if (type == ICP_HFI_MSG_IPEBPS_CREATE_HANDLE_ACK) {
 		if (opcode)
 			return -EINVAL;
