@@ -12,10 +12,12 @@
 #include <linux/cleanup.h>
 #include <linux/delay.h>
 #include <linux/module.h>
+#include <linux/nvmem-consumer.h>
 #include <linux/platform_device.h>
 #include <linux/property.h>
 #include <linux/regmap.h>
 #include <linux/types.h>
+#include <linux/units.h>
 
 #include <linux/iio/iio.h>
 
@@ -64,6 +66,15 @@
 #define MT6351_TOP_CKHWEN_CON0		0x0282
 #define MT6351_AUXADC_CK_PDN_HWEN	BIT(3)
 #define MT6351_AUXADC_SMPS_CK_PDN_HWEN	BIT(4)
+
+/* MT6351 die temperature calibration, eFuse words 0 (low half) and 1 */
+#define MT6351_TS_CALI_EN		BIT(0)
+#define MT6351_TS_DEGC_CALI		GENMASK(6, 1)
+#define MT6351_TS_O_VTS			GENMASK(19, 7)
+#define MT6351_TS_O_SLOPE_SIGN		BIT(20)
+#define MT6351_TS_O_SLOPE		GENMASK(26, 21)
+#define MT6351_TS_ID			BIT(27)
+#define MT6351_TS_SLOPE_UV		1598	/* per degree Celsius */
 
 #define MT6363_EXT_CHAN_MASK		GENMASK(2, 0)
 #define MT6363_EXT_PURES_MASK		GENMASK(4, 3)
@@ -124,6 +135,9 @@ enum mtk_pmic_auxadc_channels {
  * @chip_info:     PMIC specific chip info
  * @lock:          Mutex to serialize AUXADC reading vs configuration
  * @timed_out:     Signals whether the last read timed out
+ * @temp_offset:   Offset of the die temperature channel, in ADC codes
+ * @temp_slope_uV: Voltage drop of the die temperature sensor per degree
+ *                 Celsius; zero if the channel is not converted
  */
 struct mt6359_auxadc {
 	struct device *dev;
@@ -131,6 +145,8 @@ struct mt6359_auxadc {
 	const struct mtk_pmic_auxadc_info *chip_info;
 	struct mutex lock;
 	bool timed_out;
+	int temp_offset;
+	int temp_slope_uV;
 };
 
 /**
@@ -233,7 +249,24 @@ static const struct iio_chan_spec mt6351_auxadc_channels[] = {
 	MTK_PMIC_IIO_CHAN(MT6351, isense, ISENSE, 25, 15, IIO_CURRENT),
 	MTK_PMIC_IIO_CHAN(MT6351, cdt_v, VCDT, 2, 12, IIO_VOLTAGE),
 	MTK_PMIC_IIO_CHAN(MT6351, batt_temp, BAT_TEMP, 3, 12, IIO_TEMP),
-	MTK_PMIC_IIO_CHAN(MT6351, chip_temp, CHIP_TEMP, 4, 12, IIO_TEMP),
+	{
+		/* Unlike the other channels this one has an offset */
+		.type = IIO_TEMP,
+		.channel = MT6351_AUXADC_CHIP_TEMP,
+		.address = 4,
+		.scan_index = PMIC_AUXADC_CHAN_CHIP_TEMP,
+		.datasheet_name = "chip_temp",
+		.scan_type = {
+			.sign = 'u',
+			.realbits = 12,
+			.storagebits = 16,
+			.endianness = IIO_CPU
+		},
+		.indexed = 1,
+		.info_mask_separate = BIT(IIO_CHAN_INFO_RAW) |
+				      BIT(IIO_CHAN_INFO_SCALE) |
+				      BIT(IIO_CHAN_INFO_OFFSET)
+	},
 	MTK_PMIC_IIO_CHAN(MT6351, acc_det, ACCDET, 5, 12, IIO_VOLTAGE),
 	MTK_PMIC_IIO_CHAN(MT6351, tsx_temp, TSX_TEMP, 18, 15, IIO_TEMP),
 	MTK_PMIC_IIO_CHAN(MT6351, bif_v, VBIF, 11, 12, IIO_VOLTAGE),
@@ -256,10 +289,64 @@ static const u16 mt6351_auxadc_regs[] = {
 	[PMIC_AUXADC_RQST0]	= 0x0e96,
 };
 
+/*
+ * The die temperature sensor is a diode: its voltage falls linearly with the
+ * temperature. Factory calibration stores the ADC code at one temperature and
+ * a correction of the slope. The arithmetic, including the factor of ten that
+ * only the intercept applies to the slope correction, follows
+ * mtktspmic_cali_prepare2() in the vendor kernel.
+ */
+static int mt6351_auxadc_init_temp(struct mt6359_auxadc *adc_dev)
+{
+	u32 cali = 0, degc_cali, o_vts;
+	int ret, o_slope, vbe_mV;
+	s64 intercept;
+
+	ret = nvmem_cell_read_u32(adc_dev->dev, "calibration-data", &cali);
+	if (ret == -EPROBE_DEFER)
+		return ret;
+	if (ret && ret != -ENOENT)
+		dev_warn(adc_dev->dev, "Cannot read temperature calibration: %d\n", ret);
+
+	if (cali & MT6351_TS_CALI_EN) {
+		degc_cali = FIELD_GET(MT6351_TS_DEGC_CALI, cali);
+		o_vts = FIELD_GET(MT6351_TS_O_VTS, cali);
+		o_slope = FIELD_GET(MT6351_TS_O_SLOPE, cali);
+		if (cali & MT6351_TS_O_SLOPE_SIGN)
+			o_slope = -o_slope;
+		if (!(cali & MT6351_TS_ID))
+			o_slope = 0;
+	} else {
+		degc_cali = 50;
+		o_vts = 1600;
+		o_slope = 0;
+	}
+
+	/* The calibration temperature is in units of half a degree. */
+	if (degc_cali < 38 || degc_cali > 60)
+		degc_cali = 53;
+
+	/* Temperature at 0 V, in millidegrees Celsius */
+	vbe_mV = o_vts * adc_dev->chip_info->vref_mV / 4096;
+	intercept = div_s64((s64)vbe_mV * MICRO, MT6351_TS_SLOPE_UV + o_slope * 10);
+	intercept += degc_cali * 500;
+
+	/* Undo the scale that mt6359_auxadc_read_raw() returns. */
+	adc_dev->temp_slope_uV = MT6351_TS_SLOPE_UV + o_slope;
+	adc_dev->temp_offset = -div_s64(intercept * adc_dev->temp_slope_uV * 4096,
+					adc_dev->chip_info->vref_mV * MICRO);
+
+	return 0;
+}
+
 static int mt6351_auxadc_init(struct mt6359_auxadc *adc_dev)
 {
 	struct regmap *regmap = adc_dev->regmap;
 	int ret;
+
+	ret = mt6351_auxadc_init_temp(adc_dev);
+	if (ret)
+		return ret;
 
 	/* Enable the AUXADC clock rather than relying on the bootloader. */
 	ret = regmap_set_bits(regmap, MT6351_AUXADC_CON0, MT6351_AUXADC_CK_AON);
@@ -856,6 +943,19 @@ static int mt6359_auxadc_read_raw(struct iio_dev *indio_dev,
 	const struct mtk_pmic_auxadc_info *cinfo = adc_dev->chip_info;
 	const struct mtk_pmic_auxadc_chan *desc = &cinfo->desc[chan->scan_index];
 	int ret;
+
+	if (mask == IIO_CHAN_INFO_OFFSET) {
+		*val = adc_dev->temp_offset;
+		return IIO_VAL_INT;
+	}
+
+	if (mask == IIO_CHAN_INFO_SCALE &&
+	    chan->scan_index == PMIC_AUXADC_CHAN_CHIP_TEMP && adc_dev->temp_slope_uV) {
+		/* Millidegrees Celsius per code; the voltage falls with temperature. */
+		*val = -(int)(cinfo->vref_mV * MICRO / 4096);
+		*val2 = adc_dev->temp_slope_uV;
+		return IIO_VAL_FRACTIONAL;
+	}
 
 	if (mask == IIO_CHAN_INFO_SCALE) {
 		/*
