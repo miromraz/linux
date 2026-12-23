@@ -8,6 +8,7 @@
 #include <linux/slab.h>
 #include <linux/interrupt.h>
 #include <linux/io.h>
+#include <linux/of.h>
 #include <linux/of_irq.h>
 #include <linux/platform_device.h>
 #include <linux/remoteproc/qcom_rproc.h>
@@ -553,6 +554,13 @@ static void sysmon_stop(struct rproc_subdev *subdev, bool crashed)
 	if (sysmon->ssctl_instance) {
 		if (!wait_for_completion_timeout(&sysmon->ssctl_comp, HZ / 2))
 			dev_err(sysmon->dev, "timeout waiting for ssctl service\n");
+	}
+
+	/* Sunfish CDSP faults in rcinit after accepting SSCTL shutdown. */
+	if (sysmon->ssctl_version &&
+	    of_device_is_compatible(sysmon->dev->of_node, "qcom,sm7150-cdsp-pas")) {
+		dev_dbg(sysmon->dev, "using SMP2P instead of SSCTL for CDSP shutdown\n");
+		return;
 	}
 
 	if (sysmon->ssctl_version)
