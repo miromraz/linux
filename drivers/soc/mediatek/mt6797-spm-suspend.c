@@ -13,6 +13,7 @@
  * include/spm_v2/mt_spm_reg_mt6797.h:28-346, 641-646.
  */
 
+#include <linux/bitfield.h>
 #include <linux/bits.h>
 #include <linux/cpu_pm.h>
 #include <linux/dma-mapping.h>
@@ -169,22 +170,65 @@
 #define MT6351_BUCK_VSRAM_PROC_CON4	0x6a8
 #define MT6351_BUCK_VSRAM_PROC_CON5	0x6aa
 #define MT6351_TOP_CON			0x204
+#define  RG_SRCLKEN_IN0_HW_MODE		BIT(4)
+#define  RG_SRCLKEN_IN1_HW_MODE		BIT(5)
 #define  RG_OSC_SEL_HW_MODE		BIT(6)
+#define MT6351_TOP_CKPDN_CON1		0x240
+#define  RG_RTC_75K_CK_PDN		BIT(2)
+#define  RG_RTCDET_CK_PDN		BIT(3)
+#define MT6351_TOP_CKPDN_CON2		0x246
+#define  RG_RTC_EOSC32_CK_PDN		BIT(13)
+#define  RG_TRIM_75K_CK_PDN		BIT(14)
+#define MT6351_TOP_CKSEL_CON2		0x26a
+#define  RG_SRCVOLTEN_MODE		BIT(4)
+#define  RG_VOWEN_MODE			BIT(7)
+/* MT6351 analog fields for light load, at the same place for every buck */
+#define MT6351_VSRAM_MD_ANA_CON2	0x47a
+#define MT6351_VSRAM_MD_ANA_CON4	0x47e
+#define MT6351_VSRAM_MD_ANA_CON5	0x480
+#define MT6351_VSRAM_MD_ANA_CON7	0x484
+#define MT6351_VMODEM_ANA_CON2		0x48e
+#define MT6351_VMODEM_ANA_CON4		0x492
+#define MT6351_VMODEM_ANA_CON5		0x494
+#define MT6351_VMODEM_ANA_CON7		0x498
+#define MT6351_VMD1_ANA_CON2		0x4a2
+#define MT6351_VMD1_ANA_CON4		0x4a6
+#define MT6351_VMD1_ANA_CON5		0x4a8
+#define MT6351_VMD1_ANA_CON7		0x4ac
+#define MT6351_VS1_ANA_CON2		0x4b6
+#define MT6351_VS2_ANA_CON2		0x4ca
+#define MT6351_VS2_ANA_CON4		0x4ce
+#define MT6351_VS2_ANA_CON5		0x4d0
+#define  ANA_PFMOC			GENMASK(8, 6)	/* CON2 */
+#define  ANA_NLIM_GATING		BIT(1)		/* CON4 */
+#define  ANA_PFM_RIP			GENMASK(6, 4)	/* CON5 */
+#define  ANA_VDIFF_ENLOWIQ		BIT(1)		/* CON7 */
 /* MT6351 buck CON1 / CON9 offsets from CON0 (spm_pmic_set_buck(), mt_spm.c:1852-1889) */
 #define MT6351_BUCK_CON1(con0)		((con0) + 0x2)
 #define  BUCK_VOSEL_SEL			GENMASK(5, 3)
+#define MT6351_BUCK_CON3(con0)		((con0) + 0x6)
+#define  BUCK_SFCHG_RATE		(GENMASK(14, 8) | GENMASK(6, 0))
+#define MT6351_BUCK_CON6(con0)		((con0) + 0xc)
 #define MT6351_BUCK_CON9(con0)		((con0) + 0x12)
+#define  BUCK_TRANS_TD			GENMASK(1, 0)
+#define  BUCK_TRANS_CTRL		GENMASK(5, 4)
 #define  BUCK_VSLEEP_EN			BIT(8)
 #define MT6351_BUCK_VCORE_CON0		0x600
 #define MT6351_BUCK_VGPU_CON0		0x614
+#define MT6351_BUCK_VMODEM_CON0		0x628
+#define MT6351_BUCK_VMD1_CON0		0x63c
+#define MT6351_BUCK_VSRAM_MD_CON0	0x650
 #define MT6351_BUCK_VS1_CON0		0x664
 #define MT6351_BUCK_VS2_CON0		0x678
-#define MT6351_BUCK_VSRAM_PROC_CON6	0x6ac
-#define MT6351_BUCK_VSRAM_PROC_CON9	0x6b2
+#define MT6351_BUCK_VSRAM_PROC_CON0	0x6a0
+#define  BUCK_VOSEL_CTRL		BIT(1)
 #define  VOSEL_SLEEP			GENMASK(6, 0)
 /* MT6351 LDO CON0 fields (spm_pmic_set_ldo(), mt_spm.c:1891-1925) */
+#define  LDO_EN				BIT(1)
 #define  LDO_MODE_CTRL			BIT(2)
+#define  LDO_ON_CTRL			BIT(3)
 #define  LDO_SRCLK_MODE_SEL		GENMASK(7, 5)
+#define  LDO_SRCLK_EN_SEL		GENMASK(13, 11)
 #define MT6351_LDO_VA18_CON0		0xa00
 #define MT6351_LDO_VUSB33_CON0		0xa16
 #define MT6351_LDO_VIO28_CON0		0xa34
@@ -198,55 +242,147 @@
 /* VOLT_TO_PMIC_VAL(), mt_spm_pmic_wrap.c:53 */
 #define MT6351_VSEL(uv)			DIV_ROUND_UP((uv) - 600000, 6250)
 
+/* Groups of PMIC settings, the bits of the pmic_sleep parameter */
+#define PMIC_SLEEP_PINS			BIT(0)
+#define PMIC_SLEEP_CLOCKS		BIT(1)
+#define PMIC_SLEEP_LDOS			BIT(2)
+#define PMIC_SLEEP_BUCKS		BIT(3)
+#define PMIC_SLEEP_VCORE		BIT(4)
+#define PMIC_SLEEP_MODEM		BIT(5)
+#define PMIC_SLEEP_VA10_OFF		BIT(6)
+#define PMIC_SLEEP_VSRAM		BIT(7)
+
 struct spm_pmic_bits {
-	u16 reg, mask, val;
+	u16 reg, mask, val, group;
 };
 
+#define LDO_LOW_POWER_MASK		(LDO_MODE_CTRL | LDO_SRCLK_MODE_SEL)
+/* How a buck moves between its normal and its sleep voltage */
+#define BUCK_SFCHG_STOCK		0x0411
+#define BUCK_TRANS_MASK			(BUCK_TRANS_TD | BUCK_TRANS_CTRL)
+#define BUCK_TRANS_STOCK		0x13
+
 /*
- * spm_pmic_power_mode(PMIC_PWR_SUSPEND) on MT6797 (mt_spm.c:2202-2291, called
- * from spm_suspend_pre_process(), mt_spm_sleep.c:492): the VCORE sleep voltage
- * of spm_vcore_overtemp_ctrl()'s usual 0.7 V branch (mt_spm.c:1962-1981), then
- * the VCORE, VS1, VS2 and VGPU bucks (:2253, :2260-2261, :2271) and the VUSB33,
- * VIO28, VLDO28, VIO18, VA18 and VA10 LDOs (:2276-2281) on SRCLKEN0 sleep
- * control, and the PMIC oscillator in hardware mode (:2273, :2004-2009).
- * Differences: the buck/LDO enable bits (EN_CTRL, EN, ON_CTRL) are left to
- * their regulator drivers instead of forcing the rails on, the raw VA10_CON0 =
- * 0x020e write (:2286) is left out (its bits are not decoded), and everything
- * is restored after the sleep (the vendor never restores it).
+ * The sleep settings of the stock kernel. It writes most of them once at boot,
+ * in PMIC_INIT_SETTING_V1() (drivers/misc/mediatek/power/mt6797/
+ * pmic_initial_setting.c, "init" below), and the others before every suspend,
+ * in spm_pmic_power_mode(PMIC_PWR_SUSPEND) (mt_spm.c:2202-2291, "spm" below).
+ * Here all of them are only in place during the suspend.
+ *
+ * Nothing in this table changes a voltage as long as SRCLKEN0 is high, and
+ * SRCLKEN0 is only low while the 26 MHz clock is off. The voltages in sleep:
+ *
+ * - VCORE 0.7 V, what the vendor uses unless the chip is at a moderate
+ *   temperature (0.6 V then), spm_vcore_overtemp_ctrl(), mt_spm.c:1953-1981.
+ * - VMODEM, VMD1 and VSRAM_MD 0.6 V, the lowest step of these bucks. They only
+ *   use it if the modem firmware selects the hardware mode (VOSEL_CTRL).
+ * - VSRAM_PROC 0.7 V, only with the CPU cluster powered down.
+ * - VS1, VS2, VIO18, VIO28, VA18, VLDO28 and VUSB33 keep their voltage and
+ *   change to a mode with a lower quiescent current.
+ * - VDRAM, which the vendor also leaves alone here, is not touched.
+ *
+ * The enable bits stay with the regulator drivers, while the vendor forces
+ * every rail on that it touches here. VA18 and VUSB33 are the exception: out
+ * of reset they are on through ON_CTRL with a pin selection that is not
+ * documented, so nobody knows what they do once the pins count.
  */
 static const struct spm_pmic_bits spm_pmic_sleep[] = {
-	{ MT6351_BUCK_VCORE_CON6, VOSEL_SLEEP, MT6351_VCORE_VOSEL_SLEEP_0P7 },
-	{ MT6351_SMPS_ANA_CON9, RG_VCORE_VSLEEP_SEL, 0 },
-	{ MT6351_BUCK_CON9(MT6351_BUCK_VCORE_CON0), BUCK_VSLEEP_EN, BUCK_VSLEEP_EN },
-	{ MT6351_BUCK_CON1(MT6351_BUCK_VCORE_CON0), BUCK_VOSEL_SEL, 0 },
-	{ MT6351_BUCK_CON9(MT6351_BUCK_VS1_CON0), BUCK_VSLEEP_EN, BUCK_VSLEEP_EN },
-	{ MT6351_BUCK_CON1(MT6351_BUCK_VS1_CON0), BUCK_VOSEL_SEL, 0 },
-	{ MT6351_BUCK_CON9(MT6351_BUCK_VS2_CON0), BUCK_VSLEEP_EN, BUCK_VSLEEP_EN },
-	{ MT6351_BUCK_CON1(MT6351_BUCK_VS2_CON0), BUCK_VOSEL_SEL, 0 },
-	{ MT6351_BUCK_CON9(MT6351_BUCK_VGPU_CON0), BUCK_VSLEEP_EN, BUCK_VSLEEP_EN },
-	{ MT6351_BUCK_CON1(MT6351_BUCK_VGPU_CON0), BUCK_VOSEL_SEL, 0 },
-	{ MT6351_TOP_CON, RG_OSC_SEL_HW_MODE, RG_OSC_SEL_HW_MODE },
-	{ MT6351_LDO_VUSB33_CON0, LDO_MODE_CTRL | LDO_SRCLK_MODE_SEL, LDO_MODE_CTRL },
-	{ MT6351_LDO_VIO28_CON0, LDO_MODE_CTRL | LDO_SRCLK_MODE_SEL, LDO_MODE_CTRL },
-	{ MT6351_LDO_VLDO28_CON0, LDO_MODE_CTRL | LDO_SRCLK_MODE_SEL, LDO_MODE_CTRL },
-	{ MT6351_LDO_VIO18_CON0, LDO_MODE_CTRL | LDO_SRCLK_MODE_SEL, LDO_MODE_CTRL },
-	{ MT6351_LDO_VA18_CON0, LDO_MODE_CTRL | LDO_SRCLK_MODE_SEL, LDO_MODE_CTRL },
-	{ MT6351_LDO_VA10_CON0, LDO_MODE_CTRL | LDO_SRCLK_MODE_SEL, LDO_MODE_CTRL },
+	/* init:236-240 */
+	{ MT6351_TOP_CKPDN_CON1, RG_RTC_75K_CK_PDN | RG_RTCDET_CK_PDN,
+	  RG_RTC_75K_CK_PDN | RG_RTCDET_CK_PDN, PMIC_SLEEP_CLOCKS },
+	{ MT6351_TOP_CKPDN_CON2, RG_RTC_EOSC32_CK_PDN | RG_TRIM_75K_CK_PDN,
+	  RG_RTC_EOSC32_CK_PDN | RG_TRIM_75K_CK_PDN, PMIC_SLEEP_CLOCKS },
+
+	/* spm:2276-2281, init:352-353, 363-364, 370-371, 377-378, 386-387, 395-396 */
+	{ MT6351_LDO_VUSB33_CON0, LDO_LOW_POWER_MASK, LDO_MODE_CTRL, PMIC_SLEEP_LDOS },
+	{ MT6351_LDO_VIO28_CON0, LDO_LOW_POWER_MASK, LDO_MODE_CTRL, PMIC_SLEEP_LDOS },
+	{ MT6351_LDO_VLDO28_CON0, LDO_LOW_POWER_MASK, LDO_MODE_CTRL, PMIC_SLEEP_LDOS },
+	{ MT6351_LDO_VIO18_CON0, LDO_LOW_POWER_MASK, LDO_MODE_CTRL, PMIC_SLEEP_LDOS },
+	{ MT6351_LDO_VA18_CON0, LDO_LOW_POWER_MASK, LDO_MODE_CTRL, PMIC_SLEEP_LDOS },
+	{ MT6351_LDO_VA10_CON0, LDO_LOW_POWER_MASK, LDO_MODE_CTRL, PMIC_SLEEP_LDOS },
+
+	/* spm:2260-2271, init:322, 342-343; light load of VS1 and VS2 init:299-304 */
+	{ MT6351_BUCK_CON9(MT6351_BUCK_VS1_CON0), BUCK_VSLEEP_EN,
+	  BUCK_VSLEEP_EN, PMIC_SLEEP_BUCKS },
+	{ MT6351_BUCK_CON1(MT6351_BUCK_VS1_CON0), BUCK_VOSEL_SEL, 0, PMIC_SLEEP_BUCKS },
+	{ MT6351_BUCK_CON9(MT6351_BUCK_VS2_CON0), BUCK_VSLEEP_EN,
+	  BUCK_VSLEEP_EN, PMIC_SLEEP_BUCKS },
+	{ MT6351_BUCK_CON1(MT6351_BUCK_VS2_CON0), BUCK_VOSEL_SEL, 0, PMIC_SLEEP_BUCKS },
+	{ MT6351_BUCK_CON9(MT6351_BUCK_VGPU_CON0), BUCK_VSLEEP_EN,
+	  BUCK_VSLEEP_EN, PMIC_SLEEP_BUCKS },
+	{ MT6351_BUCK_CON1(MT6351_BUCK_VGPU_CON0), BUCK_VOSEL_SEL, 0, PMIC_SLEEP_BUCKS },
+	{ MT6351_VS1_ANA_CON2, ANA_PFMOC, FIELD_PREP_CONST(ANA_PFMOC, 6), PMIC_SLEEP_BUCKS },
+	{ MT6351_VS2_ANA_CON2, ANA_PFMOC, FIELD_PREP_CONST(ANA_PFMOC, 5), PMIC_SLEEP_BUCKS },
+	{ MT6351_VS2_ANA_CON4, ANA_NLIM_GATING, ANA_NLIM_GATING, PMIC_SLEEP_BUCKS },
+	{ MT6351_VS2_ANA_CON5, ANA_PFM_RIP, FIELD_PREP_CONST(ANA_PFM_RIP, 1), PMIC_SLEEP_BUCKS },
+
+	/* spm:1968-1970, 2253, init:316 */
+	{ MT6351_BUCK_VCORE_CON6, VOSEL_SLEEP, MT6351_VCORE_VOSEL_SLEEP_0P7, PMIC_SLEEP_VCORE },
+	{ MT6351_SMPS_ANA_CON9, RG_VCORE_VSLEEP_SEL, 0, PMIC_SLEEP_VCORE },
+	{ MT6351_BUCK_CON9(MT6351_BUCK_VCORE_CON0), BUCK_VSLEEP_EN,
+	  BUCK_VSLEEP_EN, PMIC_SLEEP_VCORE },
+	{ MT6351_BUCK_CON1(MT6351_BUCK_VCORE_CON0), BUCK_VOSEL_SEL, 0, PMIC_SLEEP_VCORE },
+
+	/* init:285-298, 323-341 */
+	{ MT6351_BUCK_CON3(MT6351_BUCK_VMODEM_CON0), BUCK_SFCHG_RATE,
+	  BUCK_SFCHG_STOCK, PMIC_SLEEP_MODEM },
+	{ MT6351_VMODEM_ANA_CON2, ANA_PFMOC, FIELD_PREP_CONST(ANA_PFMOC, 2), PMIC_SLEEP_MODEM },
+	{ MT6351_VMODEM_ANA_CON4, ANA_NLIM_GATING, ANA_NLIM_GATING, PMIC_SLEEP_MODEM },
+	{ MT6351_VMODEM_ANA_CON5, ANA_PFM_RIP, FIELD_PREP_CONST(ANA_PFM_RIP, 1), PMIC_SLEEP_MODEM },
+	{ MT6351_VMODEM_ANA_CON7, ANA_VDIFF_ENLOWIQ, ANA_VDIFF_ENLOWIQ, PMIC_SLEEP_MODEM },
+	{ MT6351_BUCK_CON6(MT6351_BUCK_VMODEM_CON0), VOSEL_SLEEP, 0, PMIC_SLEEP_MODEM },
+	{ MT6351_BUCK_CON9(MT6351_BUCK_VMODEM_CON0), BUCK_TRANS_MASK | BUCK_VSLEEP_EN,
+	  BUCK_TRANS_STOCK | BUCK_VSLEEP_EN, PMIC_SLEEP_MODEM },
+	{ MT6351_BUCK_CON3(MT6351_BUCK_VMD1_CON0), BUCK_SFCHG_RATE,
+	  BUCK_SFCHG_STOCK, PMIC_SLEEP_MODEM },
+	{ MT6351_VMD1_ANA_CON2, ANA_PFMOC, FIELD_PREP_CONST(ANA_PFMOC, 2), PMIC_SLEEP_MODEM },
+	{ MT6351_VMD1_ANA_CON4, ANA_NLIM_GATING, ANA_NLIM_GATING, PMIC_SLEEP_MODEM },
+	{ MT6351_VMD1_ANA_CON5, ANA_PFM_RIP, FIELD_PREP_CONST(ANA_PFM_RIP, 1), PMIC_SLEEP_MODEM },
+	{ MT6351_VMD1_ANA_CON7, ANA_VDIFF_ENLOWIQ, ANA_VDIFF_ENLOWIQ, PMIC_SLEEP_MODEM },
+	{ MT6351_BUCK_CON6(MT6351_BUCK_VMD1_CON0), VOSEL_SLEEP, 0, PMIC_SLEEP_MODEM },
+	{ MT6351_BUCK_CON9(MT6351_BUCK_VMD1_CON0), BUCK_TRANS_MASK | BUCK_VSLEEP_EN,
+	  BUCK_TRANS_STOCK | BUCK_VSLEEP_EN, PMIC_SLEEP_MODEM },
+	{ MT6351_BUCK_CON3(MT6351_BUCK_VSRAM_MD_CON0), BUCK_SFCHG_RATE,
+	  BUCK_SFCHG_STOCK, PMIC_SLEEP_MODEM },
+	{ MT6351_VSRAM_MD_ANA_CON2, ANA_PFMOC, FIELD_PREP_CONST(ANA_PFMOC, 2), PMIC_SLEEP_MODEM },
+	{ MT6351_VSRAM_MD_ANA_CON4, ANA_NLIM_GATING, ANA_NLIM_GATING, PMIC_SLEEP_MODEM },
+	{ MT6351_VSRAM_MD_ANA_CON5, ANA_PFM_RIP,
+	  FIELD_PREP_CONST(ANA_PFM_RIP, 1), PMIC_SLEEP_MODEM },
+	{ MT6351_VSRAM_MD_ANA_CON7, ANA_VDIFF_ENLOWIQ, ANA_VDIFF_ENLOWIQ, PMIC_SLEEP_MODEM },
+	{ MT6351_BUCK_CON6(MT6351_BUCK_VSRAM_MD_CON0), VOSEL_SLEEP, 0, PMIC_SLEEP_MODEM },
+	{ MT6351_BUCK_CON9(MT6351_BUCK_VSRAM_MD_CON0), BUCK_TRANS_MASK | BUCK_VSLEEP_EN,
+	  BUCK_TRANS_STOCK | BUCK_VSLEEP_EN, PMIC_SLEEP_MODEM },
+
+	/* spm:2286, 0x020e: VA10 is off while SRCLKEN0 is low */
+	{ MT6351_LDO_VA10_CON0, LDO_ON_CTRL | LDO_SRCLK_EN_SEL, LDO_ON_CTRL, PMIC_SLEEP_VA10_OFF },
+
+	/* spm:1986-2003, init:347-351, 441-444 */
+	{ MT6351_BUCK_CON3(MT6351_BUCK_VSRAM_PROC_CON0), BUCK_SFCHG_RATE,
+	  BUCK_SFCHG_STOCK, PMIC_SLEEP_VSRAM },
+	{ MT6351_BUCK_CON6(MT6351_BUCK_VSRAM_PROC_CON0), VOSEL_SLEEP, 0x10, PMIC_SLEEP_VSRAM },
+	{ MT6351_BUCK_CON9(MT6351_BUCK_VSRAM_PROC_CON0), BUCK_TRANS_MASK | BUCK_VSLEEP_EN,
+	  BUCK_TRANS_STOCK | BUCK_VSLEEP_EN, PMIC_SLEEP_VSRAM },
+	{ MT6351_BUCK_VSRAM_PROC_CON0, BUCK_VOSEL_CTRL, BUCK_VOSEL_CTRL, PMIC_SLEEP_VSRAM },
+	{ MT6351_LDO_VSRAM_PROC_CON0, LDO_LOW_POWER_MASK, LDO_MODE_CTRL, PMIC_SLEEP_VSRAM },
+
+	/* spm:2276, 2280 */
+	{ MT6351_LDO_VUSB33_CON0, LDO_ON_CTRL | LDO_EN, LDO_EN, PMIC_SLEEP_PINS },
+	{ MT6351_LDO_VA18_CON0, LDO_ON_CTRL | LDO_EN, LDO_EN, PMIC_SLEEP_PINS },
+
+	/*
+	 * init:226-228, 439-440, spm:2273. Out of reset the PMIC ignores the
+	 * SRCLKEN pins and takes them as high, so nothing above has an effect
+	 * without this. Last, when everything the pins act on is set up.
+	 */
+	{ MT6351_TOP_CKSEL_CON2, RG_SRCVOLTEN_MODE | RG_VOWEN_MODE,
+	  RG_SRCVOLTEN_MODE | RG_VOWEN_MODE, PMIC_SLEEP_PINS },
+	{ MT6351_TOP_CON, RG_SRCLKEN_IN0_HW_MODE | RG_OSC_SEL_HW_MODE,
+	  RG_SRCLKEN_IN0_HW_MODE | RG_OSC_SEL_HW_MODE, PMIC_SLEEP_PINS },
+	{ MT6351_TOP_CON, RG_SRCLKEN_IN1_HW_MODE, RG_SRCLKEN_IN1_HW_MODE, PMIC_SLEEP_MODEM },
 };
 
-/*
- * spm_pmic_set_vsram_proc_mode(PMIC_HW_MODE) for HWCID 0x5140 (mt_spm.c:
- * 1986-2003, :2272). The A53 SRAM rail drops to 0.7 V in sleep, so only with
- * cpu_pdn, i.e. with the cluster powered down as in the vendor suspend.
- */
-static const struct spm_pmic_bits spm_pmic_sleep_vsram[] = {
-	{ MT6351_BUCK_VSRAM_PROC_CON6, VOSEL_SLEEP, 0x10 },
-	{ MT6351_BUCK_VSRAM_PROC_CON9, BUCK_VSLEEP_EN, BUCK_VSLEEP_EN },
-	{ MT6351_LDO_VSRAM_PROC_CON0, LDO_MODE_CTRL, LDO_MODE_CTRL },
-};
-
-#define SPM_PMIC_SLEEP_MAX	(ARRAY_SIZE(spm_pmic_sleep) + \
-					 ARRAY_SIZE(spm_pmic_sleep_vsram))
+/* The table and the two voltages of spm_pmic_prepare() */
+#define SPM_PMIC_SLEEP_MAX	(ARRAY_SIZE(spm_pmic_sleep) + 2)
 
 struct spm_wake {
 	u32 assert_pc, r12, r12_ext, raw_sta, raw_ext_sta, wake_misc;
@@ -295,10 +431,10 @@ module_param(cpu_pdn, bool, 0644);
 MODULE_PARM_DESC(cpu_pdn,
 		 "Power the boot CPU and its cluster down in the PCM sleep (PSCI CPU_SUSPEND, experimental, default off)");
 
-static bool pmic_sleep;
-module_param(pmic_sleep, bool, 0644);
+static unsigned int pmic_sleep;
+module_param(pmic_sleep, hexint, 0644);
 MODULE_PARM_DESC(pmic_sleep,
-		 "Put the MT6351 rails under SRCLKEN0 sleep control for suspend (experimental, default off)");
+		 "MT6351 sleep settings for suspend: 0x1 follow the SRCLKEN pins (the others need it), 0x2 clocks, 0x4 LDOs, 0x8 VS1/VS2/VGPU, 0x10 VCORE 0.7 V, 0x20 modem rails, 0x40 VA10 off, 0x80 VSRAM_PROC (with cpu_pdn) (experimental, default 0)");
 
 static unsigned int pcm_flags;
 module_param(pcm_flags, hexint, 0644);
@@ -389,25 +525,71 @@ static void spm_guard_disarm(struct spm_sleep *sl)
 	writel(WDT_RST_RELOAD, sl->wdt + WDT_RST);
 }
 
-static int spm_pmic_apply(struct spm_sleep *sl, const struct spm_pmic_bits *tbl,
-			  unsigned int n)
+static int spm_pmic_apply(struct spm_sleep *sl, const struct spm_pmic_bits *bits)
 {
-	unsigned int i, val;
+	struct spm_pmic_bits *saved = &sl->pmic_sleep_saved[sl->pmic_sleep_n];
+	unsigned int val;
 	int ret;
 
-	for (i = 0; i < n; i++) {
-		struct spm_pmic_bits *saved =
-			&sl->pmic_sleep_saved[sl->pmic_sleep_n];
+	ret = regmap_read(sl->pmic, bits->reg, &val);
+	if (ret)
+		return ret;
+	*saved = *bits;
+	saved->val = val & bits->mask;
+	sl->pmic_sleep_n++;
 
-		ret = regmap_read(sl->pmic, tbl[i].reg, &val);
+	return regmap_update_bits(sl->pmic, bits->reg, bits->mask, bits->val);
+}
+
+/* Give the field VOSEL_SLEEP of @to the voltage which @from has now */
+static int spm_pmic_copy_vosel(struct spm_sleep *sl, u16 from, u16 to)
+{
+	struct spm_pmic_bits bits = { .reg = to, .mask = VOSEL_SLEEP };
+	unsigned int val;
+	int ret;
+
+	ret = regmap_read(sl->pmic, from, &val);
+	if (ret)
+		return ret;
+	bits.val = val & VOSEL_SLEEP;
+
+	return spm_pmic_apply(sl, &bits);
+}
+
+static int spm_pmic_prepare(struct spm_sleep *sl, u32 hwcid)
+{
+	unsigned int i, groups = pmic_sleep;
+	int ret;
+
+	/*
+	 * The VCORE scaling leaves the buck in hardware mode, where it goes to
+	 * VOSEL_SLEEP while SRCLKEN0 is low. Nobody has set that field, so make
+	 * it the voltage of the active state.
+	 */
+	ret = spm_pmic_copy_vosel(sl, MT6351_BUCK_VCORE_CON5, MT6351_BUCK_VCORE_CON6);
+	if (ret)
+		return ret;
+
+	/* The settings are for this version, init:438 */
+	if (hwcid != 0x5140)
+		return 0;
+
+	/* The SRAM of a CPU cluster with power needs its normal voltage. */
+	if (sl->suspend_flags & SPM_FLAG_DIS_CPU_PDN)
+		groups &= ~PMIC_SLEEP_VSRAM;
+
+	/* In hardware mode the normal voltage comes from CON5, not from CON4. */
+	if (groups & PMIC_SLEEP_VSRAM) {
+		ret = spm_pmic_copy_vosel(sl, MT6351_BUCK_VSRAM_PROC_CON4,
+					  MT6351_BUCK_VSRAM_PROC_CON5);
 		if (ret)
 			return ret;
-		saved->reg = tbl[i].reg;
-		saved->mask = tbl[i].mask;
-		saved->val = val & tbl[i].mask;
-		sl->pmic_sleep_n++;
-		ret = regmap_update_bits(sl->pmic, tbl[i].reg, tbl[i].mask,
-					 tbl[i].val);
+	}
+
+	for (i = 0; i < ARRAY_SIZE(spm_pmic_sleep); i++) {
+		if (!(spm_pmic_sleep[i].group & groups))
+			continue;
+		ret = spm_pmic_apply(sl, &spm_pmic_sleep[i]);
 		if (ret)
 			return ret;
 	}
@@ -478,7 +660,7 @@ static int spm_suspend_prepare_late(void)
 {
 	struct spm_sleep *sl = spm_sleep;
 	struct regmap *pmic = sl->pmic;
-	u32 hwcid, lq, vsleep, vosel_on;
+	u32 hwcid, lq, vsleep;
 	int ret;
 
 	mutex_lock(&mt6797_spm_pcm_lock);
@@ -490,7 +672,6 @@ static int spm_suspend_prepare_late(void)
 	ret = regmap_read(pmic, MT6351_HWCID, &hwcid) ?:
 	      regmap_read(pmic, MT6351_VCORE_ANA_CON7, &lq) ?:
 	      regmap_read(pmic, MT6351_SMPS_ANA_CON9, &vsleep) ?:
-	      regmap_read(pmic, MT6351_BUCK_VCORE_CON5, &vosel_on) ?:
 	      regmap_read(pmic, MT6351_STRUP_CON4, &sl->pmic_strup4) ?:
 	      regmap_read(pmic, MT6351_STRUP_CON6, &sl->pmic_strup6) ?:
 	      regmap_read(pmic, MT6351_VGPU_ANA_CON7, &sl->pmic_vgpu7);
@@ -509,26 +690,7 @@ static int spm_suspend_prepare_late(void)
 	spm_pwrap_suspend(sl, hwcid == 0x5140 ? MT6351_BUCK_VSRAM_PROC_CON5 :
 			  MT6351_BUCK_VSRAM_PROC_CON4, lq, vsleep);
 
-	if (!pmic_sleep) {
-		/*
-		 * The VCORE scaling leaves the buck in hardware mode, where it
-		 * goes to VOSEL_SLEEP while SRCLKEN0 is low. Nobody has set
-		 * that field, so make it the voltage of the active state.
-		 */
-		const struct spm_pmic_bits keep = {
-			MT6351_BUCK_VCORE_CON6, VOSEL_SLEEP,
-			vosel_on & VOSEL_SLEEP,
-		};
-
-		return spm_pmic_apply(sl, &keep, 1);
-	}
-
-	ret = spm_pmic_apply(sl, spm_pmic_sleep, ARRAY_SIZE(spm_pmic_sleep));
-	if (!ret && hwcid == 0x5140 && cpu_pdn)
-		ret = spm_pmic_apply(sl, spm_pmic_sleep_vsram,
-				     ARRAY_SIZE(spm_pmic_sleep_vsram));
-
-	return ret;
+	return spm_pmic_prepare(sl, hwcid);
 }
 
 /* PMIC part of spm_suspend_post_process(), mt_spm_sleep.c:584-603 */
