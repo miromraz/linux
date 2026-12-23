@@ -279,6 +279,21 @@
 			samsung,image-sensor = <&cam_main>;
 		};
 	};
+
+	/* The stock system only reads these sensors, so they have no trips. */
+	thermal-zones {
+		ap-thermal {
+			thermal-sensors = <&pm6150_adc_tm 0>;
+		};
+
+		pa-thermal {
+			thermal-sensors = <&pm6150l_adc_tm 0>;
+		};
+
+		wifi-thermal {
+			thermal-sensors = <&pm6150l_adc_tm 1>;
+		};
+	};
 };
 
 &icp {
@@ -582,11 +597,63 @@
 		label = "chg_therm";
 	};
 
+	channel@4e {
+		reg = <ADC5_AMUX_THM2_100K_PU>;
+		qcom,ratiometric;
+		qcom,hw-settle-time = <200>;
+		label = "ap_therm";
+	};
+
 	channel@4f {
 		reg = <ADC5_AMUX_THM3_100K_PU>;
 		qcom,ratiometric;
 		qcom,hw-settle-time = <200>;
 		label = "batt_therm";
+	};
+};
+
+&pm6150_adc_tm {
+	status = "okay";
+
+	ap-thermistor@0 {
+		reg = <0>;
+		io-channels = <&pm6150_adc ADC5_AMUX_THM2_100K_PU>;
+		qcom,ratiometric;
+		qcom,hw-settle-time-us = <200>;
+	};
+};
+
+&pm6150l_adc {
+	channel@4e {
+		reg = <ADC5_AMUX_THM2_100K_PU>;
+		qcom,ratiometric;
+		qcom,hw-settle-time = <200>;
+		label = "pa_therm";
+	};
+
+	channel@4f {
+		reg = <ADC5_AMUX_THM3_100K_PU>;
+		qcom,ratiometric;
+		qcom,hw-settle-time = <200>;
+		label = "wifi_therm";
+	};
+};
+
+&pm6150l_adc_tm {
+	status = "okay";
+
+	pa-thermistor@0 {
+		reg = <0>;
+		io-channels = <&pm6150l_adc ADC5_AMUX_THM2_100K_PU>;
+		qcom,ratiometric;
+		qcom,hw-settle-time-us = <200>;
+	};
+
+	wifi-thermistor@1 {
+		reg = <1>;
+		io-channels = <&pm6150l_adc ADC5_AMUX_THM3_100K_PU>;
+		qcom,ratiometric;
+		qcom,hw-settle-time-us = <200>;
 	};
 };
 
