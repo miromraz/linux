@@ -35,8 +35,28 @@ properties:
   "#io-channel-cells":
     const: 1
 
+  nvmem-cells:
+    items:
+      - description: Factory calibration of the PMIC die temperature sensor
+
+  nvmem-cell-names:
+    items:
+      - const: calibration-data
+
 required:
   - compatible
   - "#io-channel-cells"
+
+allOf:
+  - if:
+      properties:
+        compatible:
+          not:
+            contains:
+              const: mediatek,mt6351-auxadc
+    then:
+      properties:
+        nvmem-cells: false
+        nvmem-cell-names: false
 
 additionalProperties: false
