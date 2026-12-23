@@ -253,7 +253,7 @@ struct icp_a5 {
 	int result;
 	atomic_t fault;
 	struct list_head quarantine;
-	struct icp_ipe_m2m *m2m, *still_m2m;
+	struct icp_ipe_m2m *m2m, *still_m2m, *video_m2m;
 	struct icp_bps_m2m *bps_m2m;
 #ifdef CONFIG_VIDEO_QCOM_ICP_REPLAY
 	struct dentry *replay_dir;
@@ -912,6 +912,8 @@ static int icp_session_tf_allocate(struct icp_ipe_session *session)
 	if (check_mul_overflow((size_t)config->stride, (size_t)config->height, &luma) ||
 	    check_add_overflow(luma, luma / 2, &size))
 		return -EOVERFLOW;
+	if (config->video)
+		size = ICP_IPE_VIDEO_REF_SIZE;
 	size = PAGE_ALIGN(size);
 	for (i = 0; i < ARRAY_SIZE(session->tf_reference); i++) {
 		struct icp_ipe_buffer *reference = &session->tf_reference[i];
@@ -1238,7 +1240,8 @@ int icp_ipe_session_process_keep(struct icp_ipe_session *session, struct dma_buf
 		struct icp_ipe_stripe_info info;
 
 		/* A size query: -ENOSPC with info filled. */
-		if (icp_ipe_stripe_build(&session->format, iq, NULL, 0, &info) == -ENOSPC)
+		if (icp_ipe_stripe_build(&session->format, iq, NULL, 0, false,
+					 &info) == -ENOSPC)
 			session->work_pixels = info.work_pixels;
 	}
 	/* A rate the clock refuses only slows the IPE; the frame stays safe. */
@@ -2035,7 +2038,7 @@ static int icp_probe(struct platform_device *pdev)
 	pm_runtime_put_autosuspend(icp->dev);
 	icp_hw_test_start(icp->dev);
 	/* ponytail: the provider still works without its video node. */
-	icp->m2m = icp_ipe_m2m_register(icp->dev, false);
+	icp->m2m = icp_ipe_m2m_register(icp->dev, ICP_IPE_M2M_LINEAR);
 	if (IS_ERR(icp->m2m))
 		dev_warn(icp->dev, "no IPE mem2mem device: %pe\n", icp->m2m);
 	if (icp->soc->bps_m2m) {
@@ -2043,9 +2046,13 @@ static int icp_probe(struct platform_device *pdev)
 		if (IS_ERR(icp->bps_m2m))
 			dev_warn(icp->dev, "no BPS mem2mem device: %pe\n", icp->bps_m2m);
 		/* The still takes the BPS pyramid. */
-		icp->still_m2m = icp_ipe_m2m_register(icp->dev, true);
+		icp->still_m2m = icp_ipe_m2m_register(icp->dev, ICP_IPE_M2M_STILL);
 		if (IS_ERR(icp->still_m2m))
 			dev_warn(icp->dev, "no IPE still device: %pe\n", icp->still_m2m);
+		/* Takes the IFE full, DS4 and DS16 outputs. */
+		icp->video_m2m = icp_ipe_m2m_register(icp->dev, ICP_IPE_M2M_VIDEO);
+		if (IS_ERR(icp->video_m2m))
+			dev_warn(icp->dev, "no IPE video device: %pe\n", icp->video_m2m);
 	}
 	icp_replay_register(icp);
 	return 0;
@@ -2064,6 +2071,7 @@ static void icp_remove(struct platform_device *pdev)
 	icp_replay_unregister(icp);
 	icp_ipe_m2m_unregister(icp->m2m);
 	icp_ipe_m2m_unregister(icp->still_m2m);
+	icp_ipe_m2m_unregister(icp->video_m2m);
 	icp_bps_m2m_unregister(icp->bps_m2m);
 	icp_hw_test_cancel(&pdev->dev);
 	mutex_lock(&icp->session_lock);
