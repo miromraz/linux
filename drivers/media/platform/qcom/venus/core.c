@@ -1137,6 +1137,7 @@ static const struct venus_resources sm7150_res = {
 	 * clocks are still required by the firmware at boot (fw_ctrl_pds).
 	 */
 	.vcodec_num = 1,
+	.num_vpp_pipes = 2,
 	.fw_ctrl_pds = true,
 	.dsp_ifaceq = true,
 	/*
