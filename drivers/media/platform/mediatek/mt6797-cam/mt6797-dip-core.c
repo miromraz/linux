@@ -100,7 +100,10 @@
 #define DIP_FMT_IMG3O			GENMASK(22, 20)
 #define DIP_FMT_PIX_ID			GENMASK(29, 28)
 #define DIP_PATH_SEL			0x018
+/* NBC and NBC2 output only zeros with 0. SRZ1 1, CRZ 2, NR3D 1, FE 1, RCP2 1 */
+#define DIP_PATH_SEL_VAL		0x36040
 #define DIP_MISC_SEL			0x01c
+#define DIP_MISC_SEL_VAL		0x9110
 #define DIP_INT_EN			0x020
 /* Bit 31 would make the status registers clear on write, not on read. */
 #define DIP_CQ_INT_EN			0x024
@@ -266,8 +269,8 @@ static const struct dip_block dip_blocks[MT6797_DIP_BLK_NUM] = {
 
 /*
  * NBC, NBC2 and SEEE each take the distance from the lens centre from a copy
- * of SL2 of their own, and NBC and NBC2 output nothing without it. The copies
- * run whenever their block does, with the registers of SL2.
+ * of SL2 of their own. The copies run whenever their block does, as in the
+ * stock library, with the registers of SL2.
  */
 static const struct dip_sl2_copy {
 	u16 offset;
@@ -791,8 +794,8 @@ static int dip_setup(struct mt6797_dip *dip, const struct dip_job *job)
 	dip_set(dip, DIP_RGB_EN, rgb);
 	dip_set(dip, DIP_DMA_EN, dma);
 	dip_set(dip, DIP_FMT_SEL, fmt);
-	dip_set(dip, DIP_PATH_SEL, 0);
-	dip_set(dip, DIP_MISC_SEL, 0);
+	dip_set(dip, DIP_PATH_SEL, DIP_PATH_SEL_VAL);
+	dip_set(dip, DIP_MISC_SEL, DIP_MISC_SEL_VAL);
 
 	return 0;
 }
