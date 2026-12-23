@@ -93,7 +93,8 @@
 #define   DRV2624_BEMF_GAIN_MASK	GENMASK(1, 0)
 #define DRV2624_REG_DRIVE_TIME		0x27
 #define DRV2624_REG_BLANKING_IDISS	0x28
-#define DRV2624_REG_ZC_DET_TIME		0x29
+#define DRV2624_REG_SAMPLE_TIME		0x29	/* SAMPLE_TIME[3:2], ZC_DET_TIME[1:0] */
+#define   DRV2624_ZC_DET_TIME_MASK	GENMASK(1, 0)
 #define DRV2624_REG_LRA_WAVE_SHAPE	0x2C
 #define   DRV2624_LRA_WAVE_SINE		BIT(0)
 #define DRV2624_REG_OL_LRA_PERIOD_H	0x2E
@@ -682,7 +683,8 @@ static int drv2624_hw_init(struct drv2624_data *h)
 	error = regmap_write(h->regmap, DRV2624_REG_BLANKING_IDISS, 0x22);
 	if (error)
 		return error;
-	error = regmap_write(h->regmap, DRV2624_REG_ZC_DET_TIME, 0x00);
+	error = regmap_update_bits(h->regmap, DRV2624_REG_SAMPLE_TIME,
+				   DRV2624_ZC_DET_TIME_MASK, 0);
 	if (error)
 		return error;
 
