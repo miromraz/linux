@@ -327,7 +327,7 @@ static const struct icp_ipe_iq ipe_test_ccm = {
 	},
 };
 
-/* The post-LTM register stream follows the 56-byte pre-LTM stream. */
+/* The post-LTM register stream follows the 72-byte pre-LTM stream. */
 #define IPE_TEST_POST		offsetof(struct icp_ipe_iq_program, post)
 #define IPE_TEST_PROGRAM	sizeof(struct icp_ipe_iq_program)
 
@@ -383,7 +383,7 @@ static void ipe_ccm_original_words(struct kunit *test)
 	package = frame->buffers.package.vaddr;
 	KUNIT_EXPECT_EQ(test, le32_to_cpu(package->array[9].count), 1);
 	KUNIT_EXPECT_EQ(test, le64_to_cpu(package->array[9].program[0].base_length),
-			0x0002b00016000038ULL);
+			0x0002b00016000048ULL);
 	KUNIT_EXPECT_EQ(test, le32_to_cpu(package->array[9].program[0].type), 20);
 	KUNIT_EXPECT_EQ(test, le32_to_cpu(package->array[8].program[0].type), 255);
 	KUNIT_EXPECT_EQ(test, le32_to_cpu(package->frame.data.cdm), 0x15000000);
@@ -627,7 +627,7 @@ static void ipe_iq_stage_words(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, le32_to_cpu(array->program[0].type), 20);
 	array = &package->array[9];
 	KUNIT_EXPECT_EQ(test, le32_to_cpu(array->count), 2);
-	KUNIT_EXPECT_EQ(test, le64_to_cpu(array->program[0].base_length), 0x0005300016000038ULL);
+	KUNIT_EXPECT_EQ(test, le64_to_cpu(array->program[0].base_length), 0x0005300016000048ULL);
 	KUNIT_EXPECT_EQ(test, le32_to_cpu(array->program[0].type), 20);
 	KUNIT_EXPECT_EQ(test, le64_to_cpu(array->program[1].base_length), 0x00023000160002b8ULL);
 	KUNIT_EXPECT_EQ(test, le32_to_cpu(array->program[1].type), 12);
@@ -878,7 +878,7 @@ static void ipe_asf_programs(struct kunit *test)
 
 	array = &((struct icp_ipe_frame_package *)frame->buffers.package.vaddr)->array[9];
 	KUNIT_EXPECT_EQ(test, le32_to_cpu(array->count), 2);
-	KUNIT_EXPECT_EQ(test, le64_to_cpu(array->program[0].base_length), 0x0012300016000038ULL);
+	KUNIT_EXPECT_EQ(test, le64_to_cpu(array->program[0].base_length), 0x0012300016000048ULL);
 	KUNIT_EXPECT_EQ(test, le32_to_cpu(array->program[0].type), 20);
 	KUNIT_EXPECT_EQ(test, le64_to_cpu(array->program[1].base_length), 0x0006b000160002dcULL);
 	KUNIT_EXPECT_EQ(test, le32_to_cpu(array->program[1].type), 14);
@@ -900,7 +900,7 @@ static void ipe_asf_programs(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, le32_to_cpu(array->program[0].type), 20);
 	KUNIT_EXPECT_EQ(test, le32_to_cpu(array->program[1].type), 12);
 	KUNIT_EXPECT_EQ(test, le32_to_cpu(array->program[2].type), 14);
-	KUNIT_EXPECT_EQ(test, le64_to_cpu(array->program[0].base_length), 0x0017700016000038ULL);
+	KUNIT_EXPECT_EQ(test, le64_to_cpu(array->program[0].base_length), 0x0017700016000048ULL);
 }
 
 
@@ -923,6 +923,50 @@ static struct icp_ipe_iq *ipe_test_anr(struct kunit *test)
 	for (i = 0; i < ICP_IPE_ANR_REGS; i++)
 		iq->anr.reg[i] = icp_ipe_anr_reg_mask[i] & 0x55555555;
 	return iq;
+}
+
+/* Words of the original for the default tuning of the rear camera at gain 1. */
+static void ipe_cac_original_words(struct kunit *test)
+{
+	static const u32 expected[] = { 0x03000002, 0x5268, 0x01e0000a, 0x0005000a };
+	static const struct qcom_icp_ipe_cac bad[] = {
+		{ .y_spot = 64 }, { .y_saturation = 1024 }, { .c_spot = 1024 }, { .c_saturation = 512 },
+	};
+	struct ipe_test_frame *frame = ipe_test_ccm_alloc(test);
+	struct icp_ipe_iq *iq = kunit_kzalloc(test, sizeof(*iq), GFP_KERNEL);
+	struct icp_ipe_program_array *array;
+	const u8 *bytes;
+	unsigned int i;
+
+	KUNIT_ASSERT_NOT_NULL(test, frame);
+	KUNIT_ASSERT_NOT_NULL(test, iq);
+	iq->cac_enable = true;
+	iq->cac = (struct qcom_icp_ipe_cac) { 10, 480, 10, 5 };
+	KUNIT_ASSERT_EQ(test, ipe_test_ccm_build(frame, iq), 0);
+	KUNIT_EXPECT_EQ(test, ipe_test_ccm_validate(frame, iq), 0);
+	bytes = frame->buffers.iq_program.vaddr;
+	for (i = 0; i < ARRAY_SIZE(expected); i++)
+		KUNIT_EXPECT_EQ(test, get_unaligned_le32(bytes + 4 * i), expected[i]);
+	bytes = frame->buffers.iq.vaddr;
+	for (i = 0; i < 5; i++)
+		KUNIT_EXPECT_EQ(test, get_unaligned_le32(bytes + 2072 + 4 * i), i < 3);
+	array = &((struct icp_ipe_frame_package *)frame->buffers.package.vaddr)->array[8];
+	KUNIT_EXPECT_EQ(test, le32_to_cpu(array->count), 1);
+	KUNIT_EXPECT_EQ(test, le32_to_cpu(array->program[0].type), 20);
+	KUNIT_EXPECT_EQ(test, le64_to_cpu(array->program[0].base_length), 0x0000f00016000000ULL);
+
+	/* The colour transform follows in the same program. */
+	iq->cst_enable = true;
+	KUNIT_ASSERT_EQ(test, ipe_test_ccm_build(frame, iq), 0);
+	bytes = frame->buffers.iq_program.vaddr;
+	KUNIT_EXPECT_EQ(test, get_unaligned_le32(bytes + 4), 0x5268);
+	KUNIT_EXPECT_EQ(test, get_unaligned_le32(bytes + 20), 0x5a68);
+	KUNIT_EXPECT_EQ(test, le64_to_cpu(array->program[0].base_length), 0x0004700016000000ULL);
+
+	for (i = 0; i < ARRAY_SIZE(bad); i++) {
+		iq->cac = bad[i];
+		KUNIT_EXPECT_EQ(test, icp_ipe_iq_validate(iq), -ERANGE);
+	}
 }
 
 static void ipe_anr_ranges(struct kunit *test)
@@ -1475,6 +1519,7 @@ static struct kunit_case icp_ipe_cases[] = {
 	KUNIT_CASE(ipe_tf_history_sequence),
 	KUNIT_CASE(ipe_tf_ranges),
 	KUNIT_CASE(ipe_tf_frame_and_program),
+	KUNIT_CASE(ipe_cac_original_words),
 	KUNIT_CASE(ipe_anr_ranges),
 	KUNIT_CASE(ipe_anr_programs),
 	KUNIT_CASE(ipe_asf_ranges),

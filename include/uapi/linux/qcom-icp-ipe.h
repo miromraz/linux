@@ -14,7 +14,7 @@
  * Stock-derived parameters are written for the 10-bit domain, which needs
  * eightBitOutputAlignment in the input ICA words (INPUT_ICA).
  *
- * The TDL, CS and GRA controls are V4L2_CTRL_TYPE_U32 arrays overlaying the
+ * The TDL, CS, GRA and CAC controls are V4L2_CTRL_TYPE_U32 arrays overlaying the
  * structs below (set them through v4l2_ext_control.ptr).
  *
  * This interface is private to the driver and may still change.
@@ -61,6 +61,7 @@
 #define V4L2_CID_QCOM_ICP_IPE_TF_DC_PARAMS	(V4L2_CID_QCOM_ICP_IPE_BASE + 23)
 #define V4L2_CID_QCOM_ICP_IPE_TF_DC_REGS	(V4L2_CID_QCOM_ICP_IPE_BASE + 24)
 #define V4L2_CID_QCOM_ICP_IPE_ICA2_LUT		(V4L2_CID_QCOM_ICP_IPE_BASE + 25)
+#define V4L2_CID_QCOM_ICP_IPE_CAC		(V4L2_CID_QCOM_ICP_IPE_BASE + 26)
 
 /* Bits of V4L2_CID_QCOM_ICP_IPE_STAGES */
 #define QCOM_ICP_IPE_STAGE_CCM		(1U << 0)
@@ -74,6 +75,7 @@
 #define QCOM_ICP_IPE_STAGE_TDL		(1U << 8)
 #define QCOM_ICP_IPE_STAGE_CS		(1U << 9)
 #define QCOM_ICP_IPE_STAGE_GRA		(1U << 10)
+#define QCOM_ICP_IPE_STAGE_CAC		(1U << 11)
 
 /* 2D colour LUT (stock tdl10): 11 control registers, then the DMI tables. */
 struct qcom_icp_ipe_tdl {
@@ -93,6 +95,14 @@ struct qcom_icp_ipe_cs {
 	__u16 slope[16];	/* 12 bit */
 	__u16 inverse[16];	/* 12 bit */
 	__u32 q[2];		/* luma, chroma; 0..3 */
+};
+
+/* Chromatic aberration correction (stock cac22) */
+struct qcom_icp_ipe_cac {
+	__u32 y_spot;		/* 0..63 */
+	__u32 y_saturation;	/* 0..1023 */
+	__u32 c_spot;		/* 0..1023 */
+	__u32 c_saturation;	/* 0..511 */
 };
 
 /* Grain adder (stock gra10) */
