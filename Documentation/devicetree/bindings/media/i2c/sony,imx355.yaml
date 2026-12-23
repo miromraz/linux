@@ -26,6 +26,11 @@ properties:
   clocks:
     maxItems: 1
 
+  power-domains:
+    maxItems: 1
+    description:
+      Power domain that the clock needs, if the clock controller has one.
+
   avdd-supply:
     description: Analog power supply.
 
