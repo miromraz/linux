@@ -146,7 +146,8 @@ static const struct regulator_desc mt6797_cpu_sram_desc = {
 /*
  * The LDO is part of the Cortex-A72 cluster's block, which is only known to be
  * powered while one of its CPUs is online; the vendor does not read it
- * otherwise. The cluster is never powered down once it is up.
+ * otherwise. When it is powered up again the LDO is at BOOT_SEL, and cpufreq
+ * goes there before it lets the cluster go.
  */
 static bool mt6797_big_cluster_online(void)
 {
