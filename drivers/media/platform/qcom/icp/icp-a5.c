@@ -117,7 +117,7 @@ struct icp_soc {
 	unsigned long ipe_rates[4];
 	u32 pc_cores;				/* IPE_BPS_PC property core mask */
 	bool camnoc;				/* separate CAMNOC vote */
-	bool bps_m2m;				/* has a BPS still template */
+	const struct icp_bps_mode *bps;		/* still mode, or NULL */
 };
 
 static const char * const icp_sm7150_clocks[] = {
@@ -154,6 +154,7 @@ static const struct icp_soc icp_sm7150 = {
 	},
 	.ipe_rates = { ICP_IPE_RATE_LOW, 430000000, 520000000, 600000000 },
 	.pc_cores = ICP_HFI_PC_BPS | ICP_HFI_PC_IPE0 | ICP_HFI_PC_IPE1,
+	.bps = &icp_bps_mode_sm7150,
 };
 
 /* Stock atoll-camera.dtsi: one IPE, ICP 360 MHz, IPE 360/432/540/600 MHz. */
@@ -169,7 +170,7 @@ static const struct icp_soc icp_sm7125 = {
 	.ipe_rates = { 360000000, 432000000, 540000000, 600000000 },
 	.pc_cores = ICP_HFI_PC_BPS | ICP_HFI_PC_IPE0,
 	.camnoc = true,
-	.bps_m2m = true,
+	.bps = &icp_bps_mode_sm7125,
 };
 
 struct icp_a5;
@@ -2147,8 +2148,8 @@ static int icp_probe(struct platform_device *pdev)
 	icp->m2m = icp_ipe_m2m_register(icp->dev, ICP_IPE_M2M_LINEAR);
 	if (IS_ERR(icp->m2m))
 		dev_warn(icp->dev, "no IPE mem2mem device: %pe\n", icp->m2m);
-	if (icp->soc->bps_m2m) {
-		icp->bps_m2m = icp_bps_m2m_register(icp->dev);
+	if (icp->soc->bps) {
+		icp->bps_m2m = icp_bps_m2m_register(icp->dev, icp->soc->bps);
 		if (IS_ERR(icp->bps_m2m))
 			dev_warn(icp->dev, "no BPS mem2mem device: %pe\n", icp->bps_m2m);
 		/* The still takes the BPS pyramid. */
