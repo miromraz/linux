@@ -295,6 +295,7 @@ static void icp_session_test_exit(void *data)
 		session->frame_submitted = false;
 		icp_ipe_job_release(session->job);
 		session->job = NULL;
+		icp_session_tf_free(session);
 		icp_session_work_free(session);
 		icp_session_test_release(icp, &session->config);
 		icp_session_free(session);
