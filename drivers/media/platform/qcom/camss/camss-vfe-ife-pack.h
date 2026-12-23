@@ -26,6 +26,34 @@ static inline void vfe_pix_scaled(u32 iw, u32 ih, u32 ow, u32 oh,
 	*y = ((*sh - oh) / 2) & ~1u;
 }
 
+/*
+ * The same with the output on @crop: left, top, width, height in input pixels,
+ * width 0 for the centre of the whole input. MNDS has no input crop: the whole
+ * input is scaled by @ow / width, then the output crop cuts the window out.
+ * False if the window leaves the input, needs upscaling, has another shape than
+ * the output, or if the scaled image exceeds the FULL output's 4096 pixels.
+ */
+static inline bool vfe_pix_place(u32 iw, u32 ih, u32 ow, u32 oh, const u16 crop[4],
+				 u32 *sw, u32 *sh, u32 *x, u32 *y)
+{
+	u32 cw = crop[2], ch = crop[3];
+
+	if (!cw) {
+		vfe_pix_scaled(iw, ih, ow, oh, sw, sh, x, y);
+		return true;
+	}
+	if (cw < ow || ch < oh || crop[0] + cw > iw || crop[1] + ch > ih ||
+	    abs_diff(cw * oh, ch * ow) > 2 * ow)
+		return false;
+	*sw = min((DIV_ROUND_CLOSEST(iw * ow, cw) + 1) & ~1u, iw);
+	*sh = min((DIV_ROUND_CLOSEST(ih * *sw, iw) + 1) & ~1u, ih);
+	if (*sw > 4096 || *sw < ow || *sh < oh)
+		return false;
+	*x = min(DIV_ROUND_CLOSEST(crop[0] * *sw, iw), *sw - ow) & ~1u;
+	*y = min(DIV_ROUND_CLOSEST(crop[1] * *sh, ih), *sh - oh) & ~1u;
+	return true;
+}
+
 /* Crop window register: first and last, inclusive */
 static inline u32 vfe_pix_crop(u32 first, u32 len)
 {

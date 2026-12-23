@@ -9,6 +9,7 @@
 #include <kunit/static_stub.h>
 #include "camss.h"
 #include "camss-vfe.h"
+#include "camss-vfe-ife-pack.h"
 #include "camss-vfe-stats-pack.h"
 #include "camss-vfe-17x-trace.h"
 
@@ -275,6 +276,7 @@ static int params_parse_into(struct vfe_pix_params *parsed, const void *data, si
 			h->type == CAMSS_PARAMS_ABF_EXPERIMENTAL ? VFE_PARAMS_ABF :
 			h->type == CAMSS_PARAMS_GTM_EXPERIMENTAL ? VFE_PARAMS_GTM :
 			h->type == CAMSS_PARAMS_BF_EXPERIMENTAL ? VFE_PARAMS_BF :
+			h->type == CAMSS_PARAMS_CROP_EXPERIMENTAL ? VFE_PARAMS_CROP :
 			h->type < 32 ? BIT(h->type) : 0;
 		if (h->size < sizeof(*h) ||
 		    h->size > remaining || h->size % 8 || !mask ||
@@ -301,6 +303,15 @@ static int params_parse_into(struct vfe_pix_params *parsed, const void *data, si
 				parsed->gtm[2 * i + 1] = (u32)p->slope[i] & 0x3ffffff;
 			}
 			parsed->gtm_enabled = enable;
+			break;
+		}
+		case CAMSS_PARAMS_CROP_EXPERIMENTAL: {
+			const struct camss_params_crop *p = (const void *)h;
+
+			if (h->size != sizeof(*p) || (enable && (!p->window[2] || !p->window[3])))
+				return -EINVAL;
+			if (enable)
+				memcpy(parsed->crop, p->window, sizeof(parsed->crop));
 			break;
 		}
 		case CAMSS_PARAMS_BF_EXPERIMENTAL: {
@@ -595,8 +606,13 @@ int vfe_params_parse(struct vfe_pix_params *config, const void *data, size_t siz
 	return ret;
 }
 
-static int params_check_size(const struct vfe_pix_params *config, u32 w, u32 h)
+static int params_check_size(const struct vfe_pix_params *config,
+			     const struct vfe_line *line)
 {
+	const struct v4l2_mbus_framefmt *src = &line->fmt[MSM_VFE_PAD_SRC];
+	u32 w = line->fmt[MSM_VFE_PAD_SINK].width;
+	u32 h = line->fmt[MSM_VFE_PAD_SINK].height;
+	u32 sw, sh, x, y;
 	unsigned int i;
 
 	/* parsing only knows the largest picture */
@@ -606,6 +622,9 @@ static int params_check_size(const struct vfe_pix_params *config, u32 w, u32 h)
 				return -ERANGE;
 	if (config->lsc_enabled && (!w || !h || w % 2 || h % 2 ||
 	    w > config->lsc_extent[0] || h > config->lsc_extent[1]))
+		return -ERANGE;
+	if (config->crop[2] && !vfe_pix_place(w, h, src->width, src->height, config->crop,
+					      &sw, &sh, &x, &y))
 		return -ERANGE;
 	return 0;
 }
@@ -652,6 +671,8 @@ static void params_merge(struct vfe_pix_params *dst,
 		memcpy(dst->bf_roi, update->bf_roi, sizeof(dst->bf_roi));
 		memcpy(dst->bf_reg, update->bf_reg, sizeof(dst->bf_reg));
 	}
+	if (update->mask & VFE_PARAMS_CROP)
+		memcpy(dst->crop, update->crop, sizeof(dst->crop));
 	if (update->mask & VFE_PARAMS_BPC)
 		memcpy(dst->bpc, update->bpc, sizeof(dst->bpc));
 	if (update->mask & VFE_PARAMS_DEMUX)
@@ -798,8 +819,7 @@ int vfe_params_take(struct vfe_line *line, struct vfe_pix_params *config)
 		return 0;
 	if (p->streaming && !list_empty(&p->pending)) {
 		buf = list_first_entry(&p->pending, struct vfe_params_buffer, list);
-		if (params_check_size(&buf->config, line->fmt[MSM_VFE_PAD_SINK].width,
-				      line->fmt[MSM_VFE_PAD_SINK].height))
+		if (params_check_size(&buf->config, line))
 			return -ERANGE;
 		*config = buf->config;
 		list_move_tail(&buf->list, &p->applied);
@@ -999,8 +1019,7 @@ static int params_prepare(struct vb2_buffer *vb)
 	ret = vfe_params_parse(&buf->config, snapshot, size);
 	kfree(snapshot);
 	if (!ret)
-		ret = params_check_size(&buf->config, line->fmt[MSM_VFE_PAD_SINK].width,
-					line->fmt[MSM_VFE_PAD_SINK].height);
+		ret = params_check_size(&buf->config, line);
 	return ret;
 }
 
