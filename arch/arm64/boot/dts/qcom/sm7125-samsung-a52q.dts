@@ -867,6 +867,8 @@
 		clock-names = "mclk";
 		assigned-clocks = <&camcc CAM_CC_MCLK0_CLK>;
 		assigned-clock-rates = <19200000>;
+		/* the MCLK branches only run with the camera block powered */
+		power-domains = <&camcc TITAN_TOP_GDSC>;
 		reset-gpios = <&tlmm 30 GPIO_ACTIVE_LOW>;
 		pinctrl-0 = <&cam_mclk0_default>;
 		pinctrl-names = "default";		orientation = <1>;
@@ -896,6 +898,7 @@
 		clock-frequency = <19200000>;
 		assigned-clocks = <&camcc CAM_CC_MCLK2_CLK>;
 		assigned-clock-rates = <19200000>;
+		power-domains = <&camcc TITAN_TOP_GDSC>;
 		rstn-gpios = <&tlmm 29 GPIO_ACTIVE_LOW>;
 		pinctrl-0 = <&cam_mclk2_default>;
 		pinctrl-names = "default";		orientation = <1>;
@@ -927,6 +930,7 @@
 		clock-names = "mclk";
 		assigned-clocks = <&camcc CAM_CC_MCLK4_CLK>;
 		assigned-clock-rates = <24000000>;
+		power-domains = <&camcc TITAN_TOP_GDSC>;
 		reset-gpios = <&tlmm 21 GPIO_ACTIVE_LOW>;
 		pinctrl-0 = <&cam_mclk4_default>;
 		pinctrl-names = "default";		orientation = <0>;
@@ -955,6 +959,7 @@
 		clock-frequency = <24000000>;
 		assigned-clocks = <&camcc CAM_CC_MCLK1_CLK>;
 		assigned-clock-rates = <24000000>;
+		power-domains = <&camcc TITAN_TOP_GDSC>;
 		resetb-gpios = <&tlmm 42 GPIO_ACTIVE_LOW>;
 		pinctrl-0 = <&cam_mclk1_default>;
 		pinctrl-names = "default";
@@ -987,6 +992,7 @@
 		clock-frequency = <24000000>;
 		assigned-clocks = <&camcc CAM_CC_MCLK3_CLK>;
 		assigned-clock-rates = <24000000>;
+		power-domains = <&camcc TITAN_TOP_GDSC>;
 		resetb-gpios = <&tlmm 24 GPIO_ACTIVE_LOW>;
 		pinctrl-0 = <&cam_mclk3_default>;
 		pinctrl-names = "default";
