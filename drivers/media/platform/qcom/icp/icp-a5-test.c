@@ -156,7 +156,8 @@ static int icp_session_test_responder(void *data)
 				if (words != 5 || opcode != 8 || command[4])
 					goto bad_command;
 			} else if (ctx->commands == 3) {
-				if (words != 6 || opcode != 5 || command[4] || le32_to_cpu(command[5]) != 0x30001)
+				if (words != 6 || opcode != 5 || command[4] ||
+				    le32_to_cpu(command[5]) != 0x30001)
 					goto bad_command;
 			} else {
 				goto bad_command;

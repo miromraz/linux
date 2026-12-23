@@ -108,6 +108,10 @@ static uint fw_debug;
 module_param(fw_debug, uint, 0644);
 MODULE_PARM_DESC(fw_debug, "Firmware log mask for the kernel log (low 1, medium 2, high 4, error 8, fatal 16, perf 32)");
 
+static bool still_rt;
+module_param(still_rt, bool, 0600);
+MODULE_PARM_DESC(still_rt, "Test the recovery: open multi-pass stills real-time, in which the engine hangs");
+
 struct icp_soc {
 	const char * const *clock_names;	/* TOP, then BPS, then each IPE */
 	unsigned int num_clocks;
@@ -1158,7 +1162,8 @@ int icp_ipe_session_create(struct device *provider, struct icp_ipe_session **out
 
 int icp_ipe_still_session_create(struct device *provider, struct icp_ipe_session **out)
 {
-	return icp_session_create(provider, NULL, ICP_HFI_HANDLE_IPE_NON_RT, out);
+	return icp_session_create(provider, NULL, still_rt ? ICP_HFI_HANDLE_IPE_RT :
+				  ICP_HFI_HANDLE_IPE_NON_RT, out);
 }
 
 #if IS_ENABLED(CONFIG_VIDEO_QCOM_ICP_HW_TEST)
