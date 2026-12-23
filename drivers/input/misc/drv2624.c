@@ -891,6 +891,8 @@ static int drv2624_probe(struct i2c_client *client)
 	}
 
 	h->input_dev->name = "drv2624:haptics";
+	h->input_dev->id.bustype = BUS_I2C;
+	h->input_dev->dev.parent = dev;
 	h->input_dev->close = drv2624_close;
 	input_set_drvdata(h->input_dev, h);
 	input_set_capability(h->input_dev, EV_FF, FF_RUMBLE);
