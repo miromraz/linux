@@ -10,7 +10,8 @@
  * The driver requests and validates the suspend PCM program. With
  * load_verify=1 it also loads that program into the PCM instruction memory
  * (IM) and reads it back without starting it. The entry into suspend-to-RAM
- * is in mt6797-spm-suspend.c, VCORE and DRAM scaling in mt6797-spm-vcorefs.c.
+ * is in mt6797-spm-suspend.c, the idle state of the boot CPU in
+ * mt6797-spm-sodi.c, VCORE and DRAM scaling in mt6797-spm-vcorefs.c.
  * A read-only debugfs file shows what the SPM and the infrastructure clock
  * gates say is still on.
  */
@@ -375,8 +376,23 @@ static void mt6797_spm_show_bits(struct seq_file *s, const char *title,
 	seq_putc(s, '\n');
 }
 
+/* The clocks in the three words of @on by name, the others have no known one */
+void mt6797_spm_show_clocks(struct seq_file *s, const char *title, const u32 *on)
+{
+	unsigned int i, bit;
+
+	for (i = 0; i < SPM_STATUS_CG_REGS; i++) {
+		seq_printf(s, "%s (%u):", title, i);
+		for (bit = 0; bit < 32; bit++)
+			if (mt6797_infra_cg_names[i][bit] && (on[i] & BIT(bit)))
+				seq_printf(s, " %s", mt6797_infra_cg_names[i][bit]);
+		seq_putc(s, '\n');
+	}
+}
+
 static void mt6797_spm_show_status(struct seq_file *s, const u32 *val)
 {
+	u32 on[SPM_STATUS_CG_REGS];
 	unsigned int i;
 
 	for (i = 0; i < SPM_STATUS_SPM_REGS; i++)
@@ -390,18 +406,9 @@ static void mt6797_spm_show_status(struct seq_file *s, const u32 *val)
 			     mt6797_pwr_names);
 	mt6797_spm_show_bits(s, "requests (r13)", val[SPM_STATUS_R13],
 			     mt6797_spm_r13_names);
-	/* the unnamed bits have no known clock */
-	for (i = 0; i < SPM_STATUS_CG_REGS; i++) {
-		const char * const *names = mt6797_infra_cg_names[i];
-		unsigned int bit;
-
-		seq_printf(s, "infra clocks on (%u):", i);
-		for (bit = 0; bit < 32; bit++)
-			if (names[bit] &&
-			    !(val[SPM_STATUS_SPM_REGS + i] & BIT(bit)))
-				seq_printf(s, " %s", names[bit]);
-		seq_putc(s, '\n');
-	}
+	for (i = 0; i < SPM_STATUS_CG_REGS; i++)
+		on[i] = ~val[SPM_STATUS_SPM_REGS + i];
+	mt6797_spm_show_clocks(s, "infra clocks on", on);
 }
 
 static int mt6797_spm_status_show(struct seq_file *s, void *unused)
@@ -482,6 +489,8 @@ static int mt6797_spm_probe(struct platform_device *pdev)
 	}
 	if (!ret)
 		ret = mt6797_spm_suspend_init(pdev, spm, &image);
+	if (!ret && spm->gicd)
+		ret = mt6797_spm_sodi_init(spm);
 
 out:
 	release_firmware(fw);
