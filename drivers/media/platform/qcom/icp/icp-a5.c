@@ -117,6 +117,7 @@ struct icp_soc {
 	unsigned long ipe_rates[4];
 	u32 pc_cores;				/* IPE_BPS_PC property core mask */
 	bool camnoc;				/* separate CAMNOC vote */
+	unsigned int camnoc_clock;
 	const struct icp_bps_mode *bps;		/* still mode, or NULL */
 };
 
@@ -142,6 +143,11 @@ static_assert(ARRAY_SIZE(icp_sm7150_domains) <= ICP_MAX_DOMAINS);
 
 /* IPE core clock levels (stock sdmmagpie-camera.dtsi cam_ipe0 clock-rates). */
 #define ICP_IPE_RATE_LOW 340000000UL
+/*
+ * The slowest CAMNOC clock of the stock kernel while any camera block has a
+ * vote: 3 GB/s (camnoc-axi-min-ib-bw) over 32 bytes (camnoc-bus-width).
+ */
+#define ICP_CAMNOC_RATE_MIN 93750000UL
 
 static const struct icp_soc icp_sm7150 = {
 	.clock_names = icp_sm7150_clocks,
@@ -154,6 +160,7 @@ static const struct icp_soc icp_sm7150 = {
 	},
 	.ipe_rates = { ICP_IPE_RATE_LOW, 430000000, 520000000, 600000000 },
 	.pc_cores = ICP_HFI_PC_BPS | ICP_HFI_PC_IPE0 | ICP_HFI_PC_IPE1,
+	.camnoc_clock = 4,
 	.bps = &icp_bps_mode_sm7150,
 };
 
@@ -170,6 +177,7 @@ static const struct icp_soc icp_sm7125 = {
 	.ipe_rates = { 360000000, 432000000, 540000000, 600000000 },
 	.pc_cores = ICP_HFI_PC_BPS | ICP_HFI_PC_IPE0,
 	.camnoc = true,
+	.camnoc_clock = 3,
 	.bps = &icp_bps_mode_sm7125,
 };
 
@@ -645,6 +653,10 @@ static int icp_power_on(struct icp_a5 *icp)
 	if (ret)
 		goto clear_voltage;
 	ret = icp_set_bw(icp, icp_ipe_bw(soc->ipe_rates[0]));
+	if (ret)
+		goto clear_bw;
+	/* Before the first camera stream it runs at 19.2 MHz. Keeps a higher rate. */
+	ret = clk_set_min_rate(icp->clocks[soc->camnoc_clock].clk, ICP_CAMNOC_RATE_MIN);
 	if (ret)
 		goto clear_bw;
 	/* Obtain only top/shared access before inspecting a possible prior owner.
