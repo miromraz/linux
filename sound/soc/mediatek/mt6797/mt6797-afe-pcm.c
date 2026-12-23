@@ -739,7 +739,7 @@ static irqreturn_t mt6797_afe_irq_handler(int irq_id, void *dev)
 
 		irq = &afe->irqs[memif->irq_usage];
 
-		if (status & (1 << irq->irq_data->irq_en_shift))
+		if (status & (1 << irq->irq_data->irq_clr_shift))
 			snd_pcm_period_elapsed(memif->substream);
 	}
 
