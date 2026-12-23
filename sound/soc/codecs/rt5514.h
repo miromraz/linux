@@ -304,6 +304,7 @@ struct rt5514_priv {
 	struct snd_soc_component *component;
 	struct regmap *i2c_regmap, *regmap;
 	struct clk *mclk, *dsp_calib_clk;
+	struct gpio_desc *reset;
 	int sysclk;
 	int sysclk_src;
 	int lrck;
