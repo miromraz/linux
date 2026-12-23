@@ -258,6 +258,19 @@ static int drv2624_park_seq(struct drv2624_data *h, u8 effect_id)
 				  DRV2624_MODE_MASK, DRV2624_MODE_RAM_WAVE_SEQ);
 }
 
+/*
+ * The chip clears GO by itself once playback and the automatic brake after
+ * it have ended. Changing the mode or a drive parameter before that sends
+ * it straight to standby, which cuts the brake off.
+ */
+static int drv2624_wait_idle(struct drv2624_data *h)
+{
+	unsigned int val;
+
+	return regmap_read_poll_timeout(h->regmap, DRV2624_REG_GO, val,
+					!(val & DRV2624_GO_BIT), 1000, 100000);
+}
+
 /* Write the 10-bit OL_LRA_PERIOD (bits [9:8] in PERIOD_H, [7:0] in PERIOD_L). */
 static int drv2624_write_ol_period(struct drv2624_data *h, u32 period)
 {
@@ -335,9 +348,14 @@ static void drv2624_worker(struct work_struct *work)
 		 * this lock and rechecks the magnitude when it finally runs.
 		 */
 		cancel_delayed_work(&h->handover);
-		error = regmap_write(h->regmap, DRV2624_REG_GO, 0);
+		if (!h->parked) {
+			error = regmap_write(h->regmap, DRV2624_REG_GO, 0);
+			if (error)
+				dev_err(dev, "GO clear failed: %d\n", error);
+		}
+		error = drv2624_wait_idle(h);
 		if (error)
-			dev_err(dev, "GO clear failed: %d\n", error);
+			dev_err(dev, "stop failed: %d\n", error);
 		/*
 		 * If the RTP path swapped in the square wave + RTP period,
 		 * restore the click's sine wave + open-loop period so the next
@@ -439,6 +457,10 @@ static void drv2624_handover(struct work_struct *work)
 	if (!mag)
 		return;
 
+	error = drv2624_wait_idle(h);
+	if (error)
+		dev_err(dev, "click did not end: %d\n", error);
+
 	/*
 	 * Stock drives the long RTP buzz with a square wave at the RTP
 	 * open-loop period (145 Hz on sunfish), distinct from the sine-wave
@@ -499,6 +521,7 @@ static void drv2624_close(struct input_dev *input)
 	cancel_delayed_work_sync(&h->handover);
 	/* Stop any active playback by clearing GO (datasheet Table 8-15). */
 	regmap_write(h->regmap, DRV2624_REG_GO, 0);
+	drv2624_wait_idle(h);
 	if (!drv2624_park_seq(h, DRV2624_ROM_EFFECT_CLICK))
 		h->parked = true;
 }
