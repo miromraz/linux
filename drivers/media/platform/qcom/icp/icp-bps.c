@@ -8,8 +8,6 @@
 #define ICP_BPS_RATE_IDLE	200000000UL
 /* One frame in and out (46.4 MB) 30 times a second, in kBps. */
 #define ICP_BPS_BW_JOB		1400000
-/* The fixed bring-up vote of icp_power_on(). */
-#define ICP_BPS_BW_IDLE		40000
 
 struct icp_bps_mem {
 	const struct icp_bps_mode *mode;
@@ -35,15 +33,15 @@ static const size_t icp_bps_work_size[3] = {
 static void icp_bps_vote(struct icp_a5 *icp, const struct icp_bps_mode *mode, bool job)
 {
 	unsigned int first;
-	u32 bw = job ? ICP_BPS_BW_JOB : ICP_BPS_BW_IDLE;
+	/* No IPE frame runs beside a BPS one, but its clock and vote stay. */
+	u32 bw = icp_ipe_bw(icp->ipe_rate ?: icp->soc->ipe_rates[0]);
 	int ret;
 
 	icp_core_clocks(icp->soc, 1, &first);
 	ret = clk_set_rate(icp->clocks[first + ICP_CORE_CLOCKS - 1].clk,
 			   job ? mode->rate : ICP_BPS_RATE_IDLE);
 	/* A refused vote only slows the frame. */
-	ret = ret ?: icc_set_bw(icp->camnoc, bw, bw);
-	ret = ret ?: icc_set_bw(icp->memory, bw, bw);
+	ret = ret ?: icp_set_bw(icp, job ? max(bw, ICP_BPS_BW_JOB) : bw);
 	if (ret)
 		dev_warn_ratelimited(icp->dev, "BPS clock/bandwidth not set: %d\n", ret);
 }

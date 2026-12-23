@@ -578,6 +578,23 @@ static unsigned long icp_ipe_rate(const struct icp_soc *soc, u64 pixels)
 	return soc->ipe_rates[i];
 }
 
+/*
+ * What the IPE cores move at a core clock, in kBps: 0.73 pixels per cycle, and
+ * for each pixel up to four images of 1.5 bytes, the input, the output and the
+ * old and new reference of the temporal filter.
+ */
+static u32 icp_ipe_bw(unsigned long rate)
+{
+	return rate / 1000 * 73 / 100 * 6;
+}
+
+static int icp_set_bw(struct icp_a5 *icp, u32 bw)
+{
+	int ret = icc_set_bw(icp->camnoc, bw, bw);
+
+	return ret ?: icc_set_bw(icp->memory, bw, bw);
+}
+
 /* Called with session_lock held; changes the rate only between frames. */
 static int icp_ipe_set_rate(struct icp_a5 *icp)
 {
@@ -598,6 +615,7 @@ static int icp_ipe_set_rate(struct icp_a5 *icp)
 		icp_core_clocks(icp->soc, 2 + core, &first);
 		ret = clk_set_rate(icp->clocks[first + ICP_CORE_CLOCKS - 1].clk, rate);
 	}
+	ret = ret ?: icp_set_bw(icp, icp_ipe_bw(rate));
 	/* After a failure the shared RCG rate is unknown: set it again next time. */
 	icp->ipe_rate = ret ? 0 : rate;
 	return ret;
@@ -626,12 +644,9 @@ static int icp_power_on(struct icp_a5 *icp)
 	ret = icc_set_bw(icp->ahb, 125000, 250000);
 	if (ret)
 		goto clear_voltage;
-	ret = icc_set_bw(icp->memory, 40000, 40000);
+	ret = icp_set_bw(icp, icp_ipe_bw(soc->ipe_rates[0]));
 	if (ret)
-		goto clear_ahb;
-	ret = icc_set_bw(icp->camnoc, 40000, 40000);
-	if (ret)
-		goto clear_memory;
+		goto clear_bw;
 	/* Obtain only top/shared access before inspecting a possible prior owner.
 	 * Do not retune its CPU or touch BPS/IPE until A5_ENABLE is clear.
 	 */
@@ -662,10 +677,8 @@ unwind:
 		clk_bulk_disable_unprepare(num, &icp->clocks[first]);
 		pm_runtime_put_sync(icp->domains->pd_devs[i]);
 	}
-	icc_set_bw(icp->camnoc, 0, 0);
-clear_memory:
-	icc_set_bw(icp->memory, 0, 0);
-clear_ahb:
+clear_bw:
+	icp_set_bw(icp, 0);
 	icc_set_bw(icp->ahb, 0, 0);
 clear_voltage:
 	icp_voltage_off(icp);
@@ -682,8 +695,7 @@ static void icp_power_off(struct icp_a5 *icp)
 		clk_bulk_disable_unprepare(num, &icp->clocks[first]);
 		pm_runtime_put_sync(icp->domains->pd_devs[i]);
 	}
-	icc_set_bw(icp->camnoc, 0, 0);
-	icc_set_bw(icp->memory, 0, 0);
+	icp_set_bw(icp, 0);
 	icc_set_bw(icp->ahb, 0, 0);
 	icp_voltage_off(icp);
 }
