@@ -117,7 +117,7 @@
  * directly, each under a temporary arrangement that a mainline version
  * has to replace with a proper interface:
  *
- * - MCUCFG (no DT node yet, vendor mcucfg@10200000): the cluster AXI
+ * - MCUCFG (no DT node yet, vendor mcucfg@10220000): the cluster AXI
  *   ACINACTM bits around WFI, mt_spm_sleep.c:77-82 and 655-664.
  * - APHW_VER (vendor chipid@08000000 + 8): the CA01 segment selects
  *   SPM_FLAG_EN_SEGMENT2, include/spm_v2/mt_spm_internal.h:649-655.
@@ -130,7 +130,7 @@
  *   which would make every such command write 0 to MT6351 STRUP_CON0.
  * - MT6351 registers, through the regmap of the PMIC wrapper device.
  */
-#define MT6797_MCUCFG_BASE		0x10200000
+#define MT6797_MCUCFG_BASE		0x10220000
 #define MT6797_MCUCFG_SIZE		0x3000
 #define  MP0_AXI_CONFIG			0x02c
 #define  MP1_AXI_CONFIG			0x22c
