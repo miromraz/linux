@@ -139,10 +139,18 @@
 #define PWRAP_DVFS_WDATA(n)		(0x110 + 8 * (n))
 #define PWRAP_DVFS_SLOTS		16
 
+/* Values for debugfs: registers of the SPM, then clock gates of INFRACFG_AO */
+#define SPM_STATUS_PWR			0
+#define SPM_STATUS_R13			7
+#define SPM_STATUS_SPM_REGS		17
+#define SPM_STATUS_CG_REGS		3
+#define SPM_STATUS_REGS			(SPM_STATUS_SPM_REGS + SPM_STATUS_CG_REGS)
+
 struct mt6797_spm {
 	struct device *dev;
 	struct regmap *regmap;
 	struct regmap *infracfg;
+	struct dentry *debugfs;
 };
 
 /* The one PCM is shared by every program loaded by this module. */
