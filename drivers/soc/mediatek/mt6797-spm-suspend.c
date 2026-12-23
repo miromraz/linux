@@ -596,8 +596,9 @@ static int spm_suspend_prepare(void)
 
 	sl->suspend_flags = pcm_flags ?: sl->base_flags &
 			    ~(cpu_pdn ? SPM_FLAG_DIS_CPU_PDN : 0);
-	/* Infrastructure power-down requires the vendor UART restore. */
-	if (!(sl->suspend_flags & SPM_FLAG_DIS_INFRA_PDN))
+	/* mt_sleep.c:352 */
+	if (!(sl->suspend_flags & SPM_FLAG_DIS_INFRA_PDN) &&
+	    sl->suspend_flags & SPM_FLAG_DIS_CPU_PDN)
 		return -EINVAL;
 
 	spm_guard_arm(sl);
@@ -744,6 +745,19 @@ static const char *spm_names(char *buf, size_t size, unsigned long bits,
 }
 
 /*
+ * INFRACFG_AO clock gates that the programs leave in a state of their own: they
+ * stop GCE and AUXADC, and start I2C_APPM and stop it again.
+ */
+static const struct {
+	u16 set, clr, sta;
+	u32 mask;
+} spm_prog_cg[SPM_STATUS_CG_REGS] = {
+	{ 0x080, 0x084, 0x090, BIT(9) },	/* GCE */
+	{ 0x088, 0x08c, 0x094, BIT(10) },	/* AUXADC */
+	{ 0x0a8, 0x0ac, 0x0b0, BIT(1) },	/* I2C_APPM */
+};
+
+/*
  * Set the SPM up for @prog and start it, the first half of spm_go_to_sleep()
  * (mt_spm_sleep.c:805-1017). The caller holds the PCM.
  */
@@ -754,6 +768,9 @@ int mt6797_spm_kick(struct mt6797_spm *spm, const struct mt6797_spm_prog *prog,
 	unsigned int i;
 	u32 val;
 	int ret;
+
+	for (i = 0; i < ARRAY_SIZE(spm_prog_cg); i++)
+		regmap_read(spm->infracfg, spm_prog_cg[i].sta, &w->cg[i]);
 
 	regmap_read(map, SPM_POWERON_CONFIG_EN, &val);
 	if (!(val & SPM_BCLK_CG_EN))
@@ -810,6 +827,14 @@ int mt6797_spm_kick(struct mt6797_spm *spm, const struct mt6797_spm_prog *prog,
 	regmap_read(map, SPM_IRQ_MASK, &val);
 	regmap_write(map, SPM_IRQ_MASK, (val & ISRM_TWAM) | ISRM_RET_IRQ_AUX);
 
+	/*
+	 * spm_save_thermal_adc(), mt_spm.c:1948-1950. The suspend program
+	 * sleeps again after a timer wake-up until its count of them, in
+	 * SCP_MAILBOX, has gone past PASR_DPD_3.
+	 */
+	regmap_write(map, SPM_SCP_MAILBOX, 1);
+	regmap_write(map, SPM_PASR_DPD_3, 0);
+
 	/* __spm_set_pcm_wdt(1), mt_spm_internal.c:1447-1460 */
 	regmap_read(map, SPM_PCM_CON1, &val);
 	val &= 0xffff & ~(PCM_WDT_WAKE_MODE | PCM_WDT_EN);
@@ -841,7 +866,17 @@ int mt6797_spm_kick(struct mt6797_spm *spm, const struct mt6797_spm_prog *prog,
 int mt6797_spm_collect(struct mt6797_spm *spm, struct mt6797_spm_wake *w)
 {
 	struct regmap *map = spm->regmap;
+	unsigned int i;
 	u32 val;
+
+	for (i = 0; i < ARRAY_SIZE(spm_prog_cg); i++) {
+		regmap_read(spm->infracfg, spm_prog_cg[i].sta, &val);
+		if ((val ^ w->cg[i]) & spm_prog_cg[i].mask)
+			regmap_write(spm->infracfg,
+				     w->cg[i] & spm_prog_cg[i].mask ?
+				     spm_prog_cg[i].set : spm_prog_cg[i].clr,
+				     spm_prog_cg[i].mask);
+	}
 
 	/* __spm_get_wakeup_status(), mt_spm_internal.c:864-891 */
 	regmap_read(map, SPM_PCM_REG_DATA_INI, &w->assert_pc);
@@ -968,8 +1003,11 @@ static int spm_sleep_once(struct spm_sleep *sl, u32 flags, u32 timer,
 	writel(readl(spm->mcucfg + MP1_AXI_CONFIG) | ACINACTM, spm->mcucfg + MP1_AXI_CONFIG);
 	writel(readl(spm->mcucfg + MP2_AXI_CONFIG) | ACINACTM | BIT(0),
 	       spm->mcucfg + MP2_AXI_CONFIG);
-	dsb(sy);
-	wfi();
+	/* Nothing may touch the SPM while the program still runs. */
+	do {
+		dsb(sy);
+		wfi();
+	} while (!(mt6797_spm_read(spm, SPM_IRQ_STA) & ISRS_PCM_RETURN));
 	writel(readl(spm->mcucfg + MP0_AXI_CONFIG) & ~ACINACTM, spm->mcucfg + MP0_AXI_CONFIG);
 	writel(readl(spm->mcucfg + MP1_AXI_CONFIG) & ~ACINACTM, spm->mcucfg + MP1_AXI_CONFIG);
 	writel(readl(spm->mcucfg + MP2_AXI_CONFIG) & ~(ACINACTM | BIT(0)),

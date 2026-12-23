@@ -73,6 +73,7 @@
 #define  PCM_PWRIO_EN_R7		BIT(7)
 #define SPM_PCM_EVENT_VECTOR(n)		(0x040 + 4 * (n))
 #define SPM_SW_INT_CLEAR		0x094
+#define SPM_SCP_MAILBOX			0x098
 #define  PCM_SW_INT_ALL			GENMASK(9, 0)
 #define SPM_CPU_WAKEUP_EVENT		0x0b0
 #define SPM_IRQ_MASK			0x0b4
@@ -126,6 +127,7 @@
 #define  RSV1_MD_DVFS_REQ		BIT(4)
 #define SPM_PASR_DPD_1			0x634
 #define SPM_PASR_DPD_2			0x638
+#define SPM_PASR_DPD_3			0x63c
 /* PCM_FSM_STA after a PCM reset, include/spm_v2/mt_spm_internal.h:39 */
 #define PCM_FSM_STA_DEF			0x48490
 
@@ -196,7 +198,7 @@ struct mt6797_spm_prog {
 struct mt6797_spm_wake {
 	u32 assert_pc, r12, r12_ext, raw_sta, raw_ext_sta, wake_misc;
 	u32 timer_out, r13, idle_sta, debug_flag, event_reg, isr, r0, r7;
-	u32 flags, md_settle;
+	u32 flags, md_settle, cg[SPM_STATUS_CG_REGS];
 	int pdn_ret;
 	u64 ticks;
 };

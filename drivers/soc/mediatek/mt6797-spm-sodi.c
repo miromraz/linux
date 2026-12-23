@@ -45,14 +45,12 @@
 
 #define MT6797_SPM_FW_SODI		"mediatek/mt6797/pcm_sodi.bin"
 
-#define SPM_SCP_MAILBOX			0x098
 #define SPM_PWR_STATUS			0x180
 #define SPM_PWR_STATUS_2ND		0x184
 #define SPM_CPU_PWR_STATUS		0x188
 #define SPM_CPU_PWR_STATUS_2ND		0x18c
 #define SPM_MD1_PWR_CON			0x320
 #define SPM_C2K_PWR_CON			0x328
-#define SPM_PASR_DPD_3			0x63c
 
 /*
  * F:193 and F:252-265 without DIS_CPU_PDN: with the CPU powered the program
@@ -93,21 +91,21 @@
 #define PWR_STA_MASTERS			(BIT(3) | BIT(5) | BIT(7) | GENMASK(13, 8) | \
 					 BIT(20) | BIT(21) | BIT(24))
 
-/* INFRACFG_AO clock gates, a set status bit is a stopped clock */
+/*
+ * INFRACFG_AO clock gates, a set status bit is a stopped clock. The state is
+ * refused with one of these on, F:1910-1933 and F:518-532.
+ */
 static const struct {
-	u16 set, clr, sta;
-	/* the state is refused with one of these on, F:1910-1933 and F:518-532 */
+	u16 sta;
 	u32 blocking;
-	/* the program leaves these in a state of its own, F:1019-1042 */
-	u32 restore;
 } sodi_cg[SPM_STATUS_CG_REGS] = {
-	{ 0x080, 0x084, 0x090, 0x03aff900, BIT(9) },	/* GCE */
+	{ 0x090, 0x03aff900 },
 	/*
 	 * Without L2C_SRAM (bit 22), which is in the vendor's mask: the SoC
 	 * hangs here when it stops, see clk-mt6797.c.
 	 */
-	{ 0x088, 0x08c, 0x094, 0x00040816, BIT(10) },	/* AUXADC */
-	{ 0x0a8, 0x0ac, 0x0b0, 0x21fe36fd, BIT(1) },	/* I2C_APPM */
+	{ 0x094, 0x00040816 },
+	{ 0x0b0, 0x21fe36fd },
 };
 
 /*
@@ -327,9 +325,8 @@ static int sodi_run(struct sodi *so, u64 *ticks)
 			 USEC_PER_SEC, arch_timer_get_cntfrq()) - SODI_EXIT_US;
 	struct mt6797_spm *spm = so->spm;
 	struct mt6797_spm_wake w = { };
-	u32 cntv, cntp, val, cg[ARRAY_SIZE(sodi_cg)];
+	u32 cntv, cntp, val;
 	u64 cntv_cval, cntp_cval, t0;
-	unsigned int i;
 	int ret, err;
 
 	/* The CPU comes back with these reset, and they must not wake it. */
@@ -340,12 +337,7 @@ static int sodi_run(struct sodi *so, u64 *ticks)
 	write_sysreg(cntv | ARCH_TIMER_CTRL_IT_MASK, cntv_ctl_el0);
 	write_sysreg(cntp | ARCH_TIMER_CTRL_IT_MASK, cntp_ctl_el0);
 	isb();
-	for (i = 0; i < ARRAY_SIZE(sodi_cg); i++)
-		regmap_read(spm->infracfg, sodi_cg[i].sta, &cg[i]);
 
-	/* The program compares these when its timer ends, F:1399-1401 */
-	regmap_write(spm->regmap, SPM_SCP_MAILBOX, 1);
-	regmap_write(spm->regmap, SPM_PASR_DPD_3, 0);
 	ret = mt6797_spm_kick(spm, &so->prog, SODI_FLAGS | spm->chip_flags,
 			      div_u64(us * 32768, USEC_PER_SEC), &w);
 	if (ret)
@@ -372,14 +364,6 @@ static int sodi_run(struct sodi *so, u64 *ticks)
 	err = mt6797_spm_collect(spm, &w);
 	if (!ret)
 		ret = err ?: w.assert_pc ? -EIO : 0;
-	for (i = 0; i < ARRAY_SIZE(sodi_cg); i++) {
-		regmap_read(spm->infracfg, sodi_cg[i].sta, &val);
-		if ((val ^ cg[i]) & sodi_cg[i].restore)
-			regmap_write(spm->infracfg,
-				     cg[i] & sodi_cg[i].restore ?
-				     sodi_cg[i].set : sodi_cg[i].clr,
-				     sodi_cg[i].restore);
-	}
 	mt6797_spm_gic_restore(spm);
 	so->last_r12 = w.r12;
 	so->wake_sources |= w.r12;
