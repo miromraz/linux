@@ -190,6 +190,9 @@ static int venus_write_queue(struct venus_hfi_device *hdev,
 	if (qsize > IFACEQ_QUEUE_SIZE / 4)
 		return -EINVAL;
 
+	if (wr_idx >= qsize)
+		return -EINVAL;
+
 	if (wr_idx >= rd_idx)
 		empty_space = qsize - (wr_idx - rd_idx);
 	else
@@ -1071,8 +1074,8 @@ static void venus_sfr_print(struct venus_hfi_device *hdev)
 	if (!size)
 		return;
 
-	if (size > ALIGNED_SFR_SIZE)
-		size = ALIGNED_SFR_SIZE;
+	if (size > ALIGNED_SFR_SIZE - sizeof(*sfr))
+		size = ALIGNED_SFR_SIZE - sizeof(*sfr);
 
 	p = memchr(sfr->data, '\0', size);
 	/*

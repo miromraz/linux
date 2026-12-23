@@ -511,6 +511,10 @@ session_process_buf(struct venus_inst *inst, struct vb2_v4l2_buffer *vbuf)
 	unsigned int type = vb->type;
 	struct hfi_frame_data fdata;
 
+	if (type == V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE && inst->hold_src &&
+	    inst->hold_src(inst, vbuf))
+		return 0;
+
 	memset(&fdata, 0, sizeof(fdata));
 	fdata.alloc_len = buf->size;
 	fdata.device_addr = buf->dma_addr;
@@ -1575,6 +1579,15 @@ void venus_helper_vb2_stop_streaming(struct vb2_queue *q)
 		venus_pm_load_scale(inst);
 		INIT_LIST_HEAD(&inst->registeredbufs);
 	}
+
+	/*
+	 * Buffers whose processing was deferred because the firmware still
+	 * held a reference are about to be handed back to vb2 below.  Drop
+	 * them from the deferred list first, otherwise the delayed work can
+	 * still find them there afterwards and pass buffers that are no
+	 * longer owned by the driver to vb2_buffer_done().
+	 */
+	INIT_LIST_HEAD(&inst->delayed_process);
 
 	venus_helper_buffers_done(inst, V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE,
 				  VB2_BUF_STATE_ERROR);

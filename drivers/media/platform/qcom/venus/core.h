@@ -18,6 +18,7 @@
 #include "hfi.h"
 #include "hfi_platform.h"
 #include "hfi_helper.h"
+#include "vdec_vp9.h"
 
 #define VDBGL	"VenusLow : "
 #define VDBGM	"VenusMed : "
@@ -370,6 +371,7 @@ struct clock_data {
 	unsigned long vpp_freq;
 	unsigned long vsp_freq;
 	unsigned long low_power_freq;
+	u32 work_route;
 };
 
 #define to_venus_buffer(ptr)	container_of(ptr, struct venus_buffer, vb)
@@ -480,6 +482,11 @@ enum venus_inst_modes {
  * @enc_out_fw:	encoder input buffers that carry a clock timestamp
  * @eos_va:	kernel cookie of the buffer used to signal decoder EOS
  * @eos_da:	device address of the buffer used to signal decoder EOS
+ * @vp9:	frame sizes of a VP9 stream
+ * @hold_src:	decides if a source buffer has to stay in the driver for now
+ * @held_src:	first source buffer that is held back, the ones after it are too
+ * @held_eos:	the decoder EOS buffer has to follow the held source buffers
+ * @held_src_work:	work_struct to send the held source buffers
  */
 struct venus_inst {
 	struct list_head list;
@@ -553,6 +560,11 @@ struct venus_inst {
 	struct ida dpb_ids;
 	void *eos_va;
 	dma_addr_t eos_da;
+	struct vdec_vp9 vp9;
+	bool (*hold_src)(struct venus_inst *inst, struct vb2_v4l2_buffer *vbuf);
+	struct vb2_v4l2_buffer *held_src;
+	bool held_eos;
+	struct work_struct held_src_work;
 	u64 enc_frames;
 	u64 enc_ts_us;
 	u64 enc_out_ts[VIDEO_MAX_FRAME];

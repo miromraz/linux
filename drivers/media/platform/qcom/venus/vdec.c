@@ -548,107 +548,6 @@ static int vdec_subscribe_event(struct v4l2_fh *fh,
 	}
 }
 
-static int
-vdec_decoder_cmd(struct file *file, void *fh, struct v4l2_decoder_cmd *cmd)
-{
-	struct venus_inst *inst = to_inst(file);
-	struct vb2_queue *dst_vq;
-	struct hfi_frame_data fdata = {0};
-	int ret;
-
-	ret = v4l2_m2m_ioctl_try_decoder_cmd(file, fh, cmd);
-	if (ret)
-		return ret;
-
-	mutex_lock(&inst->lock);
-
-	if (cmd->cmd == V4L2_DEC_CMD_STOP) {
-		/*
-		 * Implement V4L2_DEC_CMD_STOP by enqueue an empty buffer on
-		 * decoder input to signal EOS.
-		 */
-		if (!(inst->streamon_out && inst->streamon_cap))
-			goto unlock;
-
-		fdata.buffer_type = HFI_BUFFER_INPUT;
-		fdata.flags |= HFI_BUFFERFLAG_EOS;
-
-		/* Send NULL EOS addr for only IRIS2 (SM8250),for firmware <= 1.0.87.
-		 * SC7280 also reports "1.0.<hash>" parsed as 1.0.0; restricting to IRIS2
-		 * avoids misapplying this quirk and breaking VP9 decode on SC7280.
-		 */
-
-		if (IS_IRIS2(inst->core) && is_fw_rev_or_older(inst->core, 1, 0, 87)) {
-			fdata.device_addr = 0;
-		} else {
-			/*
-			 * Firmware may validate the address of the EOS buffer,
-			 * so hand it a real one rather than a made-up address.
-			 */
-			if (!inst->eos_va) {
-				inst->eos_va = dma_alloc_attrs(inst->core->dev,
-							       VDEC_EOS_BUF_SIZE,
-							       &inst->eos_da,
-							       GFP_KERNEL,
-							       DMA_ATTR_NO_KERNEL_MAPPING);
-				if (!inst->eos_va) {
-					ret = -ENOMEM;
-					goto unlock;
-				}
-			}
-
-			fdata.device_addr = inst->eos_da;
-			fdata.alloc_len = VDEC_EOS_BUF_SIZE;
-		}
-
-		ret = hfi_session_process_buf(inst, &fdata);
-
-		if (!ret && inst->codec_state == VENUS_DEC_STATE_DECODING) {
-			inst->codec_state = VENUS_DEC_STATE_DRAIN;
-			inst->drain_active = true;
-		}
-	} else if (cmd->cmd == V4L2_DEC_CMD_START &&
-		   inst->codec_state == VENUS_DEC_STATE_STOPPED) {
-		dst_vq = v4l2_m2m_get_vq(inst->fh.m2m_ctx,
-					 V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE);
-		vb2_clear_last_buffer_dequeued(dst_vq);
-
-		inst->codec_state = VENUS_DEC_STATE_DECODING;
-	}
-
-unlock:
-	mutex_unlock(&inst->lock);
-	return ret;
-}
-
-static const struct v4l2_ioctl_ops vdec_ioctl_ops = {
-	.vidioc_querycap = vdec_querycap,
-	.vidioc_enum_fmt_vid_cap = vdec_enum_fmt,
-	.vidioc_enum_fmt_vid_out = vdec_enum_fmt,
-	.vidioc_s_fmt_vid_cap_mplane = vdec_s_fmt,
-	.vidioc_s_fmt_vid_out_mplane = vdec_s_fmt,
-	.vidioc_g_fmt_vid_cap_mplane = vdec_g_fmt,
-	.vidioc_g_fmt_vid_out_mplane = vdec_g_fmt,
-	.vidioc_try_fmt_vid_cap_mplane = vdec_try_fmt,
-	.vidioc_try_fmt_vid_out_mplane = vdec_try_fmt,
-	.vidioc_g_selection = vdec_g_selection,
-	.vidioc_reqbufs = v4l2_m2m_ioctl_reqbufs,
-	.vidioc_querybuf = v4l2_m2m_ioctl_querybuf,
-	.vidioc_create_bufs = v4l2_m2m_ioctl_create_bufs,
-	.vidioc_prepare_buf = v4l2_m2m_ioctl_prepare_buf,
-	.vidioc_qbuf = v4l2_m2m_ioctl_qbuf,
-	.vidioc_expbuf = v4l2_m2m_ioctl_expbuf,
-	.vidioc_dqbuf = v4l2_m2m_ioctl_dqbuf,
-	.vidioc_streamon = v4l2_m2m_ioctl_streamon,
-	.vidioc_streamoff = v4l2_m2m_ioctl_streamoff,
-	.vidioc_s_parm = vdec_s_parm,
-	.vidioc_enum_framesizes = vdec_enum_framesizes,
-	.vidioc_subscribe_event = vdec_subscribe_event,
-	.vidioc_unsubscribe_event = v4l2_event_unsubscribe,
-	.vidioc_try_decoder_cmd = v4l2_m2m_ioctl_try_decoder_cmd,
-	.vidioc_decoder_cmd = vdec_decoder_cmd,
-};
-
 static int vdec_pm_get(struct venus_inst *inst)
 {
 	struct venus_core *core = inst->core;
@@ -680,32 +579,263 @@ static int vdec_pm_put(struct venus_inst *inst, bool autosuspend)
 	return ret < 0 ? ret : 0;
 }
 
-static int vdec_pm_get_put(struct venus_inst *inst)
-{
-	struct venus_core *core = inst->core;
-	struct device *dev = core->dev_dec;
-	int ret = 0;
-
-	mutex_lock(&core->pm_lock);
-
-	if (pm_runtime_suspended(dev)) {
-		ret = pm_runtime_resume_and_get(dev);
-		if (ret < 0)
-			goto error;
-
-		ret = pm_runtime_put_autosuspend(dev);
-	}
-
-error:
-	mutex_unlock(&core->pm_lock);
-
-	return ret < 0 ? ret : 0;
-}
-
 static void vdec_pm_touch(struct venus_inst *inst)
 {
 	pm_runtime_mark_last_busy(inst->core->dev_dec);
 }
+
+/* Signal EOS with an empty buffer on the decoder input. */
+static int vdec_send_eos(struct venus_inst *inst)
+{
+	struct hfi_frame_data fdata = {0};
+
+	fdata.buffer_type = HFI_BUFFER_INPUT;
+	fdata.flags |= HFI_BUFFERFLAG_EOS;
+
+	/* Send NULL EOS addr for only IRIS2 (SM8250),for firmware <= 1.0.87.
+	 * SC7280 also reports "1.0.<hash>" parsed as 1.0.0; restricting to IRIS2
+	 * avoids misapplying this quirk and breaking VP9 decode on SC7280.
+	 */
+
+	if (IS_IRIS2(inst->core) && is_fw_rev_or_older(inst->core, 1, 0, 87)) {
+		fdata.device_addr = 0;
+	} else {
+		/*
+		 * Firmware may validate the address of the EOS buffer,
+		 * so hand it a real one rather than a made-up address.
+		 */
+		if (!inst->eos_va) {
+			inst->eos_va = dma_alloc_attrs(inst->core->dev,
+						       VDEC_EOS_BUF_SIZE,
+						       &inst->eos_da,
+						       GFP_KERNEL,
+						       DMA_ATTR_NO_KERNEL_MAPPING);
+			if (!inst->eos_va)
+				return -ENOMEM;
+		}
+
+		fdata.device_addr = inst->eos_da;
+		fdata.alloc_len = VDEC_EOS_BUF_SIZE;
+	}
+
+	return hfi_session_process_buf(inst, &fdata);
+}
+
+/* A new sequence may be announced: none is in progress in the driver. */
+static bool vdec_sequence_settled(struct venus_inst *inst)
+{
+	switch (inst->codec_state) {
+	case VENUS_DEC_STATE_CAPTURE_SETUP:
+	case VENUS_DEC_STATE_STOPPED:
+	case VENUS_DEC_STATE_DRC:
+		return false;
+	default:
+		return !inst->reconfig;
+	}
+}
+
+/* Is @vbuf the oldest source buffer, i.e. has the firmware returned the rest? */
+static bool vdec_is_next_src(struct venus_inst *inst,
+			     struct vb2_v4l2_buffer *vbuf)
+{
+	return v4l2_m2m_next_src_buf(inst->m2m_ctx) == vbuf;
+}
+
+/*
+ * The size of a VP9 stream can change at an inter frame. If the new size fits
+ * in the current sequence, the firmware decodes the frame, but writes a picture
+ * of another size and layout without a sequence change event. It only sends the
+ * event if the frame is larger than the sequence, and then it also keeps the
+ * reference frames. So make the sequence a little narrower than the frame.
+ *
+ * Setting the size stops the firmware until it is told to continue.
+ */
+static int vdec_shrink_sequence(struct venus_inst *inst,
+				const struct vdec_vp9_size *frame)
+{
+	int ret;
+
+	ret = venus_helper_set_input_resolution(inst,
+						ALIGN_DOWN(frame->width - 1, 16),
+						frame->height);
+	if (ret)
+		return ret;
+
+	return hfi_session_continue(inst);
+}
+
+/*
+ * Shrinking the sequence acts on the whole session at once. Hold the frame that
+ * needs it, and all that follow, until the firmware has returned the frames
+ * before it.
+ */
+static bool vdec_hold_src(struct venus_inst *inst, struct vb2_v4l2_buffer *vbuf)
+{
+	struct vb2_buffer *vb = &vbuf->vb2_buf;
+	u32 offset = vb->planes[0].data_offset;
+	u32 size = vb2_get_plane_payload(vb, 0);
+	struct vdec_vp9 vp9 = inst->vp9;
+	const u8 *data;
+
+	/* Only the HFI 4xx firmware is known to behave like this */
+	if (inst->hfi_codec != HFI_VIDEO_CODEC_VP9 || !IS_V4(inst->core))
+		return false;
+
+	if (inst->held_src)
+		return true;
+
+	data = vb2_plane_vaddr(vb, 0);
+	if (!data || offset >= size)
+		return false;
+
+	/* The firmware rejects a sequence below its minimum size */
+	if (vdec_vp9_parse(&vp9, data + offset, size - offset) &&
+	    vp9.shown.width >= frame_width_min(inst) &&
+	    vp9.shown.height >= frame_height_min(inst)) {
+		if (!vdec_is_next_src(inst, vbuf) ||
+		    !vdec_sequence_settled(inst)) {
+			inst->held_src = vbuf;
+			/* The last frame may have come back meanwhile */
+			if (vdec_is_next_src(inst, vbuf))
+				queue_work(system_freezable_wq,
+					   &inst->held_src_work);
+			return true;
+		}
+
+		/* There is no sequence before the first event */
+		if (inst->codec_state != VENUS_DEC_STATE_DEINIT &&
+		    inst->codec_state != VENUS_DEC_STATE_INIT &&
+		    !vdec_shrink_sequence(inst, &vp9.shown))
+			vp9.seq = vp9.shown;
+	}
+
+	inst->vp9 = vp9;
+
+	return false;
+}
+
+/* Send the held source buffers if they can go now (inst->lock held). */
+static void vdec_release_src(struct venus_inst *inst)
+{
+	if (!inst->held_src || !vdec_is_next_src(inst, inst->held_src) ||
+	    !vdec_sequence_settled(inst))
+		return;
+
+	/* The firmware has none, so all that are left were held */
+	inst->held_src = NULL;
+	if (venus_helper_process_initial_out_bufs(inst)) {
+		venus_helper_vb2_queue_error(inst);
+		return;
+	}
+
+	if (inst->held_eos && !inst->held_src) {
+		inst->held_eos = false;
+		vdec_send_eos(inst);
+	}
+}
+
+static void vdec_held_src_work(struct work_struct *work)
+{
+	struct venus_inst *inst = container_of(work, struct venus_inst,
+					       held_src_work);
+	int pm_ret;
+
+	pm_ret = vdec_pm_get(inst);
+
+	mutex_lock(&inst->lock);
+	vdec_release_src(inst);
+	mutex_unlock(&inst->lock);
+
+	if (!pm_ret)
+		vdec_pm_put(inst, true);
+}
+
+static int
+vdec_decoder_cmd(struct file *file, void *fh, struct v4l2_decoder_cmd *cmd)
+{
+	struct venus_inst *inst = to_inst(file);
+	struct vb2_queue *dst_vq;
+	int ret;
+
+	ret = v4l2_m2m_ioctl_try_decoder_cmd(file, fh, cmd);
+	if (ret)
+		return ret;
+
+	ret = vdec_pm_get(inst);
+	if (ret)
+		return ret;
+
+	mutex_lock(&inst->lock);
+
+	if (cmd->cmd == V4L2_DEC_CMD_STOP) {
+		/*
+		 * Implement V4L2_DEC_CMD_STOP by enqueue an empty buffer on
+		 * decoder input to signal EOS.
+		 */
+		if (!(inst->streamon_out && inst->streamon_cap))
+			goto unlock;
+
+		if (inst->held_src)
+			inst->held_eos = true;
+		else
+			ret = vdec_send_eos(inst);
+
+		if (!ret && inst->codec_state == VENUS_DEC_STATE_DECODING) {
+			inst->codec_state = VENUS_DEC_STATE_DRAIN;
+			inst->drain_active = true;
+		}
+	} else if (cmd->cmd == V4L2_DEC_CMD_START &&
+		   inst->codec_state != VENUS_DEC_STATE_DRAIN) {
+		/*
+		 * A completed drain leaves last_buffer_dequeued set on the
+		 * CAPTURE queue. If OUTPUT was streamed off and on in the
+		 * meantime (a seek), the state is no longer STOPPED, but the
+		 * flag still has to be cleared, or every later DQBUF on
+		 * CAPTURE fails with -EPIPE and no frame is ever returned.
+		 */
+		dst_vq = v4l2_m2m_get_vq(inst->fh.m2m_ctx,
+					 V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE);
+		vb2_clear_last_buffer_dequeued(dst_vq);
+
+		if (inst->codec_state == VENUS_DEC_STATE_STOPPED)
+			inst->codec_state = VENUS_DEC_STATE_DECODING;
+
+		vdec_release_src(inst);
+	}
+
+unlock:
+	mutex_unlock(&inst->lock);
+	vdec_pm_put(inst, true);
+	return ret;
+}
+
+static const struct v4l2_ioctl_ops vdec_ioctl_ops = {
+	.vidioc_querycap = vdec_querycap,
+	.vidioc_enum_fmt_vid_cap = vdec_enum_fmt,
+	.vidioc_enum_fmt_vid_out = vdec_enum_fmt,
+	.vidioc_s_fmt_vid_cap_mplane = vdec_s_fmt,
+	.vidioc_s_fmt_vid_out_mplane = vdec_s_fmt,
+	.vidioc_g_fmt_vid_cap_mplane = vdec_g_fmt,
+	.vidioc_g_fmt_vid_out_mplane = vdec_g_fmt,
+	.vidioc_try_fmt_vid_cap_mplane = vdec_try_fmt,
+	.vidioc_try_fmt_vid_out_mplane = vdec_try_fmt,
+	.vidioc_g_selection = vdec_g_selection,
+	.vidioc_reqbufs = v4l2_m2m_ioctl_reqbufs,
+	.vidioc_querybuf = v4l2_m2m_ioctl_querybuf,
+	.vidioc_create_bufs = v4l2_m2m_ioctl_create_bufs,
+	.vidioc_prepare_buf = v4l2_m2m_ioctl_prepare_buf,
+	.vidioc_qbuf = v4l2_m2m_ioctl_qbuf,
+	.vidioc_expbuf = v4l2_m2m_ioctl_expbuf,
+	.vidioc_dqbuf = v4l2_m2m_ioctl_dqbuf,
+	.vidioc_streamon = v4l2_m2m_ioctl_streamon,
+	.vidioc_streamoff = v4l2_m2m_ioctl_streamoff,
+	.vidioc_s_parm = vdec_s_parm,
+	.vidioc_enum_framesizes = vdec_enum_framesizes,
+	.vidioc_subscribe_event = vdec_subscribe_event,
+	.vidioc_unsubscribe_event = v4l2_event_unsubscribe,
+	.vidioc_try_decoder_cmd = v4l2_m2m_ioctl_try_decoder_cmd,
+	.vidioc_decoder_cmd = vdec_decoder_cmd,
+};
 
 static int vdec_set_properties(struct venus_inst *inst)
 {
@@ -794,6 +924,13 @@ static int vdec_output_conf(struct venus_inst *inst)
 	if (width > 1920 && height > ALIGN(1080, 32))
 		ubwc = true;
 
+	/*
+	 * The firmware cannot re-enter split mode within a session once
+	 * OUTPUT2 was disabled.
+	 */
+	if (inst->opb_buftype == HFI_BUFFER_OUTPUT2)
+		ubwc = true;
+
 	/* For Venus v4/v6 UBWC format is mandatory */
 	if (IS_V4(core) || IS_V6(core))
 		ubwc = true;
@@ -844,7 +981,12 @@ static int vdec_output_conf(struct venus_inst *inst)
 		if (ret)
 			return ret;
 
-		ret = venus_helper_set_output_resolution(inst, width, height,
+		/*
+		 * The OPB carries the decoded picture, not the aligned
+		 * buffer, so use the coded resolution here.
+		 */
+		ret = venus_helper_set_output_resolution(inst, inst->out_width,
+							 inst->out_height,
 							 HFI_BUFFER_OUTPUT2);
 		if (ret)
 			return ret;
@@ -1011,7 +1153,10 @@ static int vdec_queue_setup(struct vb2_queue *q,
 		sizes[0] = venus_helper_get_framesz(inst->fmt_cap->pixfmt,
 						    inst->width,
 						    inst->height);
-		inst->output_buf_size = sizes[0];
+		if (inst->opb_buftype == HFI_BUFFER_OUTPUT2)
+			inst->output2_buf_size = sizes[0];
+		else
+			inst->output_buf_size = sizes[0];
 		*num_buffers = max(*num_buffers, out_num);
 		inst->num_output_bufs = *num_buffers;
 
@@ -1185,6 +1330,7 @@ static int vdec_start_output(struct venus_inst *inst)
 	inst->sequence_out = 0;
 	inst->reconfig = false;
 	inst->next_buf_last = false;
+	memset(&inst->vp9, 0, sizeof(inst->vp9));
 
 	ret = vdec_set_properties(inst);
 	if (ret)
@@ -1250,12 +1396,16 @@ static int vdec_start_streaming(struct vb2_queue *q, unsigned int count)
 	if (ret)
 		goto error;
 
+	vdec_release_src(inst);
+
 	mutex_unlock(&inst->lock);
 	return 0;
 
 put_power:
 	vdec_pm_put(inst, false);
 error:
+	if (q->type == V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE)
+		inst->held_src = NULL;
 	venus_helper_buffers_done(inst, q->type, VB2_BUF_STATE_QUEUED);
 	if (q->type == V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE)
 		inst->streamon_out = 0;
@@ -1294,8 +1444,9 @@ static void vdec_requeue_work(struct work_struct *work)
 					       requeue_work);
 	struct vb2_buffer *vb = &buf->vbuf.vb.vb2_buf;
 	struct venus_inst *inst = vb2_get_drv_priv(vb->vb2_queue);
+	int pm_ret;
 
-	vdec_pm_get_put(inst);
+	pm_ret = vdec_pm_get(inst);
 
 	mutex_lock(&inst->lock);
 	if (inst->streamon_cap &&
@@ -1305,6 +1456,9 @@ static void vdec_requeue_work(struct work_struct *work)
 	else
 		v4l2_m2m_buf_done(&buf->vbuf.vb, VB2_BUF_STATE_ERROR);
 	mutex_unlock(&inst->lock);
+
+	if (!pm_ret)
+		vdec_pm_put(inst, true);
 }
 
 /* Wait for the requeue works of a capture queue (vb2 queue lock held). */
@@ -1374,15 +1528,21 @@ static void vdec_stop_streaming(struct vb2_queue *q)
 {
 	struct venus_inst *inst = vb2_get_drv_priv(q);
 	int ret = -EINVAL;
+	int pm_ret;
 
-	vdec_pm_get_put(inst);
+	pm_ret = vdec_pm_get(inst);
 
 	mutex_lock(&inst->lock);
 
-	if (q->type == V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE)
+	if (q->type == V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE) {
 		ret = vdec_stop_capture(inst);
-	else
+		/* The deferred buffers are returned to vb2 as well */
+		INIT_LIST_HEAD(&inst->delayed_process);
+	} else {
+		inst->held_src = NULL;
+		inst->held_eos = false;
 		ret = vdec_stop_output(inst);
+	}
 
 	venus_helper_buffers_done(inst, q->type, VB2_BUF_STATE_ERROR);
 
@@ -1398,6 +1558,9 @@ static void vdec_stop_streaming(struct vb2_queue *q)
 
 	mutex_unlock(&inst->lock);
 
+	if (!pm_ret)
+		vdec_pm_put(inst, true);
+
 	/*
 	 * A buffer the firmware returned with DROP_FRAME during the flush is
 	 * still owned by its requeue work: let it complete the buffer (the
@@ -1406,6 +1569,8 @@ static void vdec_stop_streaming(struct vb2_queue *q)
 	 */
 	if (q->type == V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE)
 		vdec_flush_requeue(q);
+	else
+		cancel_work_sync(&inst->held_src_work);
 }
 
 static void vdec_session_release(struct venus_inst *inst)
@@ -1478,8 +1643,9 @@ static void vdec_vb2_buf_queue(struct vb2_buffer *vb)
 	struct venus_inst *inst = vb2_get_drv_priv(vb->vb2_queue);
 	struct vb2_v4l2_buffer *vbuf = to_vb2_v4l2_buffer(vb);
 	static const struct v4l2_event eos = { .type = V4L2_EVENT_EOS };
+	int pm_ret;
 
-	vdec_pm_get_put(inst);
+	pm_ret = vdec_pm_get(inst);
 
 	mutex_lock(&inst->lock);
 
@@ -1492,12 +1658,15 @@ static void vdec_vb2_buf_queue(struct vb2_buffer *vb)
 		v4l2_m2m_buf_done(vbuf, VB2_BUF_STATE_DONE);
 		v4l2_event_queue_fh(&inst->fh, &eos);
 		inst->next_buf_last = false;
-		mutex_unlock(&inst->lock);
-		return;
+		goto unlock;
 	}
 
 	venus_helper_vb2_buf_queue(vb);
+unlock:
 	mutex_unlock(&inst->lock);
+
+	if (!pm_ret)
+		vdec_pm_put(inst, true);
 }
 
 static const struct vb2_ops vdec_vb2_ops = {
@@ -1557,6 +1726,9 @@ static void vdec_buf_done(struct venus_inst *inst, unsigned int buf_type,
 		}
 	} else {
 		vbuf->sequence = inst->sequence_out++;
+
+		if (inst->held_src && vdec_is_next_src(inst, inst->held_src))
+			queue_work(system_freezable_wq, &inst->held_src_work);
 	}
 
 	venus_helper_get_ts_metadata(inst, timestamp_us, vbuf);
@@ -1829,6 +2001,8 @@ static int vdec_open(struct file *file)
 	inst->bit_depth = VIDC_BITDEPTH_8;
 	inst->pic_struct = HFI_INTERLACE_FRAME_PROGRESSIVE;
 	init_waitqueue_head(&inst->reconf_wait);
+	INIT_WORK(&inst->held_src_work, vdec_held_src_work);
+	inst->hold_src = vdec_hold_src;
 	inst->nonblock = file->f_flags & O_NONBLOCK;
 
 	venus_helper_init_instance(inst);
@@ -1886,6 +2060,7 @@ static int vdec_close(struct file *file)
 
 	vdec_pm_get(inst);
 	cancel_work_sync(&inst->delayed_process_work);
+	cancel_work_sync(&inst->held_src_work);
 	venus_close_common(inst, file);
 	ida_destroy(&inst->dpb_ids);
 	if (inst->eos_va)
@@ -1936,15 +2111,14 @@ static int vdec_probe(struct platform_device *pdev)
 	vdev->vfl_dir = VFL_DIR_M2M;
 	vdev->v4l2_dev = &core->v4l2_dev;
 	vdev->device_caps = V4L2_CAP_VIDEO_M2M_MPLANE | V4L2_CAP_STREAMING;
+	video_set_drvdata(vdev, core);
+	core->vdev_dec = vdev;
+	core->dev_dec = dev;
 
 	ret = video_register_device(vdev, VFL_TYPE_VIDEO, -1);
 	if (ret)
 		goto err_vdev_release;
 
-	core->vdev_dec = vdev;
-	core->dev_dec = dev;
-
-	video_set_drvdata(vdev, core);
 	pm_runtime_set_autosuspend_delay(dev, 2000);
 	pm_runtime_use_autosuspend(dev);
 	pm_runtime_enable(dev);

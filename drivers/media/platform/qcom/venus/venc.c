@@ -551,7 +551,12 @@ venc_encoder_cmd(struct file *file, void *fh, struct v4l2_encoder_cmd *cmd)
 		fdata.flags |= HFI_BUFFERFLAG_EOS;
 		fdata.device_addr = 0xdeadb000;
 
+		ret = venc_pm_get(inst);
+		if (ret)
+			goto unlock;
+
 		ret = hfi_session_process_buf(inst, &fdata);
+		venc_pm_put(inst, true);
 
 		inst->enc_state = VENUS_ENC_STATE_DRAIN;
 	} else if (cmd->cmd == V4L2_ENC_CMD_START) {
@@ -601,7 +606,7 @@ static const struct v4l2_ioctl_ops venc_ioctl_ops = {
 	.vidioc_encoder_cmd = venc_encoder_cmd,
 };
 
-static int venc_pm_get(struct venus_inst *inst)
+int venc_pm_get(struct venus_inst *inst)
 {
 	struct venus_core *core = inst->core;
 	struct device *dev = core->dev_enc;
@@ -614,7 +619,7 @@ static int venc_pm_get(struct venus_inst *inst)
 	return ret < 0 ? ret : 0;
 }
 
-static int venc_pm_put(struct venus_inst *inst, bool autosuspend)
+int venc_pm_put(struct venus_inst *inst, bool autosuspend)
 {
 	struct venus_core *core = inst->core;
 	struct device *dev = core->dev_enc;
@@ -627,28 +632,6 @@ static int venc_pm_put(struct venus_inst *inst, bool autosuspend)
 	else
 		ret = pm_runtime_put_sync(dev);
 
-	mutex_unlock(&core->pm_lock);
-
-	return ret < 0 ? ret : 0;
-}
-
-static int venc_pm_get_put(struct venus_inst *inst)
-{
-	struct venus_core *core = inst->core;
-	struct device *dev = core->dev_enc;
-	int ret = 0;
-
-	mutex_lock(&core->pm_lock);
-
-	if (pm_runtime_suspended(dev)) {
-		ret = pm_runtime_resume_and_get(dev);
-		if (ret < 0)
-			goto error;
-
-		ret = pm_runtime_put_autosuspend(dev);
-	}
-
-error:
 	mutex_unlock(&core->pm_lock);
 
 	return ret < 0 ? ret : 0;
@@ -765,6 +748,131 @@ static u32 venc_hevc_level(struct venus_inst *inst)
 	return max_t(u32, ctr->level.hevc, venc_hevc_limits[i].level);
 }
 
+/* 1920x1080 at 60 fps in macroblocks/s, a limit of the firmware */
+#define VENC_CBR_ONE_PIPE_LOAD	489600
+
+/*
+ * The VPP pipes for an encode: two, as downstream does it, but one for VP8, and
+ * for byte-limited slices or a small CBR stream unless the rate control is CQ.
+ */
+static void venc_decide_work_route(struct venus_inst *inst)
+{
+	struct venc_controls *ctr = &inst->controls.enc;
+	u32 mbs = (ALIGN(inst->width, 16) / 16) * (ALIGN(inst->height, 16) / 16) *
+		  inst->fps;
+
+	inst->clk_data.work_route = 0;
+	if (!IS_V4(inst->core) || inst->core->res->num_vpp_pipes < 2)
+		return;
+
+	inst->clk_data.work_route = 2;
+	if (inst->fmt_cap->pixfmt == V4L2_PIX_FMT_VP8)
+		inst->clk_data.work_route = 1;
+	else if (ctr->bitrate_mode != V4L2_MPEG_VIDEO_BITRATE_MODE_CQ &&
+		 (ctr->multi_slice_mode == V4L2_MPEG_VIDEO_MULTI_SLICE_MODE_MAX_BYTES ||
+		  (ctr->bitrate_mode == V4L2_MPEG_VIDEO_BITRATE_MODE_CBR &&
+		   mbs <= VENC_CBR_ONE_PIPE_LOAD)))
+		inst->clk_data.work_route = 1;
+}
+
+/*
+ * Signal the OUTPUT format colorimetry in the VUI. Without it the stream
+ * carries no video_signal_type, so a player takes the camera's full-range
+ * BT.601 YUV for limited range. Downstream (and the stock camcorder, which
+ * passes the camera buffers' full-range BT.601 tags) sends this property.
+ */
+static int venc_set_signal_info(struct venus_inst *inst)
+{
+	u32 cs = inst->colorspace;
+	u32 xfer = inst->xfer_func, enc = inst->ycbcr_enc;
+	struct hfi_video_signal_info info = {
+		.enable = 1,
+		.video_format = 2,	/* as downstream (MSM_VIDC_NTSC) */
+		.color_description = 1,
+		.color_primaries = 2,	/* unspecified */
+		.transfer_characteristics = 2,
+		.matrix_coeffs = 2,
+	};
+
+	if (cs == V4L2_COLORSPACE_DEFAULT)
+		return 0;
+	if (xfer == V4L2_XFER_FUNC_DEFAULT)
+		xfer = V4L2_MAP_XFER_FUNC_DEFAULT(cs);
+	if (enc == V4L2_YCBCR_ENC_DEFAULT)
+		enc = V4L2_MAP_YCBCR_ENC_DEFAULT(cs);
+
+	switch (cs) {
+	case V4L2_COLORSPACE_REC709:
+	case V4L2_COLORSPACE_SRGB:
+	case V4L2_COLORSPACE_JPEG:
+		info.color_primaries = 1;
+		break;
+	case V4L2_COLORSPACE_470_SYSTEM_M:
+		info.color_primaries = 4;
+		break;
+	case V4L2_COLORSPACE_470_SYSTEM_BG:
+		info.color_primaries = 5;
+		break;
+	case V4L2_COLORSPACE_SMPTE170M:
+		info.color_primaries = 6;
+		break;
+	case V4L2_COLORSPACE_SMPTE240M:
+		info.color_primaries = 7;
+		break;
+	case V4L2_COLORSPACE_BT2020:
+		info.color_primaries = 9;
+		break;
+	case V4L2_COLORSPACE_DCI_P3:
+		info.color_primaries = 11;
+		break;
+	}
+
+	switch (xfer) {
+	case V4L2_XFER_FUNC_709:
+		info.transfer_characteristics = 1;
+		break;
+	case V4L2_XFER_FUNC_SMPTE240M:
+		info.transfer_characteristics = 7;
+		break;
+	case V4L2_XFER_FUNC_NONE:
+		info.transfer_characteristics = 8;
+		break;
+	case V4L2_XFER_FUNC_SRGB:
+		info.transfer_characteristics = 13;
+		break;
+	case V4L2_XFER_FUNC_SMPTE2084:
+		info.transfer_characteristics = 16;
+		break;
+	}
+
+	switch (enc) {
+	case V4L2_YCBCR_ENC_709:
+	case V4L2_YCBCR_ENC_XV709:
+		info.matrix_coeffs = 1;
+		break;
+	case V4L2_YCBCR_ENC_601:
+	case V4L2_YCBCR_ENC_XV601:
+		info.matrix_coeffs = 6;
+		break;
+	case V4L2_YCBCR_ENC_SMPTE240M:
+		info.matrix_coeffs = 7;
+		break;
+	case V4L2_YCBCR_ENC_BT2020:
+		info.matrix_coeffs = 9;
+		break;
+	case V4L2_YCBCR_ENC_BT2020_CONST_LUM:
+		info.matrix_coeffs = 10;
+		break;
+	}
+
+	info.video_full_range = inst->quantization == V4L2_QUANTIZATION_FULL_RANGE ||
+		(inst->quantization == V4L2_QUANTIZATION_DEFAULT &&
+		 V4L2_MAP_QUANTIZATION_DEFAULT(false, cs, enc) == V4L2_QUANTIZATION_FULL_RANGE);
+
+	return hfi_session_set_property(inst, HFI_PROPERTY_PARAM_VENC_VIDEO_SIGNAL_INFO,
+					&info);
+}
+
 static int venc_set_properties(struct venus_inst *inst)
 {
 	struct venc_controls *ctr = &inst->controls.enc;
@@ -778,6 +886,7 @@ static int venc_set_properties(struct venus_inst *inst)
 	struct hfi_enable en;
 	struct hfi_ltr_mode ltr_mode;
 	struct hfi_intra_refresh intra_refresh = {};
+	struct hfi_video_work_route work_route;
 	u32 ptype, rate_control, bitrate;
 	u32 profile, level;
 	int ret;
@@ -786,6 +895,14 @@ static int venc_set_properties(struct venus_inst *inst)
 	if (ret)
 		return ret;
 
+	if (inst->clk_data.work_route) {
+		ptype = HFI_PROPERTY_PARAM_WORK_ROUTE;
+		work_route.video_work_route = inst->clk_data.work_route;
+		ret = hfi_session_set_property(inst, ptype, &work_route);
+		if (ret)
+			return ret;
+	}
+
 	ptype = HFI_PROPERTY_CONFIG_FRAME_RATE;
 	frate.buffer_type = HFI_BUFFER_OUTPUT;
 	frate.framerate = inst->fps * (1 << 16);
@@ -793,6 +910,19 @@ static int venc_set_properties(struct venus_inst *inst)
 	ret = hfi_session_set_property(inst, ptype, &frate);
 	if (ret)
 		return ret;
+
+	/*
+	 * Only the SM7150 firmware was looked at. The return value covers the
+	 * packet, a refusal would come back later as a session error event.
+	 */
+	if (of_device_is_compatible(inst->core->dev->of_node, "qcom,sm7150-venus") &&
+	    (inst->fmt_cap->pixfmt == V4L2_PIX_FMT_H264 ||
+	     inst->fmt_cap->pixfmt == V4L2_PIX_FMT_HEVC)) {
+		ret = venc_set_signal_info(inst);
+		if (ret)
+			dev_warn_once(inst->core->dev,
+				      "VUI signal info not sent: %d\n", ret);
+	}
 
 	if (inst->fmt_cap->pixfmt == V4L2_PIX_FMT_H264) {
 		struct hfi_h264_vui_timing_info info;
@@ -1378,6 +1508,8 @@ static int venc_start_streaming(struct vb2_queue *q, unsigned int count)
 	if (ret)
 		goto error;
 
+	venc_decide_work_route(inst);
+
 	ret = venus_pm_acquire_core(inst);
 	if (ret)
 		goto put_power;
@@ -1497,8 +1629,9 @@ static void venc_vb2_buf_queue(struct vb2_buffer *vb)
 {
 	struct venus_inst *inst = vb2_get_drv_priv(vb->vb2_queue);
 	struct vb2_v4l2_buffer *vbuf = to_vb2_v4l2_buffer(vb);
+	int pm_ret;
 
-	venc_pm_get_put(inst);
+	pm_ret = venc_pm_get(inst);
 
 	mutex_lock(&inst->lock);
 
@@ -1507,15 +1640,31 @@ static void venc_vb2_buf_queue(struct vb2_buffer *vb)
 		vbuf->field = V4L2_FIELD_NONE;
 		vb2_set_plane_payload(vb, 0, 0);
 		v4l2_m2m_buf_done(vbuf, VB2_BUF_STATE_DONE);
-		mutex_unlock(&inst->lock);
-		return;
+		goto unlock;
 	}
 
 	if (vb->type == V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE && venc_rc_clock(inst))
 		venc_ts_to_fw(inst, vb);
 
 	venus_helper_vb2_buf_queue(vb);
+unlock:
 	mutex_unlock(&inst->lock);
+
+	if (!pm_ret)
+		venc_pm_put(inst, true);
+}
+
+static void venc_stop_streaming(struct vb2_queue *q)
+{
+	struct venus_inst *inst = vb2_get_drv_priv(q);
+	int pm_ret;
+
+	pm_ret = venc_pm_get(inst);
+
+	venus_helper_vb2_stop_streaming(q);
+
+	if (!pm_ret)
+		venc_pm_put(inst, true);
 }
 
 static const struct vb2_ops venc_vb2_ops = {
@@ -1525,7 +1674,7 @@ static const struct vb2_ops venc_vb2_ops = {
 	.buf_prepare = venus_helper_vb2_buf_prepare,
 	.buf_finish = venc_vb2_buf_finish,
 	.start_streaming = venc_start_streaming,
-	.stop_streaming = venus_helper_vb2_stop_streaming,
+	.stop_streaming = venc_stop_streaming,
 	.buf_queue = venc_vb2_buf_queue,
 };
 
@@ -1773,14 +1922,14 @@ static int venc_probe(struct platform_device *pdev)
 	vdev->v4l2_dev = &core->v4l2_dev;
 	vdev->device_caps = V4L2_CAP_VIDEO_M2M_MPLANE | V4L2_CAP_STREAMING;
 
+	core->vdev_enc = vdev;
+	core->dev_enc = dev;
+	video_set_drvdata(vdev, core);
+
 	ret = video_register_device(vdev, VFL_TYPE_VIDEO, -1);
 	if (ret)
 		goto err_vdev_release;
 
-	core->vdev_enc = vdev;
-	core->dev_enc = dev;
-
-	video_set_drvdata(vdev, core);
 	pm_runtime_set_autosuspend_delay(dev, 2000);
 	pm_runtime_use_autosuspend(dev);
 	pm_runtime_enable(dev);
