@@ -68,6 +68,13 @@
 
 #define RT5514_DSP_MAPPING			0x18000000
 
+/* Mailbox of the RT5514P firmware */
+#define RT5514P_DSP_FILTER_RESET		0x18001014
+#define RT5514P_DSP_WOV_TYPE			0x18002fac
+#define RT5514P_DSP_WOV_HOTWORD			1
+#define RT5514P_DSP_FUNC			0x18002fb0
+#define RT5514P_DSP_FUNC_WOV			0
+
 /* RT5514_PWR_ANA1 (0x2004) */
 #define RT5514_POW_LDO18_IN			(0x1 << 5)
 #define RT5514_POW_LDO18_IN_BIT			5
@@ -266,6 +273,12 @@
 
 #define RT5514_FIRMWARE1	"rt5514_dsp_fw1.bin"
 #define RT5514_FIRMWARE2	"rt5514_dsp_fw2.bin"
+
+/* DSP program, DSP data, hotword model, music model */
+#define RT5514P_FIRMWARE1	"rt5514p_dsp_fw1.bin"
+#define RT5514P_FIRMWARE2	"rt5514p_dsp_fw2.bin"
+#define RT5514P_FIRMWARE3	"rt5514p_dsp_fw3.bin"
+#define RT5514P_FIRMWARE4	"rt5514p_dsp_fw4.bin"
 
 /* System Clock Source */
 enum {
