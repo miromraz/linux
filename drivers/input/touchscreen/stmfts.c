@@ -43,6 +43,7 @@
 #define STMFTS_MS_CX_TUNING			0xa3
 #define STMFTS_SS_CX_TUNING			0xa4
 #define STMFTS5_SET_SCAN_MODE			0xa0
+#define STMFTS5_WRITE_HW_REG			0xfa
 
 /* FTS5 scan mode commands */
 #define STMFTS5_SCAN_MODE_ACTIVE		0x00
@@ -179,7 +180,7 @@ struct stmfts_chip_ops {
 	void (*parse_events)(struct stmfts_data *sdata);
 	int  (*set_scan)(struct stmfts_data *sdata, bool enable);
 	int  (*set_hover)(struct stmfts_data *sdata, bool enable);
-	int  (*runtime_resume)(struct stmfts_data *sdata);
+	int  (*set_sleep)(struct stmfts_data *sdata, bool enable);
 };
 
 static int stmfts_brightness_set(struct led_classdev *led_cdev,
@@ -655,11 +656,25 @@ static int stmfts_set_hover(struct stmfts_data *sdata, bool enable)
 					     STMFTS_SS_HOVER_SENSE_OFF);
 }
 
+static int stmfts_set_sleep(struct stmfts_data *sdata, bool enable)
+{
+	return i2c_smbus_write_byte(sdata->client,
+				    enable ? STMFTS_SLEEP_IN :
+					     STMFTS_SLEEP_OUT);
+}
+
 static int stmfts5_set_scan(struct stmfts_data *sdata, bool enable)
 {
+	/* The vendor driver clears this register before it sets a scan mode */
+	u8 clear_reg_cmd[7] = { STMFTS5_WRITE_HW_REG, 0x20 };
 	u8 scan_mode_cmd[3] = { STMFTS5_SET_SCAN_MODE, STMFTS5_SCAN_MODE_ACTIVE,
 				enable ? STMFTS5_SCAN_ACTIVE_MULTI_TOUCH : 0 };
 	int err;
+
+	err = i2c_master_send(sdata->client, clear_reg_cmd,
+			      sizeof(clear_reg_cmd));
+	if (err != sizeof(clear_reg_cmd))
+		return err < 0 ? err : -EIO;
 
 	err = i2c_master_send(sdata->client, scan_mode_cmd,
 			      sizeof(scan_mode_cmd));
@@ -976,7 +991,8 @@ static int stmfts_power_on(struct stmfts_data *sdata)
 	 * At this point no one is using the touchscreen
 	 * and I don't really care about the return value
 	 */
-	(void)i2c_smbus_write_byte(sdata->client, STMFTS_SLEEP_IN);
+	if (sdata->ops->set_sleep)
+		(void)sdata->ops->set_sleep(sdata, true);
 
 	sdata->powered = true;
 
@@ -1113,15 +1129,17 @@ static void stmfts_panel_work(struct work_struct *work)
 		goto err_out;
 
 	/*
-	 * stmfts_power_on() leaves the controller in SLEEP_IN, uncalibrated
-	 * and not scanning. Userspace keeps the input device open across
-	 * display blank, so if it is open redo what runtime resume and
-	 * stmfts_input_open() did before the panel cut the power.
+	 * stmfts_power_on() leaves the controller asleep and not scanning.
+	 * Userspace keeps the input device open across display blank, so if
+	 * it is open redo what runtime resume and stmfts_input_open() did
+	 * before the panel cut the power.
 	 */
 	if (sdata->running) {
-		err = sdata->ops->runtime_resume(sdata);
-		if (err)
-			goto err_out;
+		if (sdata->ops->set_sleep) {
+			err = sdata->ops->set_sleep(sdata, false);
+			if (err)
+				goto err_out;
+		}
 
 		err = sdata->ops->set_scan(sdata, true);
 		if (err)
@@ -1318,59 +1336,14 @@ static int stmfts_runtime_suspend(struct device *dev)
 	int ret;
 
 	/* A panel follower is off while its panel is. */
-	if (!sdata->powered)
+	if (!sdata->powered || !sdata->ops->set_sleep)
 		return 0;
 
-	ret = i2c_smbus_write_byte(sdata->client, STMFTS_SLEEP_IN);
+	ret = sdata->ops->set_sleep(sdata, true);
 	if (ret)
 		dev_warn(dev, "failed to suspend device: %d\n", ret);
 
 	return ret;
-}
-
-static int stmfts_chip_runtime_resume(struct stmfts_data *sdata)
-{
-	return i2c_smbus_write_byte(sdata->client, STMFTS_SLEEP_OUT);
-}
-
-static int stmfts5_chip_runtime_resume(struct stmfts_data *sdata)
-{
-	struct i2c_client *client = sdata->client;
-	struct device *dev = &client->dev;
-	u8 int_enable_cmd[4] = { 0xB6, 0x00, 0x2C, 0x01 };
-	int err;
-
-	err = i2c_smbus_write_byte(client, STMFTS_SLEEP_OUT);
-	if (err)
-		return err;
-
-	msleep(20);
-
-	/* Perform capacitance tuning after wakeup */
-	err = i2c_smbus_write_byte(client, STMFTS_MS_CX_TUNING);
-	if (err)
-		dev_warn(dev, "MS_CX_TUNING failed: %d\n", err);
-	msleep(20);
-
-	err = i2c_smbus_write_byte(client, STMFTS_SS_CX_TUNING);
-	if (err)
-		dev_warn(dev, "SS_CX_TUNING failed: %d\n", err);
-	msleep(20);
-
-	/* Force calibration */
-	err = i2c_smbus_write_byte(client, STMFTS_FULL_FORCE_CALIBRATION);
-	if (err)
-		dev_warn(dev, "FORCE_CALIBRATION failed: %d\n", err);
-	msleep(50);
-
-	/* Enable controller interrupts */
-	err = i2c_master_send(client, int_enable_cmd, sizeof(int_enable_cmd));
-	if (err != sizeof(int_enable_cmd))
-		return err < 0 ? err : -EIO;
-
-	msleep(20);
-
-	return 0;
 }
 
 static int stmfts_runtime_resume(struct device *dev)
@@ -1378,10 +1351,10 @@ static int stmfts_runtime_resume(struct device *dev)
 	struct stmfts_data *sdata = dev_get_drvdata(dev);
 	int err;
 
-	if (!sdata->powered)
+	if (!sdata->powered || !sdata->ops->set_sleep)
 		return 0;
 
-	err = sdata->ops->runtime_resume(sdata);
+	err = sdata->ops->set_sleep(sdata, false);
 	if (err)
 		dev_err(dev, "failed to resume device: %d\n", err);
 
@@ -1421,7 +1394,7 @@ static const struct stmfts_chip_ops stmfts4_ops = {
 	.parse_events	= stmfts_parse_events,
 	.set_scan	= stmfts_set_scan,
 	.set_hover	= stmfts_set_hover,
-	.runtime_resume	= stmfts_chip_runtime_resume,
+	.set_sleep	= stmfts_set_sleep,
 };
 
 static const struct stmfts_chip_ops stmfts5_ops = {
@@ -1430,7 +1403,6 @@ static const struct stmfts_chip_ops stmfts5_ops = {
 	.read_events	= stmfts5_read_events,
 	.parse_events	= stmfts5_parse_events,
 	.set_scan	= stmfts5_set_scan,
-	.runtime_resume	= stmfts5_chip_runtime_resume,
 };
 
 #ifdef CONFIG_OF
