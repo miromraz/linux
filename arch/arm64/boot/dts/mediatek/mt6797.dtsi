@@ -2207,6 +2207,12 @@
 		};
 	};
 
+	systracker@10208000 {
+		compatible = "mediatek,mt6797-systracker";
+		reg = <0 0x10208000 0 0x1000>;
+		interrupts = <GIC_SPI 140 IRQ_TYPE_LEVEL_LOW>;
+	};
+
 	/*
 	 * Base from vendor MT6797 LK mt_reg_base.h (TRNG_BASE). Reuse the
 	 * reviewed MT7622/MT7623 MMIO hwrng binding and driver.
