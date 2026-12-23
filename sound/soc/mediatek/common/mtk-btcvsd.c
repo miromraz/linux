@@ -10,6 +10,7 @@
 #include <linux/of.h>
 #include <linux/platform_device.h>
 #include <linux/sched/clock.h>
+#include <linux/soc/mediatek/mtk-btcvsd.h>
 
 #include <sound/soc.h>
 
@@ -139,7 +140,16 @@ struct mtk_btcvsd_snd {
 	u8 rx_packet_buf[BTCVSD_RX_BUF_SIZE];
 
 	enum BT_SCO_BAND band;
+
+	mtk_btcvsd_sco_fn sco_fn;	/* set while the Bluetooth driver owns the link */
+	void *sco_data;
+	u8 sco_rx[SCO_PACKET_180];
+	u8 sco_tx[SCO_PACKET_180];
 };
+
+/* There is one Bluetooth controller. The mutex also serialises PCM open. */
+static DEFINE_MUTEX(mtk_btcvsd_sco_lock);
+static struct mtk_btcvsd_snd *mtk_btcvsd_sco_bt;
 
 struct mtk_btcvsd_snd_time_buffer_info {
 	unsigned long long data_count_equi_time;
@@ -492,11 +502,51 @@ static int mtk_btcvsd_write_to_bt(struct mtk_btcvsd_snd *bt,
 	return 0;
 }
 
+/* Move one interrupt's worth of data for mtk_btcvsd_sco_start(). */
+static void mtk_btcvsd_sco_xfer(struct mtk_btcvsd_snd *bt)
+{
+	unsigned int control = *bt->bt_reg_ctl;
+	unsigned int type = (control >> 18) & 0x7;
+	u32 addr_rx = *bt->bt_reg_pkt_r;
+	u32 addr_tx = *bt->bt_reg_pkt_w;
+	unsigned int len, num, blocks, i;
+	u32 valid = 0;
+
+	/* The registers read as 0xdeadfeed while the controller sleeps. */
+	if (!(control & BT_CVSD_INTERRUPT) || type >= BT_SCO_CVSD_MAX ||
+	    addr_rx == 0xdeadfeed || addr_tx == 0xdeadfeed)
+		return;
+
+	len = btsco_packet_info[type][0];
+	num = btsco_packet_info[type][1];
+	blocks = btsco_packet_info[type][3];
+
+	for (i = 0; i < blocks; i++) {
+		unsigned int mask = btsco_packet_valid_mask[type][i];
+
+		if ((control & mask) == mask)
+			valid |= BIT(i);
+	}
+
+	mtk_btcvsd_snd_data_transfer(BT_SCO_DIRECT_BT2ARM,
+				     bt->bt_sram_bank2_base + (addr_rx & 0xffff),
+				     bt->sco_rx, len, num);
+	bt->sco_fn(bt->sco_data, bt->sco_rx, valid, bt->sco_tx, len * num);
+	mtk_btcvsd_snd_data_transfer(BT_SCO_DIRECT_ARM2BT, bt->sco_tx,
+				     bt->bt_sram_bank2_base + (addr_tx & 0xffff),
+				     len, num);
+}
+
 static irqreturn_t mtk_btcvsd_snd_irq_handler(int irq_id, void *dev)
 {
 	struct mtk_btcvsd_snd *bt = dev;
 	unsigned int packet_type, packet_num, packet_length;
 	unsigned int buf_cnt_tx, buf_cnt_rx, control;
+
+	if (bt->sco_fn) {
+		mtk_btcvsd_sco_xfer(bt);
+		goto irq_handler_exit;
+	}
 
 	if (bt->rx->state != BT_SCO_STATE_RUNNING &&
 	    bt->rx->state != BT_SCO_STATE_ENDING &&
@@ -647,6 +697,61 @@ irq_handler_exit:
 	*bt->bt_reg_ctl &= ~BT_CVSD_CLEAR;
 	return IRQ_HANDLED;
 }
+
+/**
+ * mtk_btcvsd_sco_start() - let the Bluetooth driver carry the voice link
+ * @fn: called in hard interrupt context for every block of coded data
+ * @data: passed to @fn
+ *
+ * Bluetooth drivers use this to present the link as SCO over HCI. The PCM
+ * cannot be opened meanwhile. The controller has to be powered until
+ * mtk_btcvsd_sco_stop().
+ *
+ * Return: 0, -ENODEV without the device, -EBUSY if the PCM is open.
+ */
+int mtk_btcvsd_sco_start(mtk_btcvsd_sco_fn fn, void *data)
+{
+	struct mtk_btcvsd_snd *bt;
+
+	guard(mutex)(&mtk_btcvsd_sco_lock);
+	bt = mtk_btcvsd_sco_bt;
+	if (!bt)
+		return -ENODEV;
+	if (bt->sco_fn || !bt->irq_disabled ||
+	    bt->tx->substream || bt->rx->substream)
+		return -EBUSY;
+
+	bt->sco_data = data;
+	bt->sco_fn = fn;
+	enable_irq(bt->irq_id);
+	mtk_btcvsd_snd_irq_enable(bt);
+	bt->irq_disabled = 0;
+	return 0;
+}
+EXPORT_SYMBOL_GPL(mtk_btcvsd_sco_start);
+
+static void __mtk_btcvsd_sco_stop(struct mtk_btcvsd_snd *bt)
+{
+	if (!bt || !bt->sco_fn)
+		return;
+
+	disable_irq(bt->irq_id);
+	mtk_btcvsd_snd_irq_disable(bt);
+	bt->irq_disabled = 1;
+	bt->sco_fn = NULL;
+}
+
+/**
+ * mtk_btcvsd_sco_stop() - end mtk_btcvsd_sco_start()
+ *
+ * The callback does not run any more when this returns.
+ */
+void mtk_btcvsd_sco_stop(void)
+{
+	guard(mutex)(&mtk_btcvsd_sco_lock);
+	__mtk_btcvsd_sco_stop(mtk_btcvsd_sco_bt);
+}
+EXPORT_SYMBOL_GPL(mtk_btcvsd_sco_stop);
 
 static int wait_for_bt_irq(struct mtk_btcvsd_snd *bt,
 			   struct mtk_btcvsd_snd_stream *bt_stream)
@@ -889,6 +994,10 @@ static int mtk_pcm_btcvsd_open(struct snd_soc_component *component,
 	dev_dbg(bt->dev, "%s(), stream %d, substream %p\n",
 		__func__, substream->stream, substream);
 
+	guard(mutex)(&mtk_btcvsd_sco_lock);
+	if (bt->sco_fn)
+		return -EBUSY;
+
 	snd_soc_set_runtime_hwparams(substream, &mtk_btcvsd_hardware);
 
 	if (substream->stream == SNDRV_PCM_STREAM_PLAYBACK) {
@@ -1089,6 +1198,10 @@ static int btcvsd_loopback_set(struct snd_kcontrol *kcontrol,
 {
 	struct snd_soc_component *cmpnt = snd_kcontrol_chip(kcontrol);
 	struct mtk_btcvsd_snd *bt = snd_soc_component_get_drvdata(cmpnt);
+
+	guard(mutex)(&mtk_btcvsd_sco_lock);
+	if (bt->sco_fn)
+		return -EBUSY;
 
 	if (ucontrol->value.integer.value[0]) {
 		mtk_btcvsd_snd_set_state(bt, bt->tx, BT_SCO_STATE_LOOPBACK);
@@ -1298,6 +1411,13 @@ static void mtk_btcvsd_snd_close_gate(void *data)
 	mtk_btcvsd_snd_irq_disable(data);
 }
 
+static void mtk_btcvsd_sco_unregister(void *data)
+{
+	guard(mutex)(&mtk_btcvsd_sco_lock);
+	__mtk_btcvsd_sco_stop(data);
+	mtk_btcvsd_sco_bt = NULL;
+}
+
 static int mtk_btcvsd_snd_probe(struct platform_device *pdev)
 {
 	int ret;
@@ -1386,6 +1506,12 @@ static int mtk_btcvsd_snd_probe(struct platform_device *pdev)
 
 	/* Runs before the interrupt is freed and the windows are unmapped. */
 	ret = devm_add_action_or_reset(dev, mtk_btcvsd_snd_close_gate, btcvsd);
+	if (ret)
+		return ret;
+
+	scoped_guard(mutex, &mtk_btcvsd_sco_lock)
+		mtk_btcvsd_sco_bt = btcvsd;
+	ret = devm_add_action_or_reset(dev, mtk_btcvsd_sco_unregister, btcvsd);
 	if (ret)
 		return ret;
 
