@@ -9,3 +9,8 @@ config VIDEO_QCOM_CAMSS
 	select V4L2_FWNODE
 	select GENERIC_PHY
 	imply PHY_QCOM_MIPI_CSI2
+
+config VIDEO_QCOM_CAMSS_STATS_KUNIT_TEST
+	tristate "KUnit tests for CAMSS statistics register packing" if !KUNIT_ALL_TESTS
+	depends on KUNIT
+	default KUNIT_ALL_TESTS

@@ -7,6 +7,7 @@
 #include <linux/qcom-camss-config.h>
 #include <linux/media/v4l2-isp.h>
 #include "camss-video.h"
+#include "camss-vfe-stats-pack.h"
 
 /* October 2026 QCIS proposal: one uniform Y histogram block. */
 #define VFE_STATS_FOURCC v4l2_fourcc('Q', 'C', 'I', 'S')
@@ -74,6 +75,13 @@ extern bool vfe170_tlbg;
 #define VFE_TL_BG_BLOCK_SIZE (sizeof(struct camss_stats_awb_bg) + \
 	VFE_TL_BG_REGIONS * sizeof(struct camss_ife_bg_region_stats))
 
+extern bool vfe170_bf;
+extern bool vfe170_rs;
+
+/* BF: 8-byte tag then 32-byte regions; stock port size. */
+#define VFE_BF_DMA_SIZE 12288
+#define VFE_RS_DMA_SIZE 32768
+
 static inline bool vfe_stats_has_bg(void)
 {
 	return vfe170_awbbg || vfe170_3a;
@@ -84,14 +92,32 @@ static inline size_t vfe_stats_payload_size(void)
 	return sizeof(struct vfe_bhist_buffer) +
 		(vfe_stats_has_bg() ? VFE_BG_BLOCK_SIZE : 0) +
 		(vfe170_3a ? VFE_BG_BLOCK_SIZE + sizeof(struct camss_stats_hdr_bhist) : 0) +
-		(vfe170_3a && vfe170_tlbg ? VFE_TL_BG_BLOCK_SIZE : 0);
+		(vfe170_3a && vfe170_tlbg ? VFE_TL_BG_BLOCK_SIZE : 0) +
+		(vfe170_bf ? sizeof(struct camss_stats_bf) : 0) +
+		(vfe170_rs ? sizeof(struct camss_stats_rs) : 0);
 }
 
-static inline size_t vfe_stats_dma_size(void)
+/* BF and RS follow the older engines' frames. */
+static inline size_t vfe_stats_bf_offset(void)
 {
 	return VFE_STATS_DMA_SIZE + (vfe_stats_has_bg() ? VFE_BG_DMA_SIZE : 0) +
 		(vfe170_3a ? VFE_BG_DMA_SIZE + VFE_HDR_BHIST_DMA_SIZE : 0) +
 		(vfe170_3a && vfe170_tlbg ? VFE_TL_BG_DMA_SIZE : 0);
+}
+
+static inline size_t vfe_stats_bf_dma(void)
+{
+	return ALIGN(vfe_stats_bf_offset(), PAGE_SIZE);
+}
+
+static inline size_t vfe_stats_rs_offset(void)
+{
+	return vfe_stats_bf_dma() + (vfe170_bf ? VFE_BF_DMA_SIZE : 0);
+}
+
+static inline size_t vfe_stats_dma_size(void)
+{
+	return vfe_stats_rs_offset() + (vfe170_rs ? VFE_RS_DMA_SIZE : 0);
 }
 
 struct vfe_line;
