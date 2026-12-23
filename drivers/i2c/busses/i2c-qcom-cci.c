@@ -71,6 +71,7 @@
 #define CCI_IRQ_STATUS_0_I2C_M1_ERROR		0x60ee6000
 
 #define CCI_TIMEOUT	(msecs_to_jiffies(100))
+#define CCI_IDLE_US	1000
 #define NUM_MASTERS	2
 #define NUM_QUEUES	2
 
@@ -140,6 +141,7 @@ struct cci {
 	struct clk *cci_clk;
 	/* A queue timeout resets both adapters, even during a combined transfer. */
 	struct mutex xfer_lock;
+	ktime_t last_xfer[NUM_MASTERS];
 	struct completion reset_complete;
 	struct cci_master master[NUM_MASTERS];
 };
@@ -381,6 +383,21 @@ static int cci_reset(struct cci *cci)
 	return cci_init(cci);
 }
 
+/* Reset the state machine of one master. The timing registers keep their values. */
+static int cci_reset_master(struct cci *cci, u8 master)
+{
+	reinit_completion(&cci->reset_complete);
+	writel(master ? CCI_RESET_CMD_M1_MASK : CCI_RESET_CMD_M0_MASK,
+	       cci->base + CCI_RESET_CMD);
+
+	if (!wait_for_completion_timeout(&cci->reset_complete, CCI_TIMEOUT)) {
+		dev_err(cci->dev, "master %d reset timeout\n", master);
+		return cci_reset(cci);
+	}
+
+	return 0;
+}
+
 static int cci_run_queue(struct cci *cci, u8 master, u8 queue)
 {
 	u32 val;
@@ -527,6 +544,20 @@ static int cci_xfer(struct i2c_adapter *adap, struct i2c_msg msgs[], int num)
 		goto err;
 
 	mutex_lock(&cci->xfer_lock);
+
+	/*
+	 * The clients often power the pull-ups of the bus together with
+	 * themselves. A master that saw the lines fall takes that for a start
+	 * condition of somebody else and waits for the stop condition forever.
+	 * Switching the supplies takes a client much longer than this.
+	 */
+	if (ktime_us_delta(ktime_get(), cci->last_xfer[cci_master->master]) >
+	    CCI_IDLE_US) {
+		ret = cci_reset_master(cci, cci_master->master);
+		if (ret)
+			goto unlock;
+	}
+
 	for (i = 0; i < num; i++) {
 		if (msgs[i].flags & I2C_M_RD)
 			ret = cci_i2c_read(cci, cci_master->master,
@@ -541,6 +572,8 @@ static int cci_xfer(struct i2c_adapter *adap, struct i2c_msg msgs[], int num)
 			break;
 	}
 
+unlock:
+	cci->last_xfer[cci_master->master] = ktime_get();
 	mutex_unlock(&cci->xfer_lock);
 	if (!ret)
 		ret = num;
