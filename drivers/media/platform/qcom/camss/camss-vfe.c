@@ -654,8 +654,9 @@ int vfe_queue_buffer_v2(struct camss_video *vid,
 
 	if (vfe_line_is_pix(line)) {
 		/*
-		 * PIX buffers are never DMA targets; the copy worker fills
-		 * them from staging frames in queue order.
+		 * The PIX line takes these in queue order: its copy worker
+		 * fills them, or with titan170_pix_direct the write masters
+		 * get them as their address slots come free.
 		 */
 		vfe_buf_add_pending(output, buf);
 	} else if (output->state == VFE_OUTPUT_ON &&
@@ -2416,6 +2417,7 @@ int msm_vfe_register_entities(struct vfe_device *vfe,
 		video_out->formats = vfe->line[i].formats;
 		video_out->raw_full_range_yuv = vfe_line_is_pix(&vfe->line[i]);
 		video_out->cpu_sink = vfe_line_is_pix(&vfe->line[i]);
+		video_out->direct = video_out->cpu_sink && camss_titan170_pix_direct;
 
 		snprintf(name, ARRAY_SIZE(name), "%s%d_%s%d",
 			 MSM_VFE_NAME, vfe->id, "video", i);

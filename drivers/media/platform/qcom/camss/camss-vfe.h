@@ -91,6 +91,7 @@ struct vfe_pix_token {
 struct vfe_pix_frame {
 	void *cpu;
 	dma_addr_t dma;
+	struct camss_buffer *buf;	/* direct: the vb2 buffer in this slot */
 	struct vfe_pix_token token;
 	bool error;
 };
@@ -105,6 +106,8 @@ struct vfe_pix_ring;
  * under the same lock, but does not prove DMA idle. copy runs in the copy
  * worker and fills a vb2 buffer from a completed frame. The worker syncs
  * that frame for the CPU before copy and for the device afterwards.
+ * Without copy the ring is direct: its frames are the queued vb2 buffers
+ * themselves, and only the drop frame is a driver allocation.
  */
 struct vfe_pix_ring_ops {
 	void (*queue_addr)(struct vfe_device *vfe, struct vfe_pix_ring *ring, u8 idx);
@@ -114,8 +117,9 @@ struct vfe_pix_ring_ops {
 };
 
 /*
- * Titan 170 PIX staging ring: the hardware writes only driver allocations;
- * a worker copies completed frames into vb2 buffers. A frame is handed back
+ * Titan 170 PIX staging ring: the hardware writes driver allocations and a
+ * worker copies completed frames into vb2 buffers, or, in a direct ring,
+ * writes the vb2 buffers and the worker only returns them. A frame is handed back
  * to the hardware only after its copy finished. All fields but the frame
  * contents are protected by vfe->output_lock. line, ops, bufs and size are
  * fixed from start until stop has joined copy_work and reset the whole VFE.
