@@ -897,7 +897,7 @@ static int _genpd_power_on(struct generic_pm_domain *genpd, bool timed)
 
 	timed = timed && genpd->gd && !genpd->states[state_idx].fwnode;
 	if (!timed) {
-		slot = trial_crumb_start('+', dev_name(&genpd->dev));
+		slot = genpd->flags & (GENPD_FLAG_CPU_DOMAIN | GENPD_FLAG_IRQ_SAFE) ? -1U >> 1 : trial_crumb_start('+', dev_name(&genpd->dev));
 		ret = genpd->power_on(genpd);
 		trial_crumb_end(slot);
 		if (ret)
@@ -907,7 +907,7 @@ static int _genpd_power_on(struct generic_pm_domain *genpd, bool timed)
 	}
 
 	time_start = ktime_get();
-	slot = trial_crumb_start('+', dev_name(&genpd->dev));
+	slot = genpd->flags & (GENPD_FLAG_CPU_DOMAIN | GENPD_FLAG_IRQ_SAFE) ? -1U >> 1 : trial_crumb_start('+', dev_name(&genpd->dev));
 	ret = genpd->power_on(genpd);
 	trial_crumb_end(slot);
 	if (ret)
@@ -953,7 +953,7 @@ static int _genpd_power_off(struct generic_pm_domain *genpd, bool timed)
 
 	timed = timed && genpd->gd && !genpd->states[state_idx].fwnode;
 	if (!timed) {
-		slot = trial_crumb_start('-', dev_name(&genpd->dev));
+		slot = genpd->flags & (GENPD_FLAG_CPU_DOMAIN | GENPD_FLAG_IRQ_SAFE) ? -1U >> 1 : trial_crumb_start('-', dev_name(&genpd->dev));
 		ret = genpd->power_off(genpd);
 		trial_crumb_end(slot);
 		if (ret)
@@ -963,7 +963,7 @@ static int _genpd_power_off(struct generic_pm_domain *genpd, bool timed)
 	}
 
 	time_start = ktime_get();
-	slot = trial_crumb_start('-', dev_name(&genpd->dev));
+	slot = genpd->flags & (GENPD_FLAG_CPU_DOMAIN | GENPD_FLAG_IRQ_SAFE) ? -1U >> 1 : trial_crumb_start('-', dev_name(&genpd->dev));
 	ret = genpd->power_off(genpd);
 	trial_crumb_end(slot);
 	if (ret)

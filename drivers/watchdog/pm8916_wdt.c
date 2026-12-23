@@ -69,8 +69,9 @@ static void crumb_write(void)
 			best = crumb_open[i].seq;
 			v = crumb_open[i].h;
 		}
-	regmap_write(crumb_wdt->regmap, crumb_wdt->baseaddr + PON_PMIC_WD_RESET_S1_TIMER, 64 + v / 128);
+	/* never below 64 s in S1: a running timer keeps both values over its own reset */
 	regmap_write(crumb_wdt->regmap, crumb_wdt->baseaddr + PON_PMIC_WD_RESET_S2_TIMER, v % 128);
+	regmap_write(crumb_wdt->regmap, crumb_wdt->baseaddr + PON_PMIC_WD_RESET_S1_TIMER, 64 + v / 128);
 }
 
 int trial_crumb_start(char kind, const char *name);
