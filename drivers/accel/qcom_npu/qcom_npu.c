@@ -730,6 +730,9 @@ static void npu_network_free(struct qcom_npu *npu, struct npu_network *net)
 		    npu_send_cmd(npu, &cmd.hdr, NPU_MSG_UNLOAD_DONE))
 			WRITE_ONCE(npu->fault, true);
 		npu_put(npu);
+	} else {
+		/* Wait for a suspend that is still stopping the firmware */
+		pm_runtime_suspend(npu->dev);
 	}
 
 	drm_gem_object_put(net->obj);
