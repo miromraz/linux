@@ -438,7 +438,7 @@
 				sound-dai = <&q6afedai TX_CODEC_DMA_TX_3>;
 			};
 			codec {
-				sound-dai = <&wcd9375 1>, <&swr2 0>, <&txmacro 0>;
+				sound-dai = <&wcd9375 1>, <&swr2 1>, <&txmacro 0>;
 			};
 			platform {
 				sound-dai = <&q6routing>;
