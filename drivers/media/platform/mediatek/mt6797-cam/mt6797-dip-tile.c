@@ -623,6 +623,9 @@ static int dt_forward(struct dt_ctx *c)
 #define DT_EN1_NBC2	BIT(1)
 #define DT_EN1_PCA	BIT(3)
 #define DT_EN1_SEEE	BIT(4)
+#define DT_EN1_SL2B	BIT(7)
+#define DT_EN1_SL2C	BIT(8)
+#define DT_EN1_SL2D	BIT(9)
 #define DT_EN1_CRZ	BIT(13)
 #define DT_EN2_DBS2	BIT(0)
 #define DT_EN2_OBC2	BIT(1)
@@ -631,7 +634,7 @@ static int dt_forward(struct dt_ctx *c)
 #define DT_EN2_RMM2	BIT(4)
 
 /* Words of a tile with every module on: 4 of header, 32 of modules */
-#define DT_MAX_WORDS	36
+#define DT_MAX_WORDS	45
 
 /* Tile losses of the enabled modules, as the stock init functions set them */
 static void dt_losses(const struct mt6797_dip_tile_cfg *cfg, int id, u8 *l,
@@ -713,7 +716,8 @@ static int dt_check(const struct mt6797_dip_tile_cfg *cfg)
 	    cfg->height < 80 || cfg->height % 2)
 		return -EINVAL;
 	/* These come from the parameters buffer. */
-	if (cfg->sl2_en && (!cfg->sl2_hrz_comp || !cfg->sl2_vrz_comp))
+	if ((cfg->sl2_en || cfg->nbc_en || cfg->nbc2_en || cfg->seee_en) &&
+	    (!cfg->sl2_hrz_comp || !cfg->sl2_vrz_comp))
 		return -EINVAL;
 	if (cfg->g2c_shade_en && (!cfg->g2c_shade_xmid ||
 				  !cfg->g2c_shade_ymid || !cfg->g2c_shade_var))
@@ -773,6 +777,15 @@ static inline u32 dt_inv(s32 xs)
  * One tile's table: the header, then the words of every enabled module with
  * the values the stock tdr functions compute. Returns the number of words.
  */
+/* A radial shading block: x and y offset, size */
+static unsigned int dt_sl2(const struct dt_ctx *c, s16 xs, s16 xe, u32 *out)
+{
+	out[0] = xs * c->cfg->sl2_hrz_comp;
+	out[1] = 0;
+	out[2] = (xe + 1 - xs) | c->h << 16;
+	return 3;
+}
+
 static unsigned int dt_tile(const struct dt_ctx *c, bool last, u32 *out)
 {
 	const struct mt6797_dip_tile_cfg *cfg = c->cfg;
@@ -786,10 +799,10 @@ static unsigned int dt_tile(const struct dt_ctx *c, bool last, u32 *out)
 		   (cfg->scale ? DT_EN0_IMG2O : DT_EN0_IMG3O) |
 		   (cfg->pgn_en ? DT_EN0_PGN : 0) |
 		   (cfg->sl2_en ? DT_EN0_SL2 : 0);
-	out[k++] = (cfg->nbc_en ? DT_EN1_NBC : 0) |
-		   (cfg->nbc2_en ? DT_EN1_NBC2 : 0) |
+	out[k++] = (cfg->nbc_en ? DT_EN1_NBC | DT_EN1_SL2B : 0) |
+		   (cfg->nbc2_en ? DT_EN1_NBC2 | DT_EN1_SL2C : 0) |
 		   (cfg->pca_en ? DT_EN1_PCA : 0) |
-		   (cfg->seee_en ? DT_EN1_SEEE : 0) |
+		   (cfg->seee_en ? DT_EN1_SEEE | DT_EN1_SL2D : 0) |
 		   (cfg->scale ? DT_EN1_CRZ : 0);
 	out[k++] = (cfg->dbs2_en ? DT_EN2_DBS2 : 0) |
 		   (cfg->obc2_en ? DT_EN2_OBC2 : 0) |
@@ -818,12 +831,18 @@ static unsigned int dt_tile(const struct dt_ctx *c, bool last, u32 *out)
 	f = &n[N_UDM];
 	out[k++] = f->edge;
 
-	/* SL2 follows UDM: x and y offset, size */
-	if (cfg->sl2_en) {
-		out[k++] = f->out_xs * cfg->sl2_hrz_comp;
-		out[k++] = 0;
-		out[k++] = (f->out_xe + 1 - f->out_xs) | c->h << 16;
-	}
+	/* SL2 follows UDM, its copies go with NBC, NBC2 and SEEE */
+	if (cfg->sl2_en)
+		k += dt_sl2(c, f->out_xs, f->out_xe, &out[k]);
+	f = &n[N_NBC];
+	if (cfg->nbc_en)
+		k += dt_sl2(c, f->in_xs, f->in_xe, &out[k]);
+	f = &n[N_NBC2];
+	if (cfg->nbc2_en)
+		k += dt_sl2(c, f->in_xs, f->in_xe, &out[k]);
+	f = &n[N_SEEE];
+	if (cfg->seee_en)
+		k += dt_sl2(c, f->out_xs, f->out_xe, &out[k]);
 
 	/* G2C shading: centre, position, step */
 	if (cfg->g2c_shade_en) {

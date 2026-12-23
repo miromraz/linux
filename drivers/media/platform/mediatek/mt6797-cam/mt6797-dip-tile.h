@@ -34,8 +34,8 @@
  * @pca_en: PCA is on
  * @seee_en: SEEE is on
  * @rmg2_hdr: RMG2 runs in one of its HDR modes
- * @sl2_hrz_comp: SL2 horizontal step
- * @sl2_vrz_comp: SL2 vertical step
+ * @sl2_hrz_comp: horizontal step of SL2 and of its copies
+ * @sl2_vrz_comp: vertical step of SL2 and of its copies
  * @udm_bypass: UDM does not interpolate
  * @g2c_shade_en: G2C colour shading is on
  * @g2c_shade_xmid: G2C colour shading centre column
