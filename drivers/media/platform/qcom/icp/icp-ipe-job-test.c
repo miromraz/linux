@@ -698,7 +698,110 @@ static void icp_ipe_job_still_ownership(struct kunit *test)
 	}
 }
 
+/*
+ * A persistent video session over two frames: the history plan the session
+ * uses, the second frame reading the pyramid the first one wrote.
+ */
+static void icp_ipe_job_video_chain(struct kunit *test)
+{
+	static const size_t bytes[] = {
+		1440 * 1080 * 3 / 2, 1536 * 1088 * 3 / 2, ICP_IPE_VIDEO_DS4_SIZE,
+		ICP_IPE_VIDEO_DS16_SIZE,
+	};
+	const struct icp_ipe_requirements requirements = { PAGE_SIZE, PAGE_SIZE };
+	struct icp_ipe_ccm_dma_test state = { .next = ICP_IPE_IMAGE_IOVA + SZ_256M };
+	struct icp_ipe_video *video = kunit_kzalloc(test, sizeof(*video), GFP_KERNEL);
+	struct icp_ipe_config config = { 1440, 1080, 1440, .tf_enable = true };
+	struct icp_ipe_iq *iq = kunit_kzalloc(test, sizeof(*iq), GFP_KERNEL);
+	struct device *dev = kunit_device_register(test, "ipe-video-dma");
+	struct icp_ipe_job_test_export *image[ARRAY_SIZE(bytes)];
+	struct icp_ipe_tf_history history;
+	struct icp_ipe_buffer refs[2] = {};
+	struct icp_ipe_job *job = NULL;
+	struct dma_buf *ds[2];
+	u32 written = 0;
+	unsigned int i, frame;
+
+	KUNIT_ASSERT_NOT_NULL(test, video);
+	KUNIT_ASSERT_NOT_NULL(test, iq);
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, dev);
+	video->magic = cpu_to_le32(ICP_IPE_VIDEO_MAGIC);
+	video->cylpf_base = cpu_to_le32(1);
+	config.video = video;
+	iq->video = true;
+	iq->cst_enable = true;
+	iq->ccm_enable = true;
+	iq->anr_enable = true;
+	iq->anr.params[0] = 1;
+	iq->ltm_enable = true;
+	iq->ltm.params[ICP_IPE_LTM_EN] = 1;
+	iq->ltm.params[ICP_IPE_LTM_DC_EN] = 1;
+	iq->tf_enable = true;
+	iq->tf.params[0] = 1;
+	iq->tf.refinement[27] = 1;
+	for (i = 0; i < 2; i++) {
+		iq->anr_dc[i].params[0] = 1;
+		iq->tf_dc[i].params[0] = 1;
+		refs[i].iova = ICP_IPE_IMAGE_IOVA + SZ_512M + i * SZ_8M;
+		refs[i].size = PAGE_ALIGN(ICP_IPE_VIDEO_REF_SIZE);
+	}
+	for (i = 0; i < ARRAY_SIZE(image); i++) {
+		image[i] = icp_ipe_job_test_export_size(test, PAGE_ALIGN(bytes[i]));
+		KUNIT_ASSERT_NOT_NULL(test, image[i]);
+		image[i]->iova += i * SZ_32M;
+	}
+	ds[0] = image[2]->caller;
+	ds[1] = image[3]->caller;
+	dev->coherent_dma_mask = DMA_BIT_MASK(32);
+	dev->dma_mask = &dev->coherent_dma_mask;
+	dev_set_drvdata(dev, &state);
+	set_dma_ops(dev, &icp_ipe_ccm_test_dma_ops);
+	if (get_dma_ops(dev) != &icp_ipe_ccm_test_dma_ops) {
+		kunit_skip(test, "fake coherent operations require ARCH_HAS_DMA_OPS");
+		return;
+	}
+	icp_ipe_tf_history_reset(&history);
+	for (frame = 0; frame < 3; frame++) {
+		const struct icp_ipe_frame_set *set;
+		struct icp_ipe_frame_package *package;
+		unsigned int read, write;
+		u32 in, out;
+		int ret;
+
+		icp_ipe_tf_history_plan(&history, &read, &write);
+		ret = icp_ipe_job_prepare_cached(dev, &config, &requirements,
+				iq, image[0]->caller, image[1]->caller,
+				read == ICP_IPE_TF_REFERENCE_CURRENT ? NULL : &refs[read],
+				&refs[write], ds, NULL, 0, frame + 1, 0, &job);
+		KUNIT_ASSERT_EQ(test, ret, 0);
+		/* Seven work buffers less the display, four images, one or two pyramids. */
+		KUNIT_EXPECT_EQ(test, job->num_regions, frame ? 12 : 11);
+		KUNIT_EXPECT_EQ(test, job->buffers.tf_first, !frame);
+		KUNIT_EXPECT_EQ(test, icp_ipe_frame_validate(&config, &requirements,
+							     &job->buffers, &job->iq), 0);
+		package = job->buffers.package.vaddr;
+		set = &package->frame.data.frame_set[0];
+		in = le32_to_cpu(set->image[ICP_IPE_INPUT_FULL_REF].plane[0]);
+		out = le32_to_cpu(set->image[ICP_IPE_OUTPUT_FULL_REF].plane[0]);
+		KUNIT_EXPECT_EQ(test, out, refs[write].iova + ICP_IPE_VIDEO_REF_Y);
+		KUNIT_EXPECT_EQ(test, in, frame ? written : out);
+		KUNIT_EXPECT_EQ(test,
+				le32_to_cpu(set->image[ICP_IPE_INPUT_FULL_REF + 2].plane[0]) -
+				in, ICP_IPE_VIDEO_REF_DS16 - ICP_IPE_VIDEO_REF_Y);
+		written = out;
+		icp_ipe_job_release(job);
+		job = NULL;
+		icp_ipe_tf_history_complete(&history);
+	}
+	KUNIT_EXPECT_EQ(test, state.allocations, state.frees);
+	for (i = 0; i < ARRAY_SIZE(image); i++) {
+		KUNIT_EXPECT_EQ(test, image[i]->attached, image[i]->detached);
+		KUNIT_EXPECT_EQ(test, image[i]->mapped, image[i]->unmapped);
+	}
+}
+
 static struct kunit_case icp_ipe_job_test_cases[] = {
+	KUNIT_CASE(icp_ipe_job_video_chain),
 	KUNIT_CASE(icp_ipe_job_still_ownership),
 	KUNIT_CASE(icp_ipe_job_tf_references),
 	KUNIT_CASE(icp_ipe_job_ccm_ownership),

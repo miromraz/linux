@@ -50,6 +50,17 @@
 /* ANR over DS4, DS16, DS64: U32 [3][14] and [3][327], as ANR_PARAMS and ANR_REGS. */
 #define V4L2_CID_QCOM_ICP_IPE_ANR_DC_PARAMS	(V4L2_CID_QCOM_ICP_IPE_BASE + 21)
 #define V4L2_CID_QCOM_ICP_IPE_ANR_DC_REGS	(V4L2_CID_QCOM_ICP_IPE_BASE + 22)
+/*
+ * "qcom-icp-ipe-video" (stock preview/video topology, 1440x1080): the output
+ * queue takes NV12, DS4 and DS16 planes, capture is NV12 of 1440x1088 with
+ * bytesperline 1536 (picture is the top 1080 lines). TF keeps a reference
+ * pyramid per stream; TF_RESET drops it. It takes the controls above (ANR_DC
+ * slots 0, 1 are DS4 and DS16) and these, all per frame.
+ * TF over DS4, DS16: U32 [2][86] and [2][94]. ICA2 perspective LUT: U32 [72].
+ */
+#define V4L2_CID_QCOM_ICP_IPE_TF_DC_PARAMS	(V4L2_CID_QCOM_ICP_IPE_BASE + 23)
+#define V4L2_CID_QCOM_ICP_IPE_TF_DC_REGS	(V4L2_CID_QCOM_ICP_IPE_BASE + 24)
+#define V4L2_CID_QCOM_ICP_IPE_ICA2_LUT		(V4L2_CID_QCOM_ICP_IPE_BASE + 25)
 
 /* Bits of V4L2_CID_QCOM_ICP_IPE_STAGES */
 #define QCOM_ICP_IPE_STAGE_CCM		(1U << 0)

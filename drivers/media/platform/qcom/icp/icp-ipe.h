@@ -17,6 +17,7 @@
 #define ICP_IPE_OUTPUT_VIDEO		9
 #define ICP_IPE_NUM_DS			3
 #define ICP_IPE_FORMAT_PD10		10
+#define ICP_IPE_FORMAT_UBWC_TP10	14
 #define ICP_IPE_OUTPUT_DISPLAY		8
 /* TF reference ports: fwdefs.h IPE_IO_IMAGES FULL_REF in/out; absent from the config while TF is off. */
 #define ICP_IPE_INPUT_FULL_REF		4
@@ -27,6 +28,7 @@
 #define ICP_IPE_FORMAT_LINEAR_NV12	20
 #define ICP_IPE_NUM_PROGRAM_ARRAYS	12
 #define ICP_IPE_MAX_PROGRAMS		5
+#define ICP_IPE_PROGRAM_ICA2_LUT	10
 #define ICP_IPE_PROGRAM_LTM_LUT		11
 #define ICP_IPE_PROGRAM_GLUT_LUT	12
 #define ICP_IPE_PROGRAM_TDL_LUT		13
@@ -54,6 +56,12 @@ struct icp_ipe_config {
 	 * full, TF without history). 4624x3468 only; tf_enable stays false.
 	 */
 	const struct icp_ipe_still *still;
+	/*
+	 * Non-NULL: the stock preview/video topology, 1440x1080 only: DS4 and
+	 * DS16 inputs, ANR and TF over three levels, ICA2, UBWC TP10 reference
+	 * pyramid. tf_enable is true.
+	 */
+	const struct icp_ipe_video *video;
 };
 
 /*
@@ -81,6 +89,39 @@ struct icp_ipe_still {
 	__le32 grain_base;
 	__le32 iq[646];
 	u8 stripes[ICP_IPE_STILL_STRIPE_BYTES];
+};
+
+#define ICP_IPE_VIDEO_MAGIC		0x31565049	/* "IPV1" */
+#define ICP_IPE_VIDEO_WIDTH		1440
+#define ICP_IPE_VIDEO_HEIGHT		1080
+/* Stock output layout: the chroma plane starts after 1088 lines of 1536 bytes. */
+#define ICP_IPE_VIDEO_OUT_STRIDE	1536
+#define ICP_IPE_VIDEO_OUT_HEIGHT	1088
+#define ICP_IPE_VIDEO_STRIPES		9
+#define ICP_IPE_VIDEO_STRIPE_BYTES	(ICP_IPE_STILL_STRIPE_HEADER + \
+	ICP_IPE_VIDEO_STRIPES * ICP_IPE_STILL_STRIPE_SIZE)
+#define ICP_IPE_VIDEO_DS4_SIZE		(1536 * 136)
+#define ICP_IPE_VIDEO_DS16_SIZE		(384 * 36)
+/* One reference pyramid: UBWC TP10 full (meta Y, Y, meta C, C), DS4, DS16. */
+#define ICP_IPE_VIDEO_REF_META_Y	0
+#define ICP_IPE_VIDEO_REF_Y		0x5000
+#define ICP_IPE_VIDEO_REF_META_C	0x225000
+#define ICP_IPE_VIDEO_REF_C		0x228000
+#define ICP_IPE_VIDEO_REF_DS4		0x338000
+#define ICP_IPE_VIDEO_REF_DS16		(ICP_IPE_VIDEO_REF_DS4 + ICP_IPE_VIDEO_DS4_SIZE)
+#define ICP_IPE_VIDEO_REF_SIZE		(ICP_IPE_VIDEO_REF_DS16 + ICP_IPE_VIDEO_DS16_SIZE)
+/* ICA2: the perspective LUT (per frame) and two constant grid tables. */
+#define ICP_IPE_ICA2_LUT_WORDS		72
+#define ICP_IPE_ICA2_GRID_WORDS		832
+/* Private stock template file, as struct icp_ipe_still. */
+struct icp_ipe_video {
+	__le32 magic;
+	__le32 cylpf_base;
+	__le32 iq[646];
+	/* Steady state, and the first frame (no history): same seed base. */
+	u8 stripes[ICP_IPE_VIDEO_STRIPE_BYTES];
+	u8 first_stripes[ICP_IPE_VIDEO_STRIPE_BYTES];
+	__le32 ica2_grid[2][ICP_IPE_ICA2_GRID_WORDS];
 };
 
 /* Firmware returns these separately for each CONFIG_IO transaction. */
@@ -327,6 +368,10 @@ struct icp_ipe_iq {
 	struct icp_ipe_anr anr_dc[ICP_IPE_NUM_DS];
 	struct icp_ipe_ltm ltm;
 	struct icp_ipe_tf tf;
+	/* Video only: TF over DS4 and DS16 (params and reg), ICA2 perspective LUT. */
+	bool video;
+	struct icp_ipe_tf tf_dc[2];
+	u32 ica2_lut[ICP_IPE_ICA2_LUT_WORDS];
 	/*
 	 * Input ICA1 settings while any stage is on. Zero leaves 8-bit input
 	 * LSB-aligned in the 10-bit pipeline (CST, ANR and TF then see a
@@ -369,6 +414,10 @@ struct icp_ipe_iq_program {
 	__le32 tdl_lut[ICP_IPE_TDL_WORDS];
 	__le32 gra_lut[ICP_IPE_GRA_TABLES * ICP_IPE_GRA_ENTRIES];
 	__le32 anr_dc[ICP_IPE_NUM_DS][ICP_IPE_ANR_PROGRAM_WORDS];
+	__le32 tf_dc[2][ICP_IPE_TF_PROGRAM_WORDS];
+	__le32 ica2_dmi[3 * 3];
+	__le32 padding_ica2[12];
+	__le32 ica2_lut[ICP_IPE_ICA2_LUT_WORDS + 2 * ICP_IPE_ICA2_GRID_WORDS];
 };
 
 struct icp_ipe_image_info {
@@ -563,7 +612,12 @@ struct icp_ipe_frame_buffers {
 	struct icp_ipe_buffer output[ICP_IPE_NUM_PLANES];
 	struct icp_ipe_buffer reference_input[ICP_IPE_NUM_PLANES];
 	struct icp_ipe_buffer reference_output[ICP_IPE_NUM_PLANES];
-	/* Still only: the pyramid inputs and the unused stock display output. */
+	/* Video only: whole reference pyramids; tf_first: nothing to blend yet. */
+	struct icp_ipe_buffer video_ref_input;
+	struct icp_ipe_buffer video_ref_output;
+	bool tf_first;
+	/* Still (DS4, DS16, DS64) and video (DS4, DS16) pyramid inputs; */
+	/* the still also has the unused stock display output. */
 	struct icp_ipe_buffer ds[ICP_IPE_NUM_DS];
 	struct icp_ipe_buffer display[ICP_IPE_NUM_PLANES];
 };
@@ -607,7 +661,7 @@ static_assert(offsetof(struct icp_ipe_iq_program, ltm_lut) == 13952);
 static_assert(offsetof(struct icp_ipe_iq_program, tf) == 16688);
 static_assert(offsetof(struct icp_ipe_iq_program, tdl_lut) == 17088);
 static_assert(offsetof(struct icp_ipe_iq_program, gra_lut) == 20992);
-static_assert(sizeof(struct icp_ipe_iq_program) == 25516);
+static_assert(offsetof(struct icp_ipe_iq_program, ica2_lut) % 64 == 0);
 static_assert(sizeof(struct icp_ipe_still) == 19960);
 static_assert(offsetof(struct icp_ipe_iq_settings, ltm) == 2096);
 static_assert(offsetof(struct icp_ipe_iq_settings, anr) == 384);
@@ -635,7 +689,8 @@ void icp_ipe_iq_stripe_params(const struct icp_ipe_iq *iq,
 			      struct icp_ipe_stripe_params *params);
 /* As icp_ipe_stripe_generate_params(), for the geometry of config (still or not). */
 int icp_ipe_stripe_build(const struct icp_ipe_config *config, const struct icp_ipe_iq *iq,
-			 void *data, size_t capacity, struct icp_ipe_stripe_info *info);
+			 void *data, size_t capacity, bool tf_first,
+			 struct icp_ipe_stripe_info *info);
 int icp_ipe_frame_build(const struct icp_ipe_config *config,
 			const struct icp_ipe_requirements *requirements,
 			const struct icp_ipe_frame_buffers *buffers,
