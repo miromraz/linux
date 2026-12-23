@@ -24,9 +24,20 @@ properties:
 
   clocks:
     minItems: 8
-    maxItems: 8
+    items:
+      - description: audio bus clock gate
+      - description: audio 26 MHz clock gate
+      - description: MTKAIF 26 MHz pad clock gate
+      - description: audio clock mux
+      - description: audio internal bus clock mux
+      - description: SYSPLL3 divided by 4
+      - description: SYSPLL1 divided by 4
+      - description: 26 MHz crystal clock
+      - description: audio PLL 1 mux, for TDM at the 44.1 kHz rates
+      - description: audio PLL 2 mux, for TDM at the other rates
 
   clock-names:
+    minItems: 8
     items:
       - const: infra_sys_audio_clk
       - const: infra_sys_audio_26m
@@ -36,6 +47,8 @@ properties:
       - const: top_sys_pll3_d4
       - const: top_sys_pll1_d4
       - const: top_clk26m_clk
+      - const: top_mux_aud_1
+      - const: top_mux_aud_2
 
 required:
   - compatible
