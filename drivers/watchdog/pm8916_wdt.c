@@ -242,7 +242,7 @@ static int pm8916_wdt_suspend(struct device *dev)
 {
 	struct pm8916_wdt *wdt = dev_get_drvdata(dev);
 
-	if (watchdog_active(&wdt->wdev))
+	if (watchdog_active(&wdt->wdev) || watchdog_hw_running(&wdt->wdev))
 		return pm8916_wdt_stop(&wdt->wdev);
 
 	return 0;
@@ -252,7 +252,7 @@ static int pm8916_wdt_resume(struct device *dev)
 {
 	struct pm8916_wdt *wdt = dev_get_drvdata(dev);
 
-	if (watchdog_active(&wdt->wdev))
+	if (watchdog_active(&wdt->wdev) || watchdog_hw_running(&wdt->wdev))
 		return pm8916_wdt_start(&wdt->wdev);
 
 	return 0;
