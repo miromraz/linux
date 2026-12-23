@@ -384,6 +384,7 @@ struct svs_fusemap {
  * @tefuse: thermal efuse data received from NVMEM framework
  * @ts_coeff: thermal sensors coefficient
  * @bank_max: total number of svs banks
+ * @irq: interrupt of the svs banks
  */
 struct svs_platform {
 	void __iomem *base;
@@ -398,6 +399,7 @@ struct svs_platform {
 	u32 *tefuse;
 	u32 ts_coeff;
 	u16 bank_max;
+	int irq;
 };
 
 struct svs_platform_data {
@@ -2913,6 +2915,8 @@ static int svs_probe(struct platform_device *pdev)
 		goto svs_probe_iounmap;
 	}
 
+	svsp->irq = svsp_irq;
+
 	ret = svs_start(svsp);
 	if (ret) {
 		dev_err_probe(svsp->dev, ret, "svs start fail\n");
@@ -2940,10 +2944,29 @@ svs_probe_free_efuse:
 	return ret;
 }
 
+static void svs_remove(struct platform_device *pdev)
+{
+	struct svs_platform *svsp = platform_get_drvdata(pdev);
+	u32 idx;
+
+	debugfs_lookup_and_remove("svs", NULL);
+
+	for (idx = 0; idx < svsp->bank_max; idx++)
+		svs_bank_disable_and_restore_default_volts(svsp,
+							   &svsp->banks[idx]);
+
+	devm_free_irq(svsp->dev, svsp->irq, svsp);
+	iounmap(svsp->base);
+	clk_disable_unprepare(svsp->main_clk);
+	kfree(svsp->tefuse);
+	kfree(svsp->efuse);
+}
+
 static DEFINE_SIMPLE_DEV_PM_OPS(svs_pm_ops, svs_suspend, svs_resume);
 
 static struct platform_driver svs_driver = {
 	.probe	= svs_probe,
+	.remove	= svs_remove,
 	.driver	= {
 		.name		= "mtk-svs",
 		.pm		= &svs_pm_ops,
