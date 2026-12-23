@@ -365,8 +365,8 @@
 		 */
 		spm_pcm_memory: spm-pcm-memory {
 			compatible = "shared-dma-pool";
-			/* the suspend program and the VCORE scaling program */
-			size = <0 0x4000>;
+			/* the programs for suspend, VCORE scaling and idle */
+			size = <0 0x6000>;
 			alignment = <0 0x10000>;
 			alloc-ranges = <0 0x40000000 0 0x80000000>;
 			no-map;
@@ -1922,6 +1922,8 @@
 		spm {
 			compatible = "mediatek,mt6797-spm";
 			interrupts = <GIC_SPI 180 IRQ_TYPE_LEVEL_LOW>;
+			clocks = <&infrasys CLK_INFRA_SYS_CIRQ>;
+			clock-names = "cirq";
 			memory-region = <&spm_pcm_memory>;
 			mediatek,infracfg = <&infrasys>;
 		};
