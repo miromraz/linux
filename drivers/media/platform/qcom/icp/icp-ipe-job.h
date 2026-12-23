@@ -18,7 +18,7 @@ struct icp_ipe_job;
 
 /* Resource policy for coherent working memory, not an IPE hardware limit. */
 #define ICP_IPE_JOB_WORK_LIMIT	(128UL * 1024 * 1024)
-#define ICP_IPE_JOB_MAX_REGIONS	10
+#define ICP_IPE_JOB_MAX_REGIONS	14
 
 /* One DMA-BUF import: a reference, a static attachment and its DMA mapping. */
 struct icp_ipe_job_import {
@@ -97,7 +97,10 @@ int icp_ipe_job_prepare_tf(struct device *dma_dev,
 			const struct icp_ipe_buffer *reference_input,
 			const struct icp_ipe_buffer *reference_output,
 			u32 request_id, u64 user_arg, struct icp_ipe_job **out);
-/* As above; the images named in keep (ICP_IPE_KEEP_*, icp.h) are borrowed from cache. */
+/*
+ * As above; ds holds the DS4, DS16 and DS64 images of a still (config->still),
+ * NULL otherwise. The images named in keep (ICP_IPE_KEEP_*, icp.h) are borrowed from cache.
+ */
 int icp_ipe_job_prepare_cached(struct device *dma_dev,
 			       const struct icp_ipe_config *config,
 			       const struct icp_ipe_requirements *requirements,
@@ -105,6 +108,7 @@ int icp_ipe_job_prepare_cached(struct device *dma_dev,
 			       struct dma_buf *input, struct dma_buf *output,
 			       const struct icp_ipe_buffer *reference_input,
 			       const struct icp_ipe_buffer *reference_output,
+			       struct dma_buf *const *ds,
 			       struct icp_ipe_import_cache *cache, unsigned int keep,
 			       u32 request_id, u64 user_arg, struct icp_ipe_job **out);
 u32 icp_ipe_job_frame_iova(const struct icp_ipe_job *job);

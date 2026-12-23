@@ -253,13 +253,13 @@ static void ipe_m2m_tf_payloads(struct kunit *test)
  * and the registers, DMI tables and IQ words of the captured IPE frame.
  */
 #define IPE_T_GOLDEN	"qcom-icp-test/ipe-golden.bin"
-#define IPE_T_MAGIC	0x47455049
+#define IPE_T_MAGIC	0x32455049
 #define IPE_T_WIDTH	4624
 #define IPE_T_HEIGHT	3468
 #define IPE_T_STRIPES	SZ_1M
 #define IPE_T_REG_MAX	2048
 #define IPE_T_DMI_MAX	48
-enum { IPE_T_REG, IPE_T_DMI, IPE_T_IQ };
+enum { IPE_T_REG, IPE_T_DMI, IPE_T_IQ, IPE_T_STRIPE, IPE_T_CONFIG };
 
 struct ipe_t_emitted {
 	struct {
@@ -303,7 +303,10 @@ static struct icp_ipe_frame_buffers *ipe_t_buffers(struct kunit *test)
 		ipe_t_buffer(test, &b->output[i], &iova, i ? luma / 2 : luma, false);
 		ipe_t_buffer(test, &b->reference_input[i], &iova, i ? luma / 2 : luma, false);
 		ipe_t_buffer(test, &b->reference_output[i], &iova, i ? luma / 2 : luma, false);
+		ipe_t_buffer(test, &b->display[i], &iova, SZ_2M, false);
 	}
+	for (i = 0; i < ICP_IPE_NUM_DS; i++)
+		ipe_t_buffer(test, &b->ds[i], &iova, SZ_4M, false);
 	return b;
 }
 
@@ -384,27 +387,38 @@ static unsigned int ipe_t_regs(struct kunit *test, const struct ipe_t_emitted *e
 	return bytes / 4;
 }
 
-static void ipe_t_build(struct kunit *test, struct icp_m2m_ctx *ctx,
-			const struct icp_ipe_frame_buffers *b, struct ipe_t_emitted *e)
+/* still is NULL for the one-pass node. Returns the frame build error. */
+static int ipe_t_frame(struct kunit *test, struct icp_m2m_ctx *ctx,
+		       const struct icp_ipe_frame_buffers *b,
+		       const struct icp_ipe_still *still)
 {
 	const struct icp_ipe_config config = {
 		.width = IPE_T_WIDTH, .height = IPE_T_HEIGHT, .stride = IPE_T_WIDTH,
-		.tf_enable = ctx->iq.tf_enable,
+		.tf_enable = ctx->iq.tf_enable && !still, .still = still,
 	};
 	const struct icp_ipe_requirements requirements = {
 		.scratch_bytes = SZ_1M, .cdm_bytes = SZ_64K,
 	};
 	struct icp_ipe_frame_buffers buffers = *b;
+	int ret;
 
 	if (!config.tf_enable) {
 		memset(buffers.reference_input, 0, sizeof(buffers.reference_input));
 		memset(buffers.reference_output, 0, sizeof(buffers.reference_output));
 	}
-	KUNIT_ASSERT_EQ(test, icp_ipe_frame_build(&config, &requirements, &buffers,
-						  &ctx->iq, 1, 0), 0);
-	KUNIT_EXPECT_EQ(test, icp_ipe_frame_validate(&config, &requirements, &buffers,
-						     &ctx->iq), 0);
-	ipe_t_decode(test, &buffers, e);
+	ret = icp_ipe_frame_build(&config, &requirements, &buffers, &ctx->iq, 1, 0);
+	if (!ret)
+		KUNIT_EXPECT_EQ(test, icp_ipe_frame_validate(&config, &requirements, &buffers,
+							     &ctx->iq), 0);
+	return ret;
+}
+
+static void ipe_t_build(struct kunit *test, struct icp_m2m_ctx *ctx,
+			const struct icp_ipe_frame_buffers *b,
+			const struct icp_ipe_still *still, struct ipe_t_emitted *e)
+{
+	KUNIT_ASSERT_EQ(test, ipe_t_frame(test, ctx, b, still), 0);
+	ipe_t_decode(test, b, e);
 }
 
 /* Set one block of control records, each through its validator. */
@@ -433,22 +447,26 @@ static const u8 *ipe_t_apply(struct kunit *test, struct icp_m2m_ctx *ctx, const 
 	return p;
 }
 
+/*
+ * The still frames built from the controls of each stock shot equal the stock
+ * frame: every program register and table of every pass, nothing more, the
+ * whole IpeIQSettings, the striping and the CONFIG_IO images.
+ */
 static void ipe_m2m_stock(struct kunit *test)
 {
 	struct icp_ipe_frame_buffers *b = ipe_t_buffers(test);
 	struct ipe_t_emitted *e = kunit_kzalloc(test, sizeof(*e), GFP_KERNEL);
+	struct icp_ipe_config_io *io = kunit_kzalloc(test, sizeof(*io), GFP_KERNEL);
+	struct icp_ipe_still *tmpl = kunit_kzalloc(test, sizeof(*tmpl), GFP_KERNEL);
 	const u8 *p, *end;
 	const struct firmware *fw;
 	struct device *dev;
-	u32 *anr[4];
 	unsigned int still, n;
 	u8 *copy;
 
 	KUNIT_ASSERT_NOT_NULL(test, e);
-	for (n = 1; n < 4; n++) {
-		anr[n] = kunit_kzalloc(test, 4 * ICP_IPE_ANR_REGS, GFP_KERNEL);
-		KUNIT_ASSERT_NOT_NULL(test, anr[n]);
-	}
+	KUNIT_ASSERT_NOT_NULL(test, io);
+	KUNIT_ASSERT_NOT_NULL(test, tmpl);
 	dev = kunit_device_register(test, "icp-ipe-test");
 	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, dev);
 	if (firmware_request_nowarn(&fw, IPE_T_GOLDEN, dev))
@@ -463,13 +481,21 @@ static void ipe_m2m_stock(struct kunit *test)
 	KUNIT_ASSERT_EQ(test, get_unaligned_le32(p), IPE_T_MAGIC);
 	n = get_unaligned_le32(p + 4);
 	KUNIT_ASSERT_EQ(test, n, 4);
-	p += 8;
+	KUNIT_ASSERT_EQ(test, get_unaligned_le32(p + 8), sizeof(*tmpl));
+	memcpy(tmpl, p + 12, sizeof(*tmpl));
+	p += 12 + sizeof(*tmpl);
 
 	for (still = 0; still < n; still++) {
 		struct icp_m2m_ctx *ctx = ipe_m2m_ctx(test);
-		unsigned int i, records, regs = 0, dmis = 0, anr_words[4] = {};
+		struct icp_ipe_config config = {
+			.width = IPE_T_WIDTH, .height = IPE_T_HEIGHT,
+			.stride = IPE_T_WIDTH, .still = tmpl,
+		};
+		unsigned int i, records, regs = 0, dmis = 0, other = 0;
+
 		p = ipe_t_apply(test, ctx, p);
-		ipe_t_build(test, ctx, b, e);
+		ipe_t_build(test, ctx, b, tmpl, e);
+		KUNIT_ASSERT_EQ(test, icp_ipe_config_build(io, &config, 0), 0);
 
 		records = get_unaligned_le32(p);
 		p += 4;
@@ -481,8 +507,27 @@ static void ipe_m2m_stock(struct kunit *test)
 			p += 16;
 			KUNIT_ASSERT_LE(test, bytes, end - p);
 			if (kind == IPE_T_IQ) {
-				KUNIT_EXPECT_MEMEQ_MSG(test, (u8 *)b->iq.vaddr + key, p, bytes,
-						       "still %u IQ %u", still, key);
+				KUNIT_EXPECT_EQ(test, bytes, sizeof(struct icp_ipe_iq_settings));
+				for (j = 0; j < bytes; j += 4)
+					if (memcmp((u8 *)b->iq.vaddr + j, p + j, 4))
+						KUNIT_FAIL(test, "still %u IQ %u is %#x, stock %#x",
+							   still, j,
+							   get_unaligned_le32((u8 *)b->iq.vaddr + j),
+							   get_unaligned_le32(p + j));
+				other++;
+			} else if (kind == IPE_T_STRIPE) {
+				KUNIT_EXPECT_EQ(test, bytes, ICP_IPE_STILL_STRIPE_BYTES);
+				for (j = 0; j < bytes; j += 4)
+					if (memcmp((u8 *)b->stripes.vaddr + j, p + j,
+						   min(4U, bytes - j))) {
+						KUNIT_FAIL(test, "still %u stripes differ at %u",
+							   still, j);
+						break;
+					}
+				other++;
+			} else if (kind == IPE_T_CONFIG) {
+				KUNIT_EXPECT_MEMEQ(test, (u8 *)&io->data, p, bytes);
+				other++;
 			} else if (kind == IPE_T_DMI) {
 				dmis++;
 				for (j = 0; j < e->dmis; j++)
@@ -495,12 +540,6 @@ static void ipe_m2m_stock(struct kunit *test)
 					KUNIT_EXPECT_MEMEQ_MSG(test, e->dmi[j].data, p, bytes,
 							       "still %u DMI %#x:%u",
 							       still, key, sel);
-			} else if (sel >= 1 && sel <= 3) {
-				/* The lower ANR passes: kept for their own build below. */
-				KUNIT_ASSERT_LE(test, anr_words[sel] + bytes / 4,
-						ICP_IPE_ANR_REGS);
-				memcpy(anr[sel] + anr_words[sel], p, bytes);
-				anr_words[sel] += bytes / 4;
 			} else {
 				regs += ipe_t_regs(test, e, sel, sel, key, p, bytes);
 			}
@@ -509,45 +548,31 @@ static void ipe_m2m_stock(struct kunit *test)
 		/* Nothing beyond the stock frame is written. */
 		KUNIT_EXPECT_EQ(test, e->regs, regs);
 		KUNIT_EXPECT_EQ(test, e->dmis, dmis);
-
-		/*
-		 * The node has no DS4/16/64 input, so it emits no lower ANR pass;
-		 * their stock registers go through the same packer in the full one.
-		 */
-		for (i = 1; i < 4; i++) {
-			static const struct {
-				u16 offset;
-				u16 words;
-			} run[] = {
-				{ 0x1c70, 1 }, { 0x1c80, 33 }, { 0x1d40, 34 }, { 0x1dd0, 14 },
-				{ 0x1e28, 170 }, { 0x20f0, 75 },
-			};
-			unsigned int r, at = 0;
-
-			KUNIT_ASSERT_EQ(test, anr_words[i], ICP_IPE_ANR_REGS);
-			KUNIT_ASSERT_EQ(test,
-					ipe_m2m_set(ctx, V4L2_CID_QCOM_ICP_IPE_ANR_REGS,
-						    V4L2_CTRL_TYPE_U32, anr[i]), 0);
-			ipe_t_build(test, ctx, b, e);
-			for (r = 0; r < ARRAY_SIZE(run); r++) {
-				ipe_t_regs(test, e, 0, i, run[r].offset, (u8 *)(anr[i] + at),
-					   4 * run[r].words);
-				at += run[r].words;
-			}
-		}
+		KUNIT_EXPECT_EQ(test, other, 3);
 		kunit_info(test, "stock still %u: %u registers, %u tables\n", still, regs, dmis);
+
+		/* The one-pass node takes neither TF words 33/34, nor the still TF. */
+		KUNIT_EXPECT_EQ(test, ipe_t_frame(test, ctx, b, NULL), -EINVAL);
+		/* The stock stripes hold for the stock stage classes only. */
+		ctx->iq.tf_enable = false;
+		KUNIT_EXPECT_EQ(test, ipe_t_frame(test, ctx, b, tmpl), -EINVAL);
 		v4l2_ctrl_handler_free(&ctx->ctrls);
 	}
-	/* The node's own payloads must be accepted and make a valid frame. */
+	/* What the nodes are given must be accepted and make a valid frame. */
 	n = get_unaligned_le32(p);
 	p += 4;
 	for (still = 0; still < n; still++) {
 		struct icp_m2m_ctx *ctx = ipe_m2m_ctx(test);
+		struct icp_m2m_ctx *multi = ipe_m2m_ctx(test);
 
 		p = ipe_t_apply(test, ctx, p);
-		ipe_t_build(test, ctx, b, e);
-		KUNIT_EXPECT_EQ_MSG(test, e->dmis, 40, "runtime shot %u", still);
+		ipe_t_build(test, ctx, b, NULL, e);
+		KUNIT_EXPECT_EQ_MSG(test, e->dmis, 40, "one-pass shot %u", still);
+		p = ipe_t_apply(test, multi, p);
+		ipe_t_build(test, multi, b, tmpl, e);
+		KUNIT_EXPECT_EQ_MSG(test, e->dmis, 40, "still shot %u", still);
 		v4l2_ctrl_handler_free(&ctx->ctrls);
+		v4l2_ctrl_handler_free(&multi->ctrls);
 	}
 	KUNIT_EXPECT_PTR_EQ(test, p, end);
 }

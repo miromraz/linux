@@ -1168,7 +1168,7 @@ static void ipe_tf_ranges(struct kunit *test)
 	iq->tf.params[30] = 1;
 	KUNIT_EXPECT_EQ(test, icp_ipe_iq_validate(iq), -ERANGE);
 	iq->tf.params[30] = 0;
-	iq->tf.params[33] = 1;
+	iq->tf.params[33] = 2;
 	KUNIT_EXPECT_EQ(test, icp_ipe_iq_validate(iq), -ERANGE);
 	iq->tf.params[33] = 0;
 	iq->tf.refinement[27] = 0;

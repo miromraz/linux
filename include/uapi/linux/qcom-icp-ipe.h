@@ -2,6 +2,12 @@
 /*
  * Qualcomm ICP IPE mem2mem node "qcom-icp-ipe": linear NV12 in and out.
  *
+ * "qcom-icp-ipe-still" is the multi-planar node of the stock multi-pass still:
+ * V4L2_PIX_FMT_QCOM_BPS_PYR in, NV12 out, 4624x3468. It has the same controls,
+ * takes the ANR_DC ones too and needs the stock stage set (all of CST, CC,
+ * gamma, 2D LUT, CV, chroma suppression, ASF with both layers and contrast,
+ * ANR, LTM, TF, grain). TF runs there without history.
+ *
  * Controls hold hardware field values, never addresses or register offsets.
  * Every control is validated on its own; a stage is used only while its bit is
  * set in V4L2_CID_QCOM_ICP_IPE_STAGES. Out-of-range values fail with ERANGE.
@@ -41,6 +47,9 @@
 #define V4L2_CID_QCOM_ICP_IPE_TDL		(V4L2_CID_QCOM_ICP_IPE_BASE + 18)
 #define V4L2_CID_QCOM_ICP_IPE_CS		(V4L2_CID_QCOM_ICP_IPE_BASE + 19)
 #define V4L2_CID_QCOM_ICP_IPE_GRA		(V4L2_CID_QCOM_ICP_IPE_BASE + 20)
+/* ANR over DS4, DS16, DS64: U32 [3][14] and [3][327], as ANR_PARAMS and ANR_REGS. */
+#define V4L2_CID_QCOM_ICP_IPE_ANR_DC_PARAMS	(V4L2_CID_QCOM_ICP_IPE_BASE + 21)
+#define V4L2_CID_QCOM_ICP_IPE_ANR_DC_REGS	(V4L2_CID_QCOM_ICP_IPE_BASE + 22)
 
 /* Bits of V4L2_CID_QCOM_ICP_IPE_STAGES */
 #define QCOM_ICP_IPE_STAGE_CCM		(1U << 0)

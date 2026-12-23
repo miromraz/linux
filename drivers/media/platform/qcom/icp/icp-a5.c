@@ -253,7 +253,7 @@ struct icp_a5 {
 	int result;
 	atomic_t fault;
 	struct list_head quarantine;
-	struct icp_ipe_m2m *m2m;
+	struct icp_ipe_m2m *m2m, *still_m2m;
 	struct icp_bps_m2m *bps_m2m;
 #ifdef CONFIG_VIDEO_QCOM_ICP_REPLAY
 	struct dentry *replay_dir;
@@ -1194,8 +1194,9 @@ static int icp_session_job_map(struct icp_ipe_session *session, bool map)
 }
 
 int icp_ipe_session_process_keep(struct icp_ipe_session *session, struct dma_buf *input,
-				 struct dma_buf *output, const struct icp_ipe_iq *iq,
-				 unsigned int keep, u32 request_id,
+				 struct dma_buf *output, struct dma_buf *const *ds,
+				 const struct icp_ipe_iq *iq, unsigned int keep,
+				 u32 request_id,
 				 struct icp_ipe_process_status *status)
 {
 	const struct icp_ipe_buffer *reference_input = NULL, *reference_output = NULL;
@@ -1229,19 +1230,15 @@ int icp_ipe_session_process_keep(struct icp_ipe_session *session, struct dma_buf
 	if (ret)
 		goto unlock;
 	/* Active optional IQ still needs a qualified hardware client. */
-	if (session->format.tf_enable != (iq && iq->tf_enable)) {
+	if (session->format.tf_enable != (iq && iq->tf_enable && !session->format.still)) {
 		ret = -EINVAL;
 		goto unlock;
 	}
 	{
-		struct icp_ipe_stripe_params params;
 		struct icp_ipe_stripe_info info;
 
-		icp_ipe_iq_stripe_params(iq, &params);
 		/* A size query: -ENOSPC with info filled. */
-		if (icp_ipe_stripe_generate_params(NULL, 0, session->format.width,
-						   session->format.height, &params,
-						   &info) == -ENOSPC)
+		if (icp_ipe_stripe_build(&session->format, iq, NULL, 0, &info) == -ENOSPC)
 			session->work_pixels = info.work_pixels;
 	}
 	/* A rate the clock refuses only slows the IPE; the frame stays safe. */
@@ -1260,7 +1257,7 @@ int icp_ipe_session_process_keep(struct icp_ipe_session *session, struct dma_buf
 	}
 	ret = icp_ipe_job_prepare_cached(&icp->context->dev, &session->format,
 					 &session->requirements, iq, input, output,
-					 reference_input, reference_output, &session->imports,
+					 reference_input, reference_output, ds, &session->imports,
 					 keep, request_id, 0, &session->job);
 	if (ret)
 		goto unlock;
@@ -1320,7 +1317,8 @@ int icp_ipe_session_process_iq(struct icp_ipe_session *session, struct dma_buf *
 			       struct dma_buf *output, const struct icp_ipe_iq *iq,
 			       u32 request_id, struct icp_ipe_process_status *status)
 {
-	return icp_ipe_session_process_keep(session, input, output, iq, 0, request_id, status);
+	return icp_ipe_session_process_keep(session, input, output, NULL, iq, 0, request_id,
+					    status);
 }
 
 int icp_ipe_session_process(struct icp_ipe_session *session, struct dma_buf *input,
@@ -2037,13 +2035,17 @@ static int icp_probe(struct platform_device *pdev)
 	pm_runtime_put_autosuspend(icp->dev);
 	icp_hw_test_start(icp->dev);
 	/* ponytail: the provider still works without its video node. */
-	icp->m2m = icp_ipe_m2m_register(icp->dev);
+	icp->m2m = icp_ipe_m2m_register(icp->dev, false);
 	if (IS_ERR(icp->m2m))
 		dev_warn(icp->dev, "no IPE mem2mem device: %pe\n", icp->m2m);
 	if (icp->soc->bps_m2m) {
 		icp->bps_m2m = icp_bps_m2m_register(icp->dev);
 		if (IS_ERR(icp->bps_m2m))
 			dev_warn(icp->dev, "no BPS mem2mem device: %pe\n", icp->bps_m2m);
+		/* The still takes the BPS pyramid. */
+		icp->still_m2m = icp_ipe_m2m_register(icp->dev, true);
+		if (IS_ERR(icp->still_m2m))
+			dev_warn(icp->dev, "no IPE still device: %pe\n", icp->still_m2m);
 	}
 	icp_replay_register(icp);
 	return 0;
@@ -2061,6 +2063,7 @@ static void icp_remove(struct platform_device *pdev)
 		return;
 	icp_replay_unregister(icp);
 	icp_ipe_m2m_unregister(icp->m2m);
+	icp_ipe_m2m_unregister(icp->still_m2m);
 	icp_bps_m2m_unregister(icp->bps_m2m);
 	icp_hw_test_cancel(&pdev->dev);
 	mutex_lock(&icp->session_lock);
