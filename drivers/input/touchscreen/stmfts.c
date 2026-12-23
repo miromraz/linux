@@ -87,6 +87,7 @@
 #define STMFTS5_MASK_TOUCH_TYPE			0x0f
 #define STMFTS5_MASK_MAJOR_MSB			0x0c
 #define STMFTS5_MASK_MINOR_MSB			0xc0
+#define STMFTS5_MASK_EVENTS_LEFT		0x1f
 
 /* touch type classifications */
 #define STMFTS_TOUCH_TYPE_INVALID		0x00
@@ -171,6 +172,7 @@ struct stmfts_data {
 struct stmfts_chip_ops {
 	int  (*configure)(struct stmfts_data *sdata);
 	int  (*setup_input)(struct stmfts_data *sdata);
+	int  (*read_events)(struct stmfts_data *sdata);
 	void (*parse_events)(struct stmfts_data *sdata);
 	int  (*set_scan)(struct stmfts_data *sdata, bool enable);
 	int  (*set_hover)(struct stmfts_data *sdata, bool enable);
@@ -214,7 +216,7 @@ static enum led_brightness stmfts_brightness_get(struct led_classdev *led_cdev)
  * We can't simply use i2c_smbus_read_i2c_block_data because we
  * need to read 256 bytes, which exceeds the 255-byte SMBus block limit.
  */
-static int stmfts_read_events(struct stmfts_data *sdata)
+static int stmfts_read_fifo(struct stmfts_data *sdata, u8 *buf, u16 len)
 {
 	u8 cmd = STMFTS_READ_ALL_EVENT;
 	struct i2c_msg msgs[2] = {
@@ -226,8 +228,8 @@ static int stmfts_read_events(struct stmfts_data *sdata)
 		{
 			.addr	= sdata->client->addr,
 			.flags	= I2C_M_RD,
-			.len	= STMFTS_DATA_MAX_SIZE,
-			.buf	= sdata->data,
+			.len	= len,
+			.buf	= buf,
 		},
 	};
 	int ret;
@@ -237,6 +239,39 @@ static int stmfts_read_events(struct stmfts_data *sdata)
 		return ret;
 
 	return ret == ARRAY_SIZE(msgs) ? 0 : -EIO;
+}
+
+static int stmfts_read_events(struct stmfts_data *sdata)
+{
+	return stmfts_read_fifo(sdata, sdata->data, STMFTS_DATA_MAX_SIZE);
+}
+
+/*
+ * Every FTS5 event carries the number of events that are queued behind it.
+ * Read the first event, then exactly the rest.
+ */
+static int stmfts5_read_events(struct stmfts_data *sdata)
+{
+	unsigned int left;
+	int err;
+
+	err = stmfts_read_fifo(sdata, sdata->data, STMFTS_EVENT_SIZE);
+	if (err)
+		return err;
+
+	left = sdata->data[0] == STMFTS_EV_NO_EVENT ? 0 :
+	       sdata->data[STMFTS_EVENT_SIZE - 1] & STMFTS5_MASK_EVENTS_LEFT;
+
+	/* Terminates the batch unless the read below overwrites it */
+	sdata->data[STMFTS_EVENT_SIZE] = STMFTS_EV_NO_EVENT;
+	if (!left)
+		return 0;
+
+	if (left + 1 < STMFTS_STACK_DEPTH)
+		sdata->data[(left + 1) * STMFTS_EVENT_SIZE] = STMFTS_EV_NO_EVENT;
+
+	return stmfts_read_fifo(sdata, sdata->data + STMFTS_EVENT_SIZE,
+				left * STMFTS_EVENT_SIZE);
 }
 
 /* FTS4 event handling functions */
@@ -551,7 +586,7 @@ static irqreturn_t stmfts_irq_handler(int irq, void *dev)
 
 	guard(mutex)(&sdata->mutex);
 
-	err = stmfts_read_events(sdata);
+	err = sdata->ops->read_events(sdata);
 	if (unlikely(err))
 		dev_err(&sdata->client->dev,
 			"failed to read events: %d\n", err);
@@ -1323,6 +1358,7 @@ static const struct dev_pm_ops stmfts_pm_ops = {
 static const struct stmfts_chip_ops stmfts4_ops = {
 	.configure	= stmfts_configure,
 	.setup_input	= stmfts_setup_input,
+	.read_events	= stmfts_read_events,
 	.parse_events	= stmfts_parse_events,
 	.set_scan	= stmfts_set_scan,
 	.set_hover	= stmfts_set_hover,
@@ -1332,6 +1368,7 @@ static const struct stmfts_chip_ops stmfts4_ops = {
 static const struct stmfts_chip_ops stmfts5_ops = {
 	.configure	= stmfts5_configure,
 	.setup_input	= stmfts5_setup_input,
+	.read_events	= stmfts5_read_events,
 	.parse_events	= stmfts5_parse_events,
 	.set_scan	= stmfts5_set_scan,
 	.runtime_resume	= stmfts5_chip_runtime_resume,
