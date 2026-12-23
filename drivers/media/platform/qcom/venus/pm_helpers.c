@@ -823,14 +823,15 @@ static int decide_core(struct venus_inst *inst)
 		inst->clk_data.core_id = min_coreid;
 		cu.video_core_enable_mask = min_coreid;
 		power_save_mode_enable(inst, true);
-	} else if (cur_inst_lp_load + min_lp_load <= max_freq) {
+	} else {
+		if (cur_inst_lp_load + min_lp_load > max_freq)
+			dev_dbg(dev, VDBGM "load %u + %u over %lu, slower than real time\n",
+				cur_inst_lp_load, min_lp_load, max_freq);
+
 		/* Move all instances to LP mode and return */
 		inst->clk_data.core_id = min_lp_coreid;
 		cu.video_core_enable_mask = min_lp_coreid;
 		move_core_to_power_save_mode(core, min_lp_coreid);
-	} else {
-		dev_warn(core->dev, "HW can't support this load");
-		return -EINVAL;
 	}
 
 done:
