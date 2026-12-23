@@ -287,6 +287,22 @@ static void stmfts_report_contact_release(struct stmfts_data *sdata,
 }
 
 /* FTS5 event handling functions */
+/*
+ * The controller forgets its contacts when it is reset or loses power and
+ * never reports them as released, so do it on its behalf. The interrupt must
+ * be off, or the caller must be the interrupt handler.
+ */
+static void stmfts_release_contacts(struct stmfts_data *sdata)
+{
+	for (int i = 0; i < STMFTS_MAX_FINGERS; i++) {
+		input_mt_slot(sdata->input, i);
+		input_mt_report_slot_inactive(sdata->input);
+	}
+
+	input_mt_sync_frame(sdata->input);
+	input_sync(sdata->input);
+}
+
 static void stmfts5_report_contact_event(struct stmfts_data *sdata,
 					 const u8 event[])
 {
@@ -940,6 +956,7 @@ static void stmfts_power_off(void *data)
 	sdata->powered = false;
 
 	disable_irq(sdata->client->irq);
+	stmfts_release_contacts(sdata);
 
 	if (sdata->reset_gpio)
 		gpiod_set_value_cansleep(sdata->reset_gpio, 1);
