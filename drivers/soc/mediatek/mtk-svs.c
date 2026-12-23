@@ -645,9 +645,9 @@ static int svs_adjust_pm_opp_volts(struct svs_bank *svsb)
 			svsb->phase = SVSB_PHASE_ERROR;
 		}
 
-		if (tzone_temp >= bdata->tzone_htemp)
+		if (tzone_temp >= (int)bdata->tzone_htemp)
 			temp_voffset += bdata->tzone_htemp_voffset;
-		else if (tzone_temp <= bdata->tzone_ltemp)
+		else if (tzone_temp <= (int)bdata->tzone_ltemp)
 			temp_voffset += bdata->tzone_ltemp_voffset;
 
 		/* 2-line bank update all opp volts when running mon mode */
