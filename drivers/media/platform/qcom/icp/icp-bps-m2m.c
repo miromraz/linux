@@ -74,7 +74,7 @@ static const struct icp_bps_ctrl {
 	BPS_CTRL(BLS, "Black Level", bls, ICP_BPS_SET_BLS, 0),
 	BPS_CTRL(GTM, "Global Tone Map", gtm, ICP_BPS_SET_GTM, 0),
 	BPS_CTRL(ABF, "Bayer Filter", abf, ICP_BPS_SET_ABF, 0),
-	BPS_CTRL(PDPC, "Defective Pixels", pdpc, ICP_BPS_SET_PDPC, 0),
+	BPS_CTRL(PDPC, "Defective Pixels", pdpc, ICP_BPS_SET_PDPC, 1),
 	BPS_CTRL(GIC, "Green Imbalance", gic, ICP_BPS_SET_GIC, 0),
 	BPS_CTRL(HNR, "Noise Reduction", hnr, ICP_BPS_SET_HNR, 0),
 };

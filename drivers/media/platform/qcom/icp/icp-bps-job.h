@@ -206,6 +206,10 @@ struct icp_bps_pdpc {		/* named by tuning value index */
 	u16 v4, v5, v6, v7, v8, v11;	/* 14 bit */
 	u16 cross;		/* 0 or 1 */
 	u16 reserved;
+	/* Per shot, not tuning: AEC exposure-gain ratio and AWB ratios */
+	u16 exp_ratio;		/* Q10, not 0; 1024 for one exposure */
+	u16 exp_recip;		/* Q8, not 0 */
+	u32 rg, bg, gr, gb;	/* R/G, B/G, G/R, G/B, Q12, 0x80..0x1ffff */
 };
 
 struct icp_bps_gic {

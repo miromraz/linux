@@ -21,14 +21,16 @@
 #include "icp-bps-job.h"
 
 static_assert(sizeof(struct icp_bps_template) == 15988);
-static_assert(sizeof(struct icp_bps_params) == 3960);
+static_assert(sizeof(struct icp_bps_params) == 3980);
 
 /* Word index of each register block in struct icp_bps_template.regs */
 #define BPS_REG_ABF		0
 #define BPS_REG_BLS		42
 #define BPS_REG_LIN		46
 #define BPS_REG_PDPC_BLACK	62
+#define BPS_REG_PDPC_EXP	63
 #define BPS_REG_PDPC		64
+#define BPS_REG_PDPC_WB		66
 #define BPS_REG_PDPC_2		72
 #define BPS_REG_DEMUX		75
 #define BPS_REG_GIC		82
@@ -363,6 +365,11 @@ static bool bps_hnr_valid(const struct icp_bps_hnr *h)
 	       h->smoothing <= 3;
 }
 
+static bool bps_ratio_valid(u32 v)
+{
+	return v >= 0x80 && v <= 0x1ffff;
+}
+
 /* The blocks that struct icp_bps_params gained after the first seven */
 static int bps_params_check_more(const struct icp_bps_params *p)
 {
@@ -388,7 +395,10 @@ static int bps_params_check_more(const struct icp_bps_params *p)
 	if (p->valid & ICP_BPS_SET_PDPC &&
 	    (d->v0 > 255 || d->v1 > 255 || d->v4 > 16383 || d->v5 > 16383 ||
 	     d->v6 > 16383 || d->v7 > 16383 || d->v8 > 16383 ||
-	     d->v11 > 16383 || d->cross > 1))
+	     d->v11 > 16383 || d->cross > 1 ||
+	     !d->exp_ratio || !d->exp_recip ||
+	     !bps_ratio_valid(d->rg) || !bps_ratio_valid(d->bg) ||
+	     !bps_ratio_valid(d->gr) || !bps_ratio_valid(d->gb)))
 		return -ERANGE;
 	if (p->valid & ICP_BPS_SET_GIC &&
 	    (g->strength > 256 || g->scale > 1023 || g->offset > 16383 ||
@@ -606,6 +616,11 @@ static void bps_pack_regs_more(u32 *r, const struct icp_bps_params *p)
 		r[BPS_REG_PDPC + 1] = d->v4 | (u32)d->v5 << 16;
 		r[BPS_REG_PDPC_2] = d->v6 | (u32)d->v7 << 16;
 		r[BPS_REG_PDPC_2 + 1] = d->v11;
+		r[BPS_REG_PDPC_EXP] = d->exp_recip | (u32)d->exp_ratio << 16;
+		r[BPS_REG_PDPC_WB] = d->rg;
+		r[BPS_REG_PDPC_WB + 1] = d->bg;
+		r[BPS_REG_PDPC_WB + 2] = d->gr;
+		r[BPS_REG_PDPC_WB + 3] = d->gb;
 	}
 	if (p->valid & ICP_BPS_SET_GIC) {
 		r[BPS_REG_GIC] = p->gic.strength | (u32)p->gic.scale << 16;
