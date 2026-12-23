@@ -558,6 +558,41 @@ static void ipe_stripe_anr_lnr_range(struct kunit *test)
 	}
 }
 
+/* The random generator goes on across the stripes; numbers of the original routine for seed 23. */
+static void ipe_stripe_anr_seeds(struct kunit *test)
+{
+	static const struct {
+		u32 flags;
+		struct { u32 start, seed; } stripes[7];
+	} rows[] = {
+		{ ICP_IPE_STRIPE_ANR, {
+			{ 1712, 619579951 }, { 1424, 626473967 }, { 1136, 726818223 },
+			{ 848, 733704047 }, { 560, 711881007 }, { 272, 977756911 }, { 0, 23 } } },
+		{ ICP_IPE_STRIPE_ANR | ICP_IPE_STRIPE_ANR_BYPASS, {
+			{ 1718, 675810163 }, { 1430, 421197363 }, { 1142, 98046195 },
+			{ 854, 938171315 }, { 566, 197187187 }, { 278, 818184499 }, { 0, 23 } } },
+	};
+	struct icp_ipe_stripe_info info;
+	struct ipe_striping *data;
+	unsigned int i, j;
+
+	data = kunit_kzalloc(test, 14304, GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, data);
+	for (i = 0; i < ARRAY_SIZE(rows); i++) {
+		struct icp_ipe_stripe_params params = { .flags = rows[i].flags, .anr_seed = 23 };
+
+		KUNIT_ASSERT_EQ(test, icp_ipe_stripe_generate_params(data, 14304, 2016, 1512,
+								     &params, &info), 0);
+		KUNIT_ASSERT_EQ(test, info.stripes, ARRAY_SIZE(rows[i].stripes));
+		for (j = 0; j < info.stripes; j++) {
+			KUNIT_EXPECT_EQ(test, le16_to_cpu(data->stripes[j].pixels[0].first),
+					rows[i].stripes[j].start);
+			KUNIT_EXPECT_EQ(test, le32_to_cpu(data->stripes[j].anr.cylpf_seed),
+					rows[i].stripes[j].seed);
+		}
+	}
+}
+
 static void ipe_stripe_asf_flags(struct kunit *test)
 {
 	struct icp_ipe_stripe_info info;
@@ -658,6 +693,7 @@ static struct kunit_case ipe_stripe_cases[] = {
 	KUNIT_CASE(ipe_stripe_tf_native),
 	KUNIT_CASE(ipe_stripe_anr_lnr),
 	KUNIT_CASE(ipe_stripe_anr_lnr_range),
+	KUNIT_CASE(ipe_stripe_anr_seeds),
 	KUNIT_CASE(ipe_stripe_asf_flags),
 	KUNIT_CASE(ipe_stripe_failure_preserves_output),
 	KUNIT_CASE(ipe_stripe_rejects_noncanonical),
