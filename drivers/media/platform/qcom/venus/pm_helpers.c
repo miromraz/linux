@@ -175,6 +175,12 @@ static u32 load_per_instance(struct venus_inst *inst)
 	return mbs * inst->fps;
 }
 
+/* The VPP load of an instance spreads over its work route (VPP pipes). */
+static u32 vpp_pipes(struct venus_inst *inst)
+{
+	return inst->clk_data.work_route ?: 1;
+}
+
 static u32 load_per_type(struct venus_core *core, u32 session_type)
 {
 	struct venus_inst *inst = NULL;
@@ -747,7 +753,7 @@ min_loaded_core(struct venus_inst *inst, u32 *min_coreid, u32 *min_load, bool lo
 		coreid = inst_pos->clk_data.core_id;
 
 		mbs_per_sec = load_per_instance(inst_pos);
-		load = mbs_per_sec * vpp_freq;
+		load = mbs_per_sec * vpp_freq / vpp_pipes(inst_pos);
 
 		if ((coreid & VIDC_CORE_ID_3) == VIDC_CORE_ID_3) {
 			core1_load += load / 2;
@@ -796,11 +802,11 @@ static int decide_core(struct venus_inst *inst)
 
 	cur_inst_load = load_per_instance(inst);
 	cur_inst_load *= inst->clk_data.vpp_freq;
-	/*TODO : divide this inst->load by work_route */
+	cur_inst_load /= vpp_pipes(inst);
 
 	cur_inst_lp_load = load_per_instance(inst);
 	cur_inst_lp_load *= inst->clk_data.low_power_freq;
-	/*TODO : divide this inst->load by work_route */
+	cur_inst_lp_load /= vpp_pipes(inst);
 
 	opp = dev_pm_opp_find_freq_floor(dev, &max_freq);
 	if (!IS_ERR(opp))
@@ -1314,7 +1320,10 @@ static unsigned long calculate_inst_freq(struct venus_inst *inst,
 			inst->clk_data.low_power_freq :
 			inst->clk_data.vpp_freq;
 
-		vpp_freq = mbs_per_sec * vpp_freq_per_mb;
+		vpp_freq = mbs_per_sec * vpp_freq_per_mb / vpp_pipes(inst);
+		/* 1.4 % pipeline overhead, as downstream */
+		if (vpp_pipes(inst) > 1)
+			vpp_freq += vpp_freq * 14 / 1000;
 	} else {
 		vpp_freq = mbs_per_sec * inst->clk_data.vpp_freq;
 	}
