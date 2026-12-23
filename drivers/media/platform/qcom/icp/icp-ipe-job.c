@@ -49,6 +49,8 @@ struct icp_ipe_job {
 	unsigned int num_regions;
 	struct icp_ipe_iq iq;
 	bool iq_enabled;
+	/* The work memory is the caller's. */
+	bool work_borrowed;
 };
 
 static struct icp_ipe_buffer *icp_ipe_job_work_buffer(struct icp_ipe_job *job,
@@ -134,6 +136,24 @@ static int icp_ipe_job_layout(const struct icp_ipe_config *config,
 	sizes->chroma = sizes->luma / 2;
 	if (check_add_overflow(sizes->luma, sizes->chroma, &sizes->image))
 		return -EOVERFLOW;
+	return 0;
+}
+
+int icp_ipe_job_work_size(const struct icp_ipe_config *config,
+			  const struct icp_ipe_requirements *requirements,
+			  const struct icp_ipe_iq *iq, size_t *size)
+{
+	struct icp_ipe_job_sizes sizes;
+	unsigned int i;
+	int ret;
+
+	ret = icp_ipe_job_layout(config, requirements, iq, &sizes);
+	if (ret)
+		return ret;
+	/* The layout bounds the sum by ICP_IPE_JOB_WORK_LIMIT. */
+	*size = 0;
+	for (i = 0; i < ARRAY_SIZE(sizes.work); i++)
+		*size += sizes.work[i];
 	return 0;
 }
 
@@ -303,7 +323,7 @@ void icp_ipe_job_release(struct icp_ipe_job *job)
 		return;
 	for (i = ICP_IPE_JOB_WORK_COUNT; i; i--) {
 		buffer = icp_ipe_job_work_buffer(job, i - 1);
-		if (buffer->vaddr)
+		if (buffer->vaddr && !job->work_borrowed)
 			dma_free_coherent(job->dma_dev, buffer->size, buffer->vaddr,
 					  buffer->iova);
 	}
@@ -321,6 +341,7 @@ int icp_ipe_job_prepare_cached(struct device *dma_dev,
 			       const struct icp_ipe_buffer *reference_input,
 			       const struct icp_ipe_buffer *reference_output,
 			       struct icp_ipe_import_cache *cache, unsigned int keep,
+			       const struct icp_ipe_buffer *work,
 			       u32 request_id, u64 user_arg, struct icp_ipe_job **out)
 {
 	struct dma_buf *images[2] = { input, output };
@@ -328,6 +349,7 @@ int icp_ipe_job_prepare_cached(struct device *dma_dev,
 	struct icp_ipe_buffer *buffer;
 	struct icp_ipe_job *job;
 	unsigned long deadline;
+	size_t offset = 0;
 	dma_addr_t iova;
 	unsigned int i;
 	int ret;
@@ -354,6 +376,7 @@ int icp_ipe_job_prepare_cached(struct device *dma_dev,
 		return ret;
 	}
 	job->dma_dev = get_device(dma_dev);
+	job->work_borrowed = work;
 	deadline = jiffies + msecs_to_jiffies(1000);
 	for (i = 0; i < ARRAY_SIZE(job->image); i++) {
 		enum dma_data_direction direction = i ? DMA_FROM_DEVICE : DMA_TO_DEVICE;
@@ -371,10 +394,21 @@ int icp_ipe_job_prepare_cached(struct device *dma_dev,
 		if (!sizes.work[i])
 			continue;
 		buffer = icp_ipe_job_work_buffer(job, i);
-		buffer->vaddr = dma_alloc_coherent(dma_dev, sizes.work[i], &iova, GFP_KERNEL);
-		if (!buffer->vaddr) {
-			ret = -ENOMEM;
-			goto fail;
+		if (work) {
+			if (sizes.work[i] > work->size - offset) {
+				ret = -ENOSPC;
+				goto fail;
+			}
+			buffer->vaddr = work->vaddr + offset;
+			iova = work->iova + offset;
+			offset += sizes.work[i];
+		} else {
+			buffer->vaddr = dma_alloc_coherent(dma_dev, sizes.work[i], &iova,
+							   GFP_KERNEL);
+			if (!buffer->vaddr) {
+				ret = -ENOMEM;
+				goto fail;
+			}
 		}
 		buffer->iova = iova;
 		buffer->size = sizes.work[i];
@@ -455,7 +489,7 @@ int icp_ipe_job_prepare_tf(struct device *dma_dev,
 			u32 request_id, u64 user_arg, struct icp_ipe_job **out)
 {
 	return icp_ipe_job_prepare_cached(dma_dev, config, requirements, iq, input, output,
-					  reference_input, reference_output, NULL, 0,
+					  reference_input, reference_output, NULL, 0, NULL,
 					  request_id, user_arg, out);
 }
 
@@ -473,13 +507,6 @@ int icp_ipe_job_prepare(struct device *dma_dev,
 u32 icp_ipe_job_frame_iova(const struct icp_ipe_job *job)
 {
 	return job->buffers.package.iova;
-}
-
-const struct icp_ipe_job_region *icp_ipe_job_regions(const struct icp_ipe_job *job,
-						 unsigned int *count)
-{
-	*count = job->num_regions;
-	return job->regions;
 }
 
 static bool icp_ipe_job_contains(const struct icp_ipe_buffer *buffer, u64 address, u64 size)

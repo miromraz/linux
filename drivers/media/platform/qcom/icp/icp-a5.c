@@ -136,11 +136,12 @@ struct icp_ipe_session {
 	struct icp_ipe_job *job;
 	/* Kept image imports; released with the job's owner, see icp-ipe-job.h. */
 	struct icp_ipe_import_cache imports;
-	unsigned int job_mapped;
+	/* Command and scratch memory of the frames, mapped in the firmware. */
+	struct icp_ipe_buffer work;
 	u64 cookie;
 	u32 handle;
 	u32 work_pixels;
-	bool configured, closed, dead, firmware_mapped, pm_held, frame_submitted;
+	bool configured, closed, dead, firmware_mapped, work_mapped, pm_held, frame_submitted;
 };
 
 struct icp_a5 {
@@ -827,22 +828,81 @@ static int icp_session_tf_allocate(struct icp_ipe_session *session)
 	return 0;
 }
 
-static int icp_session_map(struct icp_ipe_session *session, bool map)
+static int icp_session_extent_map(struct icp_ipe_session *session, u32 iova, u32 size,
+				  bool map, bool *mapped)
 {
 	const struct icp_hfi_mem_map region = {
 		.count = cpu_to_le32(1),
-		.start = cpu_to_le32(session->config.iova),
-		.length = cpu_to_le32(session->config.size),
+		.start = cpu_to_le32(iova),
+		.length = cpu_to_le32(size),
 	};
 	int ret;
 
 	/* Even a failed command may have changed the firmware page tables. */
 	if (map)
-		session->firmware_mapped = true;
+		*mapped = true;
 	ret = icp_session_command(session, map ? ICP_HFI_OP_MEM_MAP : ICP_HFI_OP_MEM_UNMAP,
 				   &region, sizeof(region), NULL);
 	if (!ret && !map)
-		session->firmware_mapped = false;
+		*mapped = false;
+	return ret;
+}
+
+static int icp_session_map(struct icp_ipe_session *session, bool map)
+{
+	return icp_session_extent_map(session, session->config.iova, session->config.size,
+				      map, &session->firmware_mapped);
+}
+
+static int icp_session_work_map(struct icp_ipe_session *session, bool map)
+{
+	return icp_session_extent_map(session, session->work.iova, session->work.size,
+				      map, &session->work_mapped);
+}
+
+static void icp_session_work_free(struct icp_ipe_session *session)
+{
+	if (session->work.vaddr)
+		dma_free_coherent(&session->icp->context->dev, session->work.size,
+				  session->work.vaddr, session->work.iova);
+	memset(&session->work, 0, sizeof(session->work));
+}
+
+/*
+ * One work buffer for all frames of the session, mapped in the firmware once,
+ * as stock maps its merged command buffer when the node starts and unmaps it
+ * at the end (camxipenode.cpp SendFWCmdRegionInfo). The firmware CPU does not
+ * touch images and TF references, so stock does not map those either. Called
+ * between frames; other settings may need a larger buffer.
+ */
+static int icp_session_work_prepare(struct icp_ipe_session *session,
+				    const struct icp_ipe_iq *iq)
+{
+	struct icp_ipe_buffer *work = &session->work;
+	dma_addr_t iova;
+	size_t size;
+	int ret;
+
+	ret = icp_ipe_job_work_size(&session->format, &session->requirements, iq, &size);
+	if (ret || size <= work->size)
+		return ret;
+	if (session->work_mapped) {
+		ret = icp_session_work_map(session, false);
+		if (ret)
+			goto fail;
+	}
+	icp_session_work_free(session);
+	work->vaddr = dma_alloc_coherent(&session->icp->context->dev, size, &iova, GFP_KERNEL);
+	if (!work->vaddr)
+		return -ENOMEM;
+	work->iova = iova;
+	work->size = size;
+	ret = icp_session_work_map(session, true);
+	if (!ret)
+		return 0;
+fail:
+	/* What the firmware has mapped is unknown: no more frames until it restarts. */
+	icp_fail(session->icp, ret);
 	return ret;
 }
 
@@ -873,11 +933,12 @@ static int icp_retire_sessions(struct icp_a5 *icp)
 			icp->active_sessions--;
 		session->dead = true;
 		session->firmware_mapped = false;
+		session->work_mapped = false;
 		icp_ipe_job_release(session->job);
 		session->job = NULL;
-		session->job_mapped = 0;
 		icp_ipe_import_cache_release(&session->imports);
 		icp_session_tf_free(session);
+		icp_session_work_free(session);
 		ret = icp->buffer_ops->release(icp, &session->config);
 		if (ret) {
 			dev_warn(icp->dev, "retaining ICP configuration after release failure: %d\n", ret);
@@ -1062,30 +1123,6 @@ unlock:
 	return ret;
 }
 
-static int icp_session_job_map(struct icp_ipe_session *session, bool map)
-{
-	const struct icp_ipe_job_region *regions;
-	unsigned int count, index;
-	int ret;
-
-	regions = icp_ipe_job_regions(session->job, &count);
-	while (map ? session->job_mapped < count : session->job_mapped) {
-		struct icp_hfi_mem_map region = { .count = cpu_to_le32(1) };
-
-		index = map ? session->job_mapped++ : session->job_mapped - 1;
-		region.start = cpu_to_le32(regions[index].iova);
-		region.length = cpu_to_le32(regions[index].size);
-		/* A lost MAP reply still leaves this extent potentially FW-owned. */
-		ret = icp_session_command(session, map ? ICP_HFI_OP_MEM_MAP : ICP_HFI_OP_MEM_UNMAP,
-					   &region, sizeof(region), NULL);
-		if (ret)
-			return ret;
-		if (!map)
-			session->job_mapped--;
-	}
-	return 0;
-}
-
 int icp_ipe_session_process_keep(struct icp_ipe_session *session, struct dma_buf *input,
 				 struct dma_buf *output, const struct icp_ipe_iq *iq,
 				 unsigned int keep, u32 request_id,
@@ -1145,6 +1182,9 @@ int icp_ipe_session_process_keep(struct icp_ipe_session *session, struct dma_buf
 	ret = icp_session_tf_allocate(session);
 	if (ret)
 		goto unlock;
+	ret = icp_session_work_prepare(session, iq);
+	if (ret)
+		goto unlock;
 	if (session->format.tf_enable) {
 		icp_ipe_tf_history_plan(&session->tf_history, &reference_read, &reference_write);
 		reference_output = &session->tf_reference[reference_write];
@@ -1154,10 +1194,7 @@ int icp_ipe_session_process_keep(struct icp_ipe_session *session, struct dma_buf
 	ret = icp_ipe_job_prepare_cached(&icp->context->dev, &session->format,
 					 &session->requirements, iq, input, output,
 					 reference_input, reference_output, &session->imports,
-					 keep, request_id, 0, &session->job);
-	if (ret)
-		goto unlock;
-	ret = icp_session_job_map(session, true);
+					 keep, &session->work, request_id, 0, &session->job);
 	if (ret)
 		goto unlock;
 	ret = icp_session_cookie(icp, &cookie);
@@ -1193,9 +1230,6 @@ int icp_ipe_session_process_keep(struct icp_ipe_session *session, struct dma_buf
 	/* The matched successful firmware completion follows engine idle events. */
 	completed = true;
 	session->frame_submitted = false;
-	ret = icp_session_job_map(session, false);
-	if (ret)
-		goto unlock;
 	icp_ipe_job_release(session->job);
 	session->job = NULL;
 	if (session->format.tf_enable)
@@ -1267,8 +1301,8 @@ int icp_ipe_session_destroy(struct icp_ipe_session *session)
 	if (!icp->removing && !session->dead) {
 		ret = icp_session_command(session, ICP_HFI_OP_IPE_ABORT,
 					   abort, sizeof(abort), NULL);
-		if (!ret && session->job)
-			ret = icp_session_job_map(session, false);
+		if (!ret && session->work_mapped)
+			ret = icp_session_work_map(session, false);
 		if (!ret && session->firmware_mapped)
 			ret = icp_session_map(session, false);
 		if (!ret)
@@ -1281,6 +1315,7 @@ int icp_ipe_session_destroy(struct icp_ipe_session *session)
 			session->job = NULL;
 			icp_ipe_import_cache_release(&session->imports);
 			icp_session_tf_free(session);
+			icp_session_work_free(session);
 		}
 		if (ret)
 			icp_fail(icp, ret);

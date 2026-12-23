@@ -164,6 +164,7 @@ static void icp_ipe_job_test_layout(struct kunit *test)
 	};
 	struct icp_ipe_requirements requirements = {};
 	struct icp_ipe_job_sizes sizes;
+	size_t total;
 	unsigned int i;
 	int ret;
 
@@ -177,6 +178,11 @@ static void icp_ipe_job_test_layout(struct kunit *test)
 		KUNIT_EXPECT_EQ(test, sizes.work[ICP_IPE_JOB_IQ], PAGE_ALIGN(2584));
 		KUNIT_EXPECT_EQ(test, sizes.work[ICP_IPE_JOB_SCRATCH], 0);
 		KUNIT_EXPECT_GT(test, sizes.work[ICP_IPE_JOB_CDM], 0);
+		KUNIT_ASSERT_EQ(test, icp_ipe_job_work_size(&configs[i], &requirements, NULL,
+							    &total), 0);
+		KUNIT_EXPECT_EQ(test, total, sizes.work[ICP_IPE_JOB_PACKAGE] +
+				sizes.work[ICP_IPE_JOB_IQ] + sizes.work[ICP_IPE_JOB_STRIPES] +
+				sizes.work[ICP_IPE_JOB_CDM]);
 	}
 	requirements.scratch_bytes = ICP_IPE_JOB_WORK_LIMIT;
 	KUNIT_EXPECT_EQ(test, icp_ipe_job_layout(&configs[0], &requirements, NULL, &sizes), -E2BIG);

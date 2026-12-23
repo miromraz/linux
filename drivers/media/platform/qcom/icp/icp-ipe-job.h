@@ -50,7 +50,7 @@ struct icp_ipe_import_cache {
 
 void icp_ipe_import_cache_release(struct icp_ipe_import_cache *cache);
 
-/* Page-aligned extents owned by the job, for the private firmware MEM_MAP. */
+/* Page-aligned extents of one job: in the IPE window and disjoint. */
 struct icp_ipe_job_region {
 	u32 iova;
 	u32 size;
@@ -88,7 +88,16 @@ int icp_ipe_job_prepare_tf(struct device *dma_dev,
 			const struct icp_ipe_buffer *reference_input,
 			const struct icp_ipe_buffer *reference_output,
 			u32 request_id, u64 user_arg, struct icp_ipe_job **out);
-/* As above; the images named in keep (ICP_IPE_KEEP_*, icp.h) are borrowed from cache. */
+/* Bytes one job needs in a caller's work buffer: page-aligned parts, back to back. */
+int icp_ipe_job_work_size(const struct icp_ipe_config *config,
+			  const struct icp_ipe_requirements *requirements,
+			  const struct icp_ipe_iq *iq, size_t *size);
+/*
+ * As above; the images named in keep (ICP_IPE_KEEP_*, icp.h) are borrowed from
+ * cache, and with work the command and scratch memory is carved out of that
+ * buffer of at least icp_ipe_job_work_size(), which the caller owns and keeps
+ * until the job is released.
+ */
 int icp_ipe_job_prepare_cached(struct device *dma_dev,
 			       const struct icp_ipe_config *config,
 			       const struct icp_ipe_requirements *requirements,
@@ -97,10 +106,9 @@ int icp_ipe_job_prepare_cached(struct device *dma_dev,
 			       const struct icp_ipe_buffer *reference_input,
 			       const struct icp_ipe_buffer *reference_output,
 			       struct icp_ipe_import_cache *cache, unsigned int keep,
+			       const struct icp_ipe_buffer *work,
 			       u32 request_id, u64 user_arg, struct icp_ipe_job **out);
 u32 icp_ipe_job_frame_iova(const struct icp_ipe_job *job);
-const struct icp_ipe_job_region *icp_ipe_job_regions(const struct icp_ipe_job *job,
-						 unsigned int *count);
 /* Validate returned work-memory ownership only; never dereference device data. */
 int icp_ipe_job_result_validate(const struct icp_ipe_job *job,
 				const struct icp_hfi_frame_result *result);
