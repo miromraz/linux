@@ -435,7 +435,9 @@ static void icp_m2m_work(struct work_struct *work)
 				.still = m2m->tmpl, .video = m2m->video_tmpl,
 			};
 
-			ret = icp_ipe_session_create(m2m->provider, &ctx->session);
+			ret = m2m->still ?
+				icp_ipe_still_session_create(m2m->provider, &ctx->session) :
+				icp_ipe_session_create(m2m->provider, &ctx->session);
 			if (!ret)
 				ret = icp_ipe_session_configure(ctx->session, &config, &requirements);
 			if (ret) {

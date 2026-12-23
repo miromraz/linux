@@ -1128,6 +1128,11 @@ int icp_ipe_session_create(struct device *provider, struct icp_ipe_session **out
 	return icp_session_create(provider, NULL, ICP_HFI_HANDLE_IPE_RT, out);
 }
 
+int icp_ipe_still_session_create(struct device *provider, struct icp_ipe_session **out)
+{
+	return icp_session_create(provider, NULL, ICP_HFI_HANDLE_IPE_NON_RT, out);
+}
+
 #if IS_ENABLED(CONFIG_VIDEO_QCOM_ICP_HW_TEST)
 int icp_hw_test_session_create(struct device *provider, const atomic_t *cancelled,
 			       struct icp_ipe_session **out)

@@ -34,6 +34,13 @@ struct icp_ipe_process_status {
  */
 int icp_ipe_session_create(struct device *provider,
 			   struct icp_ipe_session **session);
+/*
+ * As above, for the multi-pass still. Its passes only complete in a non
+ * real-time handle, which the stock camera uses too: in a real-time one the
+ * firmware queues all passes at once and the second never finishes.
+ */
+int icp_ipe_still_session_create(struct device *provider,
+				 struct icp_ipe_session **session);
 int icp_ipe_session_configure(struct icp_ipe_session *session,
 			      const struct icp_ipe_config *config,
 			      struct icp_ipe_requirements *requirements);

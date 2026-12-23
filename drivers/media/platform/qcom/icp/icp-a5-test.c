@@ -35,7 +35,7 @@ struct icp_session_test_context {
 	struct { void *cpu; dma_addr_t dma; size_t size; } work[8];
 	struct icp_process_test_image image[2];
 	u32 frame_request;
-	u32 next_handle, fail_opcode;
+	u32 next_handle, handle_type, fail_opcode;
 	enum icp_session_test_failure failure;
 	bool stale_first, fail_alloc, fail_release;
 	int responder_error;
@@ -150,8 +150,10 @@ static int icp_session_test_responder(void *data)
 			put_unaligned_le64(cookie1, reply + 8);
 		} else if (type == ICP_HFI_CMD_IPEBPS_CREATE_HANDLE) {
 			async = true;
-			if (words != 7 || (le32_to_cpu(command[2]) != ICP_HFI_HANDLE_IPE_RT &&
-					   le32_to_cpu(command[2]) != ICP_HFI_HANDLE_BPS))
+			ctx->handle_type = le32_to_cpu(command[2]);
+			if (words != 7 || (ctx->handle_type != ICP_HFI_HANDLE_IPE_RT &&
+					   ctx->handle_type != ICP_HFI_HANDLE_IPE_NON_RT &&
+					   ctx->handle_type != ICP_HFI_HANDLE_BPS))
 				goto bad_command;
 			opcode = 0;
 			cookie1 = get_unaligned_le64((u8 *)command + 12);
@@ -1008,7 +1010,10 @@ static void icp_session_multiple_owners(struct kunit *test)
 
 	KUNIT_ASSERT_NOT_NULL(test, ctx);
 	KUNIT_ASSERT_EQ(test, icp_ipe_session_create(ctx->icp.dev, &first), 0);
-	KUNIT_ASSERT_EQ(test, icp_ipe_session_create(ctx->icp.dev, &second), 0);
+	KUNIT_EXPECT_EQ(test, ctx->handle_type, ICP_HFI_HANDLE_IPE_RT);
+	/* The multi-pass still only completes in a non real-time handle. */
+	KUNIT_ASSERT_EQ(test, icp_ipe_still_session_create(ctx->icp.dev, &second), 0);
+	KUNIT_EXPECT_EQ(test, ctx->handle_type, ICP_HFI_HANDLE_IPE_NON_RT);
 	KUNIT_EXPECT_NE(test, first->handle, second->handle);
 	KUNIT_EXPECT_NE(test, first->cookie, second->cookie);
 	KUNIT_ASSERT_EQ(test,
