@@ -51,6 +51,8 @@ static const u32 vfe_bf_gamma[32] __maybe_unused = {
 	0x003e3c3b, 0x003cfd33, 0x003bfe26, 0x07ffff15,
 };
 
+#define VFE_BF_WIDTH		4624
+#define VFE_BF_HEIGHT		3468
 #define VFE_BF_GRID		5
 #define VFE_BF_REGIONS		(VFE_BF_GRID * VFE_BF_GRID)
 /* tag entry, regions, end entry */
@@ -61,16 +63,43 @@ static const u32 vfe_bf_gamma[32] __maybe_unused = {
  * height 0..12. The stock 5x5 windows are 275x209 (field values); region id
  * is row * 5 + column.
  */
+static inline u64 vfe_stats_pack_bf_window(unsigned int region, u32 left,
+					    u32 top, u32 width, u32 height)
+{
+	return (u64)region << 54 | (u64)left << 41 | (u64)top << 27 |
+	       (u64)(width - 1) << 14 | (height - 1);
+}
+
+/*
+ * A window inside the 4624x3468 frame that the LUT fields can hold: even
+ * left and width, as stock rounds them.
+ */
+static inline bool vfe_stats_bf_window_valid(u32 left, u32 top, u32 width,
+					     u32 height)
+{
+	return !(left & 1) && !(width & 1) && width >= 2 && width <= 4096 &&
+	       height >= 2 && left + width <= VFE_BF_WIDTH &&
+	       top + height <= VFE_BF_HEIGHT;
+}
+
 static inline u64 vfe_stats_pack_bf_roi(unsigned int region)
 {
 	static const u16 left[VFE_BF_GRID] = { 1620, 1896, 2172, 2448, 2728 };
 	static const u16 top[VFE_BF_GRID] = { 1214, 1424, 1636, 1846, 2058 };
 
-	return (u64)region << 54 |
-	       (u64)left[region % VFE_BF_GRID] << 41 |
-	       (u64)top[region / VFE_BF_GRID] << 27 |
-	       (u64)275 << 14 | 209;
+	return vfe_stats_pack_bf_window(region, left[region % VFE_BF_GRID],
+					top[region / VFE_BF_GRID], 276, 210);
 }
+
+/* The registers of camss_params_bf.filter[] and .threshold[], in order */
+static const u16 vfe_bf_param_regs[] __maybe_unused = {
+	0xb00, 0xb04, 0xb08, 0xb0c, 0xb10, 0xb40, 0xb44, 0xb48, 0xc9c, 0xca0,
+	0xb50, 0xb78,
+};
+
+/* 0xae4 selects DMI bank 1 of the gamma and ROI LUTs with these bits */
+#define VFE_BF_CFG		0x00002212
+#define VFE_BF_CFG_BANK1	0x00010004
 
 /*
  * RS (row sums) for one IFE: 16 columns x 867 rows of 289 x 4 pixels, the

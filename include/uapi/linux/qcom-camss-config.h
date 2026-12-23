@@ -220,6 +220,21 @@ struct camss_params_gtm {
 	__s32 slope[64];
 } __attribute__((aligned(8)));
 
+/*
+ * BF (AF) windows and filter registers for one frame, applied with titan170_bf=1.
+ * roi[n] = {left, top, width, height} in sensor pixels, region n = row * 5 + col.
+ * filter[] is registers 0xb00..0xb10, 0xb40, 0xb44, 0xb48, 0xc9c, 0xca0 and
+ * threshold[] the coring thresholds 0xb50, 0xb78, as the stock ISP programs them.
+ */
+#define CAMSS_PARAMS_BF_EXPERIMENTAL 0x800a
+#define CAMSS_BF_REGIONS 25
+struct camss_params_bf {
+	struct v4l2_isp_block_header header;
+	__u16 roi[CAMSS_BF_REGIONS][4];
+	__u32 filter[10];
+	__u32 threshold[2];
+} __attribute__((aligned(8)));
+
 /* Private experimental QCIS block, NOT an upstream-assigned statistics ID.
  * Keep separate from proposal IDs until the shared BG extension is settled.
  * Native-endian fields, row-major cells, semantic R/B/Gr/Gb channel order.
