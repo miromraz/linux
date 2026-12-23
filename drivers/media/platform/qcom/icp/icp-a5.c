@@ -1283,6 +1283,12 @@ int icp_ipe_session_reset_tf(struct icp_ipe_session *session)
 	return ret;
 }
 
+bool icp_ipe_session_retired(struct icp_ipe_session *session)
+{
+	guard(mutex)(&session->icp->session_lock);
+	return session->dead;
+}
+
 int icp_ipe_session_destroy(struct icp_ipe_session *session)
 {
 	const __le32 abort[4] = {};
@@ -1326,8 +1332,11 @@ int icp_ipe_session_destroy(struct icp_ipe_session *session)
 		ret = -EIO;
 	}
 	session->closed = true;
-	/* Best effort: a failed lowering keeps the higher rate. */
-	if (!icp->removing && !icp->wedged)
+	/*
+	 * Best effort: a failed lowering keeps the higher rate. A retired session
+	 * has no part in the rate, and the clocks may be off.
+	 */
+	if (!icp->removing && !icp->wedged && !session->dead)
 		icp_ipe_set_rate(icp);
 	put_pm = session->pm_held;
 	session->pm_held = false;
