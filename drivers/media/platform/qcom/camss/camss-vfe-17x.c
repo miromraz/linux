@@ -39,9 +39,9 @@ bool vfe170_3a;
 module_param_named(titan170_3a, vfe170_3a, bool, 0444);
 MODULE_PARM_DESC(titan170_3a, "Stock 3A statistics profile; GRBG10 4624x3468 only");
 
-bool vfe170_tlbg;
+bool vfe170_tlbg = true;
 module_param_named(titan170_tlbg, vfe170_tlbg, bool, 0444);
-MODULE_PARM_DESC(titan170_tlbg, "Add stock tintless BG (WM13) to the titan170_3a statistics");
+MODULE_PARM_DESC(titan170_tlbg, "Add stock tintless BG (WM13) to the BG statistics (default on)");
 
 static bool vfe170_ds;
 module_param_named(titan170_ds, vfe170_ds, bool, 0444);
@@ -1084,7 +1084,7 @@ static void vfe_bhist_queue_addr(struct vfe_device *vfe, struct vfe_pix_ring *ri
 		trace_camss_pix_addr(vfe->id, ring->line->output.pix.generation,
 			VFE_HDR_BHIST_WM, idx, ring->frame[idx].dma + VFE_HDR_BHIST_OFFSET);
 	}
-	if (vfe170_tlbg) {
+	if (vfe_stats_has_tl()) {
 		writel_relaxed(ring->frame[idx].dma + VFE_TL_BG_OFFSET,
 			       vfe->base + VFE_BUS_WM_IMAGE_ADDR(VFE_TL_BG_WM));
 		trace_camss_pix_addr(vfe->id, ring->line->output.pix.generation,
@@ -1108,7 +1108,7 @@ static void vfe_bhist_stop(struct vfe_device *vfe, struct vfe_pix_ring *ring)
 		writel_relaxed(0, vfe->base + VFE_BUS_WM_CFG(VFE_HDR_BE_WM));
 		writel_relaxed(0, vfe->base + VFE_BUS_WM_CFG(VFE_HDR_BHIST_WM));
 	}
-	if (vfe170_tlbg)
+	if (vfe_stats_has_tl())
 		writel_relaxed(0, vfe->base + VFE_BUS_WM_CFG(VFE_TL_BG_WM));
 	if (ring->line->stats.baf_on)
 		writel_relaxed(0, vfe->base + VFE_BUS_WM_CFG(VFE_BAF_WM));
@@ -1280,11 +1280,11 @@ static int vfe_bhist_copy(struct vfe_device *vfe, struct vfe_pix_ring *ring,
 		for (i = 0; i < 256; i++)
 			for (ch = 0; ch < 3; ch++, raw += 4)
 				hist->bins[i][ch] = get_unaligned_le32(raw) & GENMASK(24, 0);
-		if (vfe170_tlbg)
+		if (vfe_stats_has_tl())
 			vfe_bg_serialize((void *)(hist + 1), frame->cpu + VFE_TL_BG_OFFSET,
 					 &ring->line->stats,
 					 CAMSS_STATS_TL_BG_EXPERIMENTAL);
-	} else if (vfe170_tlbg) {
+	} else if (vfe_stats_has_tl()) {
 		vfe_bg_serialize((void *)(dst + 1) + VFE_BG_BLOCK_SIZE,
 				 frame->cpu + VFE_TL_BG_OFFSET, &ring->line->stats,
 				 CAMSS_STATS_TL_BG_EXPERIMENTAL);
@@ -1389,7 +1389,7 @@ static void vfe_bhist_config(struct vfe_device *vfe, u32 w, u32 h)
 		writel_relaxed(VFE_BAF_DMA_SIZE,
 			       vfe->base + VFE_BUS_WM_FRAME_INC(VFE_BAF_WM));
 	}
-	if (vfe170_tlbg) {
+	if (vfe_stats_has_tl()) {
 		const struct vfe_bg_geometry *tl = &vfe->line[VFE_LINE_PIX].stats.tl;
 
 		/* Stock splits 18/14 columns over two IFEs; one IFE takes all 32. */
@@ -1832,11 +1832,13 @@ static int vfe_pix_enable(struct vfe_line *line)
 	size_t size;
 	int ret;
 
-	/* Outside the stock emulation the tintless grid rides on the awbbg path. */
-	if (vfe170_tlbg && !vfe170_3a &&
-	    (!vfe170_awbbg || vfe_grid_geometry(&line->stats.tl, w, h,
-						VFE_TL_BG_COLS, VFE_TL_BG_ROWS)))
-		return -EINVAL;
+	if (vfe_stats_has_tl() && !vfe170_3a) {
+		if (vfe_grid_geometry(&line->stats.tl, w, h, VFE_TL_BG_COLS, VFE_TL_BG_ROWS))
+			return -EINVAL;
+		/* Stock starts the tintless grid at the corner, not centred. */
+		line->stats.tl.left = 0;
+		line->stats.tl.top = 0;
+	}
 	if (vfe170_3a && (!vfe170_bhist || vfe170_awbbg ||
 			 w != 4624 || h != 3468 || sink->code != MEDIA_BUS_FMT_SGRBG10_1X10))
 		return -EINVAL;
@@ -1960,7 +1962,7 @@ static int vfe_pix_enable(struct vfe_line *line)
 				   &line->stats.pending, stats_frame, vfe_stats_dma_size());
 		writel_relaxed(BIT(VFE_STATS_WM) | (vfe_stats_has_bg() ? BIT(VFE_BG_WM) : 0) |
 			       (vfe170_3a ? BIT(VFE_HDR_BE_WM) | BIT(VFE_HDR_BHIST_WM) : 0) |
-			       (vfe170_tlbg ? BIT(VFE_TL_BG_WM) : 0) |
+			       (vfe_stats_has_tl() ? BIT(VFE_TL_BG_WM) : 0) |
 			       (line->stats.baf_on ? BIT(VFE_BAF_WM) : 0),
 			       vfe->base + VFE_BUS_COMP_MASK(VFE_STATS_COMP_GRP));
 		wmb();
@@ -1971,13 +1973,13 @@ static int vfe_pix_enable(struct vfe_line *line)
 			writel_relaxed(3, vfe->base + VFE_BUS_WM_CFG(VFE_HDR_BE_WM));
 			writel_relaxed(3, vfe->base + VFE_BUS_WM_CFG(VFE_HDR_BHIST_WM));
 		}
-		if (vfe170_tlbg)
+		if (vfe_stats_has_tl())
 			writel_relaxed(3, vfe->base + VFE_BUS_WM_CFG(VFE_TL_BG_WM));
 		if (line->stats.baf_on)
 			writel_relaxed(3, vfe->base + VFE_BUS_WM_CFG(VFE_BAF_WM));
 		writel_relaxed(BIT(4) | (vfe_stats_has_bg() ? BIT(3) : 0) |
 			       (vfe170_3a ? BIT(0) | BIT(1) : 0) |
-			       (vfe170_tlbg ? BIT(8) : 0) |
+			       (vfe_stats_has_tl() ? BIT(8) : 0) |
 			       (line->stats.baf_on ? BIT(2) : 0),
 			       vfe->base + VFE_MODULE_STATS_EN);
 	}

@@ -54,12 +54,18 @@ static inline bool vfe_stats_has_bg(void)
 	return vfe170_awbbg || vfe170_3a;
 }
 
+/* The tintless grid comes with the BG statistics, never alone. */
+static inline bool vfe_stats_has_tl(void)
+{
+	return vfe_stats_has_bg() && vfe170_tlbg;
+}
+
 static inline size_t vfe_stats_payload_size(void)
 {
 	return sizeof(struct vfe_bhist_buffer) +
 		(vfe_stats_has_bg() ? VFE_BG_BLOCK_SIZE : 0) +
 		(vfe170_3a ? VFE_BG_BLOCK_SIZE + sizeof(struct camss_stats_hdr_bhist) : 0) +
-		(vfe_stats_has_bg() && vfe170_tlbg ? VFE_TL_BG_BLOCK_SIZE : 0) +
+		(vfe_stats_has_tl() ? VFE_TL_BG_BLOCK_SIZE : 0) +
 		(vfe170_baf ? VFE_BAF_BLOCK_SIZE : 0);
 }
 
@@ -67,7 +73,7 @@ static inline size_t vfe_stats_dma_size(void)
 {
 	return VFE_STATS_DMA_SIZE + (vfe_stats_has_bg() ? VFE_BG_DMA_SIZE : 0) +
 		(vfe170_3a ? VFE_BG_DMA_SIZE + VFE_HDR_BHIST_DMA_SIZE : 0) +
-		(vfe_stats_has_bg() && vfe170_tlbg ? VFE_TL_BG_DMA_SIZE : 0) +
+		(vfe_stats_has_tl() ? VFE_TL_BG_DMA_SIZE : 0) +
 		(vfe170_baf ? VFE_BAF_DMA_SIZE : 0);
 }
 
