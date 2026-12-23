@@ -794,6 +794,14 @@
 		ti,minimum-sys-voltage = <3500000>;
 		ti,boost-voltage = <5126000>;
 		ti,boost-max-current = <1300000>;
+
+		/*
+		 * VBUS of the left USB-C port in the host role. The OTG pin is
+		 * wired to GPIO107 (vendor "usb0_drvvbus").
+		 */
+		left_vbus: usb-otg-vbus {
+			enable-gpios = <&pio 107 GPIO_ACTIVE_HIGH>;
+		};
 	};
 
 	/* FAN49101 is populated, but keep the regulator and consumer disabled. */
@@ -823,11 +831,12 @@
 	 * variants report the same device ID). The vendor firmware programs it
 	 * Source-only (MODES = 0x01, fusb301/usb_typec.c InitializeFUSB301()),
 	 * so a wall charger that presents Rp never detects a sink. Describe it
-	 * as a sink: the controller then presents Rd so a Type-C source can
+	 * as dual-role: the controller then also presents Rd, so a source can
 	 * detect a sink and enable VBUS, which the BQ25896 on I2C0 charges
 	 * from. Its interrupt line is not routed on this port, so the driver
-	 * polls. The port is sink-only here; DRP using the BQ25896 boost
-	 * (usb-otg-vbus) as vbus-supply is left for later.
+	 * polls. In the source role VBUS comes from the boost converter of the
+	 * same charger. The port prefers to be a sink, so a laptop feeds the
+	 * device and not the other way round.
 	 */
 	left_typec: typec@25 {
 		compatible = "onnn,fusb301";
@@ -836,10 +845,18 @@
 		connector {
 			compatible = "usb-c-connector";
 			label = "USB-C left";
-			power-role = "sink";
-			data-role = "device";
+			power-role = "dual";
+			try-power-role = "sink";
+			data-role = "dual";
 			typec-power-opmode = "default";
 			pd-disable;
+			vbus-supply = <&left_vbus>;
+
+			port {
+				left_usb_c_hs: endpoint {
+					remote-endpoint = <&ssusb_role>;
+				};
+			};
 		};
 	};
 
@@ -1852,10 +1869,24 @@
 &ssusb {
 	assigned-clocks = <&topckgen CLK_TOP_MUX_SSUSB_TOP_SYS>;
 	assigned-clock-parents = <&topckgen CLK_TOP_UNIVPLL3_D2>;
-	dr_mode = "peripheral";
+	/*
+	 * The Type-C controller selects the role. Without a partner the port
+	 * stays a gadget. VBUS belongs to the connector: a vbus-supply here
+	 * would turn the boost converter on during every probe.
+	 */
+	dr_mode = "otg";
+	usb-role-switch;
+	role-switch-default-mode = "peripheral";
 	maximum-speed = "high-speed";
+	mediatek,u3p-dis-msk = <1>;
 	vusb33-supply = <&mt6351_vusb33_reg>;
 	status = "okay";
+
+	port {
+		ssusb_role: endpoint {
+			remote-endpoint = <&left_usb_c_hs>;
+		};
+	};
 };
 
 &u2port0 {
@@ -1865,8 +1896,8 @@
 };
 
 /*
- * The left USB-C connector is wired to the MTU3 dual-role controller. Run it as
- * a USB2 (high-speed) peripheral/gadget via the u2port0 T-PHY. Enabling these
+ * The left USB-C connector is wired to the MTU3 dual-role controller. Run it at
+ * USB2 (high) speed via the u2port0 T-PHY. Enabling these
  * nodes previously hung the kernel before /init with no console; the hang was
  * never root-caused (a bare MMIO access to an unclocked or unpowered SSUSB/
  * T-PHY block, or the assigned-clock reparent, are the leading suspects). One
@@ -1934,5 +1965,9 @@
  * must not claim them.
  */
 &wifi {
+	status = "okay";
+};
+
+&xhci {
 	status = "okay";
 };
