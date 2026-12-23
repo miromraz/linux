@@ -6,27 +6,39 @@
 #include <linux/types.h>
 
 /*
- * One BPS mode: 4624x3468 MIPI RAW10 GRBG still to linear NV12 plus the PD10
- * DS4/DS16/DS64 planes, with the stock module enable set.
+ * One BPS mode per SoC: a full-size MIPI RAW10 still to linear NV12 plus the
+ * PD10 DS4/DS16/DS64 planes, with the stock module enable set.
  *
  * The builder is pure: it reads a template and typed values and writes the
  * firmware structures into caller memory. All device addresses come from the
  * kernel (struct icp_bps_addrs); no value from userspace is an address.
  */
-#define ICP_BPS_WIDTH		4624
-#define ICP_BPS_HEIGHT		3468
-#define ICP_BPS_RAW_STRIDE	5792
-#define ICP_BPS_FULL_STRIDE	4624
-#define ICP_BPS_DS4_STRIDE	4800
-#define ICP_BPS_DS16_STRIDE	1344
-#define ICP_BPS_DS64_STRIDE	384
+/* RAW, full NV12, DS4, DS16, DS64 */
+#define ICP_BPS_NUM_IMAGES	5
 
-/* Minimum image buffer sizes, in bytes */
-#define ICP_BPS_RAW_SIZE	(ICP_BPS_RAW_STRIDE * ICP_BPS_HEIGHT)
-#define ICP_BPS_FULL_SIZE	(ICP_BPS_FULL_STRIDE * ICP_BPS_HEIGHT * 3 / 2)
-#define ICP_BPS_DS4_SIZE	(ICP_BPS_DS4_STRIDE * 436)
-#define ICP_BPS_DS16_SIZE	(ICP_BPS_DS16_STRIDE * 112)
-#define ICP_BPS_DS64_SIZE	(ICP_BPS_DS64_STRIDE * 28)
+struct icp_bps_port {
+	u16 format;		/* HFI image format */
+	u16 width, height;
+	u16 order;		/* HFI Bayer order of the RAW port */
+	u16 stride;		/* bytes */
+	u16 rows, c_rows;	/* memory rows of the Y (or only) and C plane */
+};
+
+struct icp_bps_mode {
+	const char *template;	/* firmware file with struct icp_bps_template */
+	u32 raw_format;		/* V4L2 format of the RAW port */
+	unsigned long rate;	/* core clock of a job, Hz */
+	struct icp_bps_port port[ICP_BPS_NUM_IMAGES];
+};
+
+extern const struct icp_bps_mode icp_bps_mode_sm7125;
+extern const struct icp_bps_mode icp_bps_mode_sm7150;
+
+/* The minimum image buffer size, in bytes */
+static inline u32 icp_bps_port_size(const struct icp_bps_port *port)
+{
+	return (u32)port->stride * (port->rows + port->c_rows);
+}
 
 /*
  * Program buffers. FW holds the striping output, the firmware's CDM work
@@ -54,9 +66,8 @@
 /*
  * Stock-derived words that cannot live in the kernel tree (IQ policy words,
  * striping output, default register and LUT values). Loaded at run time with
- * request_firmware(); made by cameras/bps/make_blobs.py from a stock capture.
+ * request_firmware().
  */
-#define ICP_BPS_TEMPLATE_FW	"qcom/sm7125/a52q-bps-still.bin"
 #define ICP_BPS_TEMPLATE_MAGIC	0x54535042	/* "BPST" */
 #define ICP_BPS_TEMPLATE_VERSION 1
 
@@ -260,7 +271,7 @@ struct icp_bps_params {
 
 /* Device addresses, page aligned. Kernel owned. */
 struct icp_bps_addrs {
-	u32 raw, full, ds4, ds16, ds64;
+	u32 image[ICP_BPS_NUM_IMAGES];
 	u32 fw, cdm, lut;
 	u32 work_size;		/* cdmBufferSize of the CONFIG_IO ACK */
 	u32 request_id;
@@ -279,8 +290,10 @@ struct icp_bps_buffers {
 
 int icp_bps_template_check(const void *data, size_t size);
 int icp_bps_params_check(const struct icp_bps_params *params);
-void icp_bps_config_io(__le32 cfg[ICP_BPS_CONFIG_IO_WORDS]);
-int icp_bps_build(const struct icp_bps_template *tmpl,
+void icp_bps_config_io(const struct icp_bps_mode *mode,
+		       __le32 cfg[ICP_BPS_CONFIG_IO_WORDS]);
+int icp_bps_build(const struct icp_bps_mode *mode,
+		  const struct icp_bps_template *tmpl,
 		  const struct icp_bps_params *params,
 		  const struct icp_bps_addrs *addrs,
 		  const struct icp_bps_buffers *out);

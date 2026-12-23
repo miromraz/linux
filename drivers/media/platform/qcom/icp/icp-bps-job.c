@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /*
- * A52 (SM7125, Titan170) BPS still job builder.
+ * Titan 170 BPS still job builder.
  *
  * Block packing follows the Pixel 4a BengalOS tools/camera/bps-{demux13,wb13,
  * demosaic36,cc13,gamma16,cst12}.h (SPDX MIT) as ported to Python for the A52
@@ -17,6 +17,7 @@
 #include <linux/stddef.h>
 #include <linux/string.h>
 #include <linux/unaligned.h>
+#include <linux/videodev2.h>
 
 #include "icp-bps-job.h"
 
@@ -240,6 +241,44 @@ static const u32 bps_hnr_config_mask[22] = {
 	0x3fff3fff, 0x0fffffff, 0x00007f0f, 0x0007ffff, 0x0003333f,
 };
 
+#define ICP_HFI_FORMAT_RAW10	2
+#define ICP_HFI_FORMAT_PD10	10
+#define ICP_HFI_FORMAT_NV12	20
+
+#define ICP_HFI_FIRST_PIXEL_R	0
+#define ICP_HFI_FIRST_PIXEL_GR	1
+
+/* Galaxy A52: the CONFIG_IO of stock stills. */
+const struct icp_bps_mode icp_bps_mode_sm7125 = {
+	.template = "qcom/sm7125/a52q-bps-still.bin",
+	.raw_format = V4L2_PIX_FMT_SGRBG10P,
+	.rate = 360000000,	/* atoll-camera.dtsi cam_bps: the lowest level */
+	.port = {
+		{ ICP_HFI_FORMAT_RAW10, 4624, 3468, ICP_HFI_FIRST_PIXEL_GR, 5792, 3468, 0 },
+		{ ICP_HFI_FORMAT_NV12, 4624, 3468, 0, 4624, 3468, 1734 },
+		{ ICP_HFI_FORMAT_PD10, 1156, 868, 0, 4800, 436, 0 },
+		{ ICP_HFI_FORMAT_PD10, 290, 218, 0, 1344, 112, 0 },
+		{ ICP_HFI_FORMAT_PD10, 74, 56, 0, 384, 28, 0 },
+	},
+};
+
+/*
+ * Pixel 4a: sizes and strides as the stock camera HAL computes them for this
+ * sensor size, accepted by the stock firmware's CONFIG_IO handler.
+ */
+const struct icp_bps_mode icp_bps_mode_sm7150 = {
+	.template = "qcom/sm7150/google/sunfish/bps-still.bin",
+	.raw_format = V4L2_PIX_FMT_SRGGB10P,
+	.rate = 400000000,	/* the first camcc-sm7150 rate above idle */
+	.port = {
+		{ ICP_HFI_FORMAT_RAW10, 4032, 3024, ICP_HFI_FIRST_PIXEL_R, 5040, 3024, 0 },
+		{ ICP_HFI_FORMAT_NV12, 4032, 3024, 0, 4032, 3024, 1512 },
+		{ ICP_HFI_FORMAT_PD10, 1008, 756, 0, 4032, 380, 0 },
+		{ ICP_HFI_FORMAT_PD10, 252, 190, 0, 1152, 96, 0 },
+		{ ICP_HFI_FORMAT_PD10, 64, 48, 0, 384, 24, 0 },
+	},
+};
+
 int icp_bps_template_check(const void *data, size_t size)
 {
 	const struct icp_bps_template *t = data;
@@ -251,35 +290,26 @@ int icp_bps_template_check(const void *data, size_t size)
 	return 0;
 }
 
-void icp_bps_config_io(__le32 cfg[ICP_BPS_CONFIG_IO_WORDS])
+void icp_bps_config_io(const struct icp_bps_mode *mode,
+		       __le32 cfg[ICP_BPS_CONFIG_IO_WORDS])
 {
-	/* 9 ImageDescriptors of 21 words: format, width, height, ..., planes */
-	static const struct {
-		u16 format, width, height, order, stride, rows, c_rows;
-	} port[] = {
-		{ 2, ICP_BPS_WIDTH, ICP_BPS_HEIGHT, 1,
-		  ICP_BPS_RAW_STRIDE, ICP_BPS_HEIGHT, 0 },
-		{ 20, ICP_BPS_WIDTH, ICP_BPS_HEIGHT, 0,
-		  ICP_BPS_FULL_STRIDE, ICP_BPS_HEIGHT, ICP_BPS_HEIGHT / 2 },
-		{ 10, 1156, 868, 0, ICP_BPS_DS4_STRIDE, 436, 0 },
-		{ 10, 290, 218, 0, ICP_BPS_DS16_STRIDE, 112, 0 },
-		{ 10, 74, 56, 0, ICP_BPS_DS64_STRIDE, 28, 0 },
-	};
 	unsigned int i;
 
+	/* 9 ImageDescriptors of 21 words: format, width, height, ..., planes */
 	memset(cfg, 0, ICP_BPS_CONFIG_IO_WORDS * sizeof(*cfg));
-	for (i = 0; i < ARRAY_SIZE(port); i++) {
+	for (i = 0; i < ARRAY_SIZE(mode->port); i++) {
+		const struct icp_bps_port *port = &mode->port[i];
 		__le32 *d = cfg + 21 * i;
 
-		d[0] = cpu_to_le32(port[i].format);
-		d[1] = cpu_to_le32(port[i].width);
-		d[2] = cpu_to_le32(port[i].height);
-		d[3] = cpu_to_le32(port[i].order);
-		d[13] = cpu_to_le32(port[i].stride);
-		d[14] = cpu_to_le32(port[i].rows);
-		if (port[i].c_rows) {
-			d[15] = cpu_to_le32(port[i].stride);
-			d[16] = cpu_to_le32(port[i].c_rows);
+		d[0] = cpu_to_le32(port->format);
+		d[1] = cpu_to_le32(port->width);
+		d[2] = cpu_to_le32(port->height);
+		d[3] = cpu_to_le32(port->order);
+		d[13] = cpu_to_le32(port->stride);
+		d[14] = cpu_to_le32(port->rows);
+		if (port->c_rows) {
+			d[15] = cpu_to_le32(port->stride);
+			d[16] = cpu_to_le32(port->c_rows);
 		}
 	}
 }
@@ -461,14 +491,15 @@ static int bps_addr_check(u32 iova, u32 size)
 	return 0;
 }
 
-static int bps_addrs_check(const struct icp_bps_addrs *a)
+static int bps_addrs_check(const struct icp_bps_mode *mode,
+			   const struct icp_bps_addrs *a)
 {
-	if (bps_addr_check(a->raw, ICP_BPS_RAW_SIZE) ||
-	    bps_addr_check(a->full, ICP_BPS_FULL_SIZE) ||
-	    bps_addr_check(a->ds4, ICP_BPS_DS4_SIZE) ||
-	    bps_addr_check(a->ds16, ICP_BPS_DS16_SIZE) ||
-	    bps_addr_check(a->ds64, ICP_BPS_DS64_SIZE) ||
-	    bps_addr_check(a->fw, ICP_BPS_FW_SIZE) ||
+	unsigned int i;
+
+	for (i = 0; i < ARRAY_SIZE(a->image); i++)
+		if (bps_addr_check(a->image[i], icp_bps_port_size(&mode->port[i])))
+			return -ERANGE;
+	if (bps_addr_check(a->fw, ICP_BPS_FW_SIZE) ||
 	    bps_addr_check(a->cdm, ICP_BPS_CDM_SIZE) ||
 	    bps_addr_check(a->lut, ICP_BPS_LUT_SIZE) ||
 	    !a->work_size || a->work_size > ICP_BPS_WORK_MAX)
@@ -737,17 +768,21 @@ static void bps_pack_luts_more(u8 *lut, const struct icp_bps_params *p)
 	}
 }
 
-static void bps_frame(__le32 *f, const struct icp_bps_addrs *a)
+static void bps_frame(__le32 *f, const struct icp_bps_mode *mode,
+		      const struct icp_bps_addrs *a)
 {
 	unsigned int i;
 
 	memset(f, 0, ICP_BPS_FRAME_BYTES);
-	f[0] = cpu_to_le32(a->raw);
-	f[4] = cpu_to_le32(a->full);
-	f[5] = cpu_to_le32(a->full + ICP_BPS_FULL_STRIDE * ICP_BPS_HEIGHT);
-	f[8] = cpu_to_le32(a->ds4);
-	f[12] = cpu_to_le32(a->ds16);
-	f[16] = cpu_to_le32(a->ds64);
+	/* two plane addresses in each four-word port */
+	for (i = 0; i < ARRAY_SIZE(a->image); i++) {
+		const struct icp_bps_port *port = &mode->port[i];
+
+		f[4 * i] = cpu_to_le32(a->image[i]);
+		if (port->c_rows)
+			f[4 * i + 1] = cpu_to_le32(a->image[i] +
+						   (u32)port->stride * port->rows);
+	}
 	f[40] = cpu_to_le32(a->fw + ICP_BPS_WORK_AT);
 	f[41] = cpu_to_le32(a->work_size);
 	f[42] = cpu_to_le32(a->fw + ICP_BPS_IQ_AT);
@@ -771,7 +806,8 @@ static void bps_frame(__le32 *f, const struct icp_bps_addrs *a)
 }
 
 /* Writes nothing on error. */
-int icp_bps_build(const struct icp_bps_template *tmpl,
+int icp_bps_build(const struct icp_bps_mode *mode,
+		  const struct icp_bps_template *tmpl,
 		  const struct icp_bps_params *params,
 		  const struct icp_bps_addrs *addrs,
 		  const struct icp_bps_buffers *out)
@@ -782,13 +818,13 @@ int icp_bps_build(const struct icp_bps_template *tmpl,
 	unsigned int i, n, at;
 	int ret;
 
-	if (!tmpl || !params || !addrs || !out || !out->fw || !out->cdm ||
+	if (!mode || !tmpl || !params || !addrs || !out || !out->fw || !out->cdm ||
 	    !out->lut)
 		return -EINVAL;
 	ret = icp_bps_params_check(params);
 	if (ret)
 		return ret;
-	ret = bps_addrs_check(addrs);
+	ret = bps_addrs_check(mode, addrs);
 	if (ret)
 		return ret;
 
@@ -797,7 +833,7 @@ int icp_bps_build(const struct icp_bps_template *tmpl,
 	lut = out->lut;
 
 	memcpy(fw, tmpl->striping, ICP_BPS_STRIPE_BYTES);
-	bps_frame((__le32 *)(fw + ICP_BPS_FRAME_AT), addrs);
+	bps_frame((__le32 *)(fw + ICP_BPS_FRAME_AT), mode, addrs);
 	memcpy(fw + ICP_BPS_IQ_AT, tmpl->iq, ICP_BPS_IQ_BYTES);
 	if (params->valid & ICP_BPS_SET_DEMOSAIC) {
 		const struct icp_bps_demosaic *d = &params->demosaic;

@@ -1,13 +1,23 @@
 /* SPDX-License-Identifier: GPL-2.0-only WITH Linux-syscall-note */
 /*
- * Qualcomm ICP BPS mem2mem node "qcom-icp-bps" (SM7125, 4624x3468 stills).
+ * Qualcomm ICP BPS mem2mem node "qcom-icp-bps": full-size stills. The one
+ * size and Bayer order depend on the SoC (read them with G_FMT).
  *
- * OUTPUT_MPLANE: V4L2_PIX_FMT_SGRBG10P, one plane, bytesperline 5792.
+ * OUTPUT_MPLANE: packed 10-bit Bayer, one plane.
  * CAPTURE_MPLANE: V4L2_PIX_FMT_QCOM_BPS_PYR, four planes:
- *   0  linear NV12, stride 4624: Y 4624x3468, then CbCr 4624x1734
- *   1  DS4  (1156x868) PD10, stride 4800, 436 rows
- *   2  DS16  (290x218) PD10, stride 1344, 112 rows (the last is not written)
- *   3  DS64    (74x56) PD10, stride 384, 28 rows
+ *   0  linear NV12, the Y rows and then the CbCr rows
+ *   1  DS4  (1/4 size) PD10
+ *   2  DS16 (1/16 size) PD10
+ *   3  DS64 (1/64 size) PD10
+ *
+ *                 SM7125, SGRBG10P       SM7150, SRGGB10P
+ *   RAW           4624x3468, 5792        4032x3024, 5040
+ *   NV12          stride 4624            stride 4032
+ *   DS4 (visible) 1156x868, 4800 x 436   1008x756, 4032 x 380
+ *   DS16          290x218, 1344 x 112    252x190, 1152 x 96
+ *   DS64          74x56, 384 x 28        64x48, 384 x 24
+ *
+ * Each DS16 plane has rows after the visible ones that are not written.
  * PD10 is the engine's packed 10-bit pyramid format that the IPE reads; its
  * pixel layout is not otherwise documented here.
  *
@@ -15,7 +25,7 @@
  * Each block control is a V4L2_CTRL_TYPE_U16 array overlaying one struct
  * below (set it through v4l2_ext_control.ptr). A block is used only while its
  * bit is set in V4L2_CID_QCOM_ICP_BPS_BLOCKS; otherwise it keeps the values of
- * the driver's template firmware (qcom/sm7125/a52q-bps-still.bin). Blocks with
+ * the driver's template firmware. Blocks with
  * wider fields use the same U16 type: the array is only the carrier of the
  * struct's bytes. Out-of-range fields fail with ERANGE.
  *
