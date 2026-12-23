@@ -889,10 +889,16 @@ static void mtk_crtc_atomic_disable(struct drm_crtc *crtc,
 	mtk_crtc_update_config(mtk_crtc, false);
 #if IS_REACHABLE(CONFIG_MTK_CMDQ)
 	/* Wait for planes to be disabled by cmdq */
-	if (mtk_crtc->cmdq_client.chan)
+	if (mtk_crtc->cmdq_client.chan) {
 		wait_event_timeout(mtk_crtc->cb_blocking_queue,
 				   mtk_crtc->cmdq_vblank_cnt == 0,
 				   msecs_to_jiffies(500));
+		/*
+		 * Without frames the packet still waits for its event. Drop it:
+		 * the GCE must not write to the blocks once they are off.
+		 */
+		mbox_flush(mtk_crtc->cmdq_client.chan, 2000);
+	}
 #endif
 	/*
 	 * Wait, quietly, for the planes to be disabled by one more vblank.
