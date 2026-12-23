@@ -592,6 +592,17 @@ static void __media_device_unregister_entity(struct media_entity *entity)
 	/* Remove all data links that belong to this entity */
 	__media_entity_remove_links(entity);
 
+	/*
+	 * Ancillary links are only in the list of the primary entity. Remove
+	 * the ones that point to this entity, it may be freed after this.
+	 */
+	list_for_each_entry_safe(link, tmp, &mdev->links, graph_obj.list) {
+		if ((link->flags & MEDIA_LNK_FL_LINK_TYPE) ==
+		    MEDIA_LNK_FL_ANCILLARY_LINK &&
+		    link->gobj1 == &entity->graph_obj)
+			__media_remove_intf_link(link);
+	}
+
 	/* Remove all pads that belong to this entity */
 	media_entity_for_each_pad(entity, iter)
 		media_gobj_destroy(&iter->graph_obj);
