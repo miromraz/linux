@@ -23,7 +23,9 @@
  * video module configuration) adds only 6 pixels.
  */
 #define ICP_IPE_STRIPE_ANR_BYPASS	BIT(8)
-#define ICP_IPE_STRIPE_MASK		GENMASK(8, 0)
+/* The chromatic aberration correction, a filter of 13 pixels before the LTM. */
+#define ICP_IPE_STRIPE_CAC		BIT(9)
+#define ICP_IPE_STRIPE_MASK		GENMASK(9, 0)
 
 /*
  * lnr_*: the TF lens noise reduction geometry; anr_lnr_*: that of the ANR full pass.
