@@ -1645,7 +1645,7 @@
 };
 
 &npu {
-	firmware-name = "qcom/sm7150/google/sunfish/npu.mdt";
+	firmware-name = "qcom/sm7150/google/sunfish/npu.mbn";
 };
 
 &pm6150_adc {
