@@ -337,30 +337,28 @@ static void mt6351_fg_cancel_work(void *data)
 
 static int mt6351_fg_hw_init(struct mt6351_fg *fg)
 {
-	unsigned int con0;
 	int ret;
 
-	ret = regmap_read(fg->regmap, MT6351_FGADC_CON0, &con0);
+	/* Ungate the FGADC analog and digital clocks. */
+	ret = regmap_update_bits(fg->regmap, MT6351_TOP_CKPDN_CON2,
+				 FGADC_ANA_CK_PDN | FGADC_DIG_CK_PDN, 0);
 	if (ret)
 		return ret;
 
-	/* The bootloader normally starts the gauge; only init if it did not. */
-	if (!(con0 & FG_ON)) {
-		/* Ungate the FGADC analog and digital clocks. */
-		ret = regmap_update_bits(fg->regmap, MT6351_TOP_CKPDN_CON2,
-					 FGADC_ANA_CK_PDN | FGADC_DIG_CK_PDN, 0);
-		if (ret)
-			return ret;
-
-		/* Set current/auto-calibration mode, then enable the gauge. */
-		ret = regmap_update_bits(fg->regmap, MT6351_FGADC_CON0,
-					 FG_CAL | FG_AUTOCALRATE | FG_ON, FG_INIT_CAL);
-		if (ret)
-			return ret;
-		ret = regmap_update_bits(fg->regmap, MT6351_FGADC_CON0, FG_ON, FG_ON);
-		if (ret)
-			return ret;
-	}
+	/*
+	 * Set current/auto-calibration mode, then enable the gauge. Restart it
+	 * even if the bootloader has started it, as the vendor does
+	 * (battery_meter_hal.c:336-344): left as it is, it stops while the SoC
+	 * turns off the 26 MHz clock in system suspend and reads far too low
+	 * afterwards. The coulomb count is kept.
+	 */
+	ret = regmap_update_bits(fg->regmap, MT6351_FGADC_CON0,
+				 FG_CAL | FG_AUTOCALRATE | FG_ON, FG_INIT_CAL);
+	if (ret)
+		return ret;
+	ret = regmap_update_bits(fg->regmap, MT6351_FGADC_CON0, FG_ON, FG_ON);
+	if (ret)
+		return ret;
 
 	/*
 	 * The current and charge LSBs assume an oversample rate of 8; enforce
