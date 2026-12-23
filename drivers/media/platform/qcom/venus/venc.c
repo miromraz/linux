@@ -1508,6 +1508,11 @@ static int venc_start_streaming(struct vb2_queue *q, unsigned int count)
 	if (ret)
 		goto error;
 
+	/* STREAMOFF ends the session, queue_setup is not called again */
+	ret = venc_init_session(inst);
+	if (ret)
+		goto put_power;
+
 	venc_decide_work_route(inst);
 
 	ret = venus_pm_acquire_core(inst);
