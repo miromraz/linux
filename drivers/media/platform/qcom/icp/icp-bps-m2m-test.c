@@ -67,6 +67,7 @@ static void bps_m2m_ctrl_old_abi(struct kunit *test)
 		{ V4L2_CID_QCOM_ICP_BPS_PDPC, 3516, 40 },
 		{ V4L2_CID_QCOM_ICP_BPS_GIC, 3556, 140 },
 		{ V4L2_CID_QCOM_ICP_BPS_HNR, 3696, 284 },
+		{ V4L2_CID_QCOM_ICP_BPS_GIC_SCALE, 3980, 8 },
 	};
 	unsigned int i;
 
@@ -140,8 +141,8 @@ static void bps_m2m_ctrl_values(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, bps_m2m_set(ctx, V4L2_CID_QCOM_ICP_BPS_DEMOSAIC, &dm),
 			-ERANGE);
 	KUNIT_EXPECT_EQ(test, bps_m2m_set(ctx, V4L2_CID_QCOM_ICP_BPS_CC, &cc), -ERANGE);
-	/* Bit 15 is not a block. */
-	KUNIT_EXPECT_EQ(test, v4l2_ctrl_s_ctrl(blocks, BIT(15)), 0);
+	/* Bit 16 is not a block. */
+	KUNIT_EXPECT_EQ(test, v4l2_ctrl_s_ctrl(blocks, BIT(16)), 0);
 	KUNIT_EXPECT_EQ(test, ctx->params.valid, 0);
 	v4l2_ctrl_handler_free(&ctx->ctrls);
 }

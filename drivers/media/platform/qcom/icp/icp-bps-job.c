@@ -21,7 +21,7 @@
 #include "icp-bps-job.h"
 
 static_assert(sizeof(struct icp_bps_template) == 15988);
-static_assert(sizeof(struct icp_bps_params) == 3988);
+static_assert(sizeof(struct icp_bps_params) == 4048);
 static_assert(offsetof(struct icp_bps_params, gic_scale) == 3980);
 
 /* Word index of each register block in struct icp_bps_template.regs */
@@ -35,6 +35,7 @@ static_assert(offsetof(struct icp_bps_params, gic_scale) == 3980);
 #define BPS_REG_PDPC_2		72
 #define BPS_REG_DEMUX		75
 #define BPS_REG_GIC		82
+#define BPS_REG_GIC_RADIUS	84
 #define BPS_REG_GIC_SCALE	99
 #define BPS_REG_GIC_PNR		103
 #define BPS_REG_WB		111
@@ -367,6 +368,21 @@ static bool bps_hnr_valid(const struct icp_bps_hnr *h)
 	       h->smoothing <= 3;
 }
 
+static bool bps_gic_radius_valid(const struct icp_bps_gic_radius *g)
+{
+	unsigned int i;
+
+	for (i = 0; i < ARRAY_SIZE(g->slope); i++)
+		if (g->slope[i] < -1024 || g->slope[i] > 1023)
+			return false;
+	return g->r_square_init < BIT(28) &&
+	       g->bx >= -8192 && g->bx <= 8191 && g->by >= -8192 && g->by <= 8191 &&
+	       g->r_square_scale <= 127 && g->r_square_shift <= 15 &&
+	       bps_in(g->anchor, ARRAY_SIZE(g->anchor), 0, 1023) &&
+	       bps_in(g->gain, ARRAY_SIZE(g->gain), 0, 1023) &&
+	       bps_in(g->shift, ARRAY_SIZE(g->shift), 0, 15);
+}
+
 static bool bps_ratio_valid(u32 v)
 {
 	return v >= 0x80 && v <= 0x1ffff;
@@ -410,6 +426,8 @@ static int bps_params_check_more(const struct icp_bps_params *p)
 		return -ERANGE;
 	if (p->valid & ICP_BPS_SET_GIC_SCALE &&
 	    !bps_in(p->gic_scale.pnr_scale, 4, 0, 1023))
+		return -ERANGE;
+	if (p->valid & ICP_BPS_SET_GIC_RADIUS && !bps_gic_radius_valid(&p->gic_radius))
 		return -ERANGE;
 	return 0;
 }
@@ -635,6 +653,18 @@ static void bps_pack_regs_more(u32 *r, const struct icp_bps_params *p)
 	if (p->valid & ICP_BPS_SET_GIC_SCALE)
 		for (i = 0; i < 4; i++)
 			r[BPS_REG_GIC_SCALE + i] = p->gic_scale.pnr_scale[i];
+	if (p->valid & ICP_BPS_SET_GIC_RADIUS) {
+		const struct icp_bps_gic_radius *g = &p->gic_radius;
+		u32 *w = &r[BPS_REG_GIC_RADIUS];
+
+		for (i = 0; i < 6; i++) {
+			w[i] = g->gain[i] | (u32)g->anchor[i] << 16;
+			w[6 + i] = g->shift[i] | (u32)(g->slope[i] & 0x7ff) << 16;
+		}
+		w[12] = (g->by & 0x3fff) | (u32)(g->bx & 0x3fff) << 16;
+		w[13] = g->r_square_init;
+		w[14] = g->r_square_shift | (u32)g->r_square_scale << 8;
+	}
 	if (p->valid & ICP_BPS_SET_HNR) {
 		const struct icp_bps_hnr *h = &p->hnr;
 

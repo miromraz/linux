@@ -159,6 +159,10 @@ static void icp_bps_reject_test(struct kunit *test)
 	BPS_T_BAD(ICP_BPS_SET_HNR, p->hnr.config[1] = BIT(10));
 	BPS_T_BAD(ICP_BPS_SET_HNR, p->hnr.snr[16] = 32);
 	BPS_T_BAD(ICP_BPS_SET_GIC_SCALE, p->gic_scale.pnr_scale[3] = 1024);
+	BPS_T_BAD(ICP_BPS_SET_GIC_RADIUS, p->gic_radius.r_square_init = BIT(28));
+	BPS_T_BAD(ICP_BPS_SET_GIC_RADIUS, p->gic_radius.by = -8193);
+	BPS_T_BAD(ICP_BPS_SET_GIC_RADIUS, p->gic_radius.slope[5] = 1024);
+	BPS_T_BAD(ICP_BPS_SET_GIC_RADIUS, p->gic_radius.shift[5] = 16);
 #undef BPS_T_BAD
 	p->valid = 0;
 	a.ds64 += 4;
@@ -249,6 +253,40 @@ static void icp_bps_gic_scale_test(struct kunit *test)
 	}
 }
 
+/* The radius table: 0x2078..0x20b0 and no other word, in the vendor's field layout. */
+static void icp_bps_gic_radius_test(struct kunit *test)
+{
+	struct icp_bps_template *t = kunit_kzalloc(test, sizeof(*t), GFP_KERNEL);
+	struct icp_bps_params *p = kunit_kzalloc(test, sizeof(*p), GFP_KERNEL);
+	struct icp_bps_buffers b = icp_bps_t_buffers(test);
+	struct icp_bps_addrs a = icp_bps_t_addrs();
+	const unsigned int at = 82 + 6 * 2;
+	const __le32 *cdm = b.cdm;
+	static const u32 want[15] = {
+		0x00100001, 0x00200002, 0x00300003, 0x00400004, 0x00500005, 0x03ff03ff,
+		0x04000001, 0x07ff0002, 0x00000003, 0x00010004, 0x00020005, 0x03ff000f,
+		/* 4000x3000: -2000, -1500, their squares, 6250000 >> 10 = 6103 and 42 */
+		0x38303a24, 6250000, 0x00002a0a,
+	};
+	unsigned int i;
+
+	KUNIT_ASSERT_NOT_NULL(test, t);
+	KUNIT_ASSERT_NOT_NULL(test, p);
+	for (i = 0; i < ICP_BPS_REG_WORDS; i++)
+		t->regs[i] = cpu_to_le32(0xa5000000 + i);
+	p->gic_radius = (struct icp_bps_gic_radius){
+		.r_square_init = 6250000, .bx = -2000, .by = -1500,
+		.r_square_scale = 0x3ffc0 / (6250000 >> 10), .r_square_shift = 10,
+		.anchor = { 16, 32, 48, 64, 80, 1023 }, .gain = { 1, 2, 3, 4, 5, 1023 },
+		.slope = { -1024, -1, 0, 1, 2, 1023 }, .shift = { 1, 2, 3, 4, 5, 15 },
+	};
+	p->valid = ICP_BPS_SET_GIC_RADIUS;
+	KUNIT_ASSERT_EQ(test, icp_bps_build(t, p, &a, &b), 0);
+	for (i = 0; i < 22; i++)
+		KUNIT_EXPECT_EQ(test, le32_to_cpu(cdm[at + i]),
+				i >= 2 && i < 17 ? want[i - 2] : 0xa5000000 + 82 + i);
+}
+
 /* Poison what @valid must rewrite, so that a skipped word fails the compare. */
 static void icp_bps_t_poison(struct icp_bps_template *t, u32 valid)
 {
@@ -275,6 +313,7 @@ static void icp_bps_t_poison(struct icp_bps_template *t, u32 valid)
 		{ ICP_BPS_SET_GIC, BPS_REG_GIC, 2, BPS_DMI_GIC, 1 },
 		{ ICP_BPS_SET_GIC, BPS_REG_GIC_PNR, 1 },
 		{ ICP_BPS_SET_GIC_SCALE, BPS_REG_GIC_SCALE, 4 },
+		{ ICP_BPS_SET_GIC_RADIUS, BPS_REG_GIC_RADIUS, 15 },
 		{ ICP_BPS_SET_HNR, BPS_REG_HNR, 19, BPS_DMI_HNR, 6 },
 		{ ICP_BPS_SET_HNR, BPS_REG_HNR_2, 17 },
 	};
@@ -358,6 +397,7 @@ static struct kunit_case icp_bps_job_cases[] = {
 	KUNIT_CASE(icp_bps_reject_test),
 	KUNIT_CASE(icp_bps_pdpc_ratio_test),
 	KUNIT_CASE(icp_bps_gic_scale_test),
+	KUNIT_CASE(icp_bps_gic_radius_test),
 	KUNIT_CASE(icp_bps_stock_test),
 	{}
 };

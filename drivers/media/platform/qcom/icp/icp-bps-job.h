@@ -91,7 +91,8 @@ struct icp_bps_template {
 #define ICP_BPS_SET_GIC		BIT(12)
 #define ICP_BPS_SET_HNR		BIT(13)
 #define ICP_BPS_SET_GIC_SCALE	BIT(14)
-#define ICP_BPS_SET_ALL		GENMASK(14, 0)
+#define ICP_BPS_SET_GIC_RADIUS	BIT(15)
+#define ICP_BPS_SET_ALL		GENMASK(15, 0)
 
 struct icp_bps_wb {
 	u16 r, g, b;		/* Q10, 1..32767 */
@@ -246,6 +247,18 @@ struct icp_bps_gic_scale {
 	u16 pnr_scale[4];		/* Q6, <= 1023; 64 is 1.0 */
 };
 
+struct icp_bps_gic_radius {
+	/* noise gain by the distance from the picture's centre, 0x2078..0x20b0 */
+	u32 r_square_init;		/* 28 bit */
+	s16 bx, by;			/* 14 bit */
+	u16 r_square_scale;		/* 7 bit */
+	u16 r_square_shift;		/* 4 bit */
+	u16 anchor[6];			/* 10 bit */
+	u16 gain[6];			/* Q8, 10 bit */
+	s16 slope[6];			/* 11 bit */
+	u16 shift[6];			/* 4 bit */
+};
+
 /* Blocks only ever get appended: userspace knows the offsets of the others. */
 struct icp_bps_params {
 	u32 valid;		/* ICP_BPS_SET_* */
@@ -264,6 +277,7 @@ struct icp_bps_params {
 	struct icp_bps_gic gic;
 	struct icp_bps_hnr hnr;
 	struct icp_bps_gic_scale gic_scale;
+	struct icp_bps_gic_radius gic_radius;
 };
 
 /* Device addresses, page aligned. Kernel owned. */

@@ -47,6 +47,7 @@
 #define V4L2_CID_QCOM_ICP_BPS_GIC	(V4L2_CID_QCOM_ICP_BPS_BASE + 13)
 #define V4L2_CID_QCOM_ICP_BPS_HNR	(V4L2_CID_QCOM_ICP_BPS_BASE + 14)
 #define V4L2_CID_QCOM_ICP_BPS_GIC_SCALE	(V4L2_CID_QCOM_ICP_BPS_BASE + 15)
+#define V4L2_CID_QCOM_ICP_BPS_GIC_RADIUS	(V4L2_CID_QCOM_ICP_BPS_BASE + 16)
 
 /* Bits of V4L2_CID_QCOM_ICP_BPS_BLOCKS */
 #define QCOM_ICP_BPS_BLOCK_WB		(1U << 0)
@@ -64,6 +65,7 @@
 #define QCOM_ICP_BPS_BLOCK_GIC		(1U << 12)
 #define QCOM_ICP_BPS_BLOCK_HNR		(1U << 13)
 #define QCOM_ICP_BPS_BLOCK_GIC_SCALE	(1U << 14)
+#define QCOM_ICP_BPS_BLOCK_GIC_RADIUS	(1U << 15)
 
 /* White balance gains, Q10, 1..32767 */
 struct qcom_icp_bps_wb {
@@ -223,6 +225,30 @@ struct qcom_icp_bps_hnr {
 struct qcom_icp_bps_gic_scale {
 	/* second noise scale, registers 0x20b4..0x20c0 */
 	__u16 pnr_scale[4];		/* Q6, <= 1023; 64 is 1.0 */
+};
+
+/*
+ * Noise gain of the green imbalance correction by the distance from the picture's
+ * centre, registers 0x2078..0x20b0. For a picture of w x h, with r the tuning's
+ * radii 0..6 and s its strengths 0..1:
+ *   bx, by = -(w / 2), -(h / 2); r_square_init = bx * bx + by * by
+ *   r_square_shift: the smallest that leaves m = r_square_init >> shift below 8192
+ *   r_square_scale = min(127, 0x3ffc0 / m)
+ *   anchor[i] = min(1023, 4095 * (r[i] / r[6])^2)
+ *   gain[i] = 256 * (1 + s[i] * (i / 4)^2)
+ *   slope[i] / 2^shift[i]: the rise to gain[i + 1] per anchor step, from the anchors
+ *   before the clamp, with the largest shift that keeps the slope below 1024
+ * A userspace that does not know it keeps the template's, made for 4624x3468.
+ */
+struct qcom_icp_bps_gic_radius {
+	__u32 r_square_init;		/* 28 bit */
+	__s16 bx, by;			/* 14 bit */
+	__u16 r_square_scale;		/* 7 bit */
+	__u16 r_square_shift;		/* 4 bit */
+	__u16 anchor[6];		/* 10 bit */
+	__u16 gain[6];			/* Q8, 10 bit */
+	__s16 slope[6];			/* 11 bit */
+	__u16 shift[6];			/* 4 bit */
 };
 
 #endif
