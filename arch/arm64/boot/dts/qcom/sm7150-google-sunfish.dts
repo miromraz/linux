@@ -1601,6 +1601,10 @@
 	status = "okay";
 };
 
+&lrme {
+	status = "okay";
+};
+
 &mdss {
 	status = "okay";
 };
