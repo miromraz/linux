@@ -237,6 +237,14 @@ static inline int mt6797_spm_suspend_init(struct platform_device *pdev,
 
 extern struct platform_driver mt6797_vcorefs_driver;
 
+#ifdef CONFIG_MTK_MT6797_VCOREFS
+int mt6797_vcorefs_pause(void);
+void mt6797_vcorefs_unpause(void);
+#else
+static inline int mt6797_vcorefs_pause(void) { return 0; }
+static inline void mt6797_vcorefs_unpause(void) { }
+#endif
+
 bool mt6797_cpus_can_power_off(void);
 
 #endif
