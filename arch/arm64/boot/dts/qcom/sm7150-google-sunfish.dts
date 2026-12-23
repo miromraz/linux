@@ -1370,6 +1370,9 @@
 	codec: rt5514@57 {
 		compatible = "realtek,rt5514";
 		reg = <0x57>;
+		reset-gpios = <&tlmm 33 GPIO_ACTIVE_LOW>;
+		pinctrl-0 = <&codec_reset>;
+		pinctrl-names = "default";
 		#sound-dai-cells = <0>;
 	};
 };
@@ -2242,6 +2245,13 @@
 			drive-strength = <2>;
 			bias-disable;
 		};
+	};
+
+	codec_reset: codec-reset-state {
+		pins = "gpio33";
+		function = "gpio";
+		drive-strength = <2>;
+		bias-disable;
 	};
 
 	codec_dsp_irq: codec-dsp-irq-state {
