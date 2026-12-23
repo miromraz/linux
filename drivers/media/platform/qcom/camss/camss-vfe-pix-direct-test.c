@@ -99,15 +99,18 @@ static void pix_stream(struct kunit *test, struct vfe_device *vfe, u32 ow, u32 o
 	line->output.state = VFE_OUTPUT_OFF;
 }
 
-/* The IPE preview's DS outputs do not leak into any other stream */
-static void pix_ds_per_stream(struct kunit *test)
+static void pix_restore_param(void *val)
+{
+	camss_titan170_pix = !!val;
+}
+
+/* A powered VFE with a PIX line over plain memory, and no DMA API */
+static struct vfe_device *pix_test_vfe(struct kunit *test)
 {
 	struct vfe_device *vfe = kunit_kzalloc(test, sizeof(*vfe), GFP_KERNEL);
 	struct camss *camss = kunit_kzalloc(test, sizeof(*camss), GFP_KERNEL);
 	void *regs = kunit_kzalloc(test, SZ_64K, GFP_KERNEL);
 	struct vfe_subdev_resources *res = kunit_kzalloc(test, sizeof(*res), GFP_KERNEL);
-	bool pix = camss_titan170_pix;
-	struct vfe_line *line;
 	unsigned int i;
 
 	KUNIT_ASSERT_NOT_NULL(test, res);
@@ -117,17 +120,28 @@ static void pix_ds_per_stream(struct kunit *test)
 	kunit_activate_static_stub(test, vfe_pix_frame_alloc, pix_stub_alloc);
 	kunit_activate_static_stub(test, vfe_pix_frame_free, pix_stub_free);
 	kunit_activate_static_stub(test, vfe_pix_frame_to_device, pix_stub_sync);
+	KUNIT_ASSERT_EQ(test, 0, kunit_add_action_or_reset(test, pix_restore_param,
+				(void *)(unsigned long)camss_titan170_pix));
 	res->has_pix = true;
 	camss_titan170_pix = true;
 	vfe->res = res;
 	vfe->camss = camss;
 	vfe->base = (void __iomem *)regs;
 	spin_lock_init(&vfe->output_lock);
+	mutex_init(&vfe->stream_lock);
 	for (i = 0; i < ARRAY_SIZE(vfe->wm_output_map); i++)
 		vfe->wm_output_map[i] = VFE_LINE_NONE;
-	line = &vfe->line[VFE_LINE_PIX];
-	line->id = VFE_LINE_PIX;
-	INIT_LIST_HEAD(&line->output.pending_bufs);
+	for (i = 0; i < ARRAY_SIZE(vfe->line); i++) {
+		vfe->line[i].id = i;
+		INIT_LIST_HEAD(&vfe->line[i].output.pending_bufs);
+	}
+	return vfe;
+}
+
+/* The IPE preview's DS outputs do not leak into any other stream */
+static void pix_ds_per_stream(struct kunit *test)
+{
+	struct vfe_device *vfe = pix_test_vfe(test);
 
 	/* plain, IPE preview, then the other users' formats on the same VFE */
 	pix_stream(test, vfe, 1440, 1080, 1440 * 1080 * 3 / 2, false);
@@ -137,7 +151,97 @@ static void pix_ds_per_stream(struct kunit *test)
 	pix_stream(test, vfe, 2000, 1128, 2000 * 1128 * 3 / 2, false);
 	/* one byte short of both planes: none */
 	pix_stream(test, vfe, 1440, 1080, 2557439, false);
-	camss_titan170_pix = pix;
+}
+
+static u32 pix_params_events;
+static unsigned int pix_faults;
+
+static void pix_stub_params_irq(struct vfe_line *line, u64 generation, u32 sequence,
+				u64 timestamp, u32 events)
+{
+	pix_params_events = events;
+}
+
+static void pix_stub_fault(struct vfe_line *line)
+{
+	pix_faults++;
+}
+
+static void pix_stub_frame_sync(struct vfe_line *line, u32 sequence)
+{
+}
+
+static void pix_no_work(struct work_struct *work)
+{
+}
+
+/* One interrupt while the CAMIF counter reads @count */
+static void pix_irq(struct vfe_device *vfe, u32 count, bool sof, bool done, bool stats)
+{
+	writel(count, vfe->base + VFE_DIAG_SENSOR_FRM_CNT_STATUS);
+	pix_params_events = 0;
+	vfe_pix_frame_irq(vfe, sof, done, stats, false, count);
+}
+
+/*
+ * 1080p30 uses a mode read out in 4-7 ms, so an interrupt served that late
+ * reports the start and the end of the same frame at once. It is one good
+ * frame, not a lost one; a real loss still stops the stream.
+ */
+static void pix_late_irq(struct kunit *test)
+{
+	struct vfe_device *vfe = pix_test_vfe(test);
+	struct vfe_line *line = &vfe->line[VFE_LINE_PIX];
+	struct vfe_pix_staging *st = &line->output.pix;
+	struct vfe_pix_ring *img = &st->ring[VFE_PIX_RING_IMAGE];
+	struct vfe_pix_ring *stats = &st->ring[VFE_PIX_RING_STATS];
+
+	kunit_activate_static_stub(test, vfe_params_irq, pix_stub_params_irq);
+	kunit_activate_static_stub(test, vfe_pix_signal_fault, pix_stub_fault);
+	kunit_activate_static_stub(test, vfe_pix_frame_sync, pix_stub_frame_sync);
+	pix_faults = 0;
+	st->ring[VFE_PIX_RING_IMAGE].line = line;
+	st->ring[VFE_PIX_RING_STATS].line = line;
+	st->ring[VFE_PIX_RING_IMAGE].ops = &vfe_pix_image_ops;
+	st->ring[VFE_PIX_RING_STATS].ops = &vfe_bhist_ops;
+	img->free = 0;
+	stats->free = 0;
+	img->hw[0] = 0;
+	img->hw[1] = 1;
+	stats->hw[0] = 0;
+	stats->hw[1] = 1;
+	INIT_WORK(&img->copy_work, pix_no_work);
+	INIT_WORK(&stats->copy_work, pix_no_work);
+	line->output.state = VFE_OUTPUT_ON;
+
+	/* frame 0, served in time */
+	pix_irq(vfe, 1, true, false, false);
+	KUNIT_EXPECT_EQ(test, pix_params_events, VFE_PARAMS_IRQ_SOF);
+	pix_irq(vfe, 1, false, true, true);
+	KUNIT_EXPECT_EQ(test, pix_params_events, VFE_PARAMS_IRQ_END);
+	/* frame 1, everything in one late interrupt */
+	img->hw[1] = 2;
+	pix_irq(vfe, 2, true, true, true);
+	KUNIT_EXPECT_EQ(test, pix_params_events, VFE_PARAMS_IRQ_SOF | VFE_PARAMS_IRQ_END);
+	KUNIT_EXPECT_EQ(test, pix_faults, 0);
+	KUNIT_ASSERT_EQ(test, img->nready, 2);
+	KUNIT_EXPECT_EQ(test, img->frame[img->ready[1]].token.sequence, 1);
+	KUNIT_EXPECT_EQ(test, stats->nready, 2);
+	KUNIT_EXPECT_FALSE(test, st->tok.valid);
+	/* frame 2, the statistics follow alone: the frame ends with them */
+	st->late_end = true;
+	pix_irq(vfe, 3, true, true, false);
+	KUNIT_EXPECT_EQ(test, pix_params_events, VFE_PARAMS_IRQ_SOF);
+	pix_irq(vfe, 3, false, false, true);
+	KUNIT_EXPECT_EQ(test, pix_params_events, VFE_PARAMS_IRQ_END);
+	KUNIT_EXPECT_EQ(test, pix_faults, 0);
+	/* frame 3 was lost */
+	pix_irq(vfe, 5, true, true, true);
+	KUNIT_EXPECT_EQ(test, pix_faults, 1);
+	KUNIT_EXPECT_TRUE(test, st->faulted);
+
+	cancel_work_sync(&img->copy_work);
+	cancel_work_sync(&stats->copy_work);
 }
 
 /* Bytes per element a frame mode write master's packer puts in memory */
@@ -177,6 +281,7 @@ static struct kunit_case pix_direct_cases[] = {
 	KUNIT_CASE(pix_direct_slots),
 	KUNIT_CASE(pix_ds_per_stream),
 	KUNIT_CASE(pix_stats_dma_fit),
+	KUNIT_CASE(pix_late_irq),
 	{}
 };
 

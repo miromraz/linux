@@ -819,6 +819,8 @@ void vfe_params_irq(struct vfe_line *line, u64 generation, u32 sequence,
 	bool fault = false, completed = false;
 	LIST_HEAD(done);
 
+	KUNIT_STATIC_STUB_REDIRECT(vfe_params_irq, line, generation, sequence,
+				   timestamp, events);
 	if (!p->registered)
 		return;
 	spin_lock_irqsave(&vfe->output_lock, flags);

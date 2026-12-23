@@ -2348,6 +2348,46 @@ int vfe170_params_commit(struct vfe_line *line, const struct vfe_pix_params *con
 }
 
 /*
+ * vfe_pix_frame_start - A SOF: number the frame starting in hw[0]
+ *
+ * Locked. Return true if the frame identity is in doubt.
+ */
+static bool vfe_pix_frame_start(struct vfe_device *vfe, u32 count, u64 ts)
+{
+	struct vfe_output *output = &vfe->line[VFE_LINE_PIX].output;
+	struct vfe_pix_staging *st = &output->pix;
+	struct vfe_pix_ring *img = &st->ring[VFE_PIX_RING_IMAGE];
+	u32 sequence = st->sof_sequence++;
+	bool fault = false;
+	unsigned int i;
+
+	if (trace_camss_pix_sof_enabled())
+		trace_camss_pix_sof(vfe->id, st->generation, sequence,
+				    st->tok.valid, img->hw[0],
+				    img->frame[img->hw[0]].dma,
+				    vfe_pix_wm_last(vfe, VFE_PIX_WM_Y),
+				    vfe_pix_wm_last(vfe, VFE_PIX_WM_C),
+				    count);
+	if (st->tok.valid || (u8)count != vfe_pix_expected_frame_count(sequence))
+		fault = vfe_pix_fault_locked(output);
+	/* This SOF confirms completions held with a next-frame count. */
+	for (i = 0; i < VFE_PIX_RINGS; i++)
+		if (st->ring[i].nheld && vfe_pix_delivering(output)) {
+			st->ring[i].nheld = 0;
+			queue_work(system_highpri_wq, &st->ring[i].copy_work);
+		}
+	st->pending_rings = vfe_pix_all_rings(st);
+	st->tok = (struct vfe_pix_token) {
+		.generation = st->generation,
+		.sequence = sequence,
+		.timestamp = ts,
+		.valid = true,
+	};
+
+	return fault;
+}
+
+/*
  * vfe_pix_frame_irq - PIX SOF and image composite done of one IRQ snapshot
  * @ts: monotonic time the snapshot was taken
  *
@@ -2375,6 +2415,11 @@ int vfe170_params_commit(struct vfe_line *line, const struct vfe_pix_params *con
  * 33.0-33.3 ms after SOF and 0.03-0.16 ms before the next SOF IRQ. The
  * 2000x1128 mode (done 3.8-7.3 ms after SOF) shows neither case.
  *
+ * In such a short-readout mode an interrupt served that much later finds
+ * the SOF and the done of one and the same frame. No frame is started then
+ * and the counter shows just this SOF, so the SOF goes first; timestamp and
+ * FRAME_SYNC are late by the delay.
+ *
  * Sample the hardware CAMIF count once under the live-output lock, even
  * with tracing disabled. At SOF require (sequence % 255) + 1, and at done
  * require the same count for the valid token, before queueing any copy.
@@ -2392,9 +2437,8 @@ static void vfe_pix_frame_irq(struct vfe_device *vfe, bool sof, bool done,
 	struct vfe_output *output = &line->output;
 	struct vfe_pix_staging *st = &output->pix;
 	struct vfe_pix_ring *img = &st->ring[VFE_PIX_RING_IMAGE];
-	bool fault = false, sync = false, param_end, next;
+	bool fault = false, param_end, next, late;
 	unsigned long flags;
-	unsigned int i;
 	u32 diag_frm_cnt;
 	u32 sequence = 0;
 	u64 generation;
@@ -2419,8 +2463,16 @@ static void vfe_pix_frame_irq(struct vfe_device *vfe, bool sof, bool done,
 	/* The frame after the token has already started counting. */
 	next = st->tok.valid &&
 	       (u8)diag_frm_cnt == vfe_pix_expected_frame_count(st->sof_sequence);
-	if (sof && (done || stats_done) && !next)
+	/* The frame this SOF starts is the one that completed. */
+	late = sof && (done || stats_done) && !st->tok.valid &&
+	       (u8)diag_frm_cnt == vfe_pix_expected_frame_count(st->sof_sequence);
+	if (sof && (done || stats_done) && !next && !late)
 		fault |= vfe_pix_fault_locked(output);
+
+	if (sof)
+		sequence = st->sof_sequence;
+	if (late)
+		fault |= vfe_pix_frame_start(vfe, diag_frm_cnt, ts);
 
 	if (done) {
 		struct vfe_pix_token tok = st->tok;
@@ -2474,33 +2526,8 @@ static void vfe_pix_frame_irq(struct vfe_device *vfe, bool sof, bool done,
 	if ((done || stats_done) && !st->pending_rings && next)
 		st->late_end = true;
 
-	if (sof) {
-		sequence = st->sof_sequence++;
-		sync = true;
-		if (trace_camss_pix_sof_enabled())
-			trace_camss_pix_sof(vfe->id, st->generation, sequence,
-					    st->tok.valid, img->hw[0],
-					    img->frame[img->hw[0]].dma,
-					    vfe_pix_wm_last(vfe, VFE_PIX_WM_Y),
-					    vfe_pix_wm_last(vfe, VFE_PIX_WM_C),
-					    diag_frm_cnt);
-		if (st->tok.valid ||
-		    (u8)diag_frm_cnt != vfe_pix_expected_frame_count(sequence))
-			fault |= vfe_pix_fault_locked(output);
-		/* This SOF confirms completions held with a next-frame count. */
-		for (i = 0; i < VFE_PIX_RINGS; i++)
-			if (st->ring[i].nheld && vfe_pix_delivering(output)) {
-				st->ring[i].nheld = 0;
-				queue_work(system_highpri_wq, &st->ring[i].copy_work);
-			}
-		st->pending_rings = vfe_pix_all_rings(st);
-		st->tok = (struct vfe_pix_token) {
-			.generation = st->generation,
-			.sequence = sequence,
-			.timestamp = ts,
-			.valid = true,
-		};
-	}
+	if (sof && !late)
+		fault |= vfe_pix_frame_start(vfe, diag_frm_cnt, ts);
 
 	/*
 	 * Parameter commit window: the end of a frame whose completions came
@@ -2508,8 +2535,9 @@ static void vfe_pix_frame_irq(struct vfe_device *vfe, bool sof, bool done,
 	 * mode) the SOF that follows them, early in the new frame, where stock
 	 * applies its CDM writes. The RUP then latches at the next SOF.
 	 */
-	param_end = ((done || stats_done) && !st->pending_rings && !sof && !next) ||
-		    (sof && st->late_end);
+	param_end = ((done || stats_done) && !st->pending_rings &&
+		     (!sof || late) && !next) ||
+		    (sof && !late && st->late_end);
 	if (sof)
 		st->late_end = false;
 	spin_unlock_irqrestore(&vfe->output_lock, flags);
@@ -2520,7 +2548,7 @@ static void vfe_pix_frame_irq(struct vfe_device *vfe, bool sof, bool done,
 				    "VFE%u PIX: frame identity out of step (counter 0x%08x), capture stopped\n",
 				    vfe->id, diag_frm_cnt);
 	}
-	if (sync)
+	if (sof)
 		vfe_pix_frame_sync(line, sequence);
 	if (!fault)
 		vfe_params_irq(line, generation, sequence, ts,
