@@ -2171,7 +2171,7 @@ static struct icp_bps_test *icp_bps_test_init(struct kunit *test)
 		DEFINE_DMA_BUF_EXPORT_INFO(export);
 
 		t->image[i].iova = ICP_IMAGE_IOVA + SZ_128M + i * SZ_32M;
-		t->image[i].size = PAGE_ALIGN(icp_bps_image_size[i]);
+		t->image[i].size = PAGE_ALIGN(icp_bps_port_size(&icp_bps_mode_sm7125.port[i]));
 		export.ops = &icp_process_test_image_ops;
 		export.size = t->image[i].size;
 		export.flags = O_RDWR;
@@ -2180,7 +2180,8 @@ static struct icp_bps_test *icp_bps_test_init(struct kunit *test)
 		KUNIT_ASSERT_FALSE(test, IS_ERR(t->buf[i]));
 	}
 	KUNIT_ASSERT_EQ(test, icp_initialize(&t->ctx->icp), 0);
-	KUNIT_ASSERT_EQ(test, icp_bps_session_create(t->ctx->icp.dev, tmpl, &t->session), 0);
+	KUNIT_ASSERT_EQ(test, icp_bps_session_create(t->ctx->icp.dev, &icp_bps_mode_sm7125,
+						   tmpl, &t->session), 0);
 	return t;
 }
 
