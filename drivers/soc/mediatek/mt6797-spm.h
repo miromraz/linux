@@ -158,6 +158,7 @@ struct mt6797_spm {
 /* The one PCM is shared by every program loaded by this module. */
 extern struct mutex mt6797_spm_pcm_lock;
 
+u32 mt6797_spm_read(struct mt6797_spm *spm, unsigned int reg);
 int mt6797_spm_reset_pcm(struct mt6797_spm *spm);
 int mt6797_spm_im_addr(struct mt6797_spm *spm, dma_addr_t dma, size_t len,
 		       u32 *addr);
