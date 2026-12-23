@@ -534,8 +534,11 @@ static void stmfts_parse_events(struct stmfts_data *sdata)
 
 static void stmfts5_parse_events(struct stmfts_data *sdata)
 {
+	unsigned long reported = 0;
+
 	for (int i = 0; i < STMFTS_STACK_DEPTH; i++) {
 		u8 *event = &sdata->data[i * STMFTS_EVENT_SIZE];
+		u8 touch_id = (event[1] & STMFTS_MASK_TOUCH_ID) >> 4;
 
 		switch (event[0]) {
 		case STMFTS_EV_NO_EVENT:
@@ -552,6 +555,19 @@ static void stmfts5_parse_events(struct stmfts_data *sdata)
 		case STMFTS5_EV_DEBUG:
 			continue;
 
+		case STMFTS5_EV_MULTI_TOUCH_ENTER:
+		case STMFTS5_EV_MULTI_TOUCH_MOTION:
+		case STMFTS5_EV_MULTI_TOUCH_LEAVE:
+			/* A second event of a contact belongs to a later scan */
+			if (__test_and_set_bit(touch_id, &reported)) {
+				input_mt_sync_frame(sdata->input);
+				input_sync(sdata->input);
+				reported = BIT(touch_id);
+			}
+			break;
+		}
+
+		switch (event[0] & STMFTS5_MASK_EVENT_ID) {
 		case STMFTS5_EV_MULTI_TOUCH_ENTER:
 		case STMFTS5_EV_MULTI_TOUCH_MOTION:
 			stmfts5_report_contact_event(sdata, event);
