@@ -18,6 +18,7 @@
 #include <linux/of_platform.h>
 #include <linux/rpmsg.h>
 #include <linux/scatterlist.h>
+#include <linux/sizes.h>
 #include <linux/slab.h>
 #include <linux/firmware/qcom/qcom_scm.h>
 #include <uapi/misc/fastrpc.h>
@@ -130,6 +131,14 @@
 #define ROOT_PD		(0)
 #define USER_PD		(1)
 #define SENSORS_PD	(2)
+
+static unsigned int init_mem_mb;
+module_param(init_mem_mb, uint, 0644);
+MODULE_PARM_DESC(init_mem_mb, "minimum init memory of an unsigned PD in MiB, max 64 (0: driver default)");
+
+static bool dsp_mem_map = true;
+module_param(dsp_mem_map, bool, 0644);
+MODULE_PARM_DESC(dsp_mem_map, "send MEM_MAP to the DSP (N: return ENOTTY, like the vendor kernel)");
 
 #define miscdev_to_fdevice(d) container_of(d, struct fastrpc_device, miscdev)
 
@@ -1738,6 +1747,8 @@ static int fastrpc_init_create_process(struct fastrpc_user *fl,
 
 	memlen = ALIGN(max(INIT_FILELEN_MAX, (int)init.filelen * 4),
 		       1024 * 1024);
+	if (unsigned_module)
+		memlen = max_t(int, memlen, min(init_mem_mb, 64U) * SZ_1M);
 	err = fastrpc_buf_alloc(fl, fl->sctx->dev, memlen,
 				&imem);
 	if (err)
@@ -2493,6 +2504,10 @@ static long fastrpc_device_ioctl(struct file *file, unsigned int cmd,
 		err = fastrpc_req_munmap(fl, argp);
 		break;
 	case FASTRPC_IOCTL_MEM_MAP:
+		if (!dsp_mem_map) {
+			err = -ENOTTY;
+			break;
+		}
 		err = fastrpc_req_mem_map(fl, argp);
 		break;
 	case FASTRPC_IOCTL_MEM_UNMAP:
