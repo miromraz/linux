@@ -105,15 +105,21 @@ static void pix_ds_per_stream(struct kunit *test)
 	struct vfe_device *vfe = kunit_kzalloc(test, sizeof(*vfe), GFP_KERNEL);
 	struct camss *camss = kunit_kzalloc(test, sizeof(*camss), GFP_KERNEL);
 	void *regs = kunit_kzalloc(test, SZ_64K, GFP_KERNEL);
+	struct vfe_subdev_resources *res = kunit_kzalloc(test, sizeof(*res), GFP_KERNEL);
+	bool pix = camss_titan170_pix;
 	struct vfe_line *line;
 	unsigned int i;
 
+	KUNIT_ASSERT_NOT_NULL(test, res);
 	KUNIT_ASSERT_NOT_NULL(test, vfe);
 	KUNIT_ASSERT_NOT_NULL(test, camss);
 	KUNIT_ASSERT_NOT_NULL(test, regs);
 	kunit_activate_static_stub(test, vfe_pix_frame_alloc, pix_stub_alloc);
 	kunit_activate_static_stub(test, vfe_pix_frame_free, pix_stub_free);
 	kunit_activate_static_stub(test, vfe_pix_frame_to_device, pix_stub_sync);
+	res->has_pix = true;
+	camss_titan170_pix = true;
+	vfe->res = res;
 	vfe->camss = camss;
 	vfe->base = (void __iomem *)regs;
 	spin_lock_init(&vfe->output_lock);
@@ -131,6 +137,7 @@ static void pix_ds_per_stream(struct kunit *test)
 	pix_stream(test, vfe, 2000, 1128, 2000 * 1128 * 3 / 2, false);
 	/* one byte short of both planes: none */
 	pix_stream(test, vfe, 1440, 1080, 2557439, false);
+	camss_titan170_pix = pix;
 }
 
 static struct kunit_case pix_direct_cases[] = {
