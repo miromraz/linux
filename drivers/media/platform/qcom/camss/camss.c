@@ -4755,26 +4755,32 @@ void camss_disable_clocks(int nclocks, struct camss_clock *clock)
  */
 struct media_pad *camss_find_sensor_pad(struct media_entity *entity)
 {
+	struct media_link *link;
 	struct media_pad *pad;
 
-	while (1) {
+	do {
 		/*
-		 * Follow the enabled sink link rather than pads[0]: an
-		 * intermediate entity such as a video mux has several sink pads
-		 * and only the one for the selected input is enabled, so keying
-		 * on pads[0] would miss the active sensor (and return NULL for
-		 * any input other than the first). For an entity with a single
-		 * sink pad this resolves to the same pad as before.
+		 * Follow the enabled link from another subdev rather than
+		 * pads[0] or the only enabled link: a video mux has several
+		 * sink pads and only the one of the selected input is enabled,
+		 * and a VFE PIX line is also fed by its parameters video node.
 		 */
-		pad = media_entity_remote_source_pad_unique(entity);
-		if (IS_ERR(pad) || !is_media_entity_v4l2_subdev(pad->entity))
+		pad = NULL;
+		for_each_media_entity_data_link(entity, link)
+			if (link->flags & MEDIA_LNK_FL_ENABLED &&
+			    link->sink->entity == entity &&
+			    is_media_entity_v4l2_subdev(link->source->entity)) {
+				pad = link->source;
+				break;
+			}
+
+		if (!pad)
 			return NULL;
 
 		entity = pad->entity;
+	} while (entity->function != MEDIA_ENT_F_CAM_SENSOR);
 
-		if (entity->function == MEDIA_ENT_F_CAM_SENSOR)
-			return pad;
-	}
+	return pad;
 }
 
 /**
