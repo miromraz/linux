@@ -274,12 +274,26 @@ static int qcom_qg_get_property(struct power_supply *psy,
 	return 0;
 }
 
+/* The properties need the battery information, so take it before they appear */
+static int qcom_qg_init(struct power_supply *psy)
+{
+	struct qcom_qg_chip *chip = power_supply_get_drvdata(psy);
+
+	if (!psy->battery_info)
+		return dev_err_probe(chip->dev, -ENODEV, "No battery info\n");
+
+	chip->batt_info = psy->battery_info;
+
+	return 0;
+}
+
 static struct power_supply_desc batt_psy_desc = {
 	.name = "qcom_qg",
 	.type = POWER_SUPPLY_TYPE_BATTERY,
 	.properties = qcom_qg_props,
 	.num_properties = ARRAY_SIZE(qcom_qg_props),
 	.get_property = qcom_qg_get_property,
+	.init = qcom_qg_init,
 	.external_power_changed = power_supply_changed,
 };
 
@@ -343,12 +357,6 @@ static int qcom_qg_probe(struct platform_device *pdev)
 	if (IS_ERR(chip->batt_psy))
 		return dev_err_probe(chip->dev, PTR_ERR(chip->batt_psy),
 				     "Failed to register power supply\n");
-
-	/* Battery info */
-	ret = power_supply_get_battery_info(chip->batt_psy, &chip->batt_info);
-	if (ret)
-		return dev_err_probe(chip->dev, ret,
-				     "Failed to get battery info\n");
 
 	platform_set_drvdata(pdev, chip);
 
