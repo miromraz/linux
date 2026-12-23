@@ -14,10 +14,12 @@
  *  Copyright (C) 2010, Lars-Peter Clausen <lars@metafoo.de>
  */
 
+#include <linux/cleanup.h>
 #include <linux/gpio/consumer.h>
 #include <linux/input.h>
 #include <linux/kernel.h>
 #include <linux/module.h>
+#include <linux/mutex.h>
 #include <linux/of.h>
 #include <linux/platform_device.h>
 #include <linux/property.h>
@@ -30,8 +32,10 @@ struct gpio_vibrator {
 	struct regulator *vcc;
 
 	struct work_struct play_work;
+	struct mutex lock;	/* protects the motor state and suspended */
 	bool running;
 	bool vcc_on;
+	bool suspended;
 };
 
 static int gpio_vibrator_start(struct gpio_vibrator *vibrator)
@@ -68,7 +72,9 @@ static void gpio_vibrator_play_work(struct work_struct *work)
 	struct gpio_vibrator *vibrator =
 		container_of(work, struct gpio_vibrator, play_work);
 
-	if (vibrator->running)
+	guard(mutex)(&vibrator->lock);
+
+	if (READ_ONCE(vibrator->running) && !vibrator->suspended)
 		gpio_vibrator_start(vibrator);
 	else
 		gpio_vibrator_stop(vibrator);
@@ -84,7 +90,7 @@ static int gpio_vibrator_play_effect(struct input_dev *dev, void *data,
 	if (!level)
 		level = effect->u.rumble.weak_magnitude;
 
-	vibrator->running = level;
+	WRITE_ONCE(vibrator->running, level);
 	schedule_work(&vibrator->play_work);
 
 	return 0;
@@ -95,8 +101,11 @@ static void gpio_vibrator_close(struct input_dev *input)
 	struct gpio_vibrator *vibrator = input_get_drvdata(input);
 
 	cancel_work_sync(&vibrator->play_work);
+
+	guard(mutex)(&vibrator->lock);
+
 	gpio_vibrator_stop(vibrator);
-	vibrator->running = false;
+	WRITE_ONCE(vibrator->running, false);
 }
 
 static int gpio_vibrator_probe(struct platform_device *pdev)
@@ -121,6 +130,10 @@ static int gpio_vibrator_probe(struct platform_device *pdev)
 	if (IS_ERR(vibrator->gpio))
 		return dev_err_probe(&pdev->dev, PTR_ERR(vibrator->gpio),
 				     "Failed to request main gpio\n");
+
+	err = devm_mutex_init(&pdev->dev, &vibrator->lock);
+	if (err)
+		return err;
 
 	INIT_WORK(&vibrator->play_work, gpio_vibrator_play_work);
 
@@ -154,9 +167,12 @@ static int gpio_vibrator_suspend(struct device *dev)
 	struct platform_device *pdev = to_platform_device(dev);
 	struct gpio_vibrator *vibrator = platform_get_drvdata(pdev);
 
-	cancel_work_sync(&vibrator->play_work);
-	if (vibrator->running)
+	scoped_guard(mutex, &vibrator->lock) {
+		vibrator->suspended = true;
 		gpio_vibrator_stop(vibrator);
+	}
+
+	cancel_work_sync(&vibrator->play_work);
 
 	return 0;
 }
@@ -166,7 +182,10 @@ static int gpio_vibrator_resume(struct device *dev)
 	struct platform_device *pdev = to_platform_device(dev);
 	struct gpio_vibrator *vibrator = platform_get_drvdata(pdev);
 
-	if (vibrator->running)
+	guard(mutex)(&vibrator->lock);
+
+	vibrator->suspended = false;
+	if (READ_ONCE(vibrator->running))
 		gpio_vibrator_start(vibrator);
 
 	return 0;
