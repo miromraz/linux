@@ -62,6 +62,24 @@
  */
 #define FUSB301_POLL_INTERVAL_MS	2000
 
+/*
+ * Time a partner gets to become the source in the sink trial, and to come back
+ * as a sink after it (USB Type-C tTryTimeout is 550 to 1100 ms).
+ */
+#define FUSB301_TRY_SNK_MS	700
+#define FUSB301_TRY_WAIT_MS	1000
+#define FUSB301_TRY_POLL_MS	250
+
+/*
+ * The controller has no Try.SNK setting. For a dual-role port that prefers to
+ * be a sink, the driver does it with the port mode.
+ */
+enum fusb301_try {
+	FUSB301_TRY_IDLE,	/* dual-role mode, no source role accepted */
+	FUSB301_TRY_SNK,	/* sink mode: during the trial, or kept after it */
+	FUSB301_TRY_WAIT_SRC,	/* dual-role mode, source role accepted */
+};
+
 struct fusb301 {
 	struct device *dev;
 	struct regmap *regmap;
@@ -77,6 +95,10 @@ struct fusb301 {
 	/* serialises status updates with a change of the port type */
 	struct mutex lock;
 	unsigned int last_state;
+	enum fusb301_try try_state;
+	unsigned long try_end;
+	unsigned int poll_ms;
+	bool suspend_sink;
 	struct delayed_work poll_work;
 	enum typec_pwr_opmode pwr_opmode;
 	unsigned int partner_type;
@@ -162,6 +184,106 @@ static unsigned int fusb301_mode_for_port_type(enum typec_port_type type)
 	case TYPEC_PORT_DRP:
 	default:
 		return FUSB301_MODE_DRP;
+	}
+}
+
+/* The trial needs the poll work for its timing. */
+static bool fusb301_prefers_sink(struct fusb301 *fusb)
+{
+	return fusb->irq <= 0 && fusb->cap.type == TYPEC_PORT_DRP &&
+	       fusb->cap.prefer_role == TYPEC_SINK;
+}
+
+static int fusb301_set_mode(struct fusb301 *fusb, enum typec_port_type type)
+{
+	return regmap_update_bits(fusb->regmap, FUSB301_REG_MODE,
+				  FUSB301_MODE_MASK,
+				  fusb301_mode_for_port_type(type));
+}
+
+/*
+ * Every change of the mode detaches the partner. A charger or a USB host that
+ * is attached already must not notice the driver, so leave a port that is the
+ * sink alone. The mode changes when this partner leaves.
+ */
+static int fusb301_init_mode(struct fusb301 *fusb)
+{
+	unsigned int mode, status, type;
+	int ret;
+
+	fusb->try_state = FUSB301_TRY_IDLE;
+
+	if (fusb301_prefers_sink(fusb)) {
+		ret = regmap_read(fusb->regmap, FUSB301_REG_MODE, &mode);
+		if (!ret)
+			ret = regmap_read(fusb->regmap, FUSB301_REG_STATUS, &status);
+		if (!ret)
+			ret = regmap_read(fusb->regmap, FUSB301_REG_TYPE, &type);
+		if (ret)
+			return ret;
+
+		if ((mode & FUSB301_MODE_MASK) == FUSB301_MODE_SINK &&
+		    (status & FUSB301_STATUS_ATTACH) &&
+		    (type & FUSB301_TYPE_SOURCE)) {
+			fusb->try_state = FUSB301_TRY_SNK;
+			fusb->try_end = jiffies;
+			return 0;
+		}
+	}
+
+	return fusb301_set_mode(fusb, fusb->cap.type);
+}
+
+/*
+ * Returns 1 while the role is not settled, 0 if the current state is to be
+ * reported, or a negative error.
+ */
+static int fusb301_try_sink(struct fusb301 *fusb, unsigned int status,
+			    unsigned int type)
+{
+	bool attached = status & FUSB301_STATUS_ATTACH;
+	bool as_source = attached && (type & FUSB301_TYPE_SINK);
+	int ret;
+
+	switch (fusb->try_state) {
+	case FUSB301_TRY_IDLE:
+		if (!as_source)
+			return 0;
+
+		/* Take the source role only if the partner cannot have it. */
+		ret = fusb301_set_mode(fusb, TYPEC_PORT_SNK);
+		if (ret)
+			return ret;
+		fusb->try_state = FUSB301_TRY_SNK;
+		fusb->try_end = jiffies + msecs_to_jiffies(FUSB301_TRY_SNK_MS);
+		return 1;
+	case FUSB301_TRY_SNK:
+		if (attached && !as_source)
+			return 0;
+
+		/* The trial goes on, unless the source has left again. */
+		if (!fusb->partner && time_before(jiffies, fusb->try_end))
+			return 1;
+
+		ret = fusb301_set_mode(fusb, TYPEC_PORT_DRP);
+		if (ret)
+			return ret;
+		if (fusb->partner) {
+			fusb->try_state = FUSB301_TRY_IDLE;
+			return 0;
+		}
+		fusb->try_state = FUSB301_TRY_WAIT_SRC;
+		fusb->try_end = jiffies + msecs_to_jiffies(FUSB301_TRY_WAIT_MS);
+		return 1;
+	case FUSB301_TRY_WAIT_SRC:
+	default:
+		if (attached)
+			return 0;
+		if (!fusb->partner && time_before(jiffies, fusb->try_end))
+			return 1;
+
+		fusb->try_state = FUSB301_TRY_IDLE;
+		return 0;
 	}
 }
 
@@ -283,13 +405,12 @@ static int fusb301_set_port_type(struct typec_port *port,
 
 	guard(mutex)(&fusb->lock);
 
-	ret = regmap_update_bits(fusb->regmap, FUSB301_REG_MODE,
-				 FUSB301_MODE_MASK,
-				 fusb301_mode_for_port_type(type));
+	ret = fusb301_set_mode(fusb, type);
 	if (ret)
 		return ret;
 
 	fusb->cap.type = type;
+	fusb->try_state = FUSB301_TRY_IDLE;
 	return 0;
 }
 
@@ -312,6 +433,7 @@ static int fusb301_update_status(struct fusb301 *fusb)
 	unsigned int status, type, partner_type, state;
 	enum typec_role pwr_role;
 	enum typec_data_role data_role;
+	bool vbus_on;
 	int ret, vbus_ret;
 
 	guard(mutex)(&fusb->lock);
@@ -323,6 +445,17 @@ static int fusb301_update_status(struct fusb301 *fusb)
 	ret = regmap_read(fusb->regmap, FUSB301_REG_TYPE, &type);
 	if (ret)
 		return ret;
+
+	if (fusb301_prefers_sink(fusb)) {
+		ret = fusb301_try_sink(fusb, status, type);
+		if (ret < 0)
+			return ret;
+
+		fusb->poll_ms = ret ? FUSB301_TRY_POLL_MS :
+				      FUSB301_POLL_INTERVAL_MS;
+		if (ret)
+			return 0;
+	}
 
 	/*
 	 * The class and the role switch send an event for every report, also
@@ -357,8 +490,15 @@ static int fusb301_update_status(struct fusb301 *fusb)
 	else
 		pwr_role = TYPEC_SINK;
 
-	/* Source VBUS only for a sink partner, never for an accessory. */
-	vbus_ret = fusb301_vbus_set(fusb, partner_type & FUSB301_TYPE_SINK);
+	/*
+	 * Source VBUS only for a sink partner, never for an accessory, and on
+	 * a dual-role port not against a hub that brings its own.
+	 */
+	vbus_on = partner_type & FUSB301_TYPE_SINK;
+	if (fusb->cap.type == TYPEC_PORT_DRP && !fusb->vbus_on &&
+	    (status & FUSB301_STATUS_VBUSOK))
+		vbus_on = false;
+	vbus_ret = vbus_on ? 0 : fusb301_vbus_set(fusb, false);
 
 	if (partner_type != fusb->partner_type) {
 		fusb301_unregister_partner(fusb);
@@ -390,6 +530,10 @@ static int fusb301_update_status(struct fusb301 *fusb)
 
 	typec_set_orientation(fusb->port, fusb301_orientation(status));
 	fusb->partner_type = partner_type;
+
+	/* last, so that the USB controller is told its role before */
+	if (vbus_on)
+		vbus_ret = fusb301_vbus_set(fusb, true);
 
 out:
 	/* a VBUS supply that failed to switch gets another try */
@@ -432,7 +576,7 @@ static void fusb301_poll_work(struct work_struct *work)
 				     "failed to update Type-C status: %d\n", ret);
 
 	queue_delayed_work(system_freezable_power_efficient_wq, &fusb->poll_work,
-			   msecs_to_jiffies(FUSB301_POLL_INTERVAL_MS));
+			   msecs_to_jiffies(fusb->poll_ms));
 }
 
 static const struct regmap_config fusb301_regmap_config = {
@@ -446,8 +590,7 @@ static int fusb301_hw_init(struct fusb301 *fusb)
 	unsigned int control;
 	int ret;
 
-	ret = regmap_write(fusb->regmap, FUSB301_REG_MODE,
-			   fusb301_mode_for_port_type(fusb->cap.type));
+	ret = fusb301_init_mode(fusb);
 	if (ret)
 		return ret;
 
@@ -484,6 +627,7 @@ static int fusb301_probe(struct i2c_client *client)
 
 	fusb->dev = dev;
 	fusb->last_state = UINT_MAX;
+	fusb->poll_ms = FUSB301_POLL_INTERVAL_MS;
 	ret = devm_mutex_init(dev, &fusb->lock);
 	if (ret)
 		return ret;
@@ -608,6 +752,39 @@ err_put_connector:
 	return ret;
 }
 
+/*
+ * The controller stays powered when the system is off or asleep, and nothing
+ * runs the sink trial then. Leave a port that prefers to be a sink as one, so
+ * that it can be charged by any source.
+ */
+static void fusb301_park(struct fusb301 *fusb)
+{
+	if (fusb301_prefers_sink(fusb) &&
+	    fusb301_set_mode(fusb, TYPEC_PORT_SNK))
+		dev_warn(fusb->dev, "failed to set the sink mode\n");
+}
+
+static int fusb301_suspend(struct device *dev)
+{
+	struct fusb301 *fusb = i2c_get_clientdata(to_i2c_client(dev));
+
+	/* The poll work is frozen. An attached partner keeps its role. */
+	fusb->suspend_sink = !fusb->partner && fusb301_prefers_sink(fusb);
+	if (fusb->suspend_sink)
+		fusb301_park(fusb);
+
+	return 0;
+}
+
+static int fusb301_resume(struct device *dev)
+{
+	struct fusb301 *fusb = i2c_get_clientdata(to_i2c_client(dev));
+
+	return fusb->suspend_sink ? fusb301_init_mode(fusb) : 0;
+}
+
+static DEFINE_SIMPLE_DEV_PM_OPS(fusb301_pm_ops, fusb301_suspend, fusb301_resume);
+
 static void fusb301_remove(struct i2c_client *client)
 {
 	struct fusb301 *fusb = i2c_get_clientdata(client);
@@ -617,6 +794,7 @@ static void fusb301_remove(struct i2c_client *client)
 	else
 		cancel_delayed_work_sync(&fusb->poll_work);
 	fusb301_vbus_set(fusb, false);
+	fusb301_park(fusb);
 	fusb301_unregister_partner(fusb);
 	typec_unregister_port(fusb->port);
 	usb_role_switch_set_role(fusb->role_sw, USB_ROLE_NONE);
@@ -637,6 +815,7 @@ static void fusb301_shutdown(struct i2c_client *client)
 	else
 		cancel_delayed_work_sync(&fusb->poll_work);
 	fusb301_vbus_set(fusb, false);
+	fusb301_park(fusb);
 }
 
 static const struct of_device_id fusb301_of_match[] = {
@@ -660,6 +839,7 @@ static struct i2c_driver fusb301_driver = {
 	.driver = {
 		.name = "fusb301",
 		.of_match_table = fusb301_of_match,
+		.pm = pm_sleep_ptr(&fusb301_pm_ops),
 	},
 	.id_table = fusb301_i2c_id,
 };
