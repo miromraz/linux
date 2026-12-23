@@ -1835,11 +1835,12 @@ skip_float_voltage:
 		return dev_err_probe(chip->dev, rc,
 				     "Couldn't write fast AICL rerun time");
 
-	/* Initialise charger state, which also starts the battery limits */
+	/* Initialise charger state */
 	if (chip->gen == SMB5 || chip->limit_ua)
 		enable_delayed_work(&chip->batt_limit_work);
 	enable_delayed_work(&chip->status_change_work);
 	schedule_delayed_work(&chip->status_change_work, 0);
+	schedule_delayed_work(&chip->batt_limit_work, 0);
 
 	return 0;
 }
