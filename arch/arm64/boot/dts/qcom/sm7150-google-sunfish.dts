@@ -1420,8 +1420,9 @@
 		data-role = "dual";
 		self-powered;
 
-		source-pdos = <PDO_FIXED(5000, 3000, PDO_FIXED_DUAL_ROLE |
-			       PDO_FIXED_USB_COMM | PDO_FIXED_DATA_SWAP)>;
+		source-pdos = <PDO_FIXED(5000, 900, PDO_FIXED_DUAL_ROLE |
+			       PDO_FIXED_SUSPEND | PDO_FIXED_USB_COMM |
+			       PDO_FIXED_DATA_SWAP)>;
 
 		/*
 		 * 9 V x 2 A is the 18 W stock charge rate, and it is not
@@ -1466,7 +1467,7 @@
 
 &pm6150_vbus {
 	regulator-min-microamp = <500000>;
-	regulator-max-microamp = <3000000>;
+	regulator-max-microamp = <1500000>;
 	status = "okay";
 };
 
