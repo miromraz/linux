@@ -1241,26 +1241,15 @@
 			/*
 			 * Buck A ("VPROC1") is the shared Vproc rail for both
 			 * Cortex-A53 clusters and the CCI, with VBUCKA_A as the
-			 * active vsel register. The minimum is the voltage the
-			 * CCI needs at its bootloader frequency (~630 MHz -> the
-			 * 676 MHz / 1.04 V SB OPP), so the rail is not pulled
-			 * below what the CCI needs when the clusters scale down -- the
-			 * CCI is now a devfreq consumer that otherwise holds buck A at
-			 * its own frequency's voltage. The maximum is
-			 * the vendor Vproc ceiling (MAX_VPROC_VOLT, 1.20 V): with
-			 * the on-SoC CPU SRAM LDO now wired as the Vsram supply,
-			 * the CPU and CCI drivers keep Vsram >= Vproc, so Vproc is
-			 * no longer capped at the fixed 1.10 V SRAM LDO and the
-			 * OPPs above 1.09 V become reachable. The bootloader leaves
-			 * this rail at 1.00 V while the big cluster runs 1274 MHz
-			 * and the CCI 630 MHz, which is under-volted for the SB
-			 * bin; because both the minimum and maximum are set, the
-			 * regulator core raises the rail to the 1.04 V floor when
-			 * it registers, before any frequency change, and never
-			 * below. The 1.04 V floor is safe for the FY/M/SB bins; an
-			 * L-bin part needs 1.09 V for the CCI, which on that bin is
-			 * held by the pinned 1.09 V L-bin cluster OPPs rather than
-			 * by CCI devfreq. The
+			 * active vsel register. The minimum is the voltage at
+			 * which the bootloader leaves the rail and which the
+			 * voltage detectors (svs) are calibrated at. All three
+			 * users ask for the voltage of their own frequency, so
+			 * the highest one wins. This needs the CCI devfreq
+			 * driver: the bootloader runs the CCI at 630 MHz, which
+			 * takes 1.04 V, and without the driver nobody asks for
+			 * that. The maximum is the vendor Vproc ceiling
+			 * (MAX_VPROC_VOLT, 1.20 V). The
 			 * ramp delay is set so the regulator core waits at least
 			 * the vendor's 25 us settle (MIN_PMIC_SETTLE_TIME) across
 			 * a 50 mV step (50000 uV / 25 us = 2000 uV/us); that is a
@@ -1270,7 +1259,7 @@
 			 */
 			da9214_bucka: BUCKA {
 				regulator-name = "vproc-little";
-				regulator-min-microvolt = <1040000>;
+				regulator-min-microvolt = <1000000>;
 				regulator-max-microvolt = <1200000>;
 				regulator-ramp-delay = <2000>;
 				regulator-allowed-modes = <DA9211_BUCK_MODE_SYNC
