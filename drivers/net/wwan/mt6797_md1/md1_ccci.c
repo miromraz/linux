@@ -32,8 +32,9 @@
 #define CCCI_HS_TIMEOUT_MAX	(120 * HZ)
 
 #define CCCI_FS_SLOTS		5
-#define CCCI_FS_OPEN		0	/* bits in fs_flags */
-#define CCCI_FS_RESET		1
+
+#define CCCI_SERVICE_OPEN	0	/* bits in the flags of a service */
+#define CCCI_SERVICE_RESET	1
 
 #define RPC_MAX_SLOT		2
 #define RPC_MAX_ARGS		6
@@ -59,6 +60,15 @@ static const struct {
 	{ 79, 81, 5, 5 },
 	{ 84, 86, 5, 5 },
 	{ 89, 91, 3, 3 },
+};
+
+static const struct {
+	const char *name;
+	u8 tx;			/* channel */
+	u8 txq;
+} ccci_services[CCCI_SERVICES] = {
+	[CCCI_FILES] = { "mt6797-md1-fs", CCCI_FS_TX, CCCI_PORT_QUEUE },
+	[CCCI_SPEECH] = { "mt6797-md1-speech", CCCI_SPEECH_TX, CCCI_CONTROL_QUEUE },
 };
 
 struct ccci_link {
@@ -132,13 +142,13 @@ struct sk_buff *ccci_wait_control(struct ccci *ccci)
 	struct sk_buff *skb;
 
 	do {
-		WRITE_ONCE(ccci->fs_active, false);
+		WRITE_ONCE(ccci->files_active, false);
 		wait_event_timeout(ccci->wait, !skb_queue_empty(&ccci->control),
 				   CCCI_HS_TIMEOUT);
 		skb = skb_dequeue(&ccci->control);
 		if (skb)
 			return skb;
-	} while (READ_ONCE(ccci->fs_active) && time_before(jiffies, end));
+	} while (READ_ONCE(ccci->files_active) && time_before(jiffies, end));
 
 	return ERR_PTR(-ETIMEDOUT);
 }
@@ -191,73 +201,92 @@ static const struct wwan_port_ops ccci_at_ops = {
 };
 
 /*
- * Files.  The modem keeps its calibration and settings in files on the host and
- * asks for them on this channel, one request or reply per read() or write().
- * The WWAN core has no port type for a service that the modem calls on the host,
- * and a modem manager must not probe it, so this is a misc device.
+ * Services.  The modem keeps its calibration and settings in files on the host
+ * and asks for them on one channel.  On another one the host switches the
+ * speech processing of a call.  Both take one packet per read() or write(), with
+ * its header.  The WWAN core has no port type for them, and a modem manager must
+ * not probe them, so they are misc devices.
  */
 
-static struct ccci *ccci_from_fs(struct file *file)
+static struct ccci_service *ccci_service(struct file *file)
 {
-	return container_of(file->private_data, struct ccci, fs);
+	return container_of(file->private_data, struct ccci_service, misc);
 }
 
-static void ccci_fs_rx(struct ccci *ccci, struct sk_buff *skb)
+static void ccci_service_rx(struct ccci *ccci, unsigned int id,
+			    struct sk_buff *skb)
 {
-	if (skb_queue_len(&ccci->fs_rx) >= CCCI_QLEN) {
-		dev_warn_ratelimited(ccci->dev, "file request dropped\n");
+	struct ccci_service *service = &ccci->service[id];
+
+	/* The modem reports speech events whether or not somebody listens. */
+	if (id == CCCI_SPEECH && !test_bit(CCCI_SERVICE_OPEN, &service->flags)) {
 		kfree_skb(skb);
 		return;
 	}
-	skb_queue_tail(&ccci->fs_rx, skb);
-	WRITE_ONCE(ccci->fs_active, true);
+	if (skb_queue_len(&service->rx) >= CCCI_QLEN) {
+		dev_warn_ratelimited(ccci->dev, "%s: packet dropped\n",
+				     ccci_services[id].name);
+		kfree_skb(skb);
+		return;
+	}
+	skb_queue_tail(&service->rx, skb);
+	if (id == CCCI_FILES)
+		WRITE_ONCE(ccci->files_active, true);
 	wake_up(&ccci->wait);
 }
 
-static int ccci_fs_open(struct inode *inode, struct file *file)
+static int ccci_service_open(struct inode *inode, struct file *file)
 {
-	struct ccci *ccci = ccci_from_fs(file);
+	struct ccci_service *service = ccci_service(file);
 
-	if (test_and_set_bit(CCCI_FS_OPEN, &ccci->fs_flags))
+	if (test_and_set_bit(CCCI_SERVICE_OPEN, &service->flags))
 		return -EBUSY;
-	clear_bit(CCCI_FS_RESET, &ccci->fs_flags);
+	clear_bit(CCCI_SERVICE_RESET, &service->flags);
 	return nonseekable_open(inode, file);
 }
 
-static int ccci_fs_release(struct inode *inode, struct file *file)
+static int ccci_service_release(struct inode *inode, struct file *file)
 {
-	clear_bit(CCCI_FS_OPEN, &ccci_from_fs(file)->fs_flags);
+	clear_bit(CCCI_SERVICE_OPEN, &ccci_service(file)->flags);
 	return 0;
 }
 
-static bool ccci_fs_readable(struct ccci *ccci)
+static bool ccci_service_readable(struct ccci_service *service)
 {
-	return !skb_queue_empty(&ccci->fs_rx) ||
-	       test_bit(CCCI_FS_RESET, &ccci->fs_flags);
+	return !skb_queue_empty(&service->rx) ||
+	       test_bit(CCCI_SERVICE_RESET, &service->flags);
 }
 
-/* A read of 0 bytes says that the modem stopped: its open files are gone. */
-static ssize_t ccci_fs_read(struct file *file, char __user *buf, size_t count,
-			    loff_t *ppos)
+static bool ccci_service_writable(struct ccci_service *service)
 {
-	struct ccci *ccci = ccci_from_fs(file);
+	unsigned int id = service - service->ccci->service;
+
+	return !test_bit(ccci_services[id].txq, &service->ccci->full);
+}
+
+/* A read of 0 bytes says that the modem stopped and forgot its state. */
+static ssize_t ccci_service_read(struct file *file, char __user *buf,
+				 size_t count, loff_t *ppos)
+{
+	struct ccci_service *service = ccci_service(file);
 	struct sk_buff *skb;
 	ssize_t ret;
 
 	for (;;) {
-		if (test_and_clear_bit(CCCI_FS_RESET, &ccci->fs_flags))
+		if (test_and_clear_bit(CCCI_SERVICE_RESET, &service->flags))
 			return 0;
-		skb = skb_dequeue(&ccci->fs_rx);
+		skb = skb_dequeue(&service->rx);
 		if (skb)
 			break;
 		if (file->f_flags & O_NONBLOCK)
 			return -EAGAIN;
-		ret = wait_event_interruptible(ccci->wait, ccci_fs_readable(ccci));
+		ret = wait_event_interruptible(service->ccci->wait,
+					       ccci_service_readable(service));
 		if (ret)
 			return ret;
 	}
 	if (count < skb->len) {
-		skb_queue_head(&ccci->fs_rx, skb);
+		skb_queue_head(&service->rx, skb);
 		return -EMSGSIZE;
 	}
 	ret = skb->len;
@@ -267,16 +296,21 @@ static ssize_t ccci_fs_read(struct file *file, char __user *buf, size_t count,
 	return ret;
 }
 
-static ssize_t ccci_fs_write(struct file *file, const char __user *buf,
-			     size_t count, loff_t *ppos)
+static ssize_t ccci_service_write(struct file *file, const char __user *buf,
+				  size_t count, loff_t *ppos)
 {
-	struct ccci *ccci = ccci_from_fs(file);
+	struct ccci_service *service = ccci_service(file);
+	struct ccci *ccci = service->ccci;
+	unsigned int id = service - ccci->service;
 	struct ccci_header *hdr;
 	struct sk_buff *skb;
 	int ret;
 
-	if (count < sizeof(*hdr) + 4 || count > CLDMA_BUF_SIZE)
+	if (count < sizeof(*hdr) || count > CLDMA_BUF_SIZE)
 		return -EINVAL;
+	/* The modem needs files to finish the handshake, but no speech. */
+	if (id != CCCI_FILES && !READ_ONCE(ccci->ready))
+		return -ENETDOWN;
 	skb = alloc_skb(count, GFP_KERNEL);
 	if (!skb)
 		return -ENOMEM;
@@ -284,54 +318,59 @@ static ssize_t ccci_fs_write(struct file *file, const char __user *buf,
 		ret = -EFAULT;
 		goto free;
 	}
-	/* Only the slot and the first word are the caller's. */
+	/* The channel and the sequence number are not the caller's. */
 	hdr = (struct ccci_header *)skb->data;
-	hdr->data[1] = cpu_to_le32(count);
-	hdr->channel = cpu_to_le16(CCCI_FS_TX);
-	if (le32_to_cpu(hdr->reserved) >= CCCI_FS_SLOTS) {
-		ret = -EINVAL;
-		goto free;
+	hdr->channel = cpu_to_le16(ccci_services[id].tx);
+	if (id == CCCI_FILES) {
+		hdr->data[1] = cpu_to_le32(count);
+		if (le32_to_cpu(hdr->reserved) >= CCCI_FS_SLOTS ||
+		    count < sizeof(*hdr) + 4) {
+			ret = -EINVAL;
+			goto free;
+		}
 	}
 
-	while ((ret = cldma_send(&ccci->cldma, CCCI_PORT_QUEUE, skb)) == -ENOSPC) {
+	while ((ret = cldma_send(&ccci->cldma, ccci_services[id].txq, skb)) ==
+	       -ENOSPC) {
 		if (file->f_flags & O_NONBLOCK) {
 			ret = -EAGAIN;
 			goto free;
 		}
 		ret = wait_event_interruptible(ccci->wait,
-					       !READ_ONCE(ccci->fs_full));
+					       ccci_service_writable(service));
 		if (ret)
 			goto free;
 	}
 	if (ret)
 		goto free;
-	WRITE_ONCE(ccci->fs_active, true);
+	if (id == CCCI_FILES)
+		WRITE_ONCE(ccci->files_active, true);
 	return count;
 free:
 	kfree_skb(skb);
 	return ret;
 }
 
-static __poll_t ccci_fs_poll(struct file *file, poll_table *wait)
+static __poll_t ccci_service_poll(struct file *file, poll_table *wait)
 {
-	struct ccci *ccci = ccci_from_fs(file);
+	struct ccci_service *service = ccci_service(file);
 	__poll_t mask = 0;
 
-	poll_wait(file, &ccci->wait, wait);
-	if (ccci_fs_readable(ccci))
+	poll_wait(file, &service->ccci->wait, wait);
+	if (ccci_service_readable(service))
 		mask |= EPOLLIN | EPOLLRDNORM;
-	if (!READ_ONCE(ccci->fs_full))
+	if (ccci_service_writable(service))
 		mask |= EPOLLOUT | EPOLLWRNORM;
 	return mask;
 }
 
-static const struct file_operations ccci_fs_fops = {
+static const struct file_operations ccci_service_fops = {
 	.owner = THIS_MODULE,
-	.open = ccci_fs_open,
-	.release = ccci_fs_release,
-	.read = ccci_fs_read,
-	.write = ccci_fs_write,
-	.poll = ccci_fs_poll,
+	.open = ccci_service_open,
+	.release = ccci_service_release,
+	.read = ccci_service_read,
+	.write = ccci_service_write,
+	.poll = ccci_service_poll,
 };
 
 /* Remote procedure calls */
@@ -592,13 +631,14 @@ static void ccci_tx_flow(void *ctx, unsigned int q, bool on)
 	struct net_device *dev;
 	unsigned int i;
 
+	assign_bit(q, &ccci->full, !on);
+	if (on)
+		wake_up(&ccci->wait);
+
 	if (q == CCCI_PORT_QUEUE) {
 		/* Pairs with ccci_ready(). */
 		struct wwan_port *at = smp_load_acquire(&ccci->at);
 
-		WRITE_ONCE(ccci->fs_full, !on);
-		if (on)
-			wake_up(&ccci->wait);
 		if (at && on)
 			wwan_port_txon(at);
 		else if (at)
@@ -636,7 +676,10 @@ static void ccci_rx(void *ctx, struct sk_buff *skb, struct napi_struct *napi)
 		ccci_control_rx(ccci, skb);
 		return;
 	case CCCI_FS_RX:
-		ccci_fs_rx(ccci, skb);
+		ccci_service_rx(ccci, CCCI_FILES, skb);
+		return;
+	case CCCI_SPEECH_RX:
+		ccci_service_rx(ccci, CCCI_SPEECH, skb);
 		return;
 	case CCCI_RPC_RX:
 		ccci_rpc_rx(ccci, skb);
@@ -652,7 +695,7 @@ static void ccci_rx(void *ctx, struct sk_buff *skb, struct napi_struct *napi)
 	default:
 		if (ccci_net_rx(ccci, channel, skb, napi))
 			return;
-		/* Logs, IMS, speech, ...: nothing here listens to them. */
+		/* Logs, IMS, ...: nothing here listens to them. */
 		dev_dbg(ccci->dev, "packet on channel %u dropped\n", channel);
 		break;
 	}
@@ -674,7 +717,7 @@ static const struct cldma_ops ccci_cldma_ops = {
 int ccci_start(struct ccci *ccci)
 {
 	ccci->ready = false;
-	ccci->fs_full = false;
+	ccci->full = 0;
 	memset(ccci->tx_seq, 0, sizeof(ccci->tx_seq));
 	return cldma_start(&ccci->cldma);
 }
@@ -717,7 +760,9 @@ int ccci_ready(struct ccci *ccci)
 int ccci_stop(struct ccci *ccci)
 {
 	int ret = cldma_stop(&ccci->cldma);
+	unsigned int i;
 
+	WRITE_ONCE(ccci->ready, false);
 	if (ccci->at)
 		wwan_remove_port(ccci->at);
 	ccci->at = NULL;
@@ -725,18 +770,38 @@ int ccci_stop(struct ccci *ccci)
 		wwan_unregister_ops(ccci->dev);
 	ccci->wwan = false;
 	skb_queue_purge(&ccci->control);
-	skb_queue_purge(&ccci->fs_rx);
-	WRITE_ONCE(ccci->fs_full, false);
-	set_bit(CCCI_FS_RESET, &ccci->fs_flags);
+	ccci->full = 0;
+	for (i = 0; i < CCCI_SERVICES; i++) {
+		skb_queue_purge(&ccci->service[i].rx);
+		set_bit(CCCI_SERVICE_RESET, &ccci->service[i].flags);
+	}
 	wake_up(&ccci->wait);
 	return ret;
 }
 
-static void ccci_fs_deregister(void *data)
+static void ccci_service_deregister(void *data)
 {
-	struct ccci *ccci = data;
+	struct ccci_service *service = data;
 
-	misc_deregister(&ccci->fs);
+	misc_deregister(&service->misc);
+}
+
+static int ccci_service_register(struct ccci *ccci, unsigned int id)
+{
+	struct ccci_service *service = &ccci->service[id];
+	int ret;
+
+	service->ccci = ccci;
+	service->misc.minor = MISC_DYNAMIC_MINOR;
+	service->misc.name = ccci_services[id].name;
+	service->misc.fops = &ccci_service_fops;
+	service->misc.parent = ccci->dev;
+	service->misc.mode = 0600;
+	ret = misc_register(&service->misc);
+	if (ret)
+		return ret;
+	return devm_add_action_or_reset(ccci->dev, ccci_service_deregister,
+					service);
 }
 
 /**
@@ -747,10 +812,12 @@ static void ccci_fs_deregister(void *data)
  */
 int ccci_init(struct ccci *ccci)
 {
+	unsigned int i;
 	int ret;
 
 	skb_queue_head_init(&ccci->control);
-	skb_queue_head_init(&ccci->fs_rx);
+	for (i = 0; i < CCCI_SERVICES; i++)
+		skb_queue_head_init(&ccci->service[i].rx);
 	init_waitqueue_head(&ccci->wait);
 	ccci->cldma.dev = ccci->dev;
 	ccci->cldma.ops = &ccci_cldma_ops;
@@ -759,13 +826,10 @@ int ccci_init(struct ccci *ccci)
 	if (ret)
 		return ret;
 
-	ccci->fs.minor = MISC_DYNAMIC_MINOR;
-	ccci->fs.name = "mt6797-md1-fs";
-	ccci->fs.fops = &ccci_fs_fops;
-	ccci->fs.parent = ccci->dev;
-	ccci->fs.mode = 0600;
-	ret = misc_register(&ccci->fs);
-	if (ret)
-		return ret;
-	return devm_add_action_or_reset(ccci->dev, ccci_fs_deregister, ccci);
+	for (i = 0; i < CCCI_SERVICES; i++) {
+		ret = ccci_service_register(ccci, i);
+		if (ret)
+			return ret;
+	}
+	return 0;
 }
