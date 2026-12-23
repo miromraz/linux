@@ -548,6 +548,42 @@ static int vdec_subscribe_event(struct v4l2_fh *fh,
 	}
 }
 
+static int vdec_pm_get(struct venus_inst *inst)
+{
+	struct venus_core *core = inst->core;
+	struct device *dev = core->dev_dec;
+	int ret;
+
+	mutex_lock(&core->pm_lock);
+	ret = pm_runtime_resume_and_get(dev);
+	mutex_unlock(&core->pm_lock);
+
+	return ret;
+}
+
+static int vdec_pm_put(struct venus_inst *inst, bool autosuspend)
+{
+	struct venus_core *core = inst->core;
+	struct device *dev = core->dev_dec;
+	int ret;
+
+	mutex_lock(&core->pm_lock);
+
+	if (autosuspend)
+		ret = pm_runtime_put_autosuspend(dev);
+	else
+		ret = pm_runtime_put_sync(dev);
+
+	mutex_unlock(&core->pm_lock);
+
+	return ret < 0 ? ret : 0;
+}
+
+static void vdec_pm_touch(struct venus_inst *inst)
+{
+	pm_runtime_mark_last_busy(inst->core->dev_dec);
+}
+
 static int
 vdec_decoder_cmd(struct file *file, void *fh, struct v4l2_decoder_cmd *cmd)
 {
@@ -557,6 +593,10 @@ vdec_decoder_cmd(struct file *file, void *fh, struct v4l2_decoder_cmd *cmd)
 	int ret;
 
 	ret = v4l2_m2m_ioctl_try_decoder_cmd(file, fh, cmd);
+	if (ret)
+		return ret;
+
+	ret = vdec_pm_get(inst);
 	if (ret)
 		return ret;
 
@@ -626,6 +666,7 @@ vdec_decoder_cmd(struct file *file, void *fh, struct v4l2_decoder_cmd *cmd)
 
 unlock:
 	mutex_unlock(&inst->lock);
+	vdec_pm_put(inst, true);
 	return ret;
 }
 
@@ -656,42 +697,6 @@ static const struct v4l2_ioctl_ops vdec_ioctl_ops = {
 	.vidioc_try_decoder_cmd = v4l2_m2m_ioctl_try_decoder_cmd,
 	.vidioc_decoder_cmd = vdec_decoder_cmd,
 };
-
-static int vdec_pm_get(struct venus_inst *inst)
-{
-	struct venus_core *core = inst->core;
-	struct device *dev = core->dev_dec;
-	int ret;
-
-	mutex_lock(&core->pm_lock);
-	ret = pm_runtime_resume_and_get(dev);
-	mutex_unlock(&core->pm_lock);
-
-	return ret;
-}
-
-static int vdec_pm_put(struct venus_inst *inst, bool autosuspend)
-{
-	struct venus_core *core = inst->core;
-	struct device *dev = core->dev_dec;
-	int ret;
-
-	mutex_lock(&core->pm_lock);
-
-	if (autosuspend)
-		ret = pm_runtime_put_autosuspend(dev);
-	else
-		ret = pm_runtime_put_sync(dev);
-
-	mutex_unlock(&core->pm_lock);
-
-	return ret < 0 ? ret : 0;
-}
-
-static void vdec_pm_touch(struct venus_inst *inst)
-{
-	pm_runtime_mark_last_busy(inst->core->dev_dec);
-}
 
 static int vdec_set_properties(struct venus_inst *inst)
 {
