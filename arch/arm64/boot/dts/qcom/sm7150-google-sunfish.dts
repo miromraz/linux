@@ -418,7 +418,9 @@
 				"AMIC2", "MIC BIAS2",
 				"TX SWR_ADC2", "ADC2_OUTPUT",
 				"DMIC1L", "vdd-mic1",
-				"DMIC2L", "vdd-mic2";
+				"DMIC2L", "vdd-mic2",
+				"DSP Capture", "vdd-mic1",
+				"DSP Capture", "vdd-mic2";
 
 		vdd-mic1-supply = <&vreg_mic1>;
 		vdd-mic2-supply = <&vreg_mic2>;
@@ -504,6 +506,13 @@
 			};
 			platform {
 				sound-dai = <&q6routing>;
+			};
+		};
+
+		hotword-dai-link {
+			link-name = "Hotword Capture";
+			cpu {
+				sound-dai = <&codec_dsp 0>;
 			};
 		};
 	};
@@ -2062,7 +2071,19 @@
 &spi0 {
 	status = "okay";
 
-	/* realtek,rt5514 codec@0 */
+	/* DSP of the microphone codec at i2c2 0x57 */
+	codec_dsp: codec@0 {
+		compatible = "realtek,rt5514p";
+		reg = <0>;
+		spi-max-frequency = <20000000>;
+		spi-cpol;
+		spi-cpha;
+		interrupts-extended = <&tlmm 58 IRQ_TYPE_EDGE_RISING>;
+		pinctrl-0 = <&codec_dsp_irq>;
+		pinctrl-names = "default";
+		wakeup-source;
+		#sound-dai-cells = <1>;
+	};
 };
 
 &spi1 {
@@ -2147,6 +2168,13 @@
 			drive-strength = <2>;
 			bias-disable;
 		};
+	};
+
+	codec_dsp_irq: codec-dsp-irq-state {
+		pins = "gpio58";
+		function = "gpio";
+		drive-strength = <2>;
+		bias-pull-down;
 	};
 
 	fp_irq_default: fp-irq-default-state {

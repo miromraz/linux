@@ -54,6 +54,7 @@
 #include <linux/gpio/consumer.h>
 #include <linux/i2c.h>
 #include <linux/input.h>
+#include <linux/minmax.h>
 #include <linux/module.h>
 #include <linux/mutex.h>
 #include <linux/property.h>
@@ -93,7 +94,8 @@
 #define   DRV2624_BEMF_GAIN_MASK	GENMASK(1, 0)
 #define DRV2624_REG_DRIVE_TIME		0x27
 #define DRV2624_REG_BLANKING_IDISS	0x28
-#define DRV2624_REG_ZC_DET_TIME		0x29
+#define DRV2624_REG_SAMPLE_TIME		0x29	/* SAMPLE_TIME[3:2], ZC_DET_TIME[1:0] */
+#define   DRV2624_ZC_DET_TIME_MASK	GENMASK(1, 0)
 #define DRV2624_REG_LRA_WAVE_SHAPE	0x2C
 #define   DRV2624_LRA_WAVE_SINE		BIT(0)
 #define DRV2624_REG_OL_LRA_PERIOD_H	0x2E
@@ -219,6 +221,8 @@ struct drv2624_data {
 	u8 gain;		/* DIG_MEM_GAIN value currently programmed */
 	bool parked;		/* chip is in Waveform Sequencer park state */
 	bool rtp_wave;		/* chip has RTP square wave + RTP period loaded */
+	bool active;		/* an effect is playing */
+	unsigned long stopped;	/* bit 0: play(0) since the last worker run */
 };
 
 static const struct regmap_config drv2624_regmap_config = {
@@ -255,6 +259,19 @@ static int drv2624_park_seq(struct drv2624_data *h, u8 effect_id)
 		return error;
 	return regmap_update_bits(h->regmap, DRV2624_REG_MODE,
 				  DRV2624_MODE_MASK, DRV2624_MODE_RAM_WAVE_SEQ);
+}
+
+/*
+ * The chip clears GO by itself once playback and the automatic brake after
+ * it have ended. Changing the mode or a drive parameter before that sends
+ * it straight to standby, which cuts the brake off.
+ */
+static int drv2624_wait_idle(struct drv2624_data *h)
+{
+	unsigned int val;
+
+	return regmap_read_poll_timeout(h->regmap, DRV2624_REG_GO, val,
+					!(val & DRV2624_GO_BIT), 1000, 100000);
 }
 
 /* Write the 10-bit OL_LRA_PERIOD (bits [9:8] in PERIOD_H, [7:0] in PERIOD_L). */
@@ -313,6 +330,7 @@ static void drv2624_worker(struct work_struct *work)
 {
 	struct drv2624_data *h = container_of(work, struct drv2624_data, work);
 	struct device *dev = &h->client->dev;
+	bool stopped;
 	u8 mag, gain;
 	int error;
 
@@ -322,9 +340,11 @@ static void drv2624_worker(struct work_struct *work)
 	if (h->suspended)
 		return;
 
+	/* A stop and the next start can meet in one run. */
+	stopped = test_and_clear_bit(0, &h->stopped);
 	mag = h->magnitude;
 
-	if (!mag) {
+	if (!mag || (stopped && h->active)) {
 		/*
 		 * Stop, brake and re-park so the next tap fires a click. Drop a
 		 * handover still armed from this effect so it cannot fire
@@ -334,9 +354,15 @@ static void drv2624_worker(struct work_struct *work)
 		 * this lock and rechecks the magnitude when it finally runs.
 		 */
 		cancel_delayed_work(&h->handover);
-		error = regmap_write(h->regmap, DRV2624_REG_GO, 0);
+		if (!h->parked) {
+			error = regmap_write(h->regmap, DRV2624_REG_GO, 0);
+			if (error)
+				dev_err(dev, "GO clear failed: %d\n", error);
+		}
+		error = drv2624_wait_idle(h);
 		if (error)
-			dev_err(dev, "GO clear failed: %d\n", error);
+			dev_err(dev, "stop failed: %d\n", error);
+		h->active = false;
 		/*
 		 * If the RTP path swapped in the square wave + RTP period,
 		 * restore the click's sine wave + open-loop period so the next
@@ -354,6 +380,20 @@ static void drv2624_worker(struct work_struct *work)
 			dev_err(dev, "re-park failed: %d\n", error);
 		else
 			h->parked = true;
+		if (!mag)
+			return;
+	}
+
+	/*
+	 * ff-memless also calls play() for each envelope step and gain change.
+	 * Those only change the level, they are not new clicks.
+	 */
+	if (h->active) {
+		if (!h->parked) {
+			error = regmap_write(h->regmap, DRV2624_REG_RTP_INPUT, mag);
+			if (error)
+				dev_err(dev, "RTP_INPUT write failed: %d\n", error);
+		}
 		return;
 	}
 
@@ -410,6 +450,8 @@ static void drv2624_worker(struct work_struct *work)
 		return;
 	}
 
+	h->active = true;
+
 	/* (d) if the effect outlives the click, hand over to RTP. */
 	mod_delayed_work(system_dfl_wq, &h->handover,
 			 msecs_to_jiffies(DRV2624_CLICK_TO_RTP_MS));
@@ -437,6 +479,10 @@ static void drv2624_handover(struct work_struct *work)
 	mag = h->magnitude;
 	if (!mag)
 		return;
+
+	error = drv2624_wait_idle(h);
+	if (error)
+		dev_err(dev, "click did not end: %d\n", error);
 
 	/*
 	 * Stock drives the long RTP buzz with a square wave at the RTP
@@ -480,11 +526,12 @@ static int drv2624_play(struct input_dev *input, void *data,
 	struct drv2624_data *h = input_get_drvdata(input);
 	u16 mag;
 
-	mag = effect->u.rumble.strong_magnitude;
-	if (!mag)
-		mag = effect->u.rumble.weak_magnitude;
+	mag = max(effect->u.rumble.strong_magnitude,
+		  effect->u.rumble.weak_magnitude);
 
 	h->magnitude = mag >> 9;	/* u16 → 0..0x7F RTP range */
+	if (!h->magnitude)
+		set_bit(0, &h->stopped);
 
 	schedule_work(&h->work);
 	return 0;
@@ -498,6 +545,8 @@ static void drv2624_close(struct input_dev *input)
 	cancel_delayed_work_sync(&h->handover);
 	/* Stop any active playback by clearing GO (datasheet Table 8-15). */
 	regmap_write(h->regmap, DRV2624_REG_GO, 0);
+	drv2624_wait_idle(h);
+	h->active = false;
 	if (!drv2624_park_seq(h, DRV2624_ROM_EFFECT_CLICK))
 		h->parked = true;
 }
@@ -682,7 +731,8 @@ static int drv2624_hw_init(struct drv2624_data *h)
 	error = regmap_write(h->regmap, DRV2624_REG_BLANKING_IDISS, 0x22);
 	if (error)
 		return error;
-	error = regmap_write(h->regmap, DRV2624_REG_ZC_DET_TIME, 0x00);
+	error = regmap_update_bits(h->regmap, DRV2624_REG_SAMPLE_TIME,
+				   DRV2624_ZC_DET_TIME_MASK, 0);
 	if (error)
 		return error;
 
@@ -706,6 +756,7 @@ static int drv2624_hw_init(struct drv2624_data *h)
 	}
 	/* Init leaves the click's sine wave + period programmed. */
 	h->rtp_wave = false;
+	h->active = false;
 
 	/* Build and upload the waveform library to chip RAM. */
 	error = drv2624_upload_rom(h);
@@ -822,7 +873,7 @@ static int drv2624_probe(struct i2c_client *client)
 		goto err_disable_vdd;
 	}
 	if (h->enable_gpio)
-		usleep_range(250, 500);	/* datasheet: wait 250us after EN high */
+		usleep_range(1000, 2000);	/* t(on) */
 
 	h->regmap = devm_regmap_init_i2c(client, &drv2624_regmap_config);
 	if (IS_ERR(h->regmap)) {
@@ -847,6 +898,8 @@ static int drv2624_probe(struct i2c_client *client)
 	}
 
 	h->input_dev->name = "drv2624:haptics";
+	h->input_dev->id.bustype = BUS_I2C;
+	h->input_dev->dev.parent = dev;
 	h->input_dev->close = drv2624_close;
 	input_set_drvdata(h->input_dev, h);
 	input_set_capability(h->input_dev, EV_FF, FF_RUMBLE);
@@ -936,7 +989,7 @@ static int drv2624_resume(struct device *dev)
 	}
 	if (h->enable_gpio) {
 		gpiod_set_value_cansleep(h->enable_gpio, 1);
-		usleep_range(250, 500);
+		usleep_range(1000, 2000);	/* t(on) */
 	}
 
 	/*
