@@ -2201,26 +2201,26 @@ static void pix_test_bg_registers_and_lifetime(struct kunit *test)
 	vfe170_awbbg = true;
 	vfe170_bhist = true;
 	KUNIT_ASSERT_EQ(test, pix_start(t, pix_line(t)), 0);
-	KUNIT_EXPECT_EQ(test, pix_ring2(t)->size, (size_t)77824);
+	KUNIT_EXPECT_EQ(test, pix_ring2(t)->size, (size_t)151552);
 	KUNIT_EXPECT_EQ(test, pix_reg(t, VFE_BUS_COMP_MASK(1)), BIT(15) | BIT(16));
 	KUNIT_EXPECT_EQ(test, pix_reg(t, VFE_MODULE_STATS_EN), BIT(3) | BIT(4));
 	KUNIT_EXPECT_EQ(test, pix_reg(t, VFE_BUS_WM_CFG(15)), 3);
 	KUNIT_EXPECT_EQ(test, pix_reg(t, VFE_BUS_WM_IMAGE_ADDR(15)), PIX_TEST_DMA(5) + 4096);
-	KUNIT_EXPECT_EQ(test, pix_reg(t, VFE_BUS_WM_FRAME_INC(15)), 73728);
+	KUNIT_EXPECT_EQ(test, pix_reg(t, VFE_BUS_WM_FRAME_INC(15)), 147456);
 	KUNIT_EXPECT_EQ(test, pix_reg(t, 0xbc8), 40u | 36u << 16);
 	KUNIT_EXPECT_EQ(test, pix_reg(t, 0xbcc), 63u | 47u << 16);
 	KUNIT_EXPECT_EQ(test, pix_reg(t, 0xbd0), 29u | 21u << 16);
-	KUNIT_EXPECT_EQ(test, pix_reg(t, 0xbd4), 0x3fff3fffu);
-	KUNIT_EXPECT_EQ(test, pix_reg(t, 0xbd8), 0x3fff3fffu);
+	KUNIT_EXPECT_EQ(test, pix_reg(t, 0xbd4), 0x3eff3effu);
+	KUNIT_EXPECT_EQ(test, pix_reg(t, 0xbd8), 0x3eff3effu);
 	KUNIT_EXPECT_EQ(test, pix_reg(t, 0xbdc), 0);
 	KUNIT_EXPECT_EQ(test, pix_reg(t, 0xc14), 0);
-	KUNIT_EXPECT_EQ(test, pix_reg(t, 0xcb0), 0xffff00);
+	KUNIT_EXPECT_EQ(test, pix_reg(t, 0xcb0), 0xffff01);
 	t->ack_reset = false;
 	KUNIT_EXPECT_EQ(test, pix_stop(t, pix_line(t)), -ETIMEDOUT);
 	KUNIT_EXPECT_EQ(test, pix_reg(t, VFE_BUS_WM_CFG(15)), 0);
 	KUNIT_EXPECT_EQ(test, pix_reg(t, VFE_BUS_WM_CFG(16)), 0);
 	KUNIT_EXPECT_EQ(test, t->frees, 0);
-	KUNIT_EXPECT_EQ(test, t->vfe.quarantined, (size_t)4 * (PIX_TEST_SIZE + 77824));
+	KUNIT_EXPECT_EQ(test, t->vfe.quarantined, (size_t)4 * (PIX_TEST_SIZE + 151552));
 }
 
 /* The default with the BG statistics: 32x24 cells from the corner, as stock. */
@@ -2233,10 +2233,10 @@ static void pix_test_bg_tintless(struct kunit *test)
 	vfe170_bhist = true;
 	vfe170_tlbg = true;
 	KUNIT_ASSERT_EQ(test, pix_start(t, pix_line(t)), 0);
-	KUNIT_EXPECT_EQ(test, pix_ring2(t)->size, (size_t)77824 + 18432);
+	KUNIT_EXPECT_EQ(test, pix_ring2(t)->size, (size_t)151552 + 18432);
 	KUNIT_EXPECT_EQ(test, pix_reg(t, VFE_BUS_COMP_MASK(1)), BIT(13) | BIT(15) | BIT(16));
 	KUNIT_EXPECT_EQ(test, pix_reg(t, VFE_MODULE_STATS_EN), BIT(3) | BIT(4) | BIT(8));
-	KUNIT_EXPECT_EQ(test, pix_reg(t, VFE_BUS_WM_IMAGE_ADDR(13)), PIX_TEST_DMA(5) + 77824);
+	KUNIT_EXPECT_EQ(test, pix_reg(t, VFE_BUS_WM_IMAGE_ADDR(13)), PIX_TEST_DMA(5) + 151552);
 	KUNIT_EXPECT_EQ(test, pix_reg(t, 0xbac), 0);
 	KUNIT_EXPECT_EQ(test, pix_reg(t, 0xbb0), 31u | 23u << 16);
 	KUNIT_EXPECT_EQ(test, pix_reg(t, 0xbb4), (round_down(PIX_TEST_W / 32, 2) - 1) |
@@ -2365,18 +2365,19 @@ static void pix_test_bg_serialization(struct kunit *test)
 	struct vfe_pix_frame frame = {};
 	struct vfe_pix_ring ring = { .line = pix_line(t) };
 	struct vfe_bhist_buffer *dst;
-	struct camss_stats_awb_bg *bg;
+	struct camss_stats_awb_bg *bg, *sat;
 	u8 *src;
 	unsigned int i;
 
 	vfe170_awbbg = true;
+	vfe170_tlbg = true;
 	dst = kunit_kmalloc(test, vfe_stats_payload_size(), GFP_KERNEL);
 	src = kunit_kzalloc(test, vfe_stats_dma_size(), GFP_KERNEL);
 	KUNIT_ASSERT_NOT_NULL(test, dst);
 	KUNIT_ASSERT_NOT_NULL(test, src);
 	memset(dst, 0xa5, vfe_stats_payload_size());
 	for (i = 0; i < VFE_BG_REGIONS; i++) {
-		u8 *r = src + 4096 + i * 24;
+		u8 *r = src + 4096 + i * 48;
 
 		put_unaligned_le32(0xc0000000u | i, r);
 		put_unaligned_le32(0xc1000000u | i, r + 4);
@@ -2386,6 +2387,11 @@ static void pix_test_bg_serialization(struct kunit *test)
 		put_unaligned_le16(162, r + 18);
 		put_unaligned_le16(163, r + 20);
 		put_unaligned_le16(164, r + 22);
+		/* The saturated half of the region. */
+		put_unaligned_le32(0xc0000000u | 7 * i, r + 24);
+		put_unaligned_le32(0xc0000100u | i << 16, r + 36);
+		put_unaligned_le16(11, r + 40);
+		put_unaligned_le16(14, r + 46);
 	}
 	frame.cpu = src;
 	vfe_bg_capture_snapshot(&pix_line(t)->stats, VFE_BG_SOURCE_SC7180,
@@ -2397,25 +2403,48 @@ static void pix_test_bg_serialization(struct kunit *test)
 	KUNIT_ASSERT_EQ(test, vfe_bhist_copy(NULL, &ring, &frame, &buf), 0);
 	KUNIT_EXPECT_EQ(test, sizeof(struct camss_ife_bg_region_stats), (size_t)48);
 	KUNIT_EXPECT_EQ(test, sizeof(*bg), (size_t)48);
-	KUNIT_EXPECT_EQ(test, dst->data_size, 151608);
+	KUNIT_EXPECT_EQ(test, dst->data_size, 151608 + 36912 + 147504);
 	bg = (void *)(dst + 1);
 	KUNIT_EXPECT_EQ(test, bg->header.size, 147504);
 	KUNIT_EXPECT_EQ(test, bg->header.type, 0x8001);
 	KUNIT_EXPECT_EQ(test, bg->config_flags, 0);
 	KUNIT_EXPECT_EQ(test, bg->sample_bits, 14);
 	KUNIT_EXPECT_EQ(test, bg->mbus_code, MEDIA_BUS_FMT_SGRBG10_1X10);
-	KUNIT_EXPECT_EQ(test, bg->regions[3071].r_sum, 3071);
+	KUNIT_EXPECT_EQ(test, bg->regions[3071].r_sum, 8 * 3071);
 	KUNIT_EXPECT_EQ(test, bg->regions[3071].b_sum, 0x1000bff);
 	KUNIT_EXPECT_EQ(test, bg->regions[3071].gr_sum, 0x2000bff);
-	KUNIT_EXPECT_EQ(test, bg->regions[3071].gb_sum, 0x3000bff);
-	KUNIT_EXPECT_EQ(test, bg->regions[3071].r_cnt, 161);
+	KUNIT_EXPECT_EQ(test, bg->regions[3071].gb_sum, 0x3000bff + 0xbff0100);
+	KUNIT_EXPECT_EQ(test, bg->regions[3071].r_cnt, 161 + 11);
 	KUNIT_EXPECT_EQ(test, bg->regions[3071].b_cnt, 162);
 	KUNIT_EXPECT_EQ(test, bg->regions[3071].gr_cnt, 163);
-	KUNIT_EXPECT_EQ(test, bg->regions[3071].gb_cnt, 164);
+	KUNIT_EXPECT_EQ(test, bg->regions[3071].gb_cnt, 164 + 14);
+	KUNIT_EXPECT_EQ(test, bg->high[0], 0x3fff);
 	for (i = 0; i < VFE_BG_REGIONS; i++) {
 		KUNIT_EXPECT_EQ(test, bg->regions[i].sat_r_sum, 0);
 		KUNIT_EXPECT_EQ(test, bg->regions[i].sat_gb_cnt, 0);
 	}
+	/* The same grid again, as the hardware split it. */
+	sat = (void *)bg + bg->header.size;
+	KUNIT_EXPECT_EQ(test, sat->header.type, 0x8005);
+	sat = (void *)sat + sat->header.size;
+	KUNIT_EXPECT_EQ(test, sat->header.size, 147504);
+	KUNIT_EXPECT_EQ(test, sat->header.type, 0x8007);
+	KUNIT_EXPECT_EQ(test, sat->sample_bits, 14);
+	KUNIT_EXPECT_EQ(test, sat->high[0], 0x3eff);
+	KUNIT_EXPECT_EQ(test, sat->high[3], 0x3eff);
+	KUNIT_EXPECT_EQ(test, sat->columns, 64);
+	KUNIT_EXPECT_EQ(test, sat->region_width, bg->region_width);
+	KUNIT_EXPECT_EQ(test, sat->regions[3071].r_sum, 3071);
+	KUNIT_EXPECT_EQ(test, sat->regions[3071].gb_sum, 0x3000bff);
+	KUNIT_EXPECT_EQ(test, sat->regions[3071].r_cnt, 161);
+	KUNIT_EXPECT_EQ(test, sat->regions[3071].gb_cnt, 164);
+	KUNIT_EXPECT_EQ(test, sat->regions[3071].sat_r_sum, 7 * 3071);
+	KUNIT_EXPECT_EQ(test, sat->regions[3071].sat_b_sum, 0);
+	KUNIT_EXPECT_EQ(test, sat->regions[3071].sat_gb_sum, 0xbff0100);
+	KUNIT_EXPECT_EQ(test, sat->regions[3071].sat_r_cnt, 11);
+	KUNIT_EXPECT_EQ(test, sat->regions[3071].sat_gb_cnt, 14);
+	KUNIT_EXPECT_PTR_EQ(test, (void *)&sat->regions[VFE_BG_REGIONS],
+			    (void *)dst + vfe_stats_payload_size());
 	vfe_bg_capture_snapshot(&pix_line(t)->stats, VFE_BG_SOURCE_SC7180,
 				MEDIA_BUS_FMT_SRGGB10_1X10, PIX_TEST_W, PIX_TEST_H);
 	KUNIT_ASSERT_EQ(test, vfe_bhist_copy(NULL, &ring, &frame, &buf), 0);
