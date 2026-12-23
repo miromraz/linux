@@ -1,13 +1,23 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /*
  * IPE memory-to-memory video device: linear NV12 in, linear NV12 out, one
- * IPE frame per job in a session owned by the streaming context. The colour
- * stages (CST, CC, gamma LUT, CV, ASF, ANR, LTM and opt-in full-pass TF) are
- * set through private array controls in the integer layouts of struct icp_ipe_iq.
+ * IPE frame per job in a session owned by the streaming context. The stages
+ * (CST, LTM, CC, gamma LUT, 2D LUT, CV, chroma suppression, ASF, ANR, grain and
+ * opt-in full-pass TF) are set through private array controls, see
+ * include/uapi/linux/qcom-icp-ipe.h.
+ *
+ * A second, multi-planar device runs the stock multi-pass still: the output
+ * queue takes the BPS capture layout (V4L2_PIX_FMT_QCOM_BPS_PYR: NV12, DS4,
+ * DS16, DS64), capture is NV12, 4624x3468 only. Its stripes and the firmware
+ * settings the controls do not cover come from a private stock template.
+ *
+ * A third one, built the same way, runs the stock preview/video frame: NV12,
+ * DS4, DS16 in, temporal filter with a per-stream reference pyramid.
  */
 
 #include <linux/dma-buf.h>
 #include <linux/fcntl.h>
+#include <linux/firmware.h>
 #include <linux/module.h>
 #include <linux/slab.h>
 #include <linux/workqueue.h>
@@ -19,47 +29,35 @@
 #include <media/v4l2-mem2mem.h>
 #include <media/videobuf2-vmalloc.h>
 
+#include <linux/qcom-icp-bps.h>
+
 #include "icp.h"
 #include "icp-ipe.h"
 #include "icp-ipe-m2m.h"
 
 #define ICP_M2M_NAME		"qcom-icp-ipe"
+#define ICP_M2M_STILL_NAME	"qcom-icp-ipe-still"
+#define ICP_M2M_STILL_FW	"qcom/sm7125/a52q-ipe-still.bin"
+#define ICP_M2M_VIDEO_NAME	"qcom-icp-ipe-video"
+#define ICP_M2M_VIDEO_FW	"qcom/sm7125/a52q-ipe-video.bin"
+#define ICP_M2M_PLANES		(1 + ICP_IPE_NUM_DS)
 
-/* Local control IDs; no range is reserved upstream for this driver yet. */
-#define ICP_M2M_CID_BASE	(V4L2_CID_USER_BASE + 0x1300)
-#define ICP_M2M_CID_STAGES	(ICP_M2M_CID_BASE + 0)
-#define ICP_M2M_CID_CCM		(ICP_M2M_CID_BASE + 1)
-#define ICP_M2M_CID_CST		(ICP_M2M_CID_BASE + 2)
-#define ICP_M2M_CID_CV		(ICP_M2M_CID_BASE + 3)
-#define ICP_M2M_CID_GAMMA	(ICP_M2M_CID_BASE + 4)
-#define ICP_M2M_CID_ASF_PARAMS	(ICP_M2M_CID_BASE + 5)
-#define ICP_M2M_CID_ASF_REGS	(ICP_M2M_CID_BASE + 6)
-#define ICP_M2M_CID_ASF_LUT	(ICP_M2M_CID_BASE + 7)
-#define ICP_M2M_CID_ANR_PARAMS	(ICP_M2M_CID_BASE + 8)
-#define ICP_M2M_CID_ANR_REGS	(ICP_M2M_CID_BASE + 9)
-#define ICP_M2M_CID_LTM_PARAMS	(ICP_M2M_CID_BASE + 10)
-#define ICP_M2M_CID_LTM_LUTS	(ICP_M2M_CID_BASE + 11)
-#define ICP_M2M_CID_TF_PARAMS	(ICP_M2M_CID_BASE + 12)
-#define ICP_M2M_CID_TF_REGS	(ICP_M2M_CID_BASE + 13)
-#define ICP_M2M_CID_TF_REFINEMENT	(ICP_M2M_CID_BASE + 14)
-#define ICP_M2M_CID_TF_RESET	(ICP_M2M_CID_BASE + 15)
-#define ICP_M2M_CID_TF_ICA	(ICP_M2M_CID_BASE + 16)
-#define ICP_M2M_CID_INPUT_ICA	(ICP_M2M_CID_BASE + 17)
-
-/* Stage bits of the STAGES control. */
-#define ICP_M2M_STAGE_CCM	BIT(0)
-#define ICP_M2M_STAGE_CST	BIT(1)
-#define ICP_M2M_STAGE_CV	BIT(2)
-#define ICP_M2M_STAGE_GAMMA	BIT(3)
-#define ICP_M2M_STAGE_ASF	BIT(4)
-#define ICP_M2M_STAGE_ANR	BIT(5)
-#define ICP_M2M_STAGE_LTM	BIT(6)
-#define ICP_M2M_STAGE_TF	BIT(7)
+/* The planes of the BPS capture format after its NV12 one. */
+static const struct {
+	u32 bytesperline, sizeimage;
+} icp_m2m_ds_planes[ICP_IPE_NUM_DS] = {
+	{ 4800, ICP_IPE_STILL_DS4_SIZE },
+	{ 1344, ICP_IPE_STILL_DS16_SIZE },
+	{ 384, ICP_IPE_STILL_DS64_SIZE },
+}, icp_m2m_video_planes[] = {
+	{ 1536, ICP_IPE_VIDEO_DS4_SIZE },
+	{ 384, ICP_IPE_VIDEO_DS16_SIZE },
+};
 
 /* The stripe generator has profiles for these geometries only. */
 static const struct v4l2_frmsize_discrete icp_m2m_sizes[] = {
-	{ 128, 96 }, { 1920, 1080 }, { 2016, 1136 }, { 2016, 1512 },
-	{ 3264, 2448 }, { 4032, 3024 },
+	{ 128, 96 }, { 1280, 960 }, { 1440, 1080 }, { 1920, 1080 }, { 2016, 1136 },
+	{ 2016, 1512 }, { 3264, 2448 }, { 4032, 3024 }, { 4624, 3468 },
 };
 
 struct icp_ipe_m2m {
@@ -68,6 +66,11 @@ struct icp_ipe_m2m {
 	struct video_device vfd;
 	struct v4l2_m2m_dev *m2m_dev;
 	struct work_struct work;
+	/* mplane: a pyramid node, still or video. */
+	bool still, video;
+	/* Loaded by the first frame; one job at a time runs per device. */
+	struct icp_ipe_still *tmpl;
+	struct icp_ipe_video *video_tmpl;
 	/* Serializes the video node ioctls and both vb2 queues of every context. */
 	struct mutex lock;
 };
@@ -86,9 +89,14 @@ struct icp_m2m_ctx {
 	struct icp_ipe_iq job_iq;
 };
 
+static bool icp_m2m_mplane(const struct icp_ipe_m2m *m2m)
+{
+	return m2m->still || m2m->video;
+}
+
 struct icp_m2m_buffer {
 	struct v4l2_m2m_buffer m2m;
-	struct dma_buf *exported;
+	struct dma_buf *exported[ICP_M2M_PLANES];
 };
 
 static struct icp_m2m_ctx *icp_m2m_file2ctx(struct file *file)
@@ -96,7 +104,7 @@ static struct icp_m2m_ctx *icp_m2m_file2ctx(struct file *file)
 	return container_of(file_to_v4l2_fh(file), struct icp_m2m_ctx, fh);
 }
 
-/* NV12 at one stride for both queues: 32-byte aligned, width..ALIGN(width, 64). */
+/* NV12 at one stride for both queues: 16-byte aligned, width..ALIGN(width, 64). */
 static void icp_m2m_prepare_format(struct v4l2_pix_format *pix)
 {
 	const struct v4l2_frmsize_discrete *size;
@@ -108,7 +116,7 @@ static void icp_m2m_prepare_format(struct v4l2_pix_format *pix)
 	pix->width = size->width;
 	pix->height = size->height;
 	bpl = pix->bytesperline;
-	if (bpl < pix->width || bpl > ALIGN(pix->width, 64) || !IS_ALIGNED(bpl, 32))
+	if (bpl < pix->width || bpl > ALIGN(pix->width, 64) || !IS_ALIGNED(bpl, 16))
 		bpl = ALIGN(pix->width, 64);
 	pix->bytesperline = bpl;
 	pix->sizeimage = bpl * pix->height * 3 / 2;
@@ -186,6 +194,114 @@ static int icp_m2m_s_fmt_out(struct file *file, void *priv, struct v4l2_format *
 	return 0;
 }
 
+static unsigned int icp_m2m_planes(struct icp_m2m_ctx *ctx, enum v4l2_buf_type type)
+{
+	if (!icp_m2m_mplane(ctx->m2m) || !V4L2_TYPE_IS_OUTPUT(type))
+		return 1;
+	return ctx->m2m->video ? 1 + ARRAY_SIZE(icp_m2m_video_planes) : ICP_M2M_PLANES;
+}
+
+static u32 icp_m2m_plane_size(struct icp_m2m_ctx *ctx, unsigned int plane)
+{
+	if (!plane)
+		return ctx->fmt.sizeimage;
+	return ctx->m2m->video ? icp_m2m_video_planes[plane - 1].sizeimage :
+				 icp_m2m_ds_planes[plane - 1].sizeimage;
+}
+
+static int icp_m2m_still_querycap(struct file *file, void *priv, struct v4l2_capability *cap)
+{
+	icp_m2m_querycap(file, priv, cap);
+	strscpy(cap->card, icp_m2m_file2ctx(file)->m2m->video ? ICP_M2M_VIDEO_NAME :
+							      ICP_M2M_STILL_NAME,
+		sizeof(cap->card));
+	return 0;
+}
+
+static int icp_m2m_still_enum_fmt(struct file *file, void *priv, struct v4l2_fmtdesc *f)
+{
+	if (f->index)
+		return -EINVAL;
+	if (V4L2_TYPE_IS_OUTPUT(f->type)) {
+		f->pixelformat = V4L2_PIX_FMT_QCOM_BPS_PYR;
+		strscpy(f->description, "QCOM BPS NV12+PD10 pyramid",
+			sizeof(f->description));
+	} else {
+		f->pixelformat = V4L2_PIX_FMT_NV12;
+	}
+	return 0;
+}
+
+static int icp_m2m_still_enum_framesizes(struct file *file, void *priv,
+					 struct v4l2_frmsizeenum *fsize)
+{
+	struct icp_m2m_ctx *ctx = icp_m2m_file2ctx(file);
+
+	if ((fsize->pixel_format != V4L2_PIX_FMT_NV12 &&
+	     fsize->pixel_format != V4L2_PIX_FMT_QCOM_BPS_PYR) || fsize->index)
+		return -EINVAL;
+	fsize->type = V4L2_FRMSIZE_TYPE_DISCRETE;
+	fsize->discrete.width = ctx->fmt.width;
+	fsize->discrete.height = ctx->fmt.height;
+	return 0;
+}
+
+#define ICP_M2M_VIDEO_OUT_SIZE	(ICP_IPE_VIDEO_OUT_STRIDE * ICP_IPE_VIDEO_OUT_HEIGHT * 3 / 2)
+
+/* The mode is fixed: g/s/try_fmt of both queues return it. */
+static int icp_m2m_still_fmt(struct file *file, void *priv, struct v4l2_format *f)
+{
+	struct icp_m2m_ctx *ctx = icp_m2m_file2ctx(file);
+	struct v4l2_pix_format_mplane *pix = &f->fmt.pix_mp;
+	unsigned int i;
+
+	memset(pix, 0, sizeof(*pix));
+	pix->width = ctx->fmt.width;
+	pix->height = ctx->fmt.height;
+	pix->pixelformat = V4L2_TYPE_IS_OUTPUT(f->type) ? V4L2_PIX_FMT_QCOM_BPS_PYR :
+							  V4L2_PIX_FMT_NV12;
+	pix->field = V4L2_FIELD_NONE;
+	pix->colorspace = V4L2_COLORSPACE_JPEG;
+	pix->num_planes = icp_m2m_planes(ctx, f->type);
+	for (i = 0; i < pix->num_planes; i++) {
+		pix->plane_fmt[i].bytesperline = !i ? ctx->fmt.bytesperline :
+			ctx->m2m->video ? icp_m2m_video_planes[i - 1].bytesperline :
+					  icp_m2m_ds_planes[i - 1].bytesperline;
+		pix->plane_fmt[i].sizeimage = icp_m2m_plane_size(ctx, i);
+	}
+	if (ctx->m2m->video && !V4L2_TYPE_IS_OUTPUT(f->type)) {
+		pix->height = ICP_IPE_VIDEO_OUT_HEIGHT;
+		pix->plane_fmt[0].bytesperline = ICP_IPE_VIDEO_OUT_STRIDE;
+		pix->plane_fmt[0].sizeimage = ICP_M2M_VIDEO_OUT_SIZE;
+	}
+	return 0;
+}
+
+static const struct v4l2_ioctl_ops icp_m2m_still_ioctl_ops = {
+	.vidioc_querycap		= icp_m2m_still_querycap,
+	.vidioc_enum_framesizes		= icp_m2m_still_enum_framesizes,
+	.vidioc_enum_fmt_vid_cap	= icp_m2m_still_enum_fmt,
+	.vidioc_g_fmt_vid_cap_mplane	= icp_m2m_still_fmt,
+	.vidioc_try_fmt_vid_cap_mplane	= icp_m2m_still_fmt,
+	.vidioc_s_fmt_vid_cap_mplane	= icp_m2m_still_fmt,
+	.vidioc_enum_fmt_vid_out	= icp_m2m_still_enum_fmt,
+	.vidioc_g_fmt_vid_out_mplane	= icp_m2m_still_fmt,
+	.vidioc_try_fmt_vid_out_mplane	= icp_m2m_still_fmt,
+	.vidioc_s_fmt_vid_out_mplane	= icp_m2m_still_fmt,
+	.vidioc_reqbufs			= v4l2_m2m_ioctl_reqbufs,
+	.vidioc_querybuf		= v4l2_m2m_ioctl_querybuf,
+	.vidioc_qbuf			= v4l2_m2m_ioctl_qbuf,
+	.vidioc_dqbuf			= v4l2_m2m_ioctl_dqbuf,
+	.vidioc_prepare_buf		= v4l2_m2m_ioctl_prepare_buf,
+	.vidioc_create_bufs		= v4l2_m2m_ioctl_create_bufs,
+	.vidioc_expbuf			= v4l2_m2m_ioctl_expbuf,
+	.vidioc_streamon		= v4l2_m2m_ioctl_streamon,
+	.vidioc_streamoff		= v4l2_m2m_ioctl_streamoff,
+	.vidioc_log_status		= v4l2_ctrl_log_status,
+	.vidioc_subscribe_event		= v4l2_ctrl_subscribe_event,
+	.vidioc_unsubscribe_event	= v4l2_event_unsubscribe,
+};
+
 static const struct v4l2_ioctl_ops icp_m2m_ioctl_ops = {
 	.vidioc_querycap		= icp_m2m_querycap,
 	.vidioc_enum_framesizes		= icp_m2m_enum_framesizes,
@@ -211,13 +327,50 @@ static const struct v4l2_ioctl_ops icp_m2m_ioctl_ops = {
 	.vidioc_unsubscribe_event	= v4l2_event_unsubscribe,
 };
 
-static struct dma_buf *icp_m2m_dmabuf(struct vb2_v4l2_buffer *vbuf)
+/* The template is stock-derived and so is loaded at run time. */
+static void *icp_m2m_load(struct device *dev, const char *name, size_t size)
+{
+	const struct firmware *fw;
+	void *data;
+	int ret;
+
+	ret = request_firmware(&fw, name, dev);
+	if (ret)
+		return ERR_PTR(ret);
+	if (fw->size != size)
+		data = ERR_PTR(-EINVAL);
+	else
+		data = kmemdup(fw->data, size, GFP_KERNEL) ?: ERR_PTR(-ENOMEM);
+	release_firmware(fw);
+	return data;
+}
+
+static int icp_m2m_load_template(struct icp_ipe_m2m *m2m)
+{
+	void *data;
+
+	if (m2m->tmpl || m2m->video_tmpl)
+		return 0;
+	if (m2m->video)
+		data = icp_m2m_load(m2m->provider, ICP_M2M_VIDEO_FW, sizeof(*m2m->video_tmpl));
+	else
+		data = icp_m2m_load(m2m->provider, ICP_M2M_STILL_FW, sizeof(*m2m->tmpl));
+	if (IS_ERR(data))
+		return PTR_ERR(data);
+	if (m2m->video)
+		m2m->video_tmpl = data;
+	else
+		m2m->tmpl = data;
+	return 0;
+}
+
+static struct dma_buf *icp_m2m_dmabuf(struct vb2_v4l2_buffer *vbuf, unsigned int plane)
 {
 	struct icp_m2m_buffer *buf = container_of(vbuf, struct icp_m2m_buffer, m2m.vb);
 
 	if (vbuf->vb2_buf.memory == VB2_MEMORY_DMABUF)
-		return vbuf->vb2_buf.planes[0].dbuf;
-	return buf->exported;
+		return vbuf->vb2_buf.planes[plane].dbuf;
+	return buf->exported[plane];
 }
 
 static void icp_m2m_work(struct work_struct *work)
@@ -225,6 +378,9 @@ static void icp_m2m_work(struct work_struct *work)
 	struct icp_ipe_m2m *m2m = container_of(work, struct icp_ipe_m2m, work);
 	struct icp_m2m_ctx *ctx = v4l2_m2m_get_curr_priv(m2m->m2m_dev);
 	enum vb2_buffer_state state = VB2_BUF_STATE_ERROR;
+	struct dma_buf *ds[ICP_IPE_NUM_DS];
+	unsigned int keep = 0, i;
+	bool tf;
 	struct icp_ipe_process_status status = {};
 	struct icp_ipe_requirements requirements;
 	struct vb2_v4l2_buffer *src, *dst;
@@ -243,7 +399,11 @@ static void icp_m2m_work(struct work_struct *work)
 		 * work-owned state and must not block S_CTRL.
 		 */
 		mutex_unlock(ctx->ctrls.lock);
-		if (ctx->session && (ctx->session_tf != ctx->job_iq.tf_enable ||
+		/* The still runs TF without history. */
+		tf = m2m->video || (ctx->job_iq.tf_enable && !m2m->still);
+		if (icp_m2m_mplane(m2m))
+			ret = icp_m2m_load_template(m2m);
+		if (ctx->session && (ctx->session_tf != tf ||
 				     icp_ipe_session_retired(ctx->session))) {
 			ret = icp_ipe_session_destroy(ctx->session);
 			ctx->session = NULL;
@@ -252,7 +412,8 @@ static void icp_m2m_work(struct work_struct *work)
 		if (!ctx->session && !ret) {
 			const struct icp_ipe_config config = {
 				.width = ctx->fmt.width, .height = ctx->fmt.height,
-				.stride = ctx->fmt.bytesperline, .tf_enable = ctx->job_iq.tf_enable,
+				.stride = ctx->fmt.bytesperline, .tf_enable = tf,
+				.still = m2m->tmpl, .video = m2m->video_tmpl,
 			};
 
 			ret = icp_ipe_session_create(m2m->provider, &ctx->session);
@@ -274,11 +435,16 @@ static void icp_m2m_work(struct work_struct *work)
 	 * sync through their exporter. MMAP exports of our vmalloc memory have no
 	 * such protocol and keep the per-frame map, whose sync covers them.
 	 */
+	if (src->vb2_buf.memory == VB2_MEMORY_DMABUF)
+		keep = icp_m2m_mplane(m2m) ? ICP_IPE_KEEP_INPUT | ICP_IPE_KEEP_DS :
+						   ICP_IPE_KEEP_INPUT;
+	if (dst->vb2_buf.memory == VB2_MEMORY_DMABUF)
+		keep |= ICP_IPE_KEEP_OUTPUT;
+	for (i = 0; i + 1 < icp_m2m_planes(ctx, v4l2_m2m_get_src_vq(ctx->fh.m2m_ctx)->type); i++)
+		ds[i] = icp_m2m_dmabuf(src, 1 + i);
 	if (!ret)
-		ret = icp_ipe_session_process_keep(ctx->session, icp_m2m_dmabuf(src),
-			icp_m2m_dmabuf(dst), &ctx->job_iq,
-			(src->vb2_buf.memory == VB2_MEMORY_DMABUF ? ICP_IPE_KEEP_INPUT : 0) |
-			(dst->vb2_buf.memory == VB2_MEMORY_DMABUF ? ICP_IPE_KEEP_OUTPUT : 0),
+		ret = icp_ipe_session_process_keep(ctx->session, icp_m2m_dmabuf(src, 0),
+			icp_m2m_dmabuf(dst, 0), icp_m2m_mplane(m2m) ? ds : NULL, &ctx->job_iq, keep,
 			ctx->sequence, &status);
 	if (ret)
 		dev_err_ratelimited(m2m->provider, "IPE frame %u failed: %d\n", ctx->sequence, ret);
@@ -287,7 +453,8 @@ static void icp_m2m_work(struct work_struct *work)
 	v4l2_m2m_buf_copy_metadata(src, dst);
 	src->sequence = ctx->sequence;
 	dst->sequence = ctx->sequence++;
-	vb2_set_plane_payload(&dst->vb2_buf, 0, ctx->fmt.sizeimage);
+	vb2_set_plane_payload(&dst->vb2_buf, 0,
+			      m2m->video ? ICP_M2M_VIDEO_OUT_SIZE : ctx->fmt.sizeimage);
 	/*
 	 * The session keeps buffers of an uncertain frame, and a failed provider
 	 * starts anew only when its sessions are closed; nothing more runs here.
@@ -311,32 +478,31 @@ static const struct v4l2_m2m_ops icp_m2m_ops = {
 	.device_run = icp_m2m_device_run,
 };
 
+static u32 icp_m2m_queue_size(struct icp_m2m_ctx *ctx, unsigned int type, unsigned int plane)
+{
+	if (ctx->m2m->video && !V4L2_TYPE_IS_OUTPUT(type))
+		return ICP_M2M_VIDEO_OUT_SIZE;
+	return icp_m2m_plane_size(ctx, plane);
+}
+
 static int icp_m2m_queue_setup(struct vb2_queue *vq, unsigned int *nbuffers,
 			       unsigned int *nplanes, unsigned int sizes[],
 			       struct device *alloc_devs[])
 {
 	struct icp_m2m_ctx *ctx = vb2_get_drv_priv(vq);
+	unsigned int num = icp_m2m_planes(ctx, vq->type), i;
 
-	if (*nplanes)
-		return sizes[0] < ctx->fmt.sizeimage ? -EINVAL : 0;
-	sizes[0] = ctx->fmt.sizeimage;
-	*nplanes = 1;
-	return 0;
-}
-
-/* MMAP buffers are handed to the IPE as their own DMA-BUF export. */
-static int icp_m2m_buf_init(struct vb2_buffer *vb)
-{
-	struct vb2_v4l2_buffer *vbuf = to_vb2_v4l2_buffer(vb);
-	struct icp_m2m_buffer *buf = container_of(vbuf, struct icp_m2m_buffer, m2m.vb);
-	struct dma_buf *dmabuf;
-
-	if (vb->memory != VB2_MEMORY_MMAP)
+	if (*nplanes) {
+		if (*nplanes != num)
+			return -EINVAL;
+		for (i = 0; i < num; i++)
+			if (sizes[i] < icp_m2m_queue_size(ctx, vq->type, i))
+				return -EINVAL;
 		return 0;
-	dmabuf = vb->vb2_queue->mem_ops->get_dmabuf(vb, vb->planes[0].mem_priv, O_RDWR);
-	if (IS_ERR_OR_NULL(dmabuf))
-		return dmabuf ? PTR_ERR(dmabuf) : -ENOMEM;
-	buf->exported = dmabuf;
+	}
+	for (i = 0; i < num; i++)
+		sizes[i] = icp_m2m_queue_size(ctx, vq->type, i);
+	*nplanes = num;
 	return 0;
 }
 
@@ -344,10 +510,35 @@ static void icp_m2m_buf_cleanup(struct vb2_buffer *vb)
 {
 	struct vb2_v4l2_buffer *vbuf = to_vb2_v4l2_buffer(vb);
 	struct icp_m2m_buffer *buf = container_of(vbuf, struct icp_m2m_buffer, m2m.vb);
+	unsigned int i;
 
-	if (buf->exported)
-		dma_buf_put(buf->exported);
-	buf->exported = NULL;
+	for (i = 0; i < ARRAY_SIZE(buf->exported); i++) {
+		if (buf->exported[i])
+			dma_buf_put(buf->exported[i]);
+		buf->exported[i] = NULL;
+	}
+}
+
+/* MMAP buffers are handed to the IPE as their own DMA-BUF exports. */
+static int icp_m2m_buf_init(struct vb2_buffer *vb)
+{
+	struct vb2_v4l2_buffer *vbuf = to_vb2_v4l2_buffer(vb);
+	struct icp_m2m_buffer *buf = container_of(vbuf, struct icp_m2m_buffer, m2m.vb);
+	struct dma_buf *dmabuf;
+	unsigned int i;
+
+	if (vb->memory != VB2_MEMORY_MMAP)
+		return 0;
+	for (i = 0; i < vb->num_planes; i++) {
+		dmabuf = vb->vb2_queue->mem_ops->get_dmabuf(vb, vb->planes[i].mem_priv,
+							    O_RDWR);
+		if (IS_ERR_OR_NULL(dmabuf)) {
+			icp_m2m_buf_cleanup(vb);
+			return dmabuf ? PTR_ERR(dmabuf) : -ENOMEM;
+		}
+		buf->exported[i] = dmabuf;
+	}
+	return 0;
 }
 
 static int icp_m2m_buf_out_validate(struct vb2_buffer *vb)
@@ -363,7 +554,14 @@ static int icp_m2m_buf_prepare(struct vb2_buffer *vb)
 {
 	struct icp_m2m_ctx *ctx = vb2_get_drv_priv(vb->vb2_queue);
 
-	return vb2_plane_size(vb, 0) < ctx->fmt.sizeimage ? -EINVAL : 0;
+	unsigned int i;
+
+	/* The engine addresses every plane from the start of its buffer. */
+	for (i = 0; i < vb->num_planes; i++)
+		if (vb2_plane_size(vb, i) < icp_m2m_queue_size(ctx, vb->type, i) ||
+		    vb->planes[i].data_offset)
+			return -EINVAL;
+	return 0;
 }
 
 static void icp_m2m_buf_queue(struct vb2_buffer *vb)
@@ -433,9 +631,13 @@ static int icp_m2m_init_vq(struct icp_m2m_ctx *ctx, struct vb2_queue *vq,
 
 static int icp_m2m_queue_init(void *priv, struct vb2_queue *src_vq, struct vb2_queue *dst_vq)
 {
-	int ret = icp_m2m_init_vq(priv, src_vq, V4L2_BUF_TYPE_VIDEO_OUTPUT);
+	bool still = icp_m2m_mplane(((struct icp_m2m_ctx *)priv)->m2m);
+	int ret = icp_m2m_init_vq(priv, src_vq, still ? V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE :
+							 V4L2_BUF_TYPE_VIDEO_OUTPUT);
 
-	return ret ?: icp_m2m_init_vq(priv, dst_vq, V4L2_BUF_TYPE_VIDEO_CAPTURE);
+	return ret ?: icp_m2m_init_vq(priv, dst_vq,
+				      still ? V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE :
+					      V4L2_BUF_TYPE_VIDEO_CAPTURE);
 }
 
 /* Apply one control's integer layout (see the control definitions) to iq. */
@@ -446,23 +648,26 @@ static void icp_m2m_ctrl_to_iq(struct icp_ipe_iq *iq, const struct v4l2_ctrl *ct
 	unsigned int i;
 
 	switch (ctrl->id) {
-	case ICP_M2M_CID_STAGES:
-		iq->ccm_enable = *v & ICP_M2M_STAGE_CCM;
-		iq->cst_enable = *v & ICP_M2M_STAGE_CST;
-		iq->cv_enable = *v & ICP_M2M_STAGE_CV;
-		iq->glut_enable = *v & ICP_M2M_STAGE_GAMMA;
-		iq->asf_enable = *v & ICP_M2M_STAGE_ASF;
-		iq->anr_enable = *v & ICP_M2M_STAGE_ANR;
-		iq->ltm_enable = *v & ICP_M2M_STAGE_LTM;
-		iq->tf_enable = *v & ICP_M2M_STAGE_TF;
+	case V4L2_CID_QCOM_ICP_IPE_STAGES:
+		iq->ccm_enable = *v & QCOM_ICP_IPE_STAGE_CCM;
+		iq->cst_enable = *v & QCOM_ICP_IPE_STAGE_CST;
+		iq->cv_enable = *v & QCOM_ICP_IPE_STAGE_CV;
+		iq->glut_enable = *v & QCOM_ICP_IPE_STAGE_GAMMA;
+		iq->asf_enable = *v & QCOM_ICP_IPE_STAGE_ASF;
+		iq->anr_enable = *v & QCOM_ICP_IPE_STAGE_ANR;
+		iq->ltm_enable = *v & QCOM_ICP_IPE_STAGE_LTM;
+		iq->tf_enable = *v & QCOM_ICP_IPE_STAGE_TF;
+		iq->tdl_enable = *v & QCOM_ICP_IPE_STAGE_TDL;
+		iq->cs_enable = *v & QCOM_ICP_IPE_STAGE_CS;
+		iq->gra_enable = *v & QCOM_ICP_IPE_STAGE_GRA;
 		break;
-	case ICP_M2M_CID_CCM:
+	case V4L2_CID_QCOM_ICP_IPE_CCM:
 		for (i = 0; i < 9; i++)
 			iq->ccm.coefficient[i / 3][i % 3] = v[i];
 		for (i = 0; i < 3; i++)
 			iq->ccm.offset[i] = v[9 + i];
 		break;
-	case ICP_M2M_CID_CST:
+	case V4L2_CID_QCOM_ICP_IPE_CST:
 		for (i = 0; i < 9; i++)
 			iq->cst.coefficient[i / 3][i % 3] = v[i];
 		for (i = 0; i < 3; i++) {
@@ -472,7 +677,7 @@ static void icp_m2m_ctrl_to_iq(struct icp_ipe_iq *iq, const struct v4l2_ctrl *ct
 			iq->cst.clamp_max[i] = v[18 + i];
 		}
 		break;
-	case ICP_M2M_CID_CV:
+	case V4L2_CID_QCOM_ICP_IPE_CV:
 		for (i = 0; i < 3; i++)
 			iq->cv.luma[i] = v[i];
 		iq->cv.luma_offset = v[3];
@@ -485,48 +690,79 @@ static void icp_m2m_ctrl_to_iq(struct icp_ipe_iq *iq, const struct v4l2_ctrl *ct
 		iq->cv.kcb = v[12];
 		iq->cv.kcr = v[13];
 		break;
-	case ICP_M2M_CID_GAMMA:
+	case V4L2_CID_QCOM_ICP_IPE_GAMMA:
 		memcpy(iq->glut.knot, p.p_u16, sizeof(iq->glut.knot));
 		break;
-	case ICP_M2M_CID_ASF_PARAMS:
+	case V4L2_CID_QCOM_ICP_IPE_ASF_PARAMS:
 		for (i = 0; i < ICP_IPE_ASF_PARAMS; i++)
 			iq->asf.params[i] = v[i];
 		break;
-	case ICP_M2M_CID_ASF_REGS:
+	case V4L2_CID_QCOM_ICP_IPE_ASF_REGS:
 		memcpy(iq->asf.reg, p.p_u32, sizeof(iq->asf.reg));
 		break;
-	case ICP_M2M_CID_ASF_LUT:
+	case V4L2_CID_QCOM_ICP_IPE_ASF_LUT:
 		memcpy(iq->asf.lut, p.p_u8, sizeof(iq->asf.lut));
 		break;
-	case ICP_M2M_CID_ANR_PARAMS:
+	case V4L2_CID_QCOM_ICP_IPE_ANR_PARAMS:
 		for (i = 0; i < ICP_IPE_ANR_PARAMS; i++)
 			iq->anr.params[i] = v[i];
 		break;
-	case ICP_M2M_CID_ANR_REGS:
+	case V4L2_CID_QCOM_ICP_IPE_ANR_REGS:
 		memcpy(iq->anr.reg, p.p_u32, sizeof(iq->anr.reg));
 		break;
-	case ICP_M2M_CID_LTM_PARAMS:
+	case V4L2_CID_QCOM_ICP_IPE_ANR_DC_PARAMS:
+		for (i = 0; i < ICP_IPE_NUM_DS * ICP_IPE_ANR_PARAMS; i++)
+			iq->anr_dc[i / ICP_IPE_ANR_PARAMS].params[i % ICP_IPE_ANR_PARAMS] = v[i];
+		break;
+	case V4L2_CID_QCOM_ICP_IPE_ANR_DC_REGS:
+		for (i = 0; i < ICP_IPE_NUM_DS; i++)
+			memcpy(iq->anr_dc[i].reg, p.p_u32 + i * ICP_IPE_ANR_REGS,
+			       sizeof(iq->anr_dc[i].reg));
+		break;
+	case V4L2_CID_QCOM_ICP_IPE_LTM_PARAMS:
 		for (i = 0; i < ICP_IPE_LTM_PARAMS; i++)
 			iq->ltm.params[i] = v[i];
 		break;
-	case ICP_M2M_CID_LTM_LUTS:
+	case V4L2_CID_QCOM_ICP_IPE_LTM_LUTS:
 		memcpy(iq->ltm.lut, p.p_u32, sizeof(iq->ltm.lut));
 		break;
-	case ICP_M2M_CID_TF_PARAMS:
+	case V4L2_CID_QCOM_ICP_IPE_TF_PARAMS:
 		for (i = 0; i < ICP_IPE_TF_PARAMS; i++)
 			iq->tf.params[i] = v[i];
 		break;
-	case ICP_M2M_CID_TF_REGS:
+	case V4L2_CID_QCOM_ICP_IPE_TF_REGS:
 		memcpy(iq->tf.reg, p.p_u32, sizeof(iq->tf.reg));
 		break;
-	case ICP_M2M_CID_TF_REFINEMENT:
+	case V4L2_CID_QCOM_ICP_IPE_TF_REFINEMENT:
 		memcpy(iq->tf.refinement, p.p_u32, sizeof(iq->tf.refinement));
 		break;
-	case ICP_M2M_CID_TF_ICA:
+	case V4L2_CID_QCOM_ICP_IPE_TF_ICA:
 		memcpy(iq->tf.ica, p.p_u32, sizeof(iq->tf.ica));
 		break;
-	case ICP_M2M_CID_INPUT_ICA:
+	case V4L2_CID_QCOM_ICP_IPE_TF_DC_PARAMS:
+		for (i = 0; i < 2; i++)
+			memcpy(iq->tf_dc[i].params, p.p_u32 + i * ICP_IPE_TF_PARAMS,
+			       sizeof(iq->tf_dc[i].params));
+		break;
+	case V4L2_CID_QCOM_ICP_IPE_TF_DC_REGS:
+		for (i = 0; i < 2; i++)
+			memcpy(iq->tf_dc[i].reg, p.p_u32 + i * ICP_IPE_TF_REGS,
+			       sizeof(iq->tf_dc[i].reg));
+		break;
+	case V4L2_CID_QCOM_ICP_IPE_ICA2_LUT:
+		memcpy(iq->ica2_lut, p.p_u32, sizeof(iq->ica2_lut));
+		break;
+	case V4L2_CID_QCOM_ICP_IPE_INPUT_ICA:
 		memcpy(iq->ica1, p.p_u32, sizeof(iq->ica1));
+		break;
+	case V4L2_CID_QCOM_ICP_IPE_TDL:
+		memcpy(&iq->tdl, p.p_u32, sizeof(iq->tdl));
+		break;
+	case V4L2_CID_QCOM_ICP_IPE_CS:
+		memcpy(&iq->cs, p.p_u32, sizeof(iq->cs));
+		break;
+	case V4L2_CID_QCOM_ICP_IPE_GRA:
+		memcpy(&iq->gra, p.p_u32, sizeof(iq->gra));
 		break;
 	}
 }
@@ -534,39 +770,65 @@ static void icp_m2m_ctrl_to_iq(struct icp_ipe_iq *iq, const struct v4l2_ctrl *ct
 /* Check a stage on its own, so that any stage set can be enabled later. */
 static int icp_m2m_try_ctrl(struct v4l2_ctrl *ctrl)
 {
+	struct icp_m2m_ctx *ctx = container_of(ctrl->handler, struct icp_m2m_ctx, ctrls);
 	struct icp_ipe_iq *iq;
+	unsigned int i;
 	int ret;
 
-	if (ctrl->id == ICP_M2M_CID_STAGES)
+	if (ctrl->id == V4L2_CID_QCOM_ICP_IPE_STAGES)
 		return 0;
 	iq = kzalloc_obj(*iq);
 	if (!iq)
 		return -ENOMEM;
 	icp_m2m_ctrl_to_iq(iq, ctrl, ctrl->p_new);
-	iq->ccm_enable = ctrl->id == ICP_M2M_CID_CCM;
-	iq->cst_enable = ctrl->id == ICP_M2M_CID_CST;
-	iq->cv_enable = ctrl->id == ICP_M2M_CID_CV;
-	iq->glut_enable = ctrl->id == ICP_M2M_CID_GAMMA;
-	iq->asf_enable = ctrl->id >= ICP_M2M_CID_ASF_PARAMS && ctrl->id <= ICP_M2M_CID_ASF_LUT;
+	iq->video = ctx->iq.video;
+	iq->ccm_enable = ctrl->id == V4L2_CID_QCOM_ICP_IPE_CCM;
+	iq->cst_enable = ctrl->id == V4L2_CID_QCOM_ICP_IPE_CST;
+	iq->cv_enable = ctrl->id == V4L2_CID_QCOM_ICP_IPE_CV;
+	iq->glut_enable = ctrl->id == V4L2_CID_QCOM_ICP_IPE_GAMMA;
+	iq->tdl_enable = ctrl->id == V4L2_CID_QCOM_ICP_IPE_TDL;
+	iq->cs_enable = ctrl->id == V4L2_CID_QCOM_ICP_IPE_CS;
+	iq->gra_enable = ctrl->id == V4L2_CID_QCOM_ICP_IPE_GRA;
+	iq->asf_enable = ctrl->id >= V4L2_CID_QCOM_ICP_IPE_ASF_PARAMS &&
+			 ctrl->id <= V4L2_CID_QCOM_ICP_IPE_ASF_LUT;
 	/* Registers and tables are checked with the stage enabled, as they will be used. */
-	if (ctrl->id != ICP_M2M_CID_ASF_PARAMS)
+	if (ctrl->id != V4L2_CID_QCOM_ICP_IPE_ASF_PARAMS)
 		iq->asf.params[ICP_IPE_ASF_EN] = 1;
-	iq->anr_enable = ctrl->id == ICP_M2M_CID_ANR_PARAMS || ctrl->id == ICP_M2M_CID_ANR_REGS;
-	if (ctrl->id != ICP_M2M_CID_ANR_PARAMS)
+	iq->anr_enable = ctrl->id == V4L2_CID_QCOM_ICP_IPE_ANR_PARAMS ||
+			ctrl->id == V4L2_CID_QCOM_ICP_IPE_ANR_REGS ||
+			ctrl->id == V4L2_CID_QCOM_ICP_IPE_ANR_DC_PARAMS ||
+			ctrl->id == V4L2_CID_QCOM_ICP_IPE_ANR_DC_REGS;
+	/* The lower passes are checked once loaded; registers need a params word. */
+	if (ctrl->id == V4L2_CID_QCOM_ICP_IPE_ANR_DC_REGS) {
+		for (i = 0; i < ICP_IPE_NUM_DS; i++)
+			iq->anr_dc[i].params[0] = 1;
+	}
+	if (ctrl->id != V4L2_CID_QCOM_ICP_IPE_ANR_PARAMS)
 		iq->anr.params[0] = 1;
-	iq->ltm_enable = ctrl->id == ICP_M2M_CID_LTM_PARAMS || ctrl->id == ICP_M2M_CID_LTM_LUTS;
-	if (ctrl->id != ICP_M2M_CID_LTM_PARAMS) {
+	iq->ltm_enable = ctrl->id == V4L2_CID_QCOM_ICP_IPE_LTM_PARAMS ||
+			ctrl->id == V4L2_CID_QCOM_ICP_IPE_LTM_LUTS;
+	if (ctrl->id != V4L2_CID_QCOM_ICP_IPE_LTM_PARAMS) {
 		iq->ltm.params[0] = 1;
 		iq->ltm.params[ICP_IPE_LTM_DC_EN] = 1;
 	}
-	iq->tf_enable = (ctrl->id >= ICP_M2M_CID_TF_PARAMS && ctrl->id <= ICP_M2M_CID_TF_REFINEMENT) ||
-			ctrl->id == ICP_M2M_CID_TF_ICA;
+	iq->tf_enable = (ctrl->id >= V4L2_CID_QCOM_ICP_IPE_TF_PARAMS &&
+			 ctrl->id <= V4L2_CID_QCOM_ICP_IPE_TF_REFINEMENT) ||
+			ctrl->id == V4L2_CID_QCOM_ICP_IPE_TF_ICA ||
+			ctrl->id == V4L2_CID_QCOM_ICP_IPE_TF_DC_PARAMS ||
+			ctrl->id == V4L2_CID_QCOM_ICP_IPE_TF_DC_REGS;
+	/* The lower passes are checked once loaded; registers need a params word. */
+	for (i = 0; iq->tf_enable && i < 2; i++) {
+		if (ctrl->id == V4L2_CID_QCOM_ICP_IPE_TF_DC_REGS) {
+			iq->tf_dc[i].params[0] = 1;
+			iq->tf_dc[i].params[43] = 256;
+		}
+	}
 	if (iq->tf_enable) {
-		if (ctrl->id != ICP_M2M_CID_TF_PARAMS) {
+		if (ctrl->id != V4L2_CID_QCOM_ICP_IPE_TF_PARAMS) {
 			iq->tf.params[0] = 1;
 			iq->tf.params[43] = 256;
 		}
-		if (ctrl->id != ICP_M2M_CID_TF_REFINEMENT)
+		if (ctrl->id != V4L2_CID_QCOM_ICP_IPE_TF_REFINEMENT)
 			iq->tf.refinement[27] = 1;
 	}
 	ret = icp_ipe_iq_validate(iq);
@@ -578,7 +840,7 @@ static int icp_m2m_s_ctrl(struct v4l2_ctrl *ctrl)
 {
 	struct icp_m2m_ctx *ctx = container_of(ctrl->handler, struct icp_m2m_ctx, ctrls);
 
-	if (ctrl->id == ICP_M2M_CID_TF_RESET)
+	if (ctrl->id == V4L2_CID_QCOM_ICP_IPE_TF_RESET)
 		ctx->tf_reset = true;
 	else
 		icp_m2m_ctrl_to_iq(&ctx->iq, ctrl, ctrl->p_new);
@@ -608,80 +870,117 @@ static const struct v4l2_ctrl_ops icp_m2m_ctrl_ops = {
  * stage bit 7 (off by default), a button that resets only session history, and
  * the ICA2 reference-fetch settings ica[30] (U32, struct icp_ipe_tf; zero by default).
  * The input ICA1 settings ica1[30] (U32, same layout) apply while any stage is
- * on; zero by default, which keeps 8-bit input LSB-aligned.
+ * on; zero by default, which keeps 8-bit input LSB-aligned. The 2D LUT, chroma
+ * suppression and grain controls are U32 arrays over struct qcom_icp_ipe_tdl,
+ * _cs and _gra (stage bits 8..10); all zero by default.
  */
 static const struct v4l2_ctrl_config icp_m2m_ctrls[] = {
 	{
-		.ops = &icp_m2m_ctrl_ops, .id = ICP_M2M_CID_STAGES,
+		.ops = &icp_m2m_ctrl_ops, .id = V4L2_CID_QCOM_ICP_IPE_STAGES,
 		.name = "IPE Colour Stages", .type = V4L2_CTRL_TYPE_BITMASK,
-		.max = 0xff, .def = ICP_M2M_STAGE_CCM,
+		.max = 0x7ff, .def = QCOM_ICP_IPE_STAGE_CCM,
 	}, {
-		.ops = &icp_m2m_ctrl_ops, .id = ICP_M2M_CID_CCM,
+		.ops = &icp_m2m_ctrl_ops, .id = V4L2_CID_QCOM_ICP_IPE_CCM,
 		.name = "IPE Colour Correction", .type = V4L2_CTRL_TYPE_INTEGER,
 		.min = -2048, .max = 2047, .step = 1, .dims = { 12 },
 	}, {
-		.ops = &icp_m2m_ctrl_ops, .id = ICP_M2M_CID_CST,
+		.ops = &icp_m2m_ctrl_ops, .id = V4L2_CID_QCOM_ICP_IPE_CST,
 		.name = "IPE Colour Transform", .type = V4L2_CTRL_TYPE_INTEGER,
 		.min = -4096, .max = 4095, .step = 1, .dims = { 21 },
 	}, {
-		.ops = &icp_m2m_ctrl_ops, .id = ICP_M2M_CID_CV,
+		.ops = &icp_m2m_ctrl_ops, .id = V4L2_CID_QCOM_ICP_IPE_CV,
 		.name = "IPE Chroma Enhancement", .type = V4L2_CTRL_TYPE_INTEGER,
 		.min = -4096, .max = 4095, .step = 1, .dims = { 14 },
 	}, {
-		.ops = &icp_m2m_ctrl_ops, .id = ICP_M2M_CID_GAMMA,
+		.ops = &icp_m2m_ctrl_ops, .id = V4L2_CID_QCOM_ICP_IPE_GAMMA,
 		.name = "IPE Gamma LUT", .type = V4L2_CTRL_TYPE_U16,
 		.max = 1024, .step = 1, .dims = { 3, ICP_IPE_GLUT_KNOTS },
 	}, {
-		.ops = &icp_m2m_ctrl_ops, .id = ICP_M2M_CID_ASF_PARAMS,
+		.ops = &icp_m2m_ctrl_ops, .id = V4L2_CID_QCOM_ICP_IPE_ASF_PARAMS,
 		.name = "IPE Sharpening Parameters", .type = V4L2_CTRL_TYPE_INTEGER,
 		.max = 255, .step = 1, .dims = { ICP_IPE_ASF_PARAMS },
 	}, {
-		.ops = &icp_m2m_ctrl_ops, .id = ICP_M2M_CID_ASF_REGS,
+		.ops = &icp_m2m_ctrl_ops, .id = V4L2_CID_QCOM_ICP_IPE_ASF_REGS,
 		.name = "IPE Sharpening Registers", .type = V4L2_CTRL_TYPE_U32,
 		.max = U32_MAX, .step = 1, .dims = { ICP_IPE_ASF_REGS },
 	}, {
-		.ops = &icp_m2m_ctrl_ops, .id = ICP_M2M_CID_ASF_LUT,
+		.ops = &icp_m2m_ctrl_ops, .id = V4L2_CID_QCOM_ICP_IPE_ASF_LUT,
 		.name = "IPE Sharpening Tables", .type = V4L2_CTRL_TYPE_U8,
 		.max = 255, .step = 1, .dims = { ICP_IPE_ASF_LUT_ROWS, ICP_IPE_ASF_LUT_SIZE },
 	}, {
-		.ops = &icp_m2m_ctrl_ops, .id = ICP_M2M_CID_ANR_PARAMS,
+		.ops = &icp_m2m_ctrl_ops, .id = V4L2_CID_QCOM_ICP_IPE_ANR_PARAMS,
 		.name = "IPE Noise Reduction Parameters", .type = V4L2_CTRL_TYPE_U32,
 		.max = U32_MAX, .step = 1, .dims = { ICP_IPE_ANR_PARAMS },
 	}, {
-		.ops = &icp_m2m_ctrl_ops, .id = ICP_M2M_CID_ANR_REGS,
+		.ops = &icp_m2m_ctrl_ops, .id = V4L2_CID_QCOM_ICP_IPE_ANR_REGS,
 		.name = "IPE Noise Reduction Registers", .type = V4L2_CTRL_TYPE_U32,
 		.max = U32_MAX, .step = 1, .dims = { ICP_IPE_ANR_REGS },
 	}, {
-		.ops = &icp_m2m_ctrl_ops, .id = ICP_M2M_CID_LTM_PARAMS,
+		.ops = &icp_m2m_ctrl_ops, .id = V4L2_CID_QCOM_ICP_IPE_ANR_DC_PARAMS,
+		.name = "IPE Still Noise Reduction Params", .type = V4L2_CTRL_TYPE_U32,
+		.max = U32_MAX, .step = 1, .dims = { ICP_IPE_NUM_DS, ICP_IPE_ANR_PARAMS },
+	}, {
+		.ops = &icp_m2m_ctrl_ops, .id = V4L2_CID_QCOM_ICP_IPE_ANR_DC_REGS,
+		.name = "IPE Still Noise Reduction Regs", .type = V4L2_CTRL_TYPE_U32,
+		.max = U32_MAX, .step = 1, .dims = { ICP_IPE_NUM_DS, ICP_IPE_ANR_REGS },
+	}, {
+		.ops = &icp_m2m_ctrl_ops, .id = V4L2_CID_QCOM_ICP_IPE_LTM_PARAMS,
 		.name = "IPE Tone Mapping Parameters", .type = V4L2_CTRL_TYPE_U32,
 		.max = U32_MAX, .step = 1, .dims = { ICP_IPE_LTM_PARAMS },
 	}, {
-		.ops = &icp_m2m_ctrl_ops, .id = ICP_M2M_CID_LTM_LUTS,
+		.ops = &icp_m2m_ctrl_ops, .id = V4L2_CID_QCOM_ICP_IPE_LTM_LUTS,
 		.name = "IPE Tone Mapping Tables", .type = V4L2_CTRL_TYPE_U32,
 		.max = U32_MAX, .step = 1, .dims = { ICP_IPE_LTM_LUT_WORDS },
 	}, {
-		.ops = &icp_m2m_ctrl_ops, .id = ICP_M2M_CID_TF_PARAMS,
+		.ops = &icp_m2m_ctrl_ops, .id = V4L2_CID_QCOM_ICP_IPE_TF_PARAMS,
 		.name = "IPE Temporal Filter Parameters", .type = V4L2_CTRL_TYPE_U32,
 		.max = U32_MAX, .step = 1, .dims = { ICP_IPE_TF_PARAMS },
 	}, {
-		.ops = &icp_m2m_ctrl_ops, .id = ICP_M2M_CID_TF_REGS,
+		.ops = &icp_m2m_ctrl_ops, .id = V4L2_CID_QCOM_ICP_IPE_TF_REGS,
 		.name = "IPE Temporal Filter Registers", .type = V4L2_CTRL_TYPE_U32,
 		.max = U32_MAX, .step = 1, .dims = { ICP_IPE_TF_REGS },
 	}, {
-		.ops = &icp_m2m_ctrl_ops, .id = ICP_M2M_CID_TF_REFINEMENT,
+		.ops = &icp_m2m_ctrl_ops, .id = V4L2_CID_QCOM_ICP_IPE_TF_REFINEMENT,
 		.name = "IPE Temporal Filter Refinement", .type = V4L2_CTRL_TYPE_U32,
 		.max = U32_MAX, .step = 1, .dims = { ICP_IPE_TF_REFINEMENT },
 	}, {
-		.ops = &icp_m2m_ctrl_ops, .id = ICP_M2M_CID_TF_RESET,
+		.ops = &icp_m2m_ctrl_ops, .id = V4L2_CID_QCOM_ICP_IPE_TF_RESET,
 		.name = "Reset IPE Temporal Filter History", .type = V4L2_CTRL_TYPE_BUTTON,
 	}, {
-		.ops = &icp_m2m_ctrl_ops, .id = ICP_M2M_CID_TF_ICA,
+		.ops = &icp_m2m_ctrl_ops, .id = V4L2_CID_QCOM_ICP_IPE_TF_ICA,
 		.name = "IPE Temporal Filter Reference ICA", .type = V4L2_CTRL_TYPE_U32,
 		.max = U32_MAX, .step = 1, .dims = { ICP_IPE_ICA_WORDS },
 	}, {
-		.ops = &icp_m2m_ctrl_ops, .id = ICP_M2M_CID_INPUT_ICA,
+		.ops = &icp_m2m_ctrl_ops, .id = V4L2_CID_QCOM_ICP_IPE_INPUT_ICA,
 		.name = "IPE Input ICA", .type = V4L2_CTRL_TYPE_U32,
 		.max = U32_MAX, .step = 1, .dims = { ICP_IPE_ICA_WORDS },
+	}, {
+		.ops = &icp_m2m_ctrl_ops, .id = V4L2_CID_QCOM_ICP_IPE_TDL,
+		.name = "IPE 2D Colour LUT", .type = V4L2_CTRL_TYPE_U32,
+		.max = U32_MAX, .step = 1,
+		.dims = { sizeof(struct qcom_icp_ipe_tdl) / sizeof(u32) },
+	}, {
+		.ops = &icp_m2m_ctrl_ops, .id = V4L2_CID_QCOM_ICP_IPE_CS,
+		.name = "IPE Chroma Suppression", .type = V4L2_CTRL_TYPE_U32,
+		.max = U32_MAX, .step = 1,
+		.dims = { sizeof(struct qcom_icp_ipe_cs) / sizeof(u32) },
+	}, {
+		.ops = &icp_m2m_ctrl_ops, .id = V4L2_CID_QCOM_ICP_IPE_GRA,
+		.name = "IPE Grain Adder", .type = V4L2_CTRL_TYPE_U32,
+		.max = U32_MAX, .step = 1,
+		.dims = { sizeof(struct qcom_icp_ipe_gra) / sizeof(u32) },
+	}, {
+		.ops = &icp_m2m_ctrl_ops, .id = V4L2_CID_QCOM_ICP_IPE_TF_DC_PARAMS,
+		.name = "IPE Video Temporal DC Params", .type = V4L2_CTRL_TYPE_U32,
+		.max = U32_MAX, .step = 1, .dims = { 2, ICP_IPE_TF_PARAMS },
+	}, {
+		.ops = &icp_m2m_ctrl_ops, .id = V4L2_CID_QCOM_ICP_IPE_TF_DC_REGS,
+		.name = "IPE Video Temporal DC Registers", .type = V4L2_CTRL_TYPE_U32,
+		.max = U32_MAX, .step = 1, .dims = { 2, ICP_IPE_TF_REGS },
+	}, {
+		.ops = &icp_m2m_ctrl_ops, .id = V4L2_CID_QCOM_ICP_IPE_ICA2_LUT,
+		.name = "IPE Video Reference Warp LUT", .type = V4L2_CTRL_TYPE_U32,
+		.max = U32_MAX, .step = 1, .dims = { ICP_IPE_ICA2_LUT_WORDS },
 	},
 };
 
@@ -703,17 +1002,17 @@ static int icp_m2m_setup_ctrls(struct icp_m2m_ctx *ctx)
 	for (i = 0; i < ARRAY_SIZE(icp_m2m_ctrls); i++) {
 		struct v4l2_ctrl *ctrl = v4l2_ctrl_new_custom(hdl, &icp_m2m_ctrls[i], NULL);
 
-		if (icp_m2m_ctrls[i].id == ICP_M2M_CID_CCM)
+		if (icp_m2m_ctrls[i].id == V4L2_CID_QCOM_ICP_IPE_CCM)
 			ccm = ctrl;
-		else if (icp_m2m_ctrls[i].id == ICP_M2M_CID_ASF_PARAMS)
+		else if (icp_m2m_ctrls[i].id == V4L2_CID_QCOM_ICP_IPE_ASF_PARAMS)
 			asf = ctrl;
-		else if (icp_m2m_ctrls[i].id == ICP_M2M_CID_ANR_PARAMS)
+		else if (icp_m2m_ctrls[i].id == V4L2_CID_QCOM_ICP_IPE_ANR_PARAMS)
 			anr = ctrl;
-		else if (icp_m2m_ctrls[i].id == ICP_M2M_CID_LTM_PARAMS)
+		else if (icp_m2m_ctrls[i].id == V4L2_CID_QCOM_ICP_IPE_LTM_PARAMS)
 			ltm = ctrl;
-		else if (icp_m2m_ctrls[i].id == ICP_M2M_CID_TF_PARAMS)
+		else if (icp_m2m_ctrls[i].id == V4L2_CID_QCOM_ICP_IPE_TF_PARAMS)
 			tf = ctrl;
-		else if (icp_m2m_ctrls[i].id == ICP_M2M_CID_TF_REFINEMENT)
+		else if (icp_m2m_ctrls[i].id == V4L2_CID_QCOM_ICP_IPE_TF_REFINEMENT)
 			refine = ctrl;
 	}
 	ret = hdl->error;
@@ -765,9 +1064,19 @@ static int icp_m2m_open(struct file *file)
 		return -ENOMEM;
 	ctx->m2m = m2m;
 	v4l2_fh_init(&ctx->fh, video_devdata(file));
-	ctx->fmt.width = 2016;
-	ctx->fmt.height = 1512;
+	ctx->fmt.bytesperline = m2m->still ? ICP_IPE_STILL_WIDTH : 0;
+	ctx->fmt.width = m2m->still ? ICP_IPE_STILL_WIDTH : 2016;
+	ctx->fmt.height = m2m->still ? ICP_IPE_STILL_HEIGHT : 1512;
+	if (m2m->video) {
+		ctx->fmt.bytesperline = ICP_IPE_VIDEO_WIDTH;
+		ctx->fmt.width = ICP_IPE_VIDEO_WIDTH;
+		ctx->fmt.height = ICP_IPE_VIDEO_HEIGHT;
+		ctx->iq.video = true;
+	}
 	icp_m2m_prepare_format(&ctx->fmt);
+	/* The stock still layout is packed. */
+	if (icp_m2m_mplane(m2m))
+		ctx->fmt.sizeimage = ctx->fmt.width * ctx->fmt.height * 3 / 2;
 	ret = icp_m2m_setup_ctrls(ctx);
 	if (ret)
 		goto free;
@@ -823,17 +1132,24 @@ static void icp_m2m_vfd_release(struct video_device *vfd)
 	v4l2_device_unregister(&m2m->v4l2_dev);
 	put_device(m2m->provider);
 	mutex_destroy(&m2m->lock);
+	kfree(m2m->tmpl);
+	kfree(m2m->video_tmpl);
 	kfree(m2m);
 }
 
-struct icp_ipe_m2m *icp_ipe_m2m_register(struct device *provider)
+struct icp_ipe_m2m *icp_ipe_m2m_register(struct device *provider, enum icp_ipe_m2m_kind kind)
 {
+	const bool still = kind == ICP_IPE_M2M_STILL, video = kind == ICP_IPE_M2M_VIDEO;
+	const char *name = video ? ICP_M2M_VIDEO_NAME : still ? ICP_M2M_STILL_NAME :
+								ICP_M2M_NAME;
 	struct icp_ipe_m2m *m2m;
 	int ret;
 
 	m2m = kzalloc_obj(*m2m);
 	if (!m2m)
 		return ERR_PTR(-ENOMEM);
+	m2m->still = still;
+	m2m->video = video;
 	mutex_init(&m2m->lock);
 	INIT_WORK(&m2m->work, icp_m2m_work);
 	ret = v4l2_device_register(provider, &m2m->v4l2_dev);
@@ -845,13 +1161,14 @@ struct icp_ipe_m2m *icp_ipe_m2m_register(struct device *provider)
 		goto unregister;
 	}
 	m2m->provider = get_device(provider);
-	strscpy(m2m->vfd.name, ICP_M2M_NAME, sizeof(m2m->vfd.name));
+	strscpy(m2m->vfd.name, name, sizeof(m2m->vfd.name));
 	m2m->vfd.vfl_dir = VFL_DIR_M2M;
 	m2m->vfd.fops = &icp_m2m_fops;
-	m2m->vfd.ioctl_ops = &icp_m2m_ioctl_ops;
+	m2m->vfd.ioctl_ops = still || video ? &icp_m2m_still_ioctl_ops : &icp_m2m_ioctl_ops;
 	m2m->vfd.minor = -1;
 	m2m->vfd.release = icp_m2m_vfd_release;
-	m2m->vfd.device_caps = V4L2_CAP_VIDEO_M2M | V4L2_CAP_STREAMING;
+	m2m->vfd.device_caps = V4L2_CAP_STREAMING |
+		(still || video ? V4L2_CAP_VIDEO_M2M_MPLANE : V4L2_CAP_VIDEO_M2M);
 	m2m->vfd.lock = &m2m->lock;
 	m2m->vfd.v4l2_dev = &m2m->v4l2_dev;
 	video_set_drvdata(&m2m->vfd, m2m);
@@ -861,7 +1178,7 @@ struct icp_ipe_m2m *icp_ipe_m2m_register(struct device *provider)
 		v4l2_m2m_release(m2m->m2m_dev);
 		goto unregister;
 	}
-	dev_info(provider, "IPE mem2mem device /dev/video%d\n", m2m->vfd.num);
+	dev_info(provider, "%s device /dev/video%d\n", name, m2m->vfd.num);
 	return m2m;
 
 unregister:
@@ -881,6 +1198,9 @@ void icp_ipe_m2m_unregister(struct icp_ipe_m2m *m2m)
 	if (!IS_ERR_OR_NULL(m2m))
 		video_unregister_device(&m2m->vfd);
 }
+
+MODULE_FIRMWARE(ICP_M2M_STILL_FW);
+MODULE_FIRMWARE(ICP_M2M_VIDEO_FW);
 
 #if IS_ENABLED(CONFIG_VIDEO_QCOM_ICP_KUNIT_TEST)
 #include "icp-ipe-m2m-test.c"

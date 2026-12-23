@@ -5,12 +5,19 @@
 #include <linux/build_bug.h>
 #include <linux/stddef.h>
 #include <linux/types.h>
+#include <linux/qcom-icp-ipe.h>
 #include "icp-ipe-stripe.h"
 
 #define ICP_IPE_NUM_PORTS		14
 #define ICP_IPE_NUM_PLANES		2
 #define ICP_IPE_MAX_BATCH		16
 #define ICP_IPE_INPUT_FULL		0
+/* DS4, DS16 and DS64 inputs (BPS pyramid, PD10) and the full-size video output of a still. */
+#define ICP_IPE_INPUT_DS4		1
+#define ICP_IPE_OUTPUT_VIDEO		9
+#define ICP_IPE_NUM_DS			3
+#define ICP_IPE_FORMAT_PD10		10
+#define ICP_IPE_FORMAT_UBWC_TP10	14
 #define ICP_IPE_OUTPUT_DISPLAY		8
 /* TF reference ports: fwdefs.h IPE_IO_IMAGES FULL_REF in/out; absent from the config while TF is off. */
 #define ICP_IPE_INPUT_FULL_REF		4
@@ -20,10 +27,13 @@
 #define ICP_IPE_TF_REGS			94
 #define ICP_IPE_FORMAT_LINEAR_NV12	20
 #define ICP_IPE_NUM_PROGRAM_ARRAYS	12
-#define ICP_IPE_MAX_PROGRAMS		3
+#define ICP_IPE_MAX_PROGRAMS		5
+#define ICP_IPE_PROGRAM_ICA2_LUT	10
 #define ICP_IPE_PROGRAM_LTM_LUT		11
 #define ICP_IPE_PROGRAM_GLUT_LUT	12
+#define ICP_IPE_PROGRAM_TDL_LUT		13
 #define ICP_IPE_PROGRAM_ASF_LUT		14
+#define ICP_IPE_PROGRAM_GRA_LUT		15
 #define ICP_IPE_PROGRAM_ANR		18
 #define ICP_IPE_PROGRAM_TF		19
 #define ICP_IPE_PROGRAM_GENERIC		20
@@ -41,6 +51,77 @@ struct icp_ipe_config {
 	u32 height;
 	u32 stride;
 	bool tf_enable;
+	/*
+	 * Non-NULL: the stock multi-pass still (ANR over DS64, DS16, DS4 and
+	 * full, TF without history). 4624x3468 only; tf_enable stays false.
+	 */
+	const struct icp_ipe_still *still;
+	/*
+	 * Non-NULL: the stock preview/video topology, 1440x1080 only: DS4 and
+	 * DS16 inputs, ANR and TF over three levels, ICA2, UBWC TP10 reference
+	 * pyramid. tf_enable is true.
+	 */
+	const struct icp_ipe_video *video;
+};
+
+/*
+ * The private still template file (stock-derived, loaded at run time): the
+ * firmware IQ settings and striping of a stock 4624x3468 still. Module words of
+ * iq are zero and filled from the controls; the stripe dither seeds are
+ * rescaled from cylpf_base and grain_base to those of the frame.
+ */
+#define ICP_IPE_STILL_MAGIC		0x31455049	/* "IPE1" */
+#define ICP_IPE_STILL_WIDTH		4624
+#define ICP_IPE_STILL_HEIGHT		3468
+#define ICP_IPE_STILL_DISPLAY_WIDTH	1280
+#define ICP_IPE_STILL_DISPLAY_HEIGHT	960
+#define ICP_IPE_STILL_STRIPES		24
+#define ICP_IPE_STILL_STRIPE_HEADER	2292
+#define ICP_IPE_STILL_STRIPE_SIZE	628
+#define ICP_IPE_STILL_STRIPE_BYTES	(ICP_IPE_STILL_STRIPE_HEADER + \
+	ICP_IPE_STILL_STRIPES * ICP_IPE_STILL_STRIPE_SIZE)
+#define ICP_IPE_STILL_DS4_SIZE		(4800 * 436)
+#define ICP_IPE_STILL_DS16_SIZE		(1344 * 112)
+#define ICP_IPE_STILL_DS64_SIZE		(384 * 28)
+struct icp_ipe_still {
+	__le32 magic;
+	__le32 cylpf_base;
+	__le32 grain_base;
+	__le32 iq[646];
+	u8 stripes[ICP_IPE_STILL_STRIPE_BYTES];
+};
+
+#define ICP_IPE_VIDEO_MAGIC		0x31565049	/* "IPV1" */
+#define ICP_IPE_VIDEO_WIDTH		1440
+#define ICP_IPE_VIDEO_HEIGHT		1080
+/* Stock output layout: the chroma plane starts after 1088 lines of 1536 bytes. */
+#define ICP_IPE_VIDEO_OUT_STRIDE	1536
+#define ICP_IPE_VIDEO_OUT_HEIGHT	1088
+#define ICP_IPE_VIDEO_STRIPES		9
+#define ICP_IPE_VIDEO_STRIPE_BYTES	(ICP_IPE_STILL_STRIPE_HEADER + \
+	ICP_IPE_VIDEO_STRIPES * ICP_IPE_STILL_STRIPE_SIZE)
+#define ICP_IPE_VIDEO_DS4_SIZE		(1536 * 136)
+#define ICP_IPE_VIDEO_DS16_SIZE		(384 * 36)
+/* One reference pyramid: UBWC TP10 full (meta Y, Y, meta C, C), DS4, DS16. */
+#define ICP_IPE_VIDEO_REF_META_Y	0
+#define ICP_IPE_VIDEO_REF_Y		0x5000
+#define ICP_IPE_VIDEO_REF_META_C	0x225000
+#define ICP_IPE_VIDEO_REF_C		0x228000
+#define ICP_IPE_VIDEO_REF_DS4		0x338000
+#define ICP_IPE_VIDEO_REF_DS16		(ICP_IPE_VIDEO_REF_DS4 + ICP_IPE_VIDEO_DS4_SIZE)
+#define ICP_IPE_VIDEO_REF_SIZE		(ICP_IPE_VIDEO_REF_DS16 + ICP_IPE_VIDEO_DS16_SIZE)
+/* ICA2: the perspective LUT (per frame) and two constant grid tables. */
+#define ICP_IPE_ICA2_LUT_WORDS		72
+#define ICP_IPE_ICA2_GRID_WORDS		832
+/* Private stock template file, as struct icp_ipe_still. */
+struct icp_ipe_video {
+	__le32 magic;
+	__le32 cylpf_base;
+	__le32 iq[646];
+	/* Steady state, and the first frame (no history): same seed base. */
+	u8 stripes[ICP_IPE_VIDEO_STRIPE_BYTES];
+	u8 first_stripes[ICP_IPE_VIDEO_STRIPE_BYTES];
+	__le32 ica2_grid[2][ICP_IPE_ICA2_GRID_WORDS];
 };
 
 /* Firmware returns these separately for each CONFIG_IO transaction. */
@@ -253,6 +334,14 @@ struct icp_ipe_tf_history {
 	bool valid;
 };
 
+#define ICP_IPE_TDL_TABLES		12
+#define ICP_IPE_TDL_WORDS		(8 * 112 + 24 + 15 + 25 + 16)
+#define ICP_IPE_GRA_TABLES		3
+#define ICP_IPE_GRA_ENTRIES		32
+static_assert(sizeof(struct qcom_icp_ipe_tdl) == 4 * (11 + ICP_IPE_TDL_WORDS));
+static_assert(sizeof(struct qcom_icp_ipe_cs) == 168);
+static_assert(sizeof(struct qcom_icp_ipe_gra) == 408);
+
 /* Optional per-frame IQ stages. A NULL icp_ipe_iq, or all disabled, is bypass. */
 struct icp_ipe_iq {
 	bool ccm_enable;
@@ -263,14 +352,26 @@ struct icp_ipe_iq {
 	bool anr_enable;
 	bool ltm_enable;
 	bool tf_enable;
+	bool tdl_enable;
+	bool cs_enable;
+	bool gra_enable;
+	struct qcom_icp_ipe_tdl tdl;
+	struct qcom_icp_ipe_cs cs;
+	struct qcom_icp_ipe_gra gra;
 	struct icp_ipe_ccm ccm;
 	struct icp_ipe_cst cst;
 	struct icp_ipe_cv cv;
 	struct icp_ipe_glut glut;
 	struct icp_ipe_asf asf;
 	struct icp_ipe_anr anr;
+	/* ANR over DS4, DS16 and DS64; used by the still only. */
+	struct icp_ipe_anr anr_dc[ICP_IPE_NUM_DS];
 	struct icp_ipe_ltm ltm;
 	struct icp_ipe_tf tf;
+	/* Video only: TF over DS4 and DS16 (params and reg), ICA2 perspective LUT. */
+	bool video;
+	struct icp_ipe_tf tf_dc[2];
+	u32 ica2_lut[ICP_IPE_ICA2_LUT_WORDS];
 	/*
 	 * Input ICA1 settings while any stage is on. Zero leaves 8-bit input
 	 * LSB-aligned in the 10-bit pipeline (CST, ANR and TF then see a
@@ -284,10 +385,11 @@ struct icp_ipe_iq {
 /*
  * Host CDM programs for the enabled stages, separate from firmware CDM
  * workspace: the pre-LTM colour transform, the post-LTM colour correction,
- * chroma enhancement and ASF registers, and the DMI commands of the gamma
- * and ASF LUTs with their data. The LUT data is 64-byte aligned. The ASF
- * LUT holds eight 256-word tables and the 17-word skin table. The ANR program
- * is its nine register runs, each behind its continuous write header.
+ * 2D LUT, chroma enhancement, chroma suppression and ASF registers, and the
+ * DMI commands of the gamma, 2D LUT, ASF and grain LUTs with their data. The
+ * LUT data is 64-byte aligned. The ASF LUT holds eight 256-word tables and the
+ * 17-word skin table. The ANR program is its nine register runs, each behind
+ * its continuous write header.
  */
 #define ICP_IPE_ANR_PROGRAM_WORDS	(2 * ICP_IPE_ANR_RUNS + ICP_IPE_ANR_REGS)
 #define ICP_IPE_TF_PROGRAM_WORDS	(ICP_IPE_TF_REGS + 2)
@@ -295,10 +397,12 @@ struct icp_ipe_iq {
 #define ICP_IPE_ASF_LUT_WORDS		(8 * 256 + ICP_IPE_ASF_SKIN_ENTRIES)
 struct icp_ipe_iq_program {
 	__le32 pre[14];
-	__le32 post[96];
+	__le32 post[160];
 	__le32 glut_dmi[9];
 	__le32 asf_dmi[3 * ICP_IPE_ASF_DMI_TABLES];
-	__le32 padding[14];
+	__le32 tdl_dmi[3 * ICP_IPE_TDL_TABLES];
+	__le32 gra_dmi[3 * ICP_IPE_GRA_TABLES];
+	__le32 padding[1];
 	__le32 glut_lut[3][256];
 	__le32 asf_lut[ICP_IPE_ASF_LUT_WORDS];
 	__le32 anr[ICP_IPE_ANR_PROGRAM_WORDS];
@@ -306,6 +410,14 @@ struct icp_ipe_iq_program {
 	__le32 padding_ltm[15];
 	__le32 ltm_lut[ICP_IPE_LTM_LUT_WORDS];
 	__le32 tf[ICP_IPE_TF_PROGRAM_WORDS];
+	__le32 padding_tf[4];
+	__le32 tdl_lut[ICP_IPE_TDL_WORDS];
+	__le32 gra_lut[ICP_IPE_GRA_TABLES * ICP_IPE_GRA_ENTRIES];
+	__le32 anr_dc[ICP_IPE_NUM_DS][ICP_IPE_ANR_PROGRAM_WORDS];
+	__le32 tf_dc[2][ICP_IPE_TF_PROGRAM_WORDS];
+	__le32 ica2_dmi[3 * 3];
+	__le32 padding_ica2[12];
+	__le32 ica2_lut[ICP_IPE_ICA2_LUT_WORDS + 2 * ICP_IPE_ICA2_GRID_WORDS];
 };
 
 struct icp_ipe_image_info {
@@ -441,14 +553,14 @@ struct icp_ipe_iq_settings {
 	__le32 ltm[ICP_IPE_LTM_PARAMS];
 	__le32 color_correct_enable;
 	__le32 gamma_enable;
-	__le32 disabled_lut2d;
+	__le32 tdl_enable;
 	__le32 chroma_enhancement_enable;
-	__le32 disabled_chroma_suppression;
+	__le32 chroma_suppression_enable;
 	__le32 disabled_skin_enhancement;
 	__le32 asf[ICP_IPE_ASF_PARAMS];
 	__le32 disabled_upscaler[24];
 	__le32 disabled_upscaler_lite[5];
-	__le32 disabled_grain[7];
+	__le32 grain[7];
 	__le32 video_scaler[2];
 	__le32 display_scaler[2];
 	__le32 video_rounding[2];
@@ -500,6 +612,14 @@ struct icp_ipe_frame_buffers {
 	struct icp_ipe_buffer output[ICP_IPE_NUM_PLANES];
 	struct icp_ipe_buffer reference_input[ICP_IPE_NUM_PLANES];
 	struct icp_ipe_buffer reference_output[ICP_IPE_NUM_PLANES];
+	/* Video only: whole reference pyramids; tf_first: nothing to blend yet. */
+	struct icp_ipe_buffer video_ref_input;
+	struct icp_ipe_buffer video_ref_output;
+	bool tf_first;
+	/* Still (DS4, DS16, DS64) and video (DS4, DS16) pyramid inputs; */
+	/* the still also has the unused stock display output. */
+	struct icp_ipe_buffer ds[ICP_IPE_NUM_DS];
+	struct icp_ipe_buffer display[ICP_IPE_NUM_PLANES];
 };
 
 static_assert(sizeof(struct icp_ipe_image_info) == 52);
@@ -531,15 +651,18 @@ static_assert(offsetof(struct icp_ipe_iq_settings, color_transform_enable) == 20
 static_assert(offsetof(struct icp_ipe_iq_settings, gamma_enable) == 2192);
 static_assert(offsetof(struct icp_ipe_iq_settings, chroma_enhancement_enable) == 2200);
 static_assert(offsetof(struct icp_ipe_iq_settings, asf) == 2212);
-static_assert(offsetof(struct icp_ipe_iq_program, glut_dmi) == 440);
-static_assert(offsetof(struct icp_ipe_iq_program, asf_dmi) == 476);
-static_assert(offsetof(struct icp_ipe_iq_program, glut_lut) == 640);
-static_assert(offsetof(struct icp_ipe_iq_program, asf_lut) == 3712);
-static_assert(offsetof(struct icp_ipe_iq_program, anr) == 11972);
-static_assert(offsetof(struct icp_ipe_iq_program, ltm_dmi) == 13352);
-static_assert(offsetof(struct icp_ipe_iq_program, ltm_lut) == 13568);
-static_assert(offsetof(struct icp_ipe_iq_program, tf) == 16304);
-static_assert(sizeof(struct icp_ipe_iq_program) == 16688);
+static_assert(offsetof(struct icp_ipe_iq_program, glut_dmi) == 696);
+static_assert(offsetof(struct icp_ipe_iq_program, asf_dmi) == 732);
+static_assert(offsetof(struct icp_ipe_iq_program, glut_lut) == 1024);
+static_assert(offsetof(struct icp_ipe_iq_program, asf_lut) == 4096);
+static_assert(offsetof(struct icp_ipe_iq_program, anr) == 12356);
+static_assert(offsetof(struct icp_ipe_iq_program, ltm_dmi) == 13736);
+static_assert(offsetof(struct icp_ipe_iq_program, ltm_lut) == 13952);
+static_assert(offsetof(struct icp_ipe_iq_program, tf) == 16688);
+static_assert(offsetof(struct icp_ipe_iq_program, tdl_lut) == 17088);
+static_assert(offsetof(struct icp_ipe_iq_program, gra_lut) == 20992);
+static_assert(offsetof(struct icp_ipe_iq_program, ica2_lut) % 64 == 0);
+static_assert(sizeof(struct icp_ipe_still) == 19960);
 static_assert(offsetof(struct icp_ipe_iq_settings, ltm) == 2096);
 static_assert(offsetof(struct icp_ipe_iq_settings, anr) == 384);
 static_assert(offsetof(struct icp_ipe_iq_settings, disabled_anr_passes) == 440);
@@ -547,9 +670,9 @@ static_assert(offsetof(struct icp_ipe_iq_settings, tf) == 608);
 static_assert(offsetof(struct icp_ipe_iq_settings, video_clamp) == 2440);
 static_assert(offsetof(struct icp_ipe_iq_settings, display_clamp) == 2456);
 static_assert(sizeof(struct icp_ipe_program) == 24);
-static_assert(sizeof(struct icp_ipe_program_array) == 80);
+static_assert(sizeof(struct icp_ipe_program_array) == 128);
 static_assert(offsetof(struct icp_ipe_program_array, program) == 8);
-static_assert(sizeof(struct icp_ipe_frame_package) == 4776);
+static_assert(sizeof(struct icp_ipe_frame_package) == 5352);
 static_assert(offsetof(struct icp_ipe_frame_package, array) == 3816);
 
 void icp_ipe_tf_history_reset(struct icp_ipe_tf_history *history);
@@ -564,6 +687,10 @@ bool icp_ipe_iq_active(const struct icp_ipe_iq *iq);
 u32 icp_ipe_iq_stripe_asf(const struct icp_ipe_iq *iq);
 void icp_ipe_iq_stripe_params(const struct icp_ipe_iq *iq,
 			      struct icp_ipe_stripe_params *params);
+/* As icp_ipe_stripe_generate_params(), for the geometry of config (still or not). */
+int icp_ipe_stripe_build(const struct icp_ipe_config *config, const struct icp_ipe_iq *iq,
+			 void *data, size_t capacity, bool tf_first,
+			 struct icp_ipe_stripe_info *info);
 int icp_ipe_frame_build(const struct icp_ipe_config *config,
 			const struct icp_ipe_requirements *requirements,
 			const struct icp_ipe_frame_buffers *buffers,
