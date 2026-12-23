@@ -5,7 +5,8 @@
 struct device;
 struct icp_ipe_m2m;
 
-struct icp_ipe_m2m *icp_ipe_m2m_register(struct device *provider);
+/* still: the multi-planar multi-pass node, BPS pyramid in, NV12 out. */
+struct icp_ipe_m2m *icp_ipe_m2m_register(struct device *provider, bool still);
 void icp_ipe_m2m_unregister(struct icp_ipe_m2m *m2m);
 
 #endif
