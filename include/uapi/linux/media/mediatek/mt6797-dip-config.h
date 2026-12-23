@@ -35,9 +35,10 @@
  * @MT6797_DIP_BLK_PCA: hue and saturation (PCA), 0x1800, 391 words: the
  *	table, then the control registers from 0x1e00
  * @MT6797_DIP_BLK_SEEE: edge enhancement and effects, 0x990, 27 words
+ * @MT6797_DIP_BLK_LCE: local contrast, see &struct mt6797_dip_lce_block
  * @MT6797_DIP_BLK_NUM: number of block types
  *
- * Each block carries the 32-bit register words of one DIP processing block
+ * Each block but LCE carries the 32-bit register words of one DIP processing block
  * in register order, from the block's first register, in a
  * &struct mt6797_dip_params_block. The offsets are from the DIP base
  * address; the register ranges are those the DIP command queue loads for
@@ -71,6 +72,7 @@ enum mt6797_dip_block_type {
 	MT6797_DIP_BLK_BOK,
 	MT6797_DIP_BLK_PCA,
 	MT6797_DIP_BLK_SEEE,
+	MT6797_DIP_BLK_LCE,
 	MT6797_DIP_BLK_NUM,
 };
 
@@ -85,6 +87,37 @@ enum mt6797_dip_block_type {
 struct mt6797_dip_params_block {
 	struct v4l2_isp_params_block_header header;
 	__u32 regs[];
+};
+
+/* The luminance grid of LCE, in cells. */
+#define MT6797_DIP_LCE_GRID_W		64
+#define MT6797_DIP_LCE_GRID_H		48
+
+/**
+ * struct mt6797_dip_lce_block - local contrast parameters
+ *
+ * @header: the block header, with @header.type %MT6797_DIP_BLK_LCE
+ * @con: the control word at 0xec8, from the tuning data and the histogram
+ * @x: first column of the DIP's input in the picture @grid covers
+ * @y: first row of the DIP's input in that picture
+ * @width: width of that picture
+ * @height: height of that picture
+ * @reserved: must be 0
+ * @grid: mean luminance of each cell, as pass 1 measures it: the lcs member of
+ *	&struct mt6797_isp_stats_buffer
+ *
+ * The picture is in pixels of the DIP's input and has to contain all of it:
+ * when pass 1 crops, the grid covers more than the input.
+ */
+struct mt6797_dip_lce_block {
+	struct v4l2_isp_params_block_header header;
+	__u32 con;
+	__u16 x;
+	__u16 y;
+	__u16 width;
+	__u16 height;
+	__u32 reserved;
+	__u8 grid[MT6797_DIP_LCE_GRID_H][MT6797_DIP_LCE_GRID_W];
 };
 
 /*

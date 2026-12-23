@@ -5,7 +5,7 @@
  * The DIP reads a raw frame through its IMGI DMA, runs it through the raw
  * (DBS2, OBC2, RMG2, BNR2, RMM2), white balance (PGN), lens shading (SL2),
  * demosaic (UDM), colour (G2G, GGM, G2C), noise reduction (NBC, NBC2),
- * hue/saturation (PCA) and edge (SEEE) blocks, and writes YUV through
+ * hue/saturation (PCA), edge (SEEE) and local contrast (LCE) blocks, and writes YUV through
  * IMG3O at the input size, or through the CRZ resizer and IMG2O.
  *
  * Its line buffers are 768 pixels wide, so a frame runs in vertical tiles.
@@ -84,6 +84,7 @@
 #define DIP_RGB_PGN			BIT(2)
 #define DIP_RGB_SL2			BIT(3)
 #define DIP_RGB_UDM			BIT(4)
+#define DIP_RGB_LCE			BIT(5)
 #define DIP_RGB_G2G			BIT(6)
 #define DIP_RGB_GGM			BIT(7)
 #define DIP_RGB_DBS2			BIT(10)
@@ -93,6 +94,7 @@
 #define DIP_RGB_RMM2			BIT(14)
 #define DIP_DMA_EN			0x010
 #define DIP_DMA_IMGI			BIT(0)
+#define DIP_DMA_LCEI			BIT(7)
 #define DIP_DMA_IMG2O			BIT(11)
 #define DIP_DMA_IMG3O			BIT(13)
 #define DIP_FMT_SEL			0x014
@@ -120,6 +122,7 @@
 #define DIP_TDR_EN			0x058
 #define DIP_TDR_EN2			0x05c
 #define DIP_TDR_EN_IMGI			BIT_ULL(1)
+#define DIP_TDR_EN_LCEI			BIT_ULL(5)
 #define DIP_TDR_EN_IMG2O		BIT_ULL(11)
 #define DIP_TDR_EN_IMG3O		BIT_ULL(13)
 #define DIP_TDR_EN_UNP			BIT_ULL(19)
@@ -153,6 +156,7 @@
 #define DIP_IMG2O			0x230
 #define DIP_IMG3O			0x290
 #define DIP_IMGI			0x400
+#define DIP_LCEI			0x580
 
 /* The CRZ resizer */
 #define DIP_CRZ				0xc10
@@ -187,13 +191,15 @@
 #define DIP_CQ_SLOT_IMG2O		13
 #define DIP_CQ_SLOT_IMG3O		21
 #define DIP_CQ_SLOT_IMGI		40
+#define DIP_CQ_SLOT_LCEI		64
 #define DIP_CQ_SLOT_CRZ			116
 
-/* Shared memory: shadow registers, CQ descriptors and the tile table. */
+/* Shared memory: shadow registers, CQ descriptors, tile table, LCE grid. */
 #define DIP_SHM_SIZE			SZ_64K
 #define DIP_SHM_CQ			DIP_REG_SIZE
 #define DIP_SHM_TDR			(DIP_SHM_CQ + SZ_4K)
-#define DIP_TDR_MAX_WORDS		((DIP_SHM_SIZE - DIP_SHM_TDR) / 4)
+#define DIP_SHM_LCE			(DIP_SHM_SIZE - SZ_4K)
+#define DIP_TDR_MAX_WORDS		((DIP_SHM_LCE - DIP_SHM_TDR) / 4)
 #define DIP_MAX_TILES			24
 
 #define DIP_MIN_WIDTH			64
@@ -230,6 +236,7 @@ enum {
 	DIP_BOK_WORDS = 3,
 	DIP_PCA_WORDS = 391,
 	DIP_SEEE_WORDS = 27,
+	DIP_LCE_WORDS = 9,
 };
 
 struct dip_block {
@@ -265,6 +272,7 @@ static const struct dip_block dip_blocks[MT6797_DIP_BLK_NUM] = {
 	DIP_BLOCK(BOK, 0xde0, 143, 1, DIP_YUV_NBC2, BIT_ULL(46)),
 	DIP_BLOCK(PCA, 0x1800, 170, 1, DIP_YUV_PCA, BIT_ULL(43)),
 	DIP_BLOCK(SEEE, 0x990, 98, 1, DIP_YUV_SEEE, BIT_ULL(44)),
+	DIP_BLOCK(LCE, 0xec0, 161, 0, DIP_RGB_LCE, BIT_ULL(31)),
 };
 
 /*
@@ -318,6 +326,7 @@ dip_block_info[MT6797_DIP_BLK_NUM] = {
 	DIP_BLOCK_INFO(BOK),
 	DIP_BLOCK_INFO(PCA),
 	DIP_BLOCK_INFO(SEEE),
+	[MT6797_DIP_BLK_LCE] = { .size = sizeof(struct mt6797_dip_lce_block) },
 };
 
 /*
@@ -418,6 +427,7 @@ struct mt6797_dip {
 
 	/* Used by the work function only. */
 	unsigned long blk_en;		/* the enabled parameter blocks */
+	struct v4l2_rect lce;		/* the input in the LCE picture's size */
 	struct mt6797_dip_tile_cfg tile_cfg;
 	struct mt6797_dip_tile_info tiles[DIP_MAX_TILES];
 };
@@ -610,6 +620,23 @@ static void dip_reset_params(struct mt6797_dip *dip)
 		dip_set_default(dip, n);
 }
 
+/* The last three registers come from the tile table. */
+static void dip_apply_lce(struct mt6797_dip *dip,
+			  const struct mt6797_dip_lce_block *blk)
+{
+	u32 *regs = dip_shadow(dip, dip_blocks[MT6797_DIP_BLK_LCE].offset);
+
+	dip->lce.left = blk->x;
+	dip->lce.top = blk->y;
+	dip->lce.width = blk->width;
+	dip->lce.height = blk->height;
+	regs[0] = 0xfe;
+	regs[2] = blk->con;
+	regs[4] = 0x20;
+	regs[5] = MT6797_DIP_LCE_GRID_W | MT6797_DIP_LCE_GRID_H << 8;
+	memcpy(&dip->shm[DIP_SHM_LCE / 4], blk->grid, sizeof(blk->grid));
+}
+
 static void dip_apply_params(struct mt6797_dip *dip,
 			     const struct v4l2_isp_params_buffer *params)
 {
@@ -628,7 +655,11 @@ static void dip_apply_params(struct mt6797_dip *dip,
 				__clear_bit(type, &dip->blk_en);
 			continue;
 		}
-		memcpy(dip_shadow(dip, b->offset), blk->regs, b->words * 4);
+		if (type == MT6797_DIP_BLK_LCE)
+			dip_apply_lce(dip, (const void *)blk);
+		else
+			memcpy(dip_shadow(dip, b->offset), blk->regs,
+			       b->words * 4);
 		__set_bit(type, &dip->blk_en);
 	}
 }
@@ -698,6 +729,11 @@ static void dip_fill_tile_cfg(struct mt6797_dip *dip, const struct dip_job *job)
 	c->nbc2_bok = *dip_shadow(dip, 0xde0) & BIT(0);
 	c->seee_edge = *dip_shadow(dip, 0x9dc) & 3;
 	c->pca_filter = *dip_shadow(dip, 0x1e00) & (BIT(6) | BIT(7));
+	c->lce_en = rgb & DIP_RGB_LCE;
+	c->lce_x = dip->lce.left;
+	c->lce_y = dip->lce.top;
+	c->lce_width = dip->lce.width;
+	c->lce_height = dip->lce.height;
 }
 
 static void dip_dma_set(struct mt6797_dip *dip, u32 port, dma_addr_t addr,
@@ -755,6 +791,21 @@ static int dip_setup(struct mt6797_dip *dip, const struct dip_job *job)
 		    DIV_ROUND_UP(in->width * 10, 8), in->height,
 		    in->bytesperline | FIELD_PREP(DIP_STRIDE_BUS_SIZE, 1));
 
+	if (rgb & DIP_RGB_LCE) {
+		if (dip->lce.left + in->width > dip->lce.width ||
+		    dip->lce.top + in->height > dip->lce.height)
+			return -EINVAL;
+		dip_set(dip, dip_blocks[MT6797_DIP_BLK_LCE].offset + 4,
+			mt6797_dip_lce_zoom(MT6797_DIP_LCE_GRID_W,
+					    dip->lce.width) |
+			mt6797_dip_lce_zoom(MT6797_DIP_LCE_GRID_H,
+					    dip->lce.height) << 16);
+		dma |= DIP_DMA_LCEI;
+		dip_dma_set(dip, DIP_LCEI, dip->shm_dma + DIP_SHM_LCE,
+			    MT6797_DIP_LCE_GRID_W, MT6797_DIP_LCE_GRID_H,
+			    MT6797_DIP_LCE_GRID_W);
+	}
+
 	if (job->out_node->id == DIP_NODE_IMG2O) {
 		struct dip_crz_axis h, v;
 
@@ -807,6 +858,8 @@ static u64 dip_tdr_en(struct mt6797_dip *dip)
 	u64 en = DIP_TDR_EN_IMGI | DIP_TDR_EN_UNP | DIP_TDR_EN_C42;
 	unsigned int n;
 
+	if (dma & DIP_DMA_LCEI)
+		en |= DIP_TDR_EN_LCEI;
 	if (dma & DIP_DMA_IMG2O)
 		en |= DIP_TDR_EN_IMG2O;
 	if (dma & DIP_DMA_IMG3O)
@@ -848,6 +901,8 @@ static void dip_load(struct mt6797_dip *dip)
 		dip_load_block(dip, DIP_CQ_SLOT_CRZ, DIP_CRZ, DIP_CRZ_WORDS);
 
 	dip_load_block(dip, DIP_CQ_SLOT_IMGI, DIP_IMGI, 7);
+	if (dma & DIP_DMA_LCEI)
+		dip_load_block(dip, DIP_CQ_SLOT_LCEI, DIP_LCEI, 7);
 	if (dma & DIP_DMA_IMG2O) {
 		dip_load_block(dip, DIP_CQ_SLOT_IMG2O, DIP_IMG2O, 7);
 		writel(0, dip->base + DIP_IMG2O + DIP_DMA_CROP);
