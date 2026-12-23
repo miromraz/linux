@@ -660,6 +660,7 @@ static void icp_m2m_ctrl_to_iq(struct icp_ipe_iq *iq, const struct v4l2_ctrl *ct
 		iq->tdl_enable = *v & QCOM_ICP_IPE_STAGE_TDL;
 		iq->cs_enable = *v & QCOM_ICP_IPE_STAGE_CS;
 		iq->gra_enable = *v & QCOM_ICP_IPE_STAGE_GRA;
+		iq->cac_enable = *v & QCOM_ICP_IPE_STAGE_CAC;
 		break;
 	case V4L2_CID_QCOM_ICP_IPE_CCM:
 		for (i = 0; i < 9; i++)
@@ -764,6 +765,9 @@ static void icp_m2m_ctrl_to_iq(struct icp_ipe_iq *iq, const struct v4l2_ctrl *ct
 	case V4L2_CID_QCOM_ICP_IPE_GRA:
 		memcpy(&iq->gra, p.p_u32, sizeof(iq->gra));
 		break;
+	case V4L2_CID_QCOM_ICP_IPE_CAC:
+		memcpy(&iq->cac, p.p_u32, sizeof(iq->cac));
+		break;
 	}
 }
 
@@ -789,6 +793,7 @@ static int icp_m2m_try_ctrl(struct v4l2_ctrl *ctrl)
 	iq->tdl_enable = ctrl->id == V4L2_CID_QCOM_ICP_IPE_TDL;
 	iq->cs_enable = ctrl->id == V4L2_CID_QCOM_ICP_IPE_CS;
 	iq->gra_enable = ctrl->id == V4L2_CID_QCOM_ICP_IPE_GRA;
+	iq->cac_enable = ctrl->id == V4L2_CID_QCOM_ICP_IPE_CAC;
 	iq->asf_enable = ctrl->id >= V4L2_CID_QCOM_ICP_IPE_ASF_PARAMS &&
 			 ctrl->id <= V4L2_CID_QCOM_ICP_IPE_ASF_LUT;
 	/* Registers and tables are checked with the stage enabled, as they will be used. */
@@ -871,14 +876,14 @@ static const struct v4l2_ctrl_ops icp_m2m_ctrl_ops = {
  * the ICA2 reference-fetch settings ica[30] (U32, struct icp_ipe_tf; zero by default).
  * The input ICA1 settings ica1[30] (U32, same layout) apply while any stage is
  * on; zero by default, which keeps 8-bit input LSB-aligned. The 2D LUT, chroma
- * suppression and grain controls are U32 arrays over struct qcom_icp_ipe_tdl,
- * _cs and _gra (stage bits 8..10); all zero by default.
+ * suppression, grain and aberration controls are U32 arrays over struct qcom_icp_ipe_tdl,
+ * _cs, _gra and _cac (stage bits 8..11); all zero by default.
  */
 static const struct v4l2_ctrl_config icp_m2m_ctrls[] = {
 	{
 		.ops = &icp_m2m_ctrl_ops, .id = V4L2_CID_QCOM_ICP_IPE_STAGES,
 		.name = "IPE Colour Stages", .type = V4L2_CTRL_TYPE_BITMASK,
-		.max = 0x7ff, .def = QCOM_ICP_IPE_STAGE_CCM,
+		.max = 0xfff, .def = QCOM_ICP_IPE_STAGE_CCM,
 	}, {
 		.ops = &icp_m2m_ctrl_ops, .id = V4L2_CID_QCOM_ICP_IPE_CCM,
 		.name = "IPE Colour Correction", .type = V4L2_CTRL_TYPE_INTEGER,
@@ -969,6 +974,11 @@ static const struct v4l2_ctrl_config icp_m2m_ctrls[] = {
 		.name = "IPE Grain Adder", .type = V4L2_CTRL_TYPE_U32,
 		.max = U32_MAX, .step = 1,
 		.dims = { sizeof(struct qcom_icp_ipe_gra) / sizeof(u32) },
+	}, {
+		.ops = &icp_m2m_ctrl_ops, .id = V4L2_CID_QCOM_ICP_IPE_CAC,
+		.name = "IPE Aberration Correction", .type = V4L2_CTRL_TYPE_U32,
+		.max = U32_MAX, .step = 1,
+		.dims = { sizeof(struct qcom_icp_ipe_cac) / sizeof(u32) },
 	}, {
 		.ops = &icp_m2m_ctrl_ops, .id = V4L2_CID_QCOM_ICP_IPE_TF_DC_PARAMS,
 		.name = "IPE Video Temporal DC Params", .type = V4L2_CTRL_TYPE_U32,
