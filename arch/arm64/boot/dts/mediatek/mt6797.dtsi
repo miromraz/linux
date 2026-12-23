@@ -419,23 +419,27 @@
 	};
 
 	thermal-zones {
+		/*
+		 * Maximum of all sensors. The zones below throttle the block that
+		 * is hot from 85 degrees on and hold it at 95. If heat from
+		 * elsewhere takes a sensor past that, throttle everything. The
+		 * critical trip is here only, as this zone sees every sensor.
+		 */
 		cpu-thermal {
 			polling-delay-passive = <20>;
 			polling-delay = <500>;
-			thermal-sensors = <&thermal>;
+			thermal-sensors = <&thermal 0>;
 			sustainable-power = <1500>;
 
 			trips {
 				cpu_passive: trip-point0 {
-					/* vendor "cpu03" cooler trip */
-					temperature = <85000>;
+					temperature = <95000>;
 					hysteresis = <2000>;
 					type = "passive";
 				};
 
 				cpu_hot: trip-point1 {
-					/* vendor "cpu00" cooler trip */
-					temperature = <95000>;
+					temperature = <100000>;
 					hysteresis = <2000>;
 					type = "passive";
 				};
@@ -465,6 +469,122 @@
 							 <&gpu THERMAL_NO_LIMIT THERMAL_NO_LIMIT>;
 				};
 			};
+		};
+
+		/*
+		 * The two CPU zones share the 1500 mW that the CPUs had as one
+		 * zone, in about the ratio of their power at full load.
+		 */
+		cpu-big-thermal {
+			polling-delay-passive = <20>;
+			polling-delay = <500>;
+			thermal-sensors = <&thermal 1>;
+			sustainable-power = <900>;
+
+			trips {
+				big_passive: trip-point0 {
+					/* vendor "cpu03" cooler trip */
+					temperature = <85000>;
+					hysteresis = <2000>;
+					type = "passive";
+				};
+
+				big_hot: trip-point1 {
+					/* vendor "cpu00" cooler trip */
+					temperature = <95000>;
+					hysteresis = <2000>;
+					type = "passive";
+				};
+			};
+
+			cooling-maps {
+				map0 {
+					trip = <&big_passive>;
+					cooling-device = <&cpu8 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>;
+				};
+
+				map1 {
+					trip = <&big_hot>;
+					cooling-device = <&cpu8 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>;
+				};
+			};
+		};
+
+		/* Both Cortex-A53 clusters share one sensing point. */
+		cpu-little-thermal {
+			polling-delay-passive = <20>;
+			polling-delay = <500>;
+			thermal-sensors = <&thermal 4>;
+			sustainable-power = <600>;
+
+			trips {
+				little_passive: trip-point0 {
+					/* vendor "cpu03" cooler trip */
+					temperature = <85000>;
+					hysteresis = <2000>;
+					type = "passive";
+				};
+
+				little_hot: trip-point1 {
+					/* vendor "cpu00" cooler trip */
+					temperature = <95000>;
+					hysteresis = <2000>;
+					type = "passive";
+				};
+			};
+
+			cooling-maps {
+				map0 {
+					trip = <&little_passive>;
+					cooling-device = <&cpu0 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>,
+							 <&cpu4 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>;
+				};
+
+				map1 {
+					trip = <&little_hot>;
+					cooling-device = <&cpu0 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>,
+							 <&cpu4 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>;
+				};
+			};
+		};
+
+		gpu-thermal {
+			polling-delay-passive = <20>;
+			polling-delay = <500>;
+			thermal-sensors = <&thermal 2>;
+			sustainable-power = <1500>;
+
+			trips {
+				gpu_passive: trip-point0 {
+					/* vendor "cpu03" cooler trip */
+					temperature = <85000>;
+					hysteresis = <2000>;
+					type = "passive";
+				};
+
+				gpu_hot: trip-point1 {
+					/* vendor "cpu00" cooler trip */
+					temperature = <95000>;
+					hysteresis = <2000>;
+					type = "passive";
+				};
+			};
+
+			cooling-maps {
+				map0 {
+					trip = <&gpu_passive>;
+					cooling-device = <&gpu THERMAL_NO_LIMIT THERMAL_NO_LIMIT>;
+				};
+
+				map1 {
+					trip = <&gpu_hot>;
+					cooling-device = <&gpu THERMAL_NO_LIMIT THERMAL_NO_LIMIT>;
+				};
+			};
+		};
+
+		soc-thermal {
+			thermal-sensors = <&thermal 3>;
 		};
 	};
 
@@ -2239,7 +2359,7 @@
 		clock-names = "therm", "auxadc";
 		mediatek,auxadc = <&auxadc>;
 		mediatek,apmixedsys = <&apmixedsys>;
-		#thermal-sensor-cells = <0>;
+		#thermal-sensor-cells = <1>;
 		nvmem-cells = <&thermal_calibration>;
 		nvmem-cell-names = "calibration-data";
 	};
