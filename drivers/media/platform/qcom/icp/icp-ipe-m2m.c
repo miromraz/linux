@@ -87,6 +87,9 @@ struct icp_m2m_ctx {
 	/* Control state (under the handler lock) and the copy for one job. */
 	struct icp_ipe_iq iq;
 	struct icp_ipe_iq job_iq;
+	/* Video: the previous frame's controls, and frames since the TF reset. */
+	struct icp_ipe_iq prev_iq;
+	unsigned int history;
 };
 
 static bool icp_m2m_mplane(const struct icp_ipe_m2m *m2m)
@@ -373,6 +376,23 @@ static struct dma_buf *icp_m2m_dmabuf(struct vb2_v4l2_buffer *vbuf, unsigned int
 	return buf->exported[plane];
 }
 
+/*
+ * Whether the firmware may keep what it calculated for the previous frame:
+ * every control but the ICA2 LUT is unchanged, and the previous frame already
+ * had a reference.
+ */
+static bool icp_m2m_iq_repeat(struct icp_m2m_ctx *ctx)
+{
+	struct icp_ipe_iq *iq = &ctx->job_iq, *prev = &ctx->prev_iq;
+	bool repeat;
+
+	memcpy(prev->ica2_lut, iq->ica2_lut, sizeof(prev->ica2_lut));
+	repeat = ctx->history >= 2 && !memcmp(prev, iq, sizeof(*iq));
+	memcpy(prev, iq, sizeof(*prev));
+	ctx->history = min(ctx->history + 1, 2U);
+	return repeat;
+}
+
 static void icp_m2m_work(struct work_struct *work)
 {
 	struct icp_ipe_m2m *m2m = container_of(work, struct icp_ipe_m2m, work);
@@ -428,6 +448,9 @@ static void icp_m2m_work(struct work_struct *work)
 		}
 		if (!ret && reset && ctx->session_tf)
 			ret = icp_ipe_session_reset_tf(ctx->session);
+		if (reset)
+			ctx->history = 0;
+		ctx->job_iq.repeat = m2m->video && icp_m2m_iq_repeat(ctx);
 	}
 	/*
 	 * Imported DMA-BUFs stay mapped for the session (the stream): CPU users
@@ -445,10 +468,12 @@ static void icp_m2m_work(struct work_struct *work)
 		ret = icp_ipe_session_process_keep(ctx->session, icp_m2m_dmabuf(src, 0),
 			icp_m2m_dmabuf(dst, 0), icp_m2m_mplane(m2m) ? ds : NULL, &ctx->job_iq, keep,
 			ctx->sequence, &status);
-	if (ret)
+	if (ret) {
 		dev_err_ratelimited(m2m->provider, "IPE frame %u failed: %d\n", ctx->sequence, ret);
-	else
+		ctx->history = 0;
+	} else {
 		state = VB2_BUF_STATE_DONE;
+	}
 	v4l2_m2m_buf_copy_metadata(src, dst);
 	src->sequence = ctx->sequence;
 	dst->sequence = ctx->sequence++;

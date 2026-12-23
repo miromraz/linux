@@ -566,6 +566,12 @@ int icp_ipe_stripe_build(const struct icp_ipe_config *config, const struct icp_i
 		memset(data, 0, info->bytes);
 		memcpy(data, tf_first ? video->first_stripes : video->stripes,
 		       sizeof(video->stripes));
+		/*
+		 * Header byte 0 tells the firmware to recalculate. Stock clears
+		 * it when only the ICA2 LUT differs from the previous frame.
+		 */
+		if (iq->repeat && !tf_first)
+			*(u8 *)data = 0;
 		for (i = 0; i < ICP_IPE_VIDEO_STRIPES; i++) {
 			u8 *stripe = (u8 *)data + ICP_IPE_STILL_STRIPE_HEADER +
 				     i * ICP_IPE_STILL_STRIPE_SIZE;
