@@ -11,6 +11,7 @@
 #include <linux/bitfield.h>
 #include <linux/bits.h>
 #include <linux/cleanup.h>
+#include <linux/iio/adc/qcom-vadc-common.h>
 #include <linux/iio/consumer.h>
 #include <linux/interrupt.h>
 #include <linux/kernel.h>
@@ -25,6 +26,7 @@
 #include <linux/property.h>
 #include <linux/regmap.h>
 #include <linux/string.h>
+#include <linux/thermal.h>
 #include <linux/types.h>
 #include <linux/workqueue.h>
 
@@ -32,6 +34,13 @@ enum smb_generation {
 	SMB2,
 	SMB5,
 };
+
+/*
+ * The first cooling state allows 2.5 A of charge current and each further one
+ * 500 mA less. The last one, 0 A, also switches the USB input off.
+ */
+#define SMB_COOLING_MAX_STATE				6
+#define SMB_COOLING_STEP_UA				500000
 
 #define SMB_REG_OFFSET(smb) (smb->gen == SMB2 ? 0x600 : 0x100)
 
@@ -87,6 +96,10 @@ enum smb_generation {
 
 /* Big endian, in units of 194.637 uV */
 #define SMB5_CHGR_ADC_RECHARGE_THRESHOLD		0x7E
+
+/* Two big endian ADC codes: stop charging when hotter, stop when colder */
+#define SMB5_JEITA_HARD_THRESHOLD			0x98
+#define SMB5_ADC_FULL_SCALE_CODE			0x70e4
 
 #define OTG_CFG						0x153
 #define OTG_EN_SRC_CFG_BIT				BIT(1)
@@ -310,9 +323,11 @@ struct smb_init_register {
  * @num_limit_temp:	Number of temperature ranges
  * @num_limit_volt:	Number of voltage ranges
  * @limit_volt_idx:	Current voltage range, used by @batt_limit_work only
- * @fcc_lock:		Protects the two members below and their registers
+ * @fcc_lock:		Protects the four members below and their registers
  * @fcc_request_ua:	Fast charge current wanted for the input
  * @fcc_limit_ua:	Fast charge current allowed by the battery, 0 to stop
+ * @cooling_state:	Thermal limit, see SMB_COOLING_STEP_UA
+ * @input_off:		USB input switched off by the user
  * @chg_psy:		Charger power supply instance
  */
 struct smb_chip {
@@ -347,6 +362,8 @@ struct smb_chip {
 	struct mutex fcc_lock;
 	unsigned int fcc_request_ua;
 	unsigned int fcc_limit_ua;
+	unsigned long cooling_state;
+	bool input_off;
 
 	struct power_supply *chg_psy;
 };
@@ -660,14 +677,23 @@ static int smb_set_current_limit(struct smb_chip *chip, unsigned int val)
 			    val_raw);
 }
 
+static unsigned int smb_cooling_limit_ua(struct smb_chip *chip)
+{
+	if (!chip->cooling_state)
+		return UINT_MAX;
+
+	return (SMB_COOLING_MAX_STATE - chip->cooling_state) * SMB_COOLING_STEP_UA;
+}
+
 /*
- * Program the lower one of the input's and the battery's current. With battery
- * limits also switch charging: on after the current is set, and off for zero or
- * when the current could not be set.
+ * Program the lowest one of the input's, the battery's and the thermal current.
+ * With battery limits also switch charging: on after the current is set, and
+ * off for zero or when the current could not be set.
  */
 static int smb_update_charging(struct smb_chip *chip)
 {
-	unsigned int val = min(chip->fcc_request_ua, chip->fcc_limit_ua);
+	unsigned int val = min3(chip->fcc_request_ua, chip->fcc_limit_ua,
+				smb_cooling_limit_ua(chip));
 	int rc = 0, rc2;
 
 	lockdep_assert_held(&chip->fcc_lock);
@@ -692,6 +718,19 @@ static int smb_update_charging(struct smb_chip *chip)
 				CHARGING_ENABLE_CMD_BIT);
 
 	return rc ?: rc2;
+}
+
+/* The input stays off as long as the user or the last cooling state wants it */
+static int smb_update_input(struct smb_chip *chip)
+{
+	bool off = chip->input_off ||
+		   chip->cooling_state == SMB_COOLING_MAX_STATE;
+
+	lockdep_assert_held(&chip->fcc_lock);
+
+	return regmap_update_bits(chip->regmap, chip->base + USBIN_CMD_IL,
+				  USBIN_SUSPEND_BIT,
+				  off ? USBIN_SUSPEND_BIT : 0);
 }
 
 static int smb_set_fast_charge_current(struct smb_chip *chip, unsigned int val)
@@ -720,6 +759,24 @@ static int smb_set_fast_charge_current(struct smb_chip *chip, unsigned int val)
 	return smb_update_charging(chip);
 }
 
+/* Find the range of the battery temperature, -ERANGE outside of all of them */
+static int smb_batt_temp_range(struct smb_chip *chip)
+{
+	int rc, row, millidegc;
+
+	rc = iio_read_channel_processed(chip->batt_therm_chan, &millidegc);
+	if (rc < 0) {
+		dev_err(chip->dev, "Couldn't read pack temperature: %d\n", rc);
+		return rc;
+	}
+
+	for (row = chip->num_limit_temp; row >= 0; row--)
+		if (millidegc >= (int)chip->limit_celsius[row] * 1000)
+			break;
+
+	return row < 0 || row == chip->num_limit_temp ? -ERANGE : row;
+}
+
 /*
  * Look up the charge current for the present battery temperature and voltage.
  * Returns 0, that is no charging, outside of all ranges and when one of the two
@@ -729,21 +786,10 @@ static unsigned int smb_batt_limit_ua(struct smb_chip *chip, int batt_uv)
 {
 	int last = chip->num_limit_volt - 1;
 	int idx = chip->limit_volt_idx;
-	int rc, row, millidegc;
+	int row = smb_batt_temp_range(chip);
 
-	rc = iio_read_channel_processed(chip->batt_therm_chan, &millidegc);
-	if (rc < 0) {
-		dev_err(chip->dev, "Couldn't read pack temperature: %d\n", rc);
-		return 0;
-	}
-
-	for (row = chip->num_limit_temp; row >= 0; row--)
-		if (millidegc >= (int)chip->limit_celsius[row] * 1000)
-			break;
-	if (row < 0 || row == chip->num_limit_temp)
-		return 0;
-
-	if (!batt_uv || batt_uv >= (int)chip->limit_uv[last] + BATT_OV_MARGIN_UV)
+	if (row < 0 || !batt_uv ||
+	    batt_uv >= (int)chip->limit_uv[last] + BATT_OV_MARGIN_UV)
 		return 0;
 
 	while (idx < last &&
@@ -772,6 +818,52 @@ static int smb_set_batt_limit(struct smb_chip *chip, unsigned int limit_ua)
 	}
 
 	return rc;
+}
+
+/*
+ * Let the charger stop by itself below @cold and above @hot, in degree Celsius.
+ * It reads the pack thermistor with its own ADC, also in system sleep.
+ */
+static int smb5_set_temp_window(struct smb_chip *chip, int cold, int hot)
+{
+	__be16 raw[2] = {
+		cpu_to_be16(qcom_adc_tm5_temp_volt_scale(0, SMB5_ADC_FULL_SCALE_CODE,
+							 hot * 1000)),
+		cpu_to_be16(qcom_adc_tm5_temp_volt_scale(0, SMB5_ADC_FULL_SCALE_CODE,
+							 cold * 1000)),
+	};
+	int rc;
+
+	rc = regmap_bulk_write(chip->regmap,
+			       chip->base + SMB5_JEITA_HARD_THRESHOLD,
+			       raw, sizeof(raw));
+	if (rc)
+		dev_err(chip->dev, "Couldn't set temperature window: %d\n", rc);
+
+	return rc;
+}
+
+/*
+ * The current for system sleep, when only the charger itself watches the
+ * battery: keep it within the present temperature range, and take the lowest
+ * current of that range because the voltage may rise up to the float voltage.
+ */
+static unsigned int smb5_sleep_limit_ua(struct smb_chip *chip)
+{
+	unsigned int limit_ua;
+	int i, row;
+
+	limit_ua = smb_batt_limit_ua(chip, smb_update_batt_voltage(chip));
+	row = smb_batt_temp_range(chip);
+	if (row < 0 || smb5_set_temp_window(chip, chip->limit_celsius[row],
+					    chip->limit_celsius[row + 1]))
+		return 0;
+
+	for (i = 0; i < chip->num_limit_volt; i++)
+		limit_ua = min(limit_ua,
+			       chip->limit_ua[row * chip->num_limit_volt + i]);
+
+	return limit_ua;
 }
 
 /*
@@ -1215,9 +1307,11 @@ static int smb_set_property(struct power_supply *psy,
 	struct smb_chip *chip = power_supply_get_drvdata(psy);
 
 	switch (psp) {
-	case POWER_SUPPLY_PROP_STATUS:
-		return regmap_update_bits(chip->regmap, chip->base + USBIN_CMD_IL,
-					  USBIN_SUSPEND_BIT, !val->intval);
+	case POWER_SUPPLY_PROP_STATUS: {
+		guard(mutex)(&chip->fcc_lock);
+		chip->input_off = !val->intval;
+		return smb_update_input(chip);
+	}
 	case POWER_SUPPLY_PROP_CURRENT_MAX:
 		return smb_set_current_limit(chip, val->intval);
 	default:
@@ -1237,6 +1331,49 @@ static int smb_property_is_writable(struct power_supply *psy,
 		return 0;
 	}
 }
+
+static int smb_get_max_cooling_state(struct thermal_cooling_device *cdev,
+				     unsigned long *state)
+{
+	*state = SMB_COOLING_MAX_STATE;
+
+	return 0;
+}
+
+static int smb_get_cooling_state(struct thermal_cooling_device *cdev,
+				 unsigned long *state)
+{
+	struct smb_chip *chip = cdev->devdata;
+
+	guard(mutex)(&chip->fcc_lock);
+	*state = chip->cooling_state;
+
+	return 0;
+}
+
+static int smb_set_cooling_state(struct thermal_cooling_device *cdev,
+				 unsigned long state)
+{
+	struct smb_chip *chip = cdev->devdata;
+	int rc, rc2;
+
+	if (state > SMB_COOLING_MAX_STATE)
+		return -EINVAL;
+
+	guard(mutex)(&chip->fcc_lock);
+	chip->cooling_state = state;
+	/* Switch the input off even if the current could not be set */
+	rc = smb_update_charging(chip);
+	rc2 = smb_update_input(chip);
+
+	return rc ?: rc2;
+}
+
+static const struct thermal_cooling_device_ops smb_cooling_ops = {
+	.get_max_state = smb_get_max_cooling_state,
+	.get_cur_state = smb_get_cooling_state,
+	.set_cur_state = smb_set_cooling_state,
+};
 
 static irqreturn_t smb_handle_batt_overvoltage(int irq, void *data)
 {
@@ -1707,6 +1844,13 @@ static int smb_probe(struct platform_device *pdev)
 	if (rc < 0)
 		return rc;
 
+	if (chip->limit_ua && chip->gen == SMB5) {
+		rc = smb5_set_temp_window(chip, chip->limit_celsius[0],
+					  chip->limit_celsius[chip->num_limit_temp]);
+		if (rc)
+			return rc;
+	}
+
 	supply_config.drv_data = chip;
 	supply_config.fwnode = dev_fwnode(&pdev->dev);
 
@@ -1835,6 +1979,18 @@ skip_float_voltage:
 		return dev_err_probe(chip->dev, rc,
 				     "Couldn't write fast AICL rerun time");
 
+	if (device_property_present(chip->dev, "#cooling-cells")) {
+		struct thermal_cooling_device *cdev;
+
+		cdev = devm_thermal_of_cooling_device_register(chip->dev, 0,
+							       "charger", chip,
+							       &smb_cooling_ops);
+		/* -ENODEV without CONFIG_THERMAL_OF */
+		if (IS_ERR(cdev) && PTR_ERR(cdev) != -ENODEV)
+			return dev_err_probe(chip->dev, PTR_ERR(cdev),
+					     "Couldn't register cooling device\n");
+	}
+
 	/* Initialise charger state */
 	if (chip->gen == SMB5 || chip->limit_ua)
 		enable_delayed_work(&chip->batt_limit_work);
@@ -1849,13 +2005,18 @@ static int smb_resume(struct device *dev)
 {
 	struct smb_chip *chip = dev_get_drvdata(dev);
 
+	/* A failure leaves the smaller window of the sleep, which is safe */
+	if (chip->limit_ua && chip->gen == SMB5)
+		smb5_set_temp_window(chip, chip->limit_celsius[0],
+				     chip->limit_celsius[chip->num_limit_temp]);
+
 	enable_delayed_work(&chip->batt_limit_work);
 	schedule_delayed_work(&chip->batt_limit_work, 0);
 
 	return 0;
 }
 
-/* Nobody watches the battery during system sleep: do not charge it then */
+/* Only an SMB5 can watch the battery alone: do not charge with the others */
 static int smb_suspend(struct device *dev)
 {
 	struct smb_chip *chip = dev_get_drvdata(dev);
@@ -1863,7 +2024,8 @@ static int smb_suspend(struct device *dev)
 
 	disable_delayed_work_sync(&chip->batt_limit_work);
 	if (chip->limit_ua)
-		rc = smb_set_batt_limit(chip, 0);
+		rc = smb_set_batt_limit(chip, chip->gen == SMB5 ?
+					      smb5_sleep_limit_ua(chip) : 0);
 	if (rc)
 		smb_resume(dev);
 
