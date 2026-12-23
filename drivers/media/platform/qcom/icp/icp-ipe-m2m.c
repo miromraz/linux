@@ -287,8 +287,11 @@ static void icp_m2m_work(struct work_struct *work)
 	src->sequence = ctx->sequence;
 	dst->sequence = ctx->sequence++;
 	vb2_set_plane_payload(&dst->vb2_buf, 0, ctx->fmt.sizeimage);
-	/* The session keeps buffers of an uncertain frame; nothing more runs here. */
-	if (status.dma_retained || status.dma_uncertain) {
+	/*
+	 * The session keeps buffers of an uncertain frame, and a failed provider
+	 * starts anew only when its sessions are closed; nothing more runs here.
+	 */
+	if (status.dma_retained || status.dma_uncertain || status.provider_failed) {
 		vb2_queue_error(v4l2_m2m_get_src_vq(ctx->fh.m2m_ctx));
 		vb2_queue_error(v4l2_m2m_get_dst_vq(ctx->fh.m2m_ctx));
 	}
