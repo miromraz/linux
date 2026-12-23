@@ -405,6 +405,7 @@ static void csid_configure_stream(struct csid_device *csid, u8 enable)
 {
 	struct csid_testgen_config *tg = &csid->testgen;
 	u8 i;
+	int vc;
 
 	/* Loop through all enabled ports and configure a stream for each */
 	for (i = 0; i < MSM_CSID_MAX_SRC_STREAMS; i++)
@@ -431,7 +432,20 @@ static void csid_configure_stream(struct csid_device *csid, u8 enable)
 				continue;
 			}
 
-			__csid_configure_rdi_stream(csid, enable, i, 0);
+			vc = tg->enabled ? 0 : msm_csid_port_vc(csid, i);
+			if (vc < 0) {
+				/*
+				 * Beside PIX, a port without a matching stream
+				 * would capture the image into a buffer sized
+				 * for something else: leave it off.
+				 */
+				if (enable &&
+				    msm_csid_pad_is_companion(&csid->pads[MSM_CSID_PAD_FIRST_SRC + i]))
+					continue;
+				vc = 0;
+			}
+
+			__csid_configure_rdi_stream(csid, enable, i, vc);
 			__csid_configure_rx(csid, &csid->phy, 0);
 			__csid_ctrl_rdi(csid, enable, i);
 		}

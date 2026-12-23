@@ -201,6 +201,8 @@ struct vfe_line {
 	struct vfe_output output;
 	const struct camss_format_info *formats;
 	unsigned int nformats;
+	/* RDI streaming beside PIX, counted in vfe_device.companions */
+	bool companion;
 };
 
 struct vfe_device;
@@ -269,8 +271,12 @@ struct vfe_device {
 	int power_count;
 	struct mutex stream_lock;
 	int stream_count;
-	/* PIX owns the VFE exclusively (titan170_pix), under stream_lock */
+	/*
+	 * PIX owns the VFE (titan170_pix), shared only with its companion RDI
+	 * lines; both under stream_lock
+	 */
 	bool pix_active;
+	u8 companions;
 	/* A reset was not acknowledged; sticky until reboot (titan170_pix) */
 	bool wedged;
 	/* Titan170 first error trace captured since global reset (IRQ-owned). */
@@ -342,6 +348,7 @@ int vfe_reset(struct vfe_device *vfe);
  * Return 0 on success or a negative error code otherwise
  */
 int vfe_disable(struct vfe_line *line);
+bool vfe_line_is_companion(struct vfe_line *line);
 
 /*
  * vfe_pm_domain_off - Disable power domains specific to this VFE.

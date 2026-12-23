@@ -2613,6 +2613,7 @@ static int vfe_halt(struct vfe_device *vfe)
 static int vfe_enable(struct vfe_line *line)
 {
 	struct vfe_device *vfe = to_vfe(line);
+	bool companion = vfe_line_is_companion(line);
 	int latency;
 	int ret;
 
@@ -2621,15 +2622,19 @@ static int vfe_enable(struct vfe_line *line)
 	/*
 	 * A global reset is the only stop this backend has and it takes down
 	 * every line, so with the pixel path enabled one line (PIX or RDI)
-	 * owns the VFE at a time. Reserved here, under stream_lock, in either
-	 * start order. ponytail: whole-VFE exclusivity until lines can be
-	 * stopped individually.
+	 * owns the VFE at a time. Companion RDI lines (PDAF) are the
+	 * exception: they get no data once PIX has stopped, so its reset
+	 * cuts nothing off. Reserved here, under stream_lock, in either start
+	 * order. ponytail: whole-VFE exclusivity until lines can be stopped
+	 * individually.
 	 */
 	if (vfe_line_is_pix(&vfe->line[VFE_LINE_PIX])) {
 		ret = 0;
 		if (READ_ONCE(vfe->wedged))
 			ret = -EIO;
-		else if (vfe->stream_count)
+		else if (companion || vfe_line_is_pix(line) ?
+			 vfe->stream_count != vfe->companions + vfe->pix_active :
+			 vfe->stream_count)
 			ret = -EBUSY;
 		if (ret) {
 			mutex_unlock(&vfe->stream_lock);
@@ -2646,6 +2651,8 @@ static int vfe_enable(struct vfe_line *line)
 		vfe_enable_irq_common(vfe);
 
 	vfe->stream_count++;
+	line->companion = companion;
+	vfe->companions += companion;
 
 	mutex_unlock(&vfe->stream_lock);
 
@@ -2688,6 +2695,8 @@ error_get_output:
 	mutex_lock(&vfe->stream_lock);
 
 	vfe->stream_count--;
+	vfe->companions -= companion;
+	line->companion = false;
 
 	mutex_unlock(&vfe->stream_lock);
 

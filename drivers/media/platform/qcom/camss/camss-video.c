@@ -19,6 +19,7 @@
 
 #include "camss-video.h"
 #include "camss.h"
+#include "camss-csid.h"
 
 #define CAMSS_FRAME_MIN_WIDTH		1
 #define CAMSS_FRAME_MIN_HEIGHT		1
@@ -345,6 +346,10 @@ static int video_start_streaming(struct vb2_queue *q, unsigned int count)
 		if (!pad || !is_media_entity_v4l2_subdev(pad->entity))
 			break;
 
+		/* a companion of PIX: the pixel path starts everything upstream */
+		if (msm_csid_pad_is_companion(pad))
+			break;
+
 		entity = pad->entity;
 		subdev = media_entity_to_v4l2_subdev(entity);
 
@@ -398,7 +403,8 @@ static void video_stop_streaming(struct vb2_queue *q)
 			break;
 
 		pad = media_pad_remote_pad_first(pad);
-		if (!pad || !is_media_entity_v4l2_subdev(pad->entity))
+		if (!pad || !is_media_entity_v4l2_subdev(pad->entity) ||
+		    msm_csid_pad_is_companion(pad))
 			break;
 
 		entity = pad->entity;
