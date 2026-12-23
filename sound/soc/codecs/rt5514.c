@@ -18,6 +18,7 @@
 #include <linux/i2c.h>
 #include <linux/platform_device.h>
 #include <linux/firmware.h>
+#include <linux/gpio/consumer.h>
 #include <linux/unaligned.h>
 #include <sound/core.h>
 #include <sound/pcm.h>
@@ -390,12 +391,23 @@ static int rt5514_dsp_write(u32 addr, const void *data, size_t size)
 #if IS_ENABLED(CONFIG_SND_SOC_RT5514_SPI)
 	size_t len = round_up(size, 8);
 	u8 *buf __free(kfree) = kzalloc(len, GFP_KERNEL);
+	u8 check[8];
+	int ret;
 
 	if (!buf)
 		return -ENOMEM;
 
 	memcpy(buf, data, size);
-	return rt5514_spi_burst_write(addr, buf, len);
+	ret = rt5514_spi_burst_write(addr, buf, len);
+	if (ret)
+		return ret;
+
+	/* A write that reaches nobody looks good, but must not be started */
+	if (!rt5514_spi_burst_read(addr, check, sizeof(check)) ||
+	    memcmp(buf, check, sizeof(check)))
+		return -EIO;
+
+	return 0;
 #else
 	return -EOPNOTSUPP;
 #endif
@@ -502,6 +514,13 @@ static int rt5514p_dsp_enable(struct rt5514_priv *rt5514)
 
 static void rt5514p_dsp_disable(struct rt5514_priv *rt5514)
 {
+	/* A DSP that ran wild also blocks the registers */
+	if (rt5514->reset) {
+		gpiod_set_value_cansleep(rt5514->reset, 1);
+		usleep_range(1000, 2000);
+		gpiod_set_value_cansleep(rt5514->reset, 0);
+	}
+
 	regmap_multi_reg_write(rt5514->i2c_regmap, rt5514p_i2c_patch,
 			       ARRAY_SIZE(rt5514p_i2c_patch));
 	regcache_mark_dirty(rt5514->regmap);
@@ -1322,14 +1341,15 @@ static int rt5514_set_bias_level(struct snd_soc_component *component,
 			 * settings to make sure recording properly.
 			 */
 			if (rt5514->dsp_enabled) {
-				if (rt5514->v_p)
-					ret = regmap_multi_reg_write(rt5514->i2c_regmap,
-								     rt5514p_i2c_patch,
-								     ARRAY_SIZE(rt5514p_i2c_patch));
-				else
-					ret = regmap_multi_reg_write(rt5514->i2c_regmap,
-								     rt5514_i2c_patch,
-								     ARRAY_SIZE(rt5514_i2c_patch));
+				if (rt5514->v_p) {
+					rt5514p_dsp_disable(rt5514);
+					rt5514->dsp_enabled = 0;
+					break;
+				}
+
+				ret = regmap_multi_reg_write(rt5514->i2c_regmap,
+							     rt5514_i2c_patch,
+							     ARRAY_SIZE(rt5514_i2c_patch));
 				if (ret)
 					return ret;
 
@@ -1529,6 +1549,12 @@ static int rt5514_i2c_probe(struct i2c_client *i2c)
 	rt5514->mclk = devm_clk_get_optional(&i2c->dev, "mclk");
 	if (IS_ERR(rt5514->mclk))
 		return PTR_ERR(rt5514->mclk);
+
+	rt5514->reset = devm_gpiod_get_optional(&i2c->dev, "reset",
+						GPIOD_OUT_LOW);
+	if (IS_ERR(rt5514->reset))
+		return dev_err_probe(&i2c->dev, PTR_ERR(rt5514->reset),
+				     "Failed to get the reset line\n");
 
 	if (rt5514->pdata.dsp_calib_clk_name) {
 		rt5514->dsp_calib_clk = devm_clk_get(&i2c->dev,
