@@ -39,6 +39,7 @@
 #include <linux/soc/mediatek/auxadc-thermal.h>
 #include <linux/spinlock.h>
 #include <linux/thermal.h>
+#include <linux/workqueue.h>
 
 /* svs bank mode support */
 #define SVSB_MODE_ALL_DISABLE		0
@@ -150,12 +151,17 @@
 #define SVSB_TEMP_LOWER_BOUND		0xb2
 #define SVSB_TEMP_UPPER_BOUND		0x64
 
+/* Banks with apply_volts: distance to tzone_ltemp in millidegrees */
+#define SVSB_POLL_LTEMP_ON		10000
+#define SVSB_POLL_LTEMP_OFF		15000
+#define SVSB_POLL_INTERVAL		HZ
+
 static DEFINE_SPINLOCK(svs_lock);
 
 static int svs_mt6797_mode;
 module_param_named(mt6797, svs_mt6797_mode, int, 0444);
 MODULE_PARM_DESC(mt6797,
-		 "MT6797: 0 = off (default), 1 = only log the voltages of the detectors, 2 = use them for the CPUs and the CCI");
+		 "MT6797: 0 = off (default), 1 = only log the voltages of the detectors, 2 = use them");
 
 #ifdef CONFIG_DEBUG_FS
 #define debug_fops_ro(name)						\
@@ -568,6 +574,7 @@ struct svs_bank_pdata {
  * @lock: mutex lock to protect voltage update process
  * @name: bank name
  * @phase: bank current phase
+ * @poll_work: polls the temperature, if apply_volts is set
  * @volt_od: bank voltage overdrive
  * @reg_data: bank register data in different phase for debug purpose
  * @pm_runtime_enabled_count: bank pm runtime enabled count
@@ -576,6 +583,7 @@ struct svs_bank_pdata {
  * @opp_count: number of entries in the opp tables below
  * @opp_dfreq: default opp frequency table
  * @opp_dvolt: default opp voltage table
+ * @opp_avolt: adjusted opp voltage table
  * @freq_pct: frequency percent table for bank init
  * @volt: bank voltage table
  * @volt_flags: bank voltage flags
@@ -597,6 +605,9 @@ struct svs_bank_pdata {
  * @vbin_turn_pt: voltage bin turn point helps know which svsb_volt should be overridden
  * @agedelta: svs efuse data
  * @measure_only: log the voltages, but leave the opp table alone
+ * @apply_volts: nobody else applies a raised voltage to the running device
+ * @raised: a voltage was raised, but not applied yet
+ * @cold: the low temperature voltage offset is in use
  * @buck_mode: mode of the buck before init01, 0 if it was not changed
  * @vboot_opp: opp that is raised to vboot during init01, or -1
  * @cpu_qos: requests that hold a CPU bank at one frequency
@@ -619,11 +630,13 @@ struct svs_bank {
 	short int volt_od;
 	char *name;
 	enum svsb_phase phase;
+	struct delayed_work poll_work;
 	u32 reg_data[SVSB_PHASE_MAX][SVS_REG_MAX];
 	u8 mode_support;
 	u32 opp_count;
 	u32 opp_dfreq[MAX_OPP_ENTRIES];
 	u32 opp_dvolt[MAX_OPP_ENTRIES];
+	u32 opp_avolt[MAX_OPP_ENTRIES];
 	u32 freq_pct[MAX_OPP_ENTRIES];
 	u32 volt[MAX_OPP_ENTRIES];
 	u32 volt_flags;
@@ -646,6 +659,9 @@ struct svs_bank {
 	u8 dcmdet;
 	u8 agedelta;
 	bool measure_only;
+	bool apply_volts;
+	bool raised;
+	bool cold;
 	unsigned int buck_mode;
 	int vboot_opp;
 	struct freq_qos_request cpu_qos[2];
@@ -734,10 +750,33 @@ static int svs_sync_bank_volts_from_opp(struct svs_bank *svsb)
 	return 0;
 }
 
+static int svs_pin_freq(struct svs_bank *svsb, u32 freq);
+static void svs_unpin_freq(struct svs_bank *svsb);
+
+/*
+ * The opp core sets the supply only when it changes the frequency. So go to the
+ * slowest opp, which always has its default voltage, and back: on the way up
+ * the voltage from the table comes before the frequency.
+ */
+static int svs_apply_opp_volts(struct svs_bank *svsb)
+{
+	int ret;
+
+	ret = pm_runtime_resume_and_get(svsb->opp_dev);
+	if (ret)
+		return ret;
+
+	ret = svs_pin_freq(svsb, svsb->opp_dfreq[svsb->opp_count - 1]);
+	svs_unpin_freq(svsb);
+	pm_runtime_put(svsb->opp_dev);
+
+	return ret;
+}
+
 static int svs_adjust_pm_opp_volts(struct svs_bank *svsb)
 {
-	int ret = -EPERM, tzone_temp = 0;
 	const struct svs_bank_pdata *bdata = &svsb->pdata;
+	int ret = -EPERM, r, tzone_temp = 0, ltemp = bdata->tzone_ltemp;
 	u32 i, svsb_volt, opp_volt, temp_voffset = 0, opp_start, opp_stop;
 
 	mutex_lock(&svsb->lock);
@@ -767,9 +806,14 @@ static int svs_adjust_pm_opp_volts(struct svs_bank *svsb)
 			svsb->phase = SVSB_PHASE_ERROR;
 		}
 
+		/* Be early, the temperature is only polled */
+		if (svsb->apply_volts)
+			ltemp += svsb->cold ? SVSB_POLL_LTEMP_OFF : SVSB_POLL_LTEMP_ON;
+		svsb->cold = tzone_temp <= ltemp;
+
 		if (tzone_temp >= (int)bdata->tzone_htemp)
 			temp_voffset += bdata->tzone_htemp_voffset;
-		else if (tzone_temp <= (int)bdata->tzone_ltemp)
+		else if (svsb->cold)
 			temp_voffset += bdata->tzone_ltemp_voffset;
 
 		/* 2-line bank update all opp volts when running mon mode */
@@ -812,6 +856,16 @@ static int svs_adjust_pm_opp_volts(struct svs_bank *svsb)
 		}
 
 		opp_volt = min(opp_volt, svsb->opp_dvolt[i]);
+		if (svsb->apply_volts) {
+			if (i == svsb->opp_count - 1)
+				opp_volt = svsb->opp_dvolt[i];
+
+			/* Every raise costs a dip of the frequency: no jitter */
+			if (opp_volt < svsb->opp_avolt[i] &&
+			    opp_volt + 2 * bdata->volt_step > svsb->opp_avolt[i])
+				opp_volt = svsb->opp_avolt[i];
+		}
+
 		ret = dev_pm_opp_adjust_voltage(svsb->opp_dev,
 						svsb->opp_dfreq[i],
 						opp_volt, opp_volt,
@@ -821,12 +875,36 @@ static int svs_adjust_pm_opp_volts(struct svs_bank *svsb)
 				opp_volt, ret);
 			goto unlock_mutex;
 		}
+
+		if (svsb->apply_volts && opp_volt > svsb->opp_avolt[i])
+			svsb->raised = true;
+		svsb->opp_avolt[i] = opp_volt;
 	}
 
 unlock_mutex:
+	if (svsb->raised) {
+		r = svs_apply_opp_volts(svsb);
+		if (r)
+			dev_err(svsb->dev, "cannot apply the voltages: %d\n", r);
+		else
+			svsb->raised = false;
+	}
+
 	mutex_unlock(&svsb->lock);
 
 	return ret;
+}
+
+/* The monitor mode has no interrupt for a temperature threshold */
+static void svs_poll_work(struct work_struct *work)
+{
+	struct svs_bank *svsb = container_of(to_delayed_work(work),
+					     struct svs_bank, poll_work);
+
+	if (svsb->phase != SVSB_PHASE_ERROR || svsb->raised)
+		svs_adjust_pm_opp_volts(svsb);
+
+	schedule_delayed_work(&svsb->poll_work, SVSB_POLL_INTERVAL);
 }
 
 static void svs_bank_disable_and_restore_default_volts(struct svs_platform *svsp,
@@ -836,6 +914,9 @@ static void svs_bank_disable_and_restore_default_volts(struct svs_platform *svsp
 
 	if (svsb->mode_support == SVSB_MODE_ALL_DISABLE)
 		return;
+
+	if (svsb->apply_volts)
+		cancel_delayed_work_sync(&svsb->poll_work);
 
 	svs_lock_banks(svsp, &flags);
 	svs_switch_bank(svsp, svsb);
@@ -2104,6 +2185,9 @@ static void svs_mon_mode(struct svs_platform *svsp)
 		svs_lock_banks(svsp, &flags);
 		svs_set_bank_phase(svsp, idx, SVSB_PHASE_MON);
 		svs_unlock_banks(svsp, &flags);
+
+		if (svsb->apply_volts)
+			schedule_delayed_work(&svsb->poll_work, SVSB_POLL_INTERVAL);
 	}
 }
 
@@ -2283,6 +2367,7 @@ static int svs_bank_resource_setup(struct svs_platform *svsp)
 
 		mutex_init(&svsb->lock);
 		init_completion(&svsb->init_completion);
+		INIT_DELAYED_WORK(&svsb->poll_work, svs_poll_work);
 
 		if (svsb->mode_support & SVSB_MODE_INIT01) {
 			svsb->buck = devm_regulator_get_optional(svsb->opp_dev,
@@ -2327,6 +2412,7 @@ static int svs_bank_resource_setup(struct svs_platform *svsp)
 
 			svsb->opp_dfreq[i] = freq;
 			svsb->opp_dvolt[i] = dev_pm_opp_get_voltage(opp);
+			svsb->opp_avolt[i] = svsb->opp_dvolt[i];
 			svsb->freq_pct[i] = percent(svsb->opp_dfreq[i],
 						    svsb->freq_base);
 			dev_pm_opp_put(opp);
@@ -2840,13 +2926,10 @@ static int svs_mt6797_platform_probe(struct svs_platform *svsp)
 		struct svs_bank *svsb = &svsp->banks[idx];
 		struct cpufreq_policy *policy;
 
-		/*
-		 * The opp core sets the supply of the GPU only when it changes
-		 * the frequency. When the chip gets cold a higher voltage would
-		 * come too late, so leave the GPU alone.
-		 */
-		svsb->measure_only = svs_mt6797_mode < 2 ||
-				     svsb->pdata.sw_id == SVSB_SWID_GPU;
+		/* cpufreq and the CCI driver follow the opp table by themselves */
+		svsb->measure_only = svs_mt6797_mode < 2;
+		svsb->apply_volts = !svsb->measure_only &&
+				    svsb->pdata.sw_id == SVSB_SWID_GPU;
 
 		if (svsb->pdata.sw_id == SVSB_SWID_CCI ||
 		    svsb->pdata.sw_id == SVSB_SWID_GPU)
