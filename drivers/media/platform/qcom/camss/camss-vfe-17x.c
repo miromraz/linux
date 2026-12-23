@@ -2564,6 +2564,10 @@ static irqreturn_t vfe_isr(int irq, void *dev)
 				       ~(status1 & STATUS_1_IMAGE_MASTER_BUS_OVERFLOW),
 				       vfe->base + VFE_IRQ_MASK_1);
 
+		/* The CAMIF only feeds PIX, but reports errors during RDI streams too */
+		if (!READ_ONCE(vfe->pix_active))
+			status1 &= ~STATUS_1_CAMIF_ERROR;
+
 		if ((status0 & VFE170_PIX_TOP_ERROR0) ||
 		    (status1 & (VFE170_PIX_TOP_ERROR1 | STATUS_1_CAMIF_ERROR |
 				STATUS_1_IMAGE_MASTER_BUS_OVERFLOW)) ||
