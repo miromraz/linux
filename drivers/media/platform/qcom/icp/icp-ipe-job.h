@@ -18,7 +18,7 @@ struct icp_ipe_job;
 
 /* Resource policy for coherent working memory, not an IPE hardware limit. */
 #define ICP_IPE_JOB_WORK_LIMIT	(128UL * 1024 * 1024)
-#define ICP_IPE_JOB_MAX_REGIONS	10
+#define ICP_IPE_JOB_MAX_REGIONS	14
 
 /* One DMA-BUF import: a reference, a static attachment and its DMA mapping. */
 struct icp_ipe_job_import {
@@ -49,6 +49,15 @@ struct icp_ipe_import_cache {
 };
 
 void icp_ipe_import_cache_release(struct icp_ipe_import_cache *cache);
+
+/*
+ * One import of at least minimum bytes into a zeroed *image, after waiting for
+ * its fences until deadline (jiffies). Put it, even after a failure.
+ */
+int icp_ipe_job_import_map(struct device *dev, struct dma_buf *dmabuf,
+			   enum dma_data_direction direction, size_t minimum,
+			   unsigned long deadline, struct icp_ipe_job_import *image);
+void icp_ipe_job_import_put(struct icp_ipe_job_import *image);
 
 /* Page-aligned extents of one job: in the IPE window and disjoint. */
 struct icp_ipe_job_region {
@@ -93,8 +102,9 @@ int icp_ipe_job_work_size(const struct icp_ipe_config *config,
 			  const struct icp_ipe_requirements *requirements,
 			  const struct icp_ipe_iq *iq, size_t *size);
 /*
- * As above; the images named in keep (ICP_IPE_KEEP_*, icp.h) are borrowed from
- * cache, and with work the command and scratch memory is carved out of that
+ * As above; ds holds the DS4, DS16 and DS64 images of a still (config->still),
+ * NULL otherwise. The images named in keep (ICP_IPE_KEEP_*, icp.h) are borrowed
+ * from cache, and with work the command and scratch memory is carved out of that
  * buffer of at least icp_ipe_job_work_size(), which the caller owns and keeps
  * until the job is released.
  */
@@ -105,6 +115,7 @@ int icp_ipe_job_prepare_cached(struct device *dma_dev,
 			       struct dma_buf *input, struct dma_buf *output,
 			       const struct icp_ipe_buffer *reference_input,
 			       const struct icp_ipe_buffer *reference_output,
+			       struct dma_buf *const *ds,
 			       struct icp_ipe_import_cache *cache, unsigned int keep,
 			       const struct icp_ipe_buffer *work,
 			       u32 request_id, u64 user_arg, struct icp_ipe_job **out);

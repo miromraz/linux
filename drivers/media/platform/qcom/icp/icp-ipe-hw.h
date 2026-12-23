@@ -5,8 +5,8 @@
 #include <linux/bits.h>
 #include <linux/types.h>
 
+/* Most cores of any SoC: SM7150 has two, SM7125 one. */
 #define ICP_IPE_NUM_CORES	2
-#define ICP_IPE_ALL_CORES	GENMASK(ICP_IPE_NUM_CORES - 1, 0)
 
 struct device;
 struct platform_device;
@@ -19,7 +19,7 @@ struct icp_ipe_reset_result {
 };
 
 int icp_ipe_hw_get(struct platform_device *pdev,
-		   struct device * const domains[ICP_IPE_NUM_CORES],
+		   struct device * const *domains, unsigned int num_cores,
 		   struct icp_ipe_hw **out);
 void icp_ipe_hw_put(struct icp_ipe_hw *hw);
 
@@ -27,7 +27,7 @@ void icp_ipe_hw_put(struct icp_ipe_hw *hw);
  * The caller holds the existing parent-owned domains, clocks, CX and ICC votes
  * and stops A5 register access before any of these calls. The helper requests
  * software GDSC control through genpd and keeps it until the parent powers off.
- * Start and stop reset both cores, even for a single-core image request.
+ * Start and stop reset every core, even for a single-core image request.
  *
  * A zero return establishes only fresh CDM/TOP reset acknowledgments. It does
  * not establish AXI drain or authorize releasing a failed/outstanding job's DMA

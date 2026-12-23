@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /* Pixel Titan170 firmware payload construction; no userspace command ABI. */
 
+#include <linux/unaligned.h>
 #include <linux/align.h>
 #include <linux/array_size.h>
 #include <linux/errno.h>
@@ -357,7 +358,7 @@ static int icp_ipe_ica_validate(const u32 *ica)
 	return 0;
 }
 
-static int icp_ipe_tf_validate(const struct icp_ipe_tf *tf)
+static int icp_ipe_tf_validate(const struct icp_ipe_tf *tf, bool video, bool lower)
 {
 	static const u8 boolean[] = {
 		1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12,
@@ -375,10 +376,16 @@ static int icp_ipe_tf_validate(const struct icp_ipe_tf *tf)
 	    tf->params[35] > 3 || tf->params[36] > 3 ||
 	    tf->params[37] > 0x3fffffff || tf->params[42] || tf->params[43] > 0x1ff)
 		return -ERANGE;
-	/* These classes change the stripe topology beyond the two qualified classes. */
-	for (i = 30; i <= 34; i++)
+	/*
+	 * These classes change the stripe topology beyond the two qualified
+	 * classes. The stock still sets 33 and 34; the frame build takes them
+	 * with the stock still striping only.
+	 */
+	for (i = 30; i <= 32; i++)
 		if (tf->params[i])
 			return -ERANGE;
+	if (tf->params[33] > 1 || tf->params[34] > 1)
+		return -ERANGE;
 	for (i = 38; i <= 39; i++)
 		if ((s32)tf->params[i] < -(1 << 20) || (s32)tf->params[i] >= (1 << 20))
 			return -ERANGE;
@@ -387,13 +394,20 @@ static int icp_ipe_tf_validate(const struct icp_ipe_tf *tf)
 	for (i = 44; i < ICP_IPE_TF_PARAMS; i++)
 		if (tf->params[i] > 255)
 			return -ERANGE;
-	if (memchr_inv(tf->refinement, 0, 27 * sizeof(u32)) || tf->refinement[27] != 1)
+	/* Only the stock preview/video refinement has nonzero words. */
+	/* The lower passes of the video have no refinement of their own. */
+	for (i = 0; !lower && i < 27; i++)
+		if (tf->refinement[i] > (video ? 255 : 0))
+			return -ERANGE;
+	if (!lower && tf->refinement[27] != 1)
 		return -ERANGE;
 	for (i = 0; i < ICP_IPE_TF_REGS; i++)
 		if (tf->reg[i] & ~icp_ipe_tf_reg_mask[i])
 			return -ERANGE;
 	return icp_ipe_ica_validate(tf->ica);
 }
+
+static_assert(ARRAY_SIZE(((struct icp_ipe_iq *)0)->tf_dc) == 2);
 
 static int icp_ipe_asf_validate(const struct icp_ipe_asf *asf)
 {
@@ -414,10 +428,65 @@ static int icp_ipe_asf_validate(const struct icp_ipe_asf *asf)
 	return 0;
 }
 
+/* 2D colour LUT: register field masks and the signed range of each table. */
+static const u32 icp_ipe_tdl_control_mask[11] = {
+	7, 3, 2047, 2047, 2047, 2047, 2047, 2047, 31, 255, 255,
+};
+
+static const u8 icp_ipe_tdl_entries[ICP_IPE_TDL_TABLES] = {
+	112, 112, 112, 112, 112, 112, 112, 112, 24, 15, 25, 16,
+};
+
+static int icp_ipe_tdl_validate(const struct qcom_icp_ipe_tdl *tdl)
+{
+	static const struct {
+		s16 min;
+		u16 max;
+	} range[ICP_IPE_TDL_TABLES] = {
+		{ -511, 511 }, { -511, 511 }, { -511, 511 }, { -511, 511 },
+		{ -511, 511 }, { -511, 511 }, { -511, 511 }, { -511, 511 },
+		{ 0, 16383 }, { 0, 2047 }, { 0, 12288 }, { 0, 2048 },
+	};
+	const s32 *v = &tdl->bank[0][0];
+	unsigned int t, i;
+
+	for (i = 0; i < ARRAY_SIZE(tdl->control); i++)
+		if (tdl->control[i] & ~icp_ipe_tdl_control_mask[i])
+			return -ERANGE;
+	for (t = 0; t < ICP_IPE_TDL_TABLES; t++)
+		for (i = 0; i < icp_ipe_tdl_entries[t]; i++, v++)
+			if (*v < range[t].min || *v > range[t].max)
+				return -ERANGE;
+	return 0;
+}
+
+static int icp_ipe_cs_validate(const struct qcom_icp_ipe_cs *cs)
+{
+	unsigned int i;
+
+	for (i = 0; i < 16; i++)
+		if (cs->knee[i] > 0x3ff || cs->weight[i] > 0x7ff || cs->threshold[i] > 0x1ff ||
+		    cs->slope[i] > 0xfff || cs->inverse[i] > 0xfff)
+			return -ERANGE;
+	return cs->q[0] > 3 || cs->q[1] > 3 ? -ERANGE : 0;
+}
+
+static int icp_ipe_gra_validate(const struct qcom_icp_ipe_gra *gra)
+{
+	unsigned int i, j;
+
+	for (i = 0; i < ICP_IPE_GRA_TABLES; i++)
+		for (j = 0; j < ICP_IPE_GRA_ENTRIES; j++)
+			if (gra->lut[i][j] > 255)
+				return -ERANGE;
+	return gra->dither_c > 1 || gra->dither_y > 1 || gra->strength > 255 ? -ERANGE : 0;
+}
+
 bool icp_ipe_iq_active(const struct icp_ipe_iq *iq)
 {
 	return iq && (iq->ccm_enable || iq->cst_enable || iq->glut_enable || iq->cv_enable ||
-		      iq->asf_enable || iq->anr_enable || iq->ltm_enable || iq->tf_enable);
+		      iq->asf_enable || iq->anr_enable || iq->ltm_enable || iq->tf_enable ||
+		      iq->tdl_enable || iq->cs_enable || iq->gra_enable);
 }
 
 /* The modules that change the stripes (ASF layers, ANR), for icp_ipe_stripe_generate(). */
@@ -472,6 +541,101 @@ void icp_ipe_iq_stripe_params(const struct icp_ipe_iq *iq,
 	params->lnr_scale[1] = iq->tf.params[41];
 }
 
+/* The stripe classes of the stock still; its striping is valid for these only. */
+#define ICP_IPE_STILL_FLAGS	(ICP_IPE_STRIPE_ASF_LAYER1 | ICP_IPE_STRIPE_ASF_LAYER2 | \
+				 ICP_IPE_STRIPE_ASF_CONTRAST | ICP_IPE_STRIPE_ASF_EDGE_ALIGN | \
+				 ICP_IPE_STRIPE_ANR | ICP_IPE_STRIPE_LTM | ICP_IPE_STRIPE_TF)
+
+/* seed * (to / from) mod 2^bits, for odd from: the per-stripe multiplier is kept. */
+static u32 icp_ipe_reseed(u32 seed, u32 from, u32 to, unsigned int bits)
+{
+	u32 inverse = from;
+	unsigned int i;
+
+	for (i = 0; i < 4; i++)
+		inverse *= 2 - from * inverse;
+	return (seed * inverse * to) & GENMASK(bits - 1, 0);
+}
+
+int icp_ipe_stripe_build(const struct icp_ipe_config *config, const struct icp_ipe_iq *iq,
+			 void *data, size_t capacity, bool tf_first,
+			 struct icp_ipe_stripe_info *info)
+{
+	const struct icp_ipe_still *still = config->still;
+	struct icp_ipe_stripe_params params;
+	unsigned int i;
+
+	icp_ipe_iq_stripe_params(iq, &params);
+	if (config->video) {
+		const struct icp_ipe_video *video = config->video;
+
+		memset(info, 0, sizeof(*info));
+		if (le32_to_cpu(video->magic) != ICP_IPE_VIDEO_MAGIC ||
+		    !(le32_to_cpu(video->cylpf_base) & 1) || !iq || !iq->anr_enable)
+			return -EINVAL;
+		/* Room as for the still. */
+		info->stripes = ICP_IPE_VIDEO_STRIPES;
+		info->bytes = ICP_IPE_STILL_STRIPE_HEADER + 4 + 41 * 632;
+		info->used_bytes = ICP_IPE_VIDEO_STRIPE_BYTES;
+		info->cdm_bytes = 12608 + 41 * 12064;
+		info->work_pixels = 2 * ICP_IPE_VIDEO_WIDTH * ICP_IPE_VIDEO_HEIGHT;
+		if (!data || capacity < info->bytes)
+			return -ENOSPC;
+		memset(data, 0, info->bytes);
+		memcpy(data, tf_first ? video->first_stripes : video->stripes,
+		       sizeof(video->stripes));
+		for (i = 0; i < ICP_IPE_VIDEO_STRIPES; i++) {
+			u8 *stripe = (u8 *)data + ICP_IPE_STILL_STRIPE_HEADER +
+				     i * ICP_IPE_STILL_STRIPE_SIZE;
+
+			put_unaligned_le32(icp_ipe_reseed(get_unaligned_le32(stripe + 400),
+							  le32_to_cpu(video->cylpf_base),
+							  iq->anr.params[13], 30), stripe + 400);
+		}
+		return 0;
+	}
+	if (!still)
+		return icp_ipe_stripe_generate_params(data, capacity, config->width,
+						      config->height, &params, info);
+
+	memset(info, 0, sizeof(*info));
+	if (le32_to_cpu(still->magic) != ICP_IPE_STILL_MAGIC ||
+	    !(le32_to_cpu(still->cylpf_base) & 1) || !(le32_to_cpu(still->grain_base) & 1) ||
+	    !iq || params.flags != ICP_IPE_STILL_FLAGS)
+		return -EINVAL;
+	/* The radial noise geometry is part of the stripes. */
+	for (i = 38; i <= 41; i++)
+		if (iq->tf.params[i] !=
+		    le32_to_cpu(still->iq[offsetof(struct icp_ipe_iq_settings, tf) / 4 + i]))
+			return -EINVAL;
+	for (i = 0; i < ICP_IPE_NUM_DS; i++)
+		if (!iq->anr_dc[i].params[0])
+			return -EINVAL;
+	/* Room as the one-pass generator leaves it: 41 stripes of 632 bytes. */
+	info->stripes = ICP_IPE_STILL_STRIPES;
+	info->bytes = ICP_IPE_STILL_STRIPE_HEADER + 4 + 41 * 632;
+	info->used_bytes = ICP_IPE_STILL_STRIPE_BYTES;
+	info->cdm_bytes = 12608 + 41 * 12064;
+	info->work_pixels = 21584068;
+	if (!data || capacity < info->bytes)
+		return -ENOSPC;
+	memset(data, 0, info->bytes);
+	memcpy(data, still->stripes, sizeof(still->stripes));
+	for (i = 0; i < ICP_IPE_STILL_STRIPES; i++) {
+		u8 *stripe = (u8 *)data + ICP_IPE_STILL_STRIPE_HEADER +
+			     i * ICP_IPE_STILL_STRIPE_SIZE;
+
+		/* ANR CYLPF seed at 400, grain seed at 564. */
+		put_unaligned_le32(icp_ipe_reseed(get_unaligned_le32(stripe + 400),
+						  le32_to_cpu(still->cylpf_base),
+						  iq->anr.params[13], 30), stripe + 400);
+		put_unaligned_le32(icp_ipe_reseed(get_unaligned_le32(stripe + 564),
+						  le32_to_cpu(still->grain_base),
+						  iq->gra.frame_seed, 28), stripe + 564);
+	}
+	return 0;
+}
+
 int icp_ipe_iq_validate(const struct icp_ipe_iq *iq)
 {
 	int ret = 0;
@@ -488,12 +652,37 @@ int icp_ipe_iq_validate(const struct icp_ipe_iq *iq)
 		ret = icp_ipe_glut_validate(&iq->glut);
 	if (!ret && iq->asf_enable)
 		ret = icp_ipe_asf_validate(&iq->asf);
-	if (!ret && iq->anr_enable)
+	if (!ret && iq->anr_enable) {
+		unsigned int i;
+
 		ret = icp_ipe_anr_validate(&iq->anr);
+		/* A lower pass that was never loaded stays all zero. */
+		for (i = 0; !ret && i < ICP_IPE_NUM_DS; i++)
+			if (iq->anr_dc[i].params[0])
+				ret = icp_ipe_anr_validate(&iq->anr_dc[i]);
+	}
 	if (!ret && iq->ltm_enable)
 		ret = icp_ipe_ltm_validate(&iq->ltm);
 	if (!ret && iq->tf_enable)
-		ret = icp_ipe_tf_validate(&iq->tf);
+		ret = icp_ipe_tf_validate(&iq->tf, iq->video, false);
+	if (!ret && iq->tf_enable && iq->video) {
+		unsigned int i;
+
+		for (i = 0; !ret && i < ARRAY_SIZE(iq->tf_dc); i++) {
+			/* As ANR: a lower pass that was never loaded stays all zero. */
+			const struct icp_ipe_tf *tf = &iq->tf_dc[i];
+
+			if (!tf->params[0])
+				continue;
+			ret = icp_ipe_tf_validate(tf, true, true);
+		}
+	}
+	if (!ret && iq->tdl_enable)
+		ret = icp_ipe_tdl_validate(&iq->tdl);
+	if (!ret && iq->cs_enable)
+		ret = icp_ipe_cs_validate(&iq->cs);
+	if (!ret && iq->gra_enable)
+		ret = icp_ipe_gra_validate(&iq->gra);
 	if (!ret)
 		ret = icp_ipe_ica_validate(iq->ica1);
 	return ret;
@@ -532,9 +721,8 @@ static __le32 *icp_ipe_reg_cont(__le32 *p, u32 offset, unsigned int count)
 	return p;
 }
 
-static void icp_ipe_tf_build(struct icp_ipe_iq_program *program, const struct icp_ipe_tf *tf)
+static void icp_ipe_tf_build(__le32 *p, const struct icp_ipe_tf *tf)
 {
-	__le32 *p = program->tf;
 	unsigned int i;
 
 	p = icp_ipe_reg_cont(p, ICP_IPE_TF_REG_BASE, ICP_IPE_TF_REGS);
@@ -596,6 +784,70 @@ static void icp_ipe_glut_build(struct icp_ipe_iq_program *program, u64 iova,
 		program->glut_dmi[ch * 3 + 1] =
 			cpu_to_le32((u32)iova + offsetof(struct icp_ipe_iq_program, glut_lut[ch]));
 		program->glut_dmi[ch * 3 + 2] = cpu_to_le32(0x6008 | ((ch + 1) << 24));
+	}
+}
+
+/* 2D colour LUT registers at 0x6268. */
+static __le32 *icp_ipe_tdl_build(__le32 *p, const struct qcom_icp_ipe_tdl *tdl)
+{
+	unsigned int i;
+
+	p = icp_ipe_reg_cont(p, 0x6268, ARRAY_SIZE(tdl->control));
+	for (i = 0; i < ARRAY_SIZE(tdl->control); i++)
+		*p++ = cpu_to_le32(tdl->control[i]);
+	return p;
+}
+
+/* Twelve 2D LUT uploads (DMI_CFG 0x6208, select 1..12). */
+static void icp_ipe_tdl_lut_build(struct icp_ipe_iq_program *program, u64 iova,
+				  const struct qcom_icp_ipe_tdl *tdl)
+{
+	const s32 *v = &tdl->bank[0][0];
+	unsigned int t, i, offset = 0;
+
+	for (i = 0; i < ICP_IPE_TDL_WORDS; i++)
+		program->tdl_lut[i] = cpu_to_le32(v[i]);
+	for (t = 0; t < ICP_IPE_TDL_TABLES; t++) {
+		program->tdl_dmi[t * 3] =
+			cpu_to_le32(0x01000000 | (4 * icp_ipe_tdl_entries[t] - 1));
+		program->tdl_dmi[t * 3 + 1] =
+			cpu_to_le32((u32)iova + offsetof(struct icp_ipe_iq_program, tdl_lut) +
+				    4 * offset);
+		program->tdl_dmi[t * 3 + 2] = cpu_to_le32(0x6208 | ((t + 1) << 24));
+		offset += icp_ipe_tdl_entries[t];
+	}
+}
+
+/* Chroma suppression: 42 registers at 0x6668, the tables as halfword pairs. */
+static __le32 *icp_ipe_cs_build(__le32 *p, const struct qcom_icp_ipe_cs *cs)
+{
+	const u16 *tables[] = { cs->knee, cs->weight, cs->threshold, cs->slope, cs->inverse };
+	unsigned int t, i;
+
+	p = icp_ipe_reg_cont(p, 0x6668, 8 * ARRAY_SIZE(tables) + 2);
+	for (t = 0; t < ARRAY_SIZE(tables); t++)
+		for (i = 0; i < 16; i += 2)
+			*p++ = cpu_to_le32(tables[t][i] | ((u32)tables[t][i + 1] << 16));
+	*p++ = cpu_to_le32(cs->q[0]);
+	*p++ = cpu_to_le32(cs->q[1]);
+	return p;
+}
+
+/* Grain LUTs: Y, Cb, Cr (DMI_CFG 0x7008, select 1..3). */
+static void icp_ipe_gra_lut_build(struct icp_ipe_iq_program *program, u64 iova,
+				  const struct qcom_icp_ipe_gra *gra)
+{
+	unsigned int t, i;
+
+	for (t = 0; t < ICP_IPE_GRA_TABLES; t++) {
+		for (i = 0; i < ICP_IPE_GRA_ENTRIES; i++)
+			program->gra_lut[t * ICP_IPE_GRA_ENTRIES + i] = cpu_to_le32(gra->lut[t][i]);
+		program->gra_dmi[t * 3] = cpu_to_le32(0x01000000 |
+						      (4 * ICP_IPE_GRA_ENTRIES - 1));
+		program->gra_dmi[t * 3 + 1] =
+			cpu_to_le32((u32)iova + offsetof(struct icp_ipe_iq_program, gra_lut) +
+				    4 * t * ICP_IPE_GRA_ENTRIES);
+		program->gra_dmi[t * 3 + 2] = cpu_to_le32(0x7008 | ((t + 1) << 24));
 	}
 }
 
@@ -680,7 +932,7 @@ static void icp_ipe_ltm_build(struct icp_ipe_iq_program *program, u64 iova,
 }
 
 /* ANR registers: nine continuous runs (see struct icp_ipe_anr). */
-static void icp_ipe_anr_build(struct icp_ipe_iq_program *program, const struct icp_ipe_anr *anr)
+static void icp_ipe_anr_build(__le32 *dst, const struct icp_ipe_anr *anr)
 {
 	static const struct {
 		u16 offset;
@@ -689,7 +941,7 @@ static void icp_ipe_anr_build(struct icp_ipe_iq_program *program, const struct i
 		{ 0x1c70, 1 }, { 0x1c80, 32 }, { 0x1d00, 1 }, { 0x1d40, 12 }, { 0x1d70, 22 },
 		{ 0x1dd0, 14 }, { 0x1e28, 45 }, { 0x1edc, 125 }, { 0x20f0, 75 },
 	};
-	__le32 *p = program->anr;
+	__le32 *p = dst;
 	const u32 *reg = anr->reg;
 	unsigned int i, j;
 
@@ -717,21 +969,60 @@ static void icp_ipe_iq_program_build(struct icp_ipe_iq_program *program, u64 iov
 		icp_ipe_ccm_build((struct icp_ipe_ccm_program *)p, &iq->ccm);
 		p += sizeof(struct icp_ipe_ccm_program) / sizeof(*p);
 	}
+	if (iq->tdl_enable)
+		p = icp_ipe_tdl_build(p, &iq->tdl);
 	if (iq->cv_enable)
 		p = icp_ipe_cv_build(p, &iq->cv);
+	if (iq->cs_enable)
+		p = icp_ipe_cs_build(p, &iq->cs);
 	if (iq->asf_enable)
 		p = icp_ipe_asf_build(p, &iq->asf);
 	*post_bytes = (p - program->post) * sizeof(*p);
 	if (iq->glut_enable)
 		icp_ipe_glut_build(program, iova, &iq->glut);
+	if (iq->tdl_enable)
+		icp_ipe_tdl_lut_build(program, iova, &iq->tdl);
+	if (iq->gra_enable)
+		icp_ipe_gra_lut_build(program, iova, &iq->gra);
 	if (iq->asf_enable)
 		icp_ipe_asf_lut_build(program, iova, &iq->asf);
-	if (iq->anr_enable)
-		icp_ipe_anr_build(program, &iq->anr);
+	if (iq->anr_enable) {
+		unsigned int i;
+
+		icp_ipe_anr_build(program->anr, &iq->anr);
+		for (i = 0; i < ICP_IPE_NUM_DS; i++)
+			icp_ipe_anr_build(program->anr_dc[i], &iq->anr_dc[i]);
+	}
 	if (iq->ltm_enable && iq->ltm.params[ICP_IPE_LTM_EN])
 		icp_ipe_ltm_build(program, iova, &iq->ltm);
 	if (iq->tf_enable)
-		icp_ipe_tf_build(program, &iq->tf);
+		icp_ipe_tf_build(program->tf, &iq->tf);
+}
+
+/* Video: TF over DS4 and DS16, and the ICA2 tables (DMI_CFG 0x1608, select 1..3). */
+static void icp_ipe_video_program_build(struct icp_ipe_iq_program *program, u64 iova,
+					const struct icp_ipe_iq *iq,
+					const struct icp_ipe_video *video)
+{
+	static const u16 words[3] = {
+		ICP_IPE_ICA2_LUT_WORDS, ICP_IPE_ICA2_GRID_WORDS, ICP_IPE_ICA2_GRID_WORDS,
+	};
+	unsigned int i, offset = 0;
+
+	for (i = 0; i < ARRAY_SIZE(iq->tf_dc); i++)
+		icp_ipe_tf_build(program->tf_dc[i], &iq->tf_dc[i]);
+	for (i = 0; i < ICP_IPE_ICA2_LUT_WORDS; i++)
+		program->ica2_lut[i] = cpu_to_le32(iq->ica2_lut[i]);
+	memcpy(program->ica2_lut + ICP_IPE_ICA2_LUT_WORDS, video->ica2_grid,
+	       sizeof(video->ica2_grid));
+	for (i = 0; i < ARRAY_SIZE(words); i++) {
+		program->ica2_dmi[i * 3] = cpu_to_le32(0x01000000 | (4 * words[i] - 1));
+		program->ica2_dmi[i * 3 + 1] =
+			cpu_to_le32((u32)iova + offsetof(struct icp_ipe_iq_program, ica2_lut) +
+				    4 * offset);
+		program->ica2_dmi[i * 3 + 2] = cpu_to_le32(0x1608 | ((i + 1) << 24));
+		offset += words[i];
+	}
 }
 
 static u64 icp_ipe_base_length(u64 iova, size_t bytes)
@@ -751,11 +1042,19 @@ static void icp_ipe_program_set(struct icp_ipe_program_array *array, u32 type,
 
 static int icp_ipe_config_validate(const struct icp_ipe_config *config)
 {
-	if (!config || config->width < 2 || config->width > 4096 ||
+	if (!config || config->width < 2 || config->width > 4624 ||
 	    config->height < 2 || config->height > 4096 ||
 	    (config->width | config->height) & 1 ||
 	    config->stride < config->width || config->stride > ALIGN(config->width, 64) ||
-	    !IS_ALIGNED(config->stride, 32))
+	    !IS_ALIGNED(config->stride, 16))
+		return -EINVAL;
+	if (config->still && (config->width != ICP_IPE_STILL_WIDTH ||
+			      config->height != ICP_IPE_STILL_HEIGHT ||
+			      config->stride != ICP_IPE_STILL_WIDTH || config->tf_enable))
+		return -EINVAL;
+	if (config->video && (config->still || config->width != ICP_IPE_VIDEO_WIDTH ||
+			      config->height != ICP_IPE_VIDEO_HEIGHT ||
+			      config->stride != ICP_IPE_VIDEO_WIDTH || !config->tf_enable))
 		return -EINVAL;
 
 	return 0;
@@ -773,6 +1072,49 @@ static void icp_ipe_image_init(struct icp_ipe_image_descriptor *image,
 	image->plane[1].height = cpu_to_le32(config->height / 2);
 }
 
+static void icp_ipe_video_config(struct icp_ipe_config_io *dst)
+{
+	static const u16 ds[2][4] = { { 360, 270, 1536, 136 }, { 90, 68, 384, 36 } };
+	static const u8 ref[] = { ICP_IPE_INPUT_FULL_REF, ICP_IPE_OUTPUT_FULL_REF };
+	struct icp_ipe_image_descriptor *image = &dst->data.image[ICP_IPE_OUTPUT_DISPLAY];
+	unsigned int i, k;
+
+	image->plane[0].stride = cpu_to_le32(ICP_IPE_VIDEO_OUT_STRIDE);
+	image->plane[0].height = cpu_to_le32(ICP_IPE_VIDEO_OUT_HEIGHT);
+	image->plane[1].stride = cpu_to_le32(ICP_IPE_VIDEO_OUT_STRIDE);
+	image->plane[1].height = cpu_to_le32(ICP_IPE_VIDEO_OUT_HEIGHT / 2);
+	image->info.format = cpu_to_le32(ICP_IPE_FORMAT_LINEAR_NV12);
+	image->info.width = cpu_to_le32(ICP_IPE_VIDEO_WIDTH);
+	image->info.height = cpu_to_le32(ICP_IPE_VIDEO_HEIGHT);
+	for (k = 0; k < ARRAY_SIZE(ref); k++) {
+		image = &dst->data.image[ref[k]];
+		image->info.format = cpu_to_le32(ICP_IPE_FORMAT_UBWC_TP10);
+		image->info.width = cpu_to_le32(ICP_IPE_VIDEO_WIDTH);
+		image->info.height = cpu_to_le32(ICP_IPE_VIDEO_HEIGHT);
+		for (i = 0; i < ICP_IPE_NUM_PLANES; i++) {
+			image->plane[i].stride = cpu_to_le32(2048);
+			image->plane[i].height = cpu_to_le32(i ? 544 : 1088);
+			image->metadata[i].stride = cpu_to_le32(1024);
+			image->metadata[i].height = cpu_to_le32(i ? 12 : 20);
+		}
+	}
+	/* DS4 and DS16 follow the full image in each port group. */
+	for (k = 0; k < ARRAY_SIZE(ds); k++) {
+		static const u8 group[] = {
+			ICP_IPE_INPUT_FULL, ICP_IPE_INPUT_FULL_REF, ICP_IPE_OUTPUT_FULL_REF,
+		};
+
+		for (i = 0; i < ARRAY_SIZE(group); i++) {
+			image = &dst->data.image[group[i] + 1 + k];
+			image->info.format = cpu_to_le32(ICP_IPE_FORMAT_PD10);
+			image->info.width = cpu_to_le32(ds[k][0]);
+			image->info.height = cpu_to_le32(ds[k][1]);
+			image->plane[0].stride = cpu_to_le32(ds[k][2]);
+			image->plane[0].height = cpu_to_le32(ds[k][3]);
+		}
+	}
+}
+
 int icp_ipe_config_build(struct icp_ipe_config_io *dst,
 			 const struct icp_ipe_config *config, u64 user_arg)
 {
@@ -787,8 +1129,35 @@ int icp_ipe_config_build(struct icp_ipe_config_io *dst,
 
 	memset(dst, 0, sizeof(*dst));
 	icp_ipe_image_init(&dst->data.image[ICP_IPE_INPUT_FULL], config);
-	icp_ipe_image_init(&dst->data.image[ICP_IPE_OUTPUT_DISPLAY], config);
-	if (config->tf_enable) {
+	if (config->video) {
+		icp_ipe_video_config(dst);
+	} else if (config->still) {
+		static const u16 ds[ICP_IPE_NUM_DS][4] = {
+			{ 1156, 868, 4800, 436 }, { 290, 218, 1344, 112 }, { 74, 56, 384, 28 },
+		};
+		const struct icp_ipe_config display = {
+			.width = ICP_IPE_STILL_DISPLAY_WIDTH,
+			.height = ICP_IPE_STILL_DISPLAY_HEIGHT,
+			.stride = ICP_IPE_STILL_DISPLAY_WIDTH,
+		};
+		unsigned int i;
+
+		for (i = 0; i < ICP_IPE_NUM_DS; i++) {
+			struct icp_ipe_image_descriptor *image =
+				&dst->data.image[ICP_IPE_INPUT_DS4 + i];
+
+			image->info.format = cpu_to_le32(ICP_IPE_FORMAT_PD10);
+			image->info.width = cpu_to_le32(ds[i][0]);
+			image->info.height = cpu_to_le32(ds[i][1]);
+			image->plane[0].stride = cpu_to_le32(ds[i][2]);
+			image->plane[0].height = cpu_to_le32(ds[i][3]);
+		}
+		icp_ipe_image_init(&dst->data.image[ICP_IPE_OUTPUT_DISPLAY], &display);
+		icp_ipe_image_init(&dst->data.image[ICP_IPE_OUTPUT_VIDEO], config);
+	} else {
+		icp_ipe_image_init(&dst->data.image[ICP_IPE_OUTPUT_DISPLAY], config);
+	}
+	if (config->tf_enable && !config->video) {
 		icp_ipe_image_init(&dst->data.image[ICP_IPE_INPUT_FULL_REF], config);
 		icp_ipe_image_init(&dst->data.image[ICP_IPE_OUTPUT_FULL_REF], config);
 	}
@@ -837,6 +1206,58 @@ static bool icp_ipe_buffers_overlap(const struct icp_ipe_buffer *a,
 	return av && bv && av < bv + b->size && bv < av + a->size;
 }
 
+static int icp_ipe_video_preflight(const struct icp_ipe_config *config,
+				   const struct icp_ipe_requirements *requirements,
+				   const struct icp_ipe_frame_buffers *b,
+				   const struct icp_ipe_iq *iq,
+				   const struct icp_ipe_stripe_info *info)
+{
+	const size_t in = ICP_IPE_VIDEO_WIDTH * ICP_IPE_VIDEO_HEIGHT;
+	const size_t out = ICP_IPE_VIDEO_OUT_STRIDE * ICP_IPE_VIDEO_OUT_HEIGHT;
+	const struct {
+		const struct icp_ipe_buffer *buffer;
+		size_t minimum;
+		u32 alignment;
+		bool cpu;
+	} all[] = {
+		{ &b->package, sizeof(struct icp_ipe_frame_package), 8, true },
+		{ &b->iq, sizeof(struct icp_ipe_iq_settings), 8, true },
+		{ &b->stripes, info->bytes, 8, true },
+		{ &b->iq_program, sizeof(struct icp_ipe_iq_program), 8, true },
+		{ &b->scratch, requirements->scratch_bytes, 64 },
+		{ &b->cdm, max(requirements->cdm_bytes, info->cdm_bytes), 32 },
+		{ &b->input[0], in, 64 }, { &b->input[1], in / 2, 64 },
+		{ &b->output[0], out, 64 }, { &b->output[1], out / 2, 64 },
+		{ &b->ds[0], ICP_IPE_VIDEO_DS4_SIZE, 64 },
+		{ &b->ds[1], ICP_IPE_VIDEO_DS16_SIZE, 64 },
+		{ &b->video_ref_output, ICP_IPE_VIDEO_REF_SIZE, 64 },
+		{ &b->video_ref_input, ICP_IPE_VIDEO_REF_SIZE, 64 },
+	};
+	unsigned int i, j;
+	int ret;
+
+	/* The template's modules; grain is off in the stock preview. */
+	if (!iq->cst_enable || !iq->ccm_enable || !iq->anr_enable || !iq->ltm_enable ||
+	    !iq->tf_enable || !iq->tf_dc[0].params[0] || !iq->tf_dc[1].params[0] ||
+	    !iq->anr_dc[0].params[0] || !iq->anr_dc[1].params[0] || iq->gra_enable)
+		return -EINVAL;
+	for (i = 0; i < ARRAY_SIZE(all); i++) {
+		ret = icp_ipe_buffer_validate(all[i].buffer, all[i].minimum, all[i].alignment,
+					      all[i].cpu);
+		if (ret)
+			return ret;
+		for (j = 0; j < i; j++) {
+			/* The first frame reads the pyramid it writes. */
+			if (b->tf_first && all[j].buffer == &b->video_ref_output &&
+			    all[i].buffer == &b->video_ref_input)
+				continue;
+			if (icp_ipe_buffers_overlap(all[i].buffer, all[j].buffer))
+				return -EINVAL;
+		}
+	}
+	return 0;
+}
+
 static int icp_ipe_frame_preflight(const struct icp_ipe_config *config,
 				  const struct icp_ipe_requirements *requirements,
 				  const struct icp_ipe_frame_buffers *buffers,
@@ -860,21 +1281,29 @@ static int icp_ipe_frame_preflight(const struct icp_ipe_config *config,
 	{
 		struct icp_ipe_stripe_params params;
 
-		if (!!config->tf_enable != (iq && iq->tf_enable))
+		if (!!config->video != (iq && iq->video))
+			return -EINVAL;
+		/* The still runs TF without history. */
+		if (!!config->tf_enable != (iq && iq->tf_enable && !config->still))
 			return -EINVAL;
 		icp_ipe_iq_stripe_params(iq, &params);
 		/* The stripes would leave LTM IP off while its register enables it. */
-		if ((params.flags & ICP_IPE_STRIPE_LTM) &&
+		if (!config->still && !config->video && (params.flags & ICP_IPE_STRIPE_LTM) &&
 		    !icp_ipe_stripe_ltm_ip(config->width, config->height))
 			return -EINVAL;
-		ret = icp_ipe_stripe_generate_params(NULL, 0, config->width, config->height,
-						    &params, info);
+		if (!config->still && iq && iq->tf_enable &&
+		    (iq->tf.params[33] || iq->tf.params[34]))
+			return -EINVAL;
+		ret = icp_ipe_stripe_build(config, iq, NULL, 0, buffers->tf_first, info);
 	}
 	if (ret != -ENOSPC)
 		return ret ?: -EINVAL;
 	if (!info->bytes || info->bytes > U32_MAX ||
 	    info->used_bytes > info->bytes || !info->cdm_bytes || !info->stripes)
 		return -EINVAL;
+
+	if (config->video)
+		return icp_ipe_video_preflight(config, requirements, buffers, iq, info);
 
 	luma = (size_t)config->stride * config->height;
 	chroma = luma / 2;
@@ -946,28 +1375,70 @@ static int icp_ipe_frame_preflight(const struct icp_ipe_config *config,
 				return -EINVAL;
 		}
 
+	if (config->still) {
+		const struct icp_ipe_buffer *extra[ICP_IPE_NUM_DS + ICP_IPE_NUM_PLANES] = {
+			&buffers->ds[0], &buffers->ds[1], &buffers->ds[2],
+			&buffers->display[0], &buffers->display[1],
+		};
+		static const u32 bytes[] = {
+			ICP_IPE_STILL_DS4_SIZE, ICP_IPE_STILL_DS16_SIZE, ICP_IPE_STILL_DS64_SIZE,
+			ICP_IPE_STILL_DISPLAY_WIDTH * ICP_IPE_STILL_DISPLAY_HEIGHT,
+			ICP_IPE_STILL_DISPLAY_WIDTH * ICP_IPE_STILL_DISPLAY_HEIGHT / 2,
+		};
+
+		for (i = 0; i < ARRAY_SIZE(extra); i++) {
+			ret = icp_ipe_buffer_validate(extra[i], bytes[i], 32, false);
+			if (ret)
+				return ret;
+			for (j = 0; j < ARRAY_SIZE(all); j++)
+				if (icp_ipe_buffers_overlap(extra[i], all[j]))
+					return -EINVAL;
+			for (j = i + 1; j < ARRAY_SIZE(extra); j++)
+				if (icp_ipe_buffers_overlap(extra[i], extra[j]))
+					return -EINVAL;
+		}
+	}
+
 	return 0;
 }
 
 static void icp_ipe_iq_init(struct icp_ipe_iq_settings *iq,
 			    const struct icp_ipe_config *config,
-			    const struct icp_ipe_iq *stages)
+			    const struct icp_ipe_iq *stages, bool tf_first)
 {
 	struct icp_ipe_zoom_window *zoom = &iq->ica[0].zoom;
 	bool active = icp_ipe_iq_active(stages);
 	unsigned int i;
 
-	memset(iq, 0, sizeof(*iq));
-	if (active)
+	if (config->video)
+		memcpy(iq, config->video->iq, sizeof(*iq));
+	else if (config->still)
+		memcpy(iq, config->still->iq, sizeof(*iq));
+	else
+		memset(iq, 0, sizeof(*iq));
+	if ((config->still || config->video) && active && stages->anr_enable) {
+		unsigned int p;
+
+		for (p = 0; p < ICP_IPE_NUM_DS; p++)
+			for (i = 0; i < ICP_IPE_ANR_PARAMS; i++)
+				iq->disabled_anr_passes[p][i] =
+					cpu_to_le32(stages->anr_dc[p].params[i]);
+	}
+	/* Video: both ICA blocks are the template's. */
+	if (active && !config->video)
 		for (i = 0; i < ICP_IPE_ICA_WORDS; i++)
 			(&iq->ica[0].y_interpolation)[i] = cpu_to_le32(stages->ica1[i]);
-	zoom->full_width = cpu_to_le32(config->width);
-	zoom->full_height = cpu_to_le32(config->height);
-	zoom->width = cpu_to_le32(config->width);
-	zoom->height = cpu_to_le32(config->height);
-	iq->video_clamp.luma_max = cpu_to_le32(255);
-	iq->video_clamp.chroma_max = cpu_to_le32(255);
-	iq->display_clamp = iq->video_clamp;
+	if (!config->video) {
+		zoom->full_width = cpu_to_le32(config->width);
+		zoom->full_height = cpu_to_le32(config->height);
+		zoom->width = cpu_to_le32(config->width);
+		zoom->height = cpu_to_le32(config->height);
+		iq->video_clamp.luma_max = cpu_to_le32(255);
+		iq->video_clamp.chroma_max = cpu_to_le32(255);
+		iq->display_clamp = iq->video_clamp;
+	} else if (tf_first) {
+		memset(&iq->ica[1].zoom, 0, sizeof(iq->ica[1].zoom));
+	}
 	iq->color_transform_enable = cpu_to_le32(active && stages->cst_enable);
 	iq->color_correct_enable = cpu_to_le32(active && stages->ccm_enable);
 	iq->gamma_enable = cpu_to_le32(active && stages->glut_enable);
@@ -978,6 +1449,16 @@ static void icp_ipe_iq_init(struct icp_ipe_iq_settings *iq,
 	if (active && stages->anr_enable)
 		for (i = 0; i < ICP_IPE_ANR_PARAMS; i++)
 			iq->anr[i] = cpu_to_le32(stages->anr.params[i]);
+	iq->tdl_enable = cpu_to_le32(active && stages->tdl_enable);
+	iq->chroma_suppression_enable = cpu_to_le32(active && stages->cs_enable);
+	if (active && stages->gra_enable) {
+		const struct qcom_icp_ipe_gra *gra = &stages->gra;
+		const u32 grain[] = { 1, gra->dither_c, gra->dither_y, gra->strength,
+				      gra->frame_seed, gra->seed[0], gra->seed[1] };
+
+		for (i = 0; i < ARRAY_SIZE(grain); i++)
+			iq->grain[i] = cpu_to_le32(grain[i]);
+	}
 	if (active && stages->ltm_enable)
 		for (i = 0; i < ICP_IPE_LTM_PARAMS; i++)
 			iq->ltm[i] = cpu_to_le32(stages->ltm.params[i]);
@@ -989,15 +1470,22 @@ static void icp_ipe_iq_init(struct icp_ipe_iq_settings *iq,
 		for (i = 0; i < ICP_IPE_TF_REFINEMENT; i++)
 			iq->refinement[i] = cpu_to_le32(stages->tf.refinement[i]);
 		/* ICA2 fetches the reference: the previous unzoomed frame (CamX: previous crop). */
-		iq->ica[1].zoom = *zoom;
-		for (i = 0; i < ICP_IPE_ICA_WORDS; i++)
-			ica[i] = cpu_to_le32(stages->tf.ica[i]);
+		if (config->video)
+			for (i = 0; i < ICP_IPE_TF_PARAMS; i++) {
+				iq->tf[1][i] = cpu_to_le32(stages->tf_dc[0].params[i]);
+				iq->tf[2][i] = cpu_to_le32(stages->tf_dc[1].params[i]);
+			}
+		if (!config->still && !config->video) {
+			iq->ica[1].zoom = *zoom;
+			for (i = 0; i < ICP_IPE_ICA_WORDS; i++)
+				ica[i] = cpu_to_le32(stages->tf.ica[i]);
+		}
 	}
 }
 
 static bool icp_ipe_iq_valid(const struct icp_ipe_iq_settings *iq,
 			     const struct icp_ipe_config *config,
-			     const struct icp_ipe_iq *stages)
+			     const struct icp_ipe_iq *stages, bool tf_first)
 {
 	struct icp_ipe_iq_settings *expected;
 	bool valid;
@@ -1005,7 +1493,7 @@ static bool icp_ipe_iq_valid(const struct icp_ipe_iq_settings *iq,
 	expected = kmalloc_obj(*expected);
 	if (!expected)
 		return false;
-	icp_ipe_iq_init(expected, config, stages);
+	icp_ipe_iq_init(expected, config, stages, tf_first);
 	valid = !memcmp(iq, expected, sizeof(*iq));
 	kfree(expected);
 	return valid;
@@ -1018,13 +1506,14 @@ static __le32 icp_ipe_array_offset(unsigned int index)
 
 /*
  * Every array holds one SKIP program unless an enabled stage owns it. The
- * post-LTM GENERIC program precedes the gamma LUT and ASF LUT programs, as in
- * stock.
+ * post-LTM GENERIC program precedes the gamma, 2D, ASF and grain LUT programs,
+ * as in stock.
  * LUT programs keep uID 0: the firmware skips a repeated nonzero uID.
  */
 static void icp_ipe_arrays_fill(struct icp_ipe_program_array *arrays,
 				const struct icp_ipe_frame_buffers *buffers,
-				const struct icp_ipe_iq *iq)
+				const struct icp_ipe_iq *iq,
+				const struct icp_ipe_config *config)
 {
 	struct icp_ipe_program_array *array;
 	size_t pre_bytes = 0, post_bytes = 0;
@@ -1041,16 +1530,45 @@ static void icp_ipe_arrays_fill(struct icp_ipe_program_array *arrays,
 	bool ltm = icp_ipe_iq_active(iq) && iq->ltm_enable &&
 		iq->ltm.params[ICP_IPE_LTM_EN];
 	bool tf = icp_ipe_iq_active(iq) && iq->tf_enable;
+	bool tdl = icp_ipe_iq_active(iq) && iq->tdl_enable;
+	bool gra = icp_ipe_iq_active(iq) && iq->gra_enable;
 	unsigned int i;
 
 	memset(arrays, 0, ICP_IPE_NUM_PROGRAM_ARRAYS * sizeof(*arrays));
 	if (icp_ipe_iq_active(iq))
 		icp_ipe_iq_program_build(buffers->iq_program.vaddr, iova, iq,
 					 &pre_bytes, &post_bytes);
+	if (config->video)
+		icp_ipe_video_program_build(buffers->iq_program.vaddr, iova, iq, config->video);
 	for (i = 0; i < ICP_IPE_NUM_PROGRAM_ARRAYS; i++) {
 		array = &arrays[i];
+		if (config->video && (i == ICP_IPE_ARRAY_TF_DC4 || i == ICP_IPE_ARRAY_TF_DC16)) {
+			icp_ipe_program_set(array, ICP_IPE_PROGRAM_TF,
+					    iova + offsetof(struct icp_ipe_iq_program, tf_dc) +
+					    (i - ICP_IPE_ARRAY_TF_DC4) *
+					    sizeof_field(struct icp_ipe_iq_program, tf),
+					    sizeof_field(struct icp_ipe_iq_program, tf));
+			continue;
+		}
+		if (config->video && i == ICP_IPE_ARRAY_ICA2) {
+			icp_ipe_program_set(array, ICP_IPE_PROGRAM_ICA2_LUT,
+					    iova + offsetof(struct icp_ipe_iq_program, ica2_dmi),
+					    sizeof_field(struct icp_ipe_iq_program, ica2_dmi));
+			continue;
+		}
+		if (((config->still && i <= ICP_IPE_ARRAY_ANR_DC64) ||
+		     (config->video && i <= ICP_IPE_ARRAY_ANR_DC16)) &&
+		    anr && i >= ICP_IPE_ARRAY_ANR_DC4) {
+			unsigned int p = i - ICP_IPE_ARRAY_ANR_DC4;
+
+			icp_ipe_program_set(array, ICP_IPE_PROGRAM_ANR,
+					    iova + offsetof(struct icp_ipe_iq_program, anr_dc) +
+					    p * sizeof_field(struct icp_ipe_iq_program, anr),
+					    sizeof_field(struct icp_ipe_iq_program, anr));
+			continue;
+		}
 		if (i == ICP_IPE_ARRAY_ANR_FULL && anr) {
-			/* ANR full pass; the three lower passes stay SKIP. */
+			/* ANR full pass; the lower passes are SKIP unless it is a still. */
 			icp_ipe_program_set(array, ICP_IPE_PROGRAM_ANR,
 					    iova + offsetof(struct icp_ipe_iq_program, anr),
 					    sizeof_field(struct icp_ipe_iq_program, anr));
@@ -1074,16 +1592,28 @@ static void icp_ipe_arrays_fill(struct icp_ipe_program_array *arrays,
 								 ltm_dmi));
 			continue;
 		}
-		if (i == ICP_IPE_ARRAY_POST_LTM && (post_bytes || glut || asf)) {
+		if (i == ICP_IPE_ARRAY_POST_LTM && (post_bytes || glut || tdl || asf || gra)) {
 			if (post_bytes)
 				icp_ipe_program_set(array, ICP_IPE_PROGRAM_GENERIC, iova + post,
 						    post_bytes);
 			if (glut)
 				icp_ipe_program_set(array, ICP_IPE_PROGRAM_GLUT_LUT, iova + dmi,
 						    dmi_bytes);
+			if (tdl)
+				icp_ipe_program_set(array, ICP_IPE_PROGRAM_TDL_LUT,
+						    iova + offsetof(struct icp_ipe_iq_program,
+								    tdl_dmi),
+						    sizeof_field(struct icp_ipe_iq_program,
+								 tdl_dmi));
 			if (asf)
 				icp_ipe_program_set(array, ICP_IPE_PROGRAM_ASF_LUT,
 						    iova + asf_dmi, asf_dmi_bytes);
+			if (gra)
+				icp_ipe_program_set(array, ICP_IPE_PROGRAM_GRA_LUT,
+						    iova + offsetof(struct icp_ipe_iq_program,
+								    gra_dmi),
+						    sizeof_field(struct icp_ipe_iq_program,
+								 gra_dmi));
 			continue;
 		}
 		array->count = cpu_to_le32(1);
@@ -1112,7 +1642,8 @@ static int icp_ipe_array_validate(const struct icp_ipe_frame_buffers *buffers,
 /* Rebuild the expected programs and arrays; the device must get exactly these. */
 static int icp_ipe_arrays_validate(const struct icp_ipe_program_array *arrays,
 				   const struct icp_ipe_frame_buffers *buffers,
-				   const struct icp_ipe_iq *iq)
+				   const struct icp_ipe_iq *iq,
+				   const struct icp_ipe_config *config)
 {
 	struct icp_ipe_frame_buffers expected_buffers = *buffers;
 	struct icp_ipe_program_array *expected;
@@ -1128,7 +1659,7 @@ static int icp_ipe_arrays_validate(const struct icp_ipe_program_array *arrays,
 			goto free;
 		expected_buffers.iq_program.vaddr = program;
 	}
-	icp_ipe_arrays_fill(expected, &expected_buffers, iq);
+	icp_ipe_arrays_fill(expected, &expected_buffers, iq, config);
 	ret = 0;
 	if (memcmp(arrays, expected, ICP_IPE_NUM_PROGRAM_ARRAYS * sizeof(*expected)) ||
 	    (program && memcmp(buffers->iq_program.vaddr, program, sizeof(*program))))
@@ -1137,6 +1668,28 @@ static int icp_ipe_arrays_validate(const struct icp_ipe_program_array *arrays,
 free:
 	kfree(expected);
 	return ret;
+}
+
+/* The video ports beyond the input and output planes. */
+static void icp_ipe_video_addresses(struct icp_ipe_image_address *image,
+				    const struct icp_ipe_frame_buffers *buffers)
+{
+	const u32 ref[] = { buffers->video_ref_input.iova, buffers->video_ref_output.iova };
+	static const u8 port[] = { ICP_IPE_INPUT_FULL_REF, ICP_IPE_OUTPUT_FULL_REF };
+	unsigned int i;
+
+	image[ICP_IPE_INPUT_DS4].plane[0] = cpu_to_le32(buffers->ds[0].iova);
+	image[ICP_IPE_INPUT_DS4 + 1].plane[0] = cpu_to_le32(buffers->ds[1].iova);
+	for (i = 0; i < ARRAY_SIZE(port); i++) {
+		struct icp_ipe_image_address *full = &image[port[i]];
+
+		full->metadata[0] = cpu_to_le32(ref[i] + ICP_IPE_VIDEO_REF_META_Y);
+		full->plane[0] = cpu_to_le32(ref[i] + ICP_IPE_VIDEO_REF_Y);
+		full->metadata[1] = cpu_to_le32(ref[i] + ICP_IPE_VIDEO_REF_META_C);
+		full->plane[1] = cpu_to_le32(ref[i] + ICP_IPE_VIDEO_REF_C);
+		image[port[i] + 1].plane[0] = cpu_to_le32(ref[i] + ICP_IPE_VIDEO_REF_DS4);
+		image[port[i] + 2].plane[0] = cpu_to_le32(ref[i] + ICP_IPE_VIDEO_REF_DS16);
+	}
 }
 
 int icp_ipe_frame_build(const struct icp_ipe_config *config,
@@ -1156,17 +1709,12 @@ int icp_ipe_frame_build(const struct icp_ipe_config *config,
 	if (ret)
 		return ret;
 
-	{
-		struct icp_ipe_stripe_params params;
-
-		icp_ipe_iq_stripe_params(iq, &params);
-		ret = icp_ipe_stripe_generate_params(buffers->stripes.vaddr, buffers->stripes.size,
-						    config->width, config->height, &params, &info);
-	}
+	ret = icp_ipe_stripe_build(config, iq, buffers->stripes.vaddr, buffers->stripes.size,
+				   buffers->tf_first, &info);
 	if (ret)
 		return ret;
 
-	icp_ipe_iq_init(buffers->iq.vaddr, config, iq);
+	icp_ipe_iq_init(buffers->iq.vaddr, config, iq, buffers->tf_first);
 	package = buffers->package.vaddr;
 	memset(package, 0, sizeof(*package));
 	frame = &package->frame.data;
@@ -1193,13 +1741,23 @@ int icp_ipe_frame_build(const struct icp_ipe_config *config,
 	set->ica2_program_array = icp_ipe_array_offset(ICP_IPE_ARRAY_ICA2);
 	for (i = 0; i < ICP_IPE_NUM_PLANES; i++) {
 		set->image[ICP_IPE_INPUT_FULL].plane[i] = cpu_to_le32(buffers->input[i].iova);
-		set->image[ICP_IPE_OUTPUT_DISPLAY].plane[i] = cpu_to_le32(buffers->output[i].iova);
+		set->image[config->still ? ICP_IPE_OUTPUT_VIDEO : ICP_IPE_OUTPUT_DISPLAY].plane[i] =
+			cpu_to_le32(buffers->output[i].iova);
+		if (config->still)
+			set->image[ICP_IPE_OUTPUT_DISPLAY].plane[i] =
+				cpu_to_le32(buffers->display[i].iova);
 		set->image[ICP_IPE_INPUT_FULL_REF].plane[i] =
 			cpu_to_le32(buffers->reference_input[i].iova);
 		set->image[ICP_IPE_OUTPUT_FULL_REF].plane[i] =
 			cpu_to_le32(buffers->reference_output[i].iova);
 	}
-	icp_ipe_arrays_fill(package->array, buffers, iq);
+	if (config->video)
+		icp_ipe_video_addresses(set->image, buffers);
+	if (config->still)
+		for (i = 0; i < ICP_IPE_NUM_DS; i++)
+			set->image[ICP_IPE_INPUT_DS4 + i].plane[0] =
+				cpu_to_le32(buffers->ds[i].iova);
+	icp_ipe_arrays_fill(package->array, buffers, iq, config);
 	package->frame.user_arg = cpu_to_le64(user_arg);
 
 	return 0;
@@ -1222,19 +1780,23 @@ int icp_ipe_frame_validate(const struct icp_ipe_config *config,
 	if (ret)
 		return ret;
 	{
-		struct icp_ipe_stripe_params params;
+		u8 *canonical = kvzalloc(info.bytes, GFP_KERNEL);
 
-		icp_ipe_iq_stripe_params(iq, &params);
-		ret = icp_ipe_stripe_validate_params(buffers->stripes.vaddr, info.bytes,
-						    config->width, config->height, &params, &info);
+		if (!canonical)
+			return -ENOMEM;
+		ret = icp_ipe_stripe_build(config, iq, canonical, info.bytes,
+					   buffers->tf_first, &info);
+		if (!ret && memcmp(buffers->stripes.vaddr, canonical, info.bytes))
+			ret = -EINVAL;
+		kvfree(canonical);
 	}
 	if (ret)
 		return ret;
-	if (!icp_ipe_iq_valid(buffers->iq.vaddr, config, iq))
+	if (!icp_ipe_iq_valid(buffers->iq.vaddr, config, iq, buffers->tf_first))
 		return -EINVAL;
 
 	package = buffers->package.vaddr;
-	ret = icp_ipe_arrays_validate(package->array, buffers, iq);
+	ret = icp_ipe_arrays_validate(package->array, buffers, iq, config);
 	if (ret)
 		return ret;
 	frame = &package->frame.data;
@@ -1273,6 +1835,23 @@ int icp_ipe_frame_validate(const struct icp_ipe_config *config,
 	if (ret)
 		return ret;
 
+	if (config->video) {
+		struct icp_ipe_image_address *want;
+
+		want = kzalloc_objs(*want, ICP_IPE_NUM_PORTS);
+		if (!want)
+			return -ENOMEM;
+		icp_ipe_video_addresses(want, buffers);
+		for (i = 0; i < ICP_IPE_NUM_PLANES; i++) {
+			want[ICP_IPE_INPUT_FULL].plane[i] = cpu_to_le32(buffers->input[i].iova);
+			want[ICP_IPE_OUTPUT_DISPLAY].plane[i] =
+				cpu_to_le32(buffers->output[i].iova);
+		}
+		ret = memcmp(set->image, want, ICP_IPE_NUM_PORTS * sizeof(*want)) ? -EINVAL : 0;
+		kfree(want);
+		return ret;
+	}
+
 	for (i = 0; i < ICP_IPE_NUM_PORTS; i++) {
 		const struct icp_ipe_image_address *image = &set->image[i];
 
@@ -1281,7 +1860,13 @@ int icp_ipe_frame_validate(const struct icp_ipe_config *config,
 
 			if (i == ICP_IPE_INPUT_FULL)
 				expected = buffers->input[plane].iova;
+			else if (config->still && i >= ICP_IPE_INPUT_DS4 &&
+				 i < ICP_IPE_INPUT_DS4 + ICP_IPE_NUM_DS)
+				expected = plane ? 0 : buffers->ds[i - ICP_IPE_INPUT_DS4].iova;
 			else if (i == ICP_IPE_OUTPUT_DISPLAY)
+				expected = config->still ? buffers->display[plane].iova :
+							   buffers->output[plane].iova;
+			else if (i == ICP_IPE_OUTPUT_VIDEO && config->still)
 				expected = buffers->output[plane].iova;
 			else if (i == ICP_IPE_INPUT_FULL_REF && config->tf_enable)
 				expected = buffers->reference_input[plane].iova;
