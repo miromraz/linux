@@ -230,6 +230,11 @@ struct mt6797_isp_aao {
 /* The statistics a buffer holds. */
 #define MT6797_ISP_STATS_AAO		(1U << 0)
 #define MT6797_ISP_STATS_FLKO		(1U << 1)
+#define MT6797_ISP_STATS_LCSO		(1U << 2)
+
+/* The local contrast grid, in cells. */
+#define MT6797_ISP_LCS_GRID_W		64
+#define MT6797_ISP_LCS_GRID_H		48
 
 /**
  * struct mt6797_isp_stats_buffer - V4L2_META_FMT_MT6797_ISP_STATS
@@ -252,6 +257,9 @@ struct mt6797_isp_aao {
  *	line, in raster order: line l of the window in row r and column c of
  *	the 3 x 3 grid is flko[(r * flk_h + l) * 3 + c]. Only the first
  *	9 * @flk_h entries are written.
+ * @pad2: unused
+ * @lcs: the whole frame's luminance, reduced to 64 x 48 cells of 8 bits, for
+ *	the local contrast block of pass 2
  *
  * The window geometry follows the input frame size.
  */
@@ -270,6 +278,8 @@ struct mt6797_isp_stats_buffer {
 	__u8 pad[104];
 	__u16 flko[MT6797_ISP_FLK_WIN_X * MT6797_ISP_FLK_WIN_Y *
 		   MT6797_ISP_FLK_MAX_LINES];
+	__u8 pad2[4];
+	__u8 lcs[MT6797_ISP_LCS_GRID_H][MT6797_ISP_LCS_GRID_W];
 };
 
 #endif /* __UAPI_MT6797_ISP_CONFIG_H */

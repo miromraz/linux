@@ -66,16 +66,18 @@
 /* One buffer being written, one programmed for the next frame. */
 #define CAM_HW_BUFS			2
 
-/* Offsets in the statistics buffer the AAO and FLKO DMA write to. */
+/* Offsets in the statistics buffer the AAO, FLKO and LCSO DMA write to. */
 #define CAM_AAO_OFFSET		offsetof(struct mt6797_isp_stats_buffer, aao)
 #define CAM_FLKO_OFFSET		offsetof(struct mt6797_isp_stats_buffer, flko)
+#define CAM_LCSO_OFFSET		offsetof(struct mt6797_isp_stats_buffer, lcs)
 static_assert(CAM_AAO_OFFSET == 256 && CAM_FLKO_OFFSET == 93696);
+static_assert(CAM_LCSO_OFFSET == 105184);
 static_assert(sizeof(struct mt6797_isp_aao_row) == 1020);
 static_assert(sizeof(struct mt6797_isp_aao) == 93336);
 
 enum { CAM_NODE_IMGO, CAM_NODE_RRZO, CAM_NODE_STATS, CAM_NUM_NODES };
 
-enum { CAM_IMGO, CAM_RRZO, CAM_AAO, CAM_FLKO, CAM_NUM_PORTS };
+enum { CAM_IMGO, CAM_RRZO, CAM_AAO, CAM_FLKO, CAM_LCSO, CAM_NUM_PORTS };
 
 struct cam_port {
 	bool uni;		/* in the UNI page */
@@ -108,6 +110,11 @@ static const struct cam_port cam_ports[CAM_NUM_PORTS] = {
 		.uni = true,
 		.fbc = 0x080, .dma = 0x250, .rcnt = BIT(12), .dma_en = BIT(1),
 		.int2_done = CAM_INT2_FLKO_DONE, .offset = CAM_FLKO_OFFSET,
+		.con = { 0x80000020, 0x00100010, 0x00100010 },
+	},
+	[CAM_LCSO] = {
+		.fbc = 0x128, .dma = 0x2e0, .rcnt = BIT(2), .dma_en = BIT(4),
+		.int2_done = CAM_INT2_LCSO_DONE, .offset = CAM_LCSO_OFFSET,
 		.con = { 0x80000020, 0x00100010, 0x00100010 },
 	},
 };
@@ -534,6 +541,16 @@ static void cam_stats_config(struct mt6797_cam *cam)
 		   MT6797_ISP_FLK_WIN_X | MT6797_ISP_FLK_WIN_Y << 4);
 	cam_update(cam->uni, UNI_MOD_EN, 0, UNI_MOD_EN_SGG3);
 	cam_update(cam->uni, UNI_MOD_EN, 0, UNI_MOD_EN_FLK);
+
+	/* Local contrast: the whole frame, no offset, unit gain. */
+	writel(CAM_LCS_CON_VAL, cam->base + CAM_LCS_CON);
+	writel(0, cam->base + CAM_LCS_ST);
+	writel(geo->width | geo->height << 16, cam->base + CAM_LCS_AWS);
+	writel(CAM_LCS_FLR_UNIT, cam->base + CAM_LCS_FLR);
+	writel(((MT6797_ISP_LCS_GRID_W - 1) << 21) / (geo->width - 1),
+	       cam->base + CAM_LCS_LRZR1);
+	writel(((MT6797_ISP_LCS_GRID_H - 1) << 20) / (geo->height - 1),
+	       cam->base + CAM_LCS_LRZR2);
 }
 
 static void cam_hw_start(struct mt6797_cam *cam)
@@ -585,7 +602,9 @@ static void cam_hw_start(struct mt6797_cam *cam)
 			       sizeof(struct mt6797_isp_aao));
 		cam_dma_config(cam, CAM_FLKO, 18 * geo->flk_h, 1,
 			       18 * geo->flk_h);
-		ctl_en |= CAM_CTL_EN_AA;
+		cam_dma_config(cam, CAM_LCSO, MT6797_ISP_LCS_GRID_W,
+			       MT6797_ISP_LCS_GRID_H, MT6797_ISP_LCS_GRID_W);
+		ctl_en |= CAM_CTL_EN_AA | CAM_CTL_EN_LCS;
 	}
 	writel(ctl_sel, cam->base + CAM_CTL_SEL);
 
@@ -683,7 +702,9 @@ static void cam_buffer_done(struct mt6797_cam *cam, struct cam_node *node,
 				(buf->written & BIT(CAM_AAO) ?
 				 MT6797_ISP_STATS_AAO : 0) |
 				(buf->written & BIT(CAM_FLKO) ?
-				 MT6797_ISP_STATS_FLKO : 0);
+				 MT6797_ISP_STATS_FLKO : 0) |
+				(buf->written & BIT(CAM_LCSO) ?
+				 MT6797_ISP_STATS_LCSO : 0);
 			stats->awb_x = cam->geo.awb_x;
 			stats->awb_y = cam->geo.awb_y;
 			stats->awb_w = cam->geo.awb_w;
@@ -1812,7 +1833,8 @@ static int cam_probe(struct platform_device *pdev)
 		CAM_PAD_IMGO, CAM_PAD_RRZO, CAM_PAD_STATS,
 	};
 	static const u32 node_ports[CAM_NUM_NODES] = {
-		BIT(CAM_IMGO), BIT(CAM_RRZO), BIT(CAM_AAO) | BIT(CAM_FLKO),
+		BIT(CAM_IMGO), BIT(CAM_RRZO), BIT(CAM_AAO) | BIT(CAM_FLKO) |
+		BIT(CAM_LCSO),
 	};
 	struct device *dev = &pdev->dev;
 	struct mt6797_cam *cam;

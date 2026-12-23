@@ -28,6 +28,7 @@
 /* The path to the IMGO DMA: without it the DMA waits for data forever. */
 #define CAM_CTL_EN_IMGO			BIT(15)
 #define CAM_CTL_EN_AA			BIT(19)
+#define CAM_CTL_EN_LCS			BIT(21)
 #define CAM_CTL_EN_DBS			BIT(28)
 #define CAM_CTL_DMA_EN			0x008
 #define CAM_CTL_FMT_SEL			0x00c
@@ -52,6 +53,7 @@
 #define CAM_INT_RRZO_ERR		BIT(18)
 #define CAM_INT_IMGO_ERR		BIT(20)
 #define CAM_INT_AAO_ERR			BIT(21)
+#define CAM_INT_LCSO_ERR		BIT(23)
 #define CAM_INT_DMA_ERR			BIT(29)
 #define CAM_INT_CQ_CODE_ERR		BIT(6)
 #define CAM_INT_CQ_APB_ERR		BIT(7)
@@ -62,6 +64,7 @@
 					 CAM_INT_CQ_CODE_ERR | CAM_INT_CQ_APB_ERR | \
 					 CAM_INT_CQ_VS_ERR | CAM_INT_RRZO_ERR | \
 					 CAM_INT_IMGO_ERR | CAM_INT_AAO_ERR | \
+					 CAM_INT_LCSO_ERR | \
 					 CAM_INT_BNR_ERR | CAM_INT_LSC_ERR | \
 					 CAM_INT_DMA_ERR)
 #define CAM_INT2_EN			0x030
@@ -69,9 +72,11 @@
 #define CAM_INT2_IMGO_DONE		BIT(0)
 #define CAM_INT2_RRZO_DONE		BIT(2)
 #define CAM_INT2_FLKO_DONE		BIT(4)
+#define CAM_INT2_LCSO_DONE		BIT(6)
 #define CAM_INT2_AAO_DONE		BIT(7)
 #define CAM_INT2_DONE			(CAM_INT2_IMGO_DONE | CAM_INT2_RRZO_DONE | \
-					 CAM_INT2_FLKO_DONE | CAM_INT2_AAO_DONE)
+					 CAM_INT2_FLKO_DONE | CAM_INT2_LCSO_DONE | \
+					 CAM_INT2_AAO_DONE)
 #define CAM_SW_CTL			0x040
 #define CAM_SW_CTL_RST_TRIG		BIT(0)
 #define CAM_SW_CTL_RST_ST		BIT(1)
@@ -185,6 +190,18 @@
 #define CAM_BIN_FTH_VAL			0x0c090603
 #define CAM_BIN_SPARE			0xb88
 #define CAM_DMA_FRAME_HEADER_EN		0xc00
+
+/* Local contrast statistics */
+#define CAM_LCS_CON			0x7e0
+/* 48 x 64 cells, on */
+#define CAM_LCS_CON_VAL			0x30400001
+#define CAM_LCS_ST			0x7e4
+#define CAM_LCS_AWS			0x7e8
+#define CAM_LCS_FLR			0x7ec
+#define CAM_LCS_FLR_UNIT		0x8000
+/* Cells per pixel: 21 bits of fraction across, 20 down */
+#define CAM_LCS_LRZR1			0x7f0
+#define CAM_LCS_LRZR2			0x7f4
 
 /* AWB statistics windows */
 #define CAM_AWB_WIN_ORG			0x920	/* through 0x9b0: 37 words */
