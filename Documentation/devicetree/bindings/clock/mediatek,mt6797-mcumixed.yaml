@@ -20,8 +20,7 @@ description:
   reachable only through secure-firmware SMC calls). Its clock mux, however,
   is the B-cluster field of the same shared ARMPLLDIV register this block
   owns, so modelling both in one controller keeps the read-modify-write of
-  that register serialised with the Cortex-A53 muxes and needs no extra reg
-  or phandle.
+  that register serialised with the Cortex-A53 muxes.
 
   Scaling the Cortex-A72 ARMPLL therefore depends on the platform secure
   firmware (ARM Trusted Firmware) implementing the MediaTek iDVFS SIP
@@ -40,15 +39,25 @@ properties:
     const: mediatek,mt6797-mcumixed
 
   reg:
-    maxItems: 1
+    minItems: 1
+    items:
+      - description: MCUMIXED registers
+      - description:
+          CPU DVFS processor. One of its hardware semaphores guards the
+          MCUMIXED registers against the secure firmware, which switches the
+          Cortex-A72 clock mux when it powers that cluster on or off.
 
   clocks:
+    minItems: 1
     items:
       - description: 26 MHz crystal oscillator (clk26m)
+      - description: Clock of the CPU DVFS processor
 
   clock-names:
+    minItems: 1
     items:
       - const: clk26m
+      - const: dvfsp
 
   '#clock-cells':
     const: 1
@@ -64,10 +73,12 @@ additionalProperties: false
 
 examples:
   - |
+    #include <dt-bindings/clock/mt6797-clk.h>
+
     clock-controller@1001a000 {
         compatible = "mediatek,mt6797-mcumixed";
-        reg = <0x1001a000 0x1000>;
-        clocks = <&clk26m>;
-        clock-names = "clk26m";
+        reg = <0x1001a000 0x1000>, <0x11015000 0x1000>;
+        clocks = <&clk26m>, <&infrasys CLK_INFRA_DVFS_SPM1>;
+        clock-names = "clk26m", "dvfsp";
         #clock-cells = <1>;
     };
