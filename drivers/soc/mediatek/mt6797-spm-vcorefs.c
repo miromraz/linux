@@ -163,7 +163,11 @@ struct vcorefs {
 	bool running;
 	bool failed;
 	bool hpm;
+	bool paused;
 };
+
+/* The only instance, once it has started its program */
+static struct vcorefs *vcorefs;
 
 static u32 spm_rd(struct vcorefs *vc, u32 reg)
 {
@@ -383,6 +387,9 @@ static int vcorefs_prepare_pmic(struct vcorefs *vc)
 	return 0;
 }
 
+/* The first slots set the VCORE voltage */
+#define VCORE_SLOTS	10
+
 /* base/power/spm_v2/mt_spm_pmic_wrap.c:196-218, PMIC_WRAP_PHASE_NORMAL */
 static int vcorefs_fill_slots(struct vcorefs *vc)
 {
@@ -402,7 +409,7 @@ static int vcorefs_fill_slots(struct vcorefs *vc)
 	};
 	unsigned int i;
 
-	for (i = 0; i <= 9; i++) {
+	for (i = 0; i < VCORE_SLOTS; i++) {
 		unsigned int uv = i < 6 ? LPM_UV + diff / 6 * (6 - i) : LPM_UV;
 
 		slot[i].adr = MT6351_BUCK_VCORE_CON5;
@@ -1187,6 +1194,7 @@ static int vcorefs_probe(struct platform_device *pdev)
 		if (ret)
 			dev_err(dev, "no devfreq (%d), staying at HPM\n", ret);
 	}
+	vcorefs = vc;
 	return 0;
 
 unload:
@@ -1201,6 +1209,7 @@ static void vcorefs_remove(struct platform_device *pdev)
 {
 	struct vcorefs *vc = platform_get_drvdata(pdev);
 
+	vcorefs = NULL;
 	debugfs_remove(vc->debugfs);
 	if (vc->devfreq) {
 		devfreq_remove_device(vc->devfreq);
@@ -1253,7 +1262,7 @@ static int vcorefs_resume(struct device *dev)
 	struct vcorefs *vc = dev_get_drvdata(dev);
 	bool hpm = vc->hpm;
 
-	if (mode < MODE_RUN_FIXED || vc->running || vc->failed)
+	if (mode < MODE_RUN_FIXED || vc->running || vc->failed || vc->paused)
 		return 0;
 	/* never fail the system resume: the low level works too */
 	if (vcorefs_start(vc)) {
@@ -1269,6 +1278,53 @@ static int vcorefs_resume(struct device *dev)
 		devfreq_resume_device(vc->devfreq);
 	}
 	return 0;
+}
+
+/*
+ * Give the PCM to the idle program while the system runs. The program goes to
+ * the low level when it stops, which must not lower VCORE here: AXI stays fast
+ * and the eMMC controller is in use. So let all levels have the top voltage.
+ */
+int mt6797_vcorefs_pause(void)
+{
+	struct vcorefs *vc = vcorefs;
+	unsigned int i;
+	int ret;
+
+	if (!vc || !vc->running)
+		return 0;
+	if (vc->failed)
+		return -EBUSY;
+
+	if (vc->devfreq)
+		devfreq_suspend_device(vc->devfreq);
+	mutex_lock(&mt6797_spm_pcm_lock);
+	for (i = 0; i < VCORE_SLOTS; i++)
+		writel(vcorefs_hpm_sel(vc), vc->pwrap + PWRAP_DVFS_WDATA(i));
+	mutex_unlock(&mt6797_spm_pcm_lock);
+
+	ret = vcorefs_stop(vc);
+	if (!ret) {
+		vc->paused = true;
+		return 0;
+	}
+	mutex_lock(&mt6797_spm_pcm_lock);
+	vcorefs_fill_slots(vc);
+	mutex_unlock(&mt6797_spm_pcm_lock);
+	if (vc->devfreq)
+		devfreq_resume_device(vc->devfreq);
+	return ret;
+}
+
+void mt6797_vcorefs_unpause(void)
+{
+	struct vcorefs *vc = vcorefs;
+
+	if (!vc || !vc->paused)
+		return;
+	vc->paused = false;
+	vc->hpm = true;
+	vcorefs_resume(vc->spm.dev);
 }
 
 static const struct dev_pm_ops vcorefs_pm_ops = {
