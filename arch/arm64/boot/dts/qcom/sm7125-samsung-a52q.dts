@@ -288,6 +288,10 @@
 	status = "okay";
 };
 
+&lrme {
+	status = "okay";
+};
+
 &remoteproc_adsp {
 	glink-edge {
 		apr {

@@ -1,0 +1,18 @@
+# SPDX-License-Identifier: GPL-2.0-only
+config VIDEO_QCOM_LRME
+	tristate "Qualcomm SM7125 low resolution motion estimation"
+	depends on (ARCH_QCOM && IOMMU_API) || COMPILE_TEST
+	depends on OF && PM && VIDEO_DEV
+	select V4L2_MEM2MEM_DEV
+	select VIDEOBUF2_DMA_CONTIG
+	help
+	  V4L2 mem2mem driver for the Titan 170 LRME block: it compares two
+	  DS4 images of consecutive camera frames and returns block motion
+	  vectors, which the stock stack uses for temporal noise reduction.
+
+	  If unsure, say N.
+
+config VIDEO_QCOM_LRME_KUNIT_TEST
+	bool "KUnit tests for the Qualcomm LRME program builder" if !KUNIT_ALL_TESTS
+	depends on VIDEO_QCOM_LRME=y && KUNIT=y
+	default KUNIT_ALL_TESTS
