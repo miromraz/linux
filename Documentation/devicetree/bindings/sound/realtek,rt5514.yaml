@@ -26,7 +26,9 @@ allOf:
 
 properties:
   compatible:
-    const: realtek,rt5514
+    enum:
+      - realtek,rt5514
+      - realtek,rt5514p
 
   reg:
     maxItems: 1
@@ -47,6 +49,9 @@ properties:
     description: Set the DMIC initial delay (ms) to wait it ready for I2C.
 
   spi-max-frequency: true
+
+  "#sound-dai-cells":
+    enum: [0, 1]
 
   wakeup-source:
     type: boolean
