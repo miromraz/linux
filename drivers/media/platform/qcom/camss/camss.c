@@ -5650,9 +5650,12 @@ static int camss_configure_pd(struct camss *camss)
 	if (!camss->genpd)
 		return -ENODEV;
 
+	/*
+	 * Ordering only: the runtime PM callbacks switch this domain
+	 * themselves, between the interconnect votes.
+	 */
 	camss->genpd_link = device_link_add(camss->dev, camss->genpd,
-					    DL_FLAG_STATELESS | DL_FLAG_PM_RUNTIME |
-					    DL_FLAG_RPM_ACTIVE);
+					    DL_FLAG_STATELESS);
 	if (!camss->genpd_link) {
 		ret = -EINVAL;
 		goto fail_pm;
@@ -6189,47 +6192,83 @@ module_param_named(titan170_pix, camss_titan170_pix, bool, 0444);
 MODULE_PARM_DESC(titan170_pix,
 		 "Experimental: route the full CSID IPP into the Titan 170 VFE pixel pipeline (SC7180 family)");
 
-static int __maybe_unused camss_runtime_suspend(struct device *dev)
+static int camss_icc_set(struct camss *camss, bool on)
 {
-	struct camss *camss = dev_get_drvdata(dev);
+	const struct resources_icc *icc_res = camss->res->icc_res;
 	int i;
 	int ret;
 
 	for (i = 0; i < camss->res->icc_path_num; i++) {
-		ret = icc_set_bw(camss->icc_path[i], 0, 0);
+		ret = icc_set_bw(camss->icc_path[i],
+				 on ? icc_res[i].icc_bw_tbl.avg : 0,
+				 on ? icc_res[i].icc_bw_tbl.peak : 0);
 		if (ret)
 			return ret;
 	}
 
-#if IS_ENABLED(CONFIG_PM_CLK)
-	return pm_clk_suspend(dev);
-#else
 	return 0;
+}
+
+/*
+ * The interconnect votes bracket the CAMSS power domains: they are placed
+ * before a domain is switched on and removed after it is off, so the NoC
+ * ports of the block are never powered up or down with their path collapsed.
+ * With a single power domain the driver core switches it outside of these
+ * callbacks and only the clocks are covered.
+ */
+static int __maybe_unused camss_runtime_suspend(struct device *dev)
+{
+	struct camss *camss = dev_get_drvdata(dev);
+	int ret;
+
+#if IS_ENABLED(CONFIG_PM_CLK)
+	ret = pm_clk_suspend(dev);
+	if (ret)
+		return ret;
 #endif
+
+	if (camss->genpd)
+		pm_runtime_put_sync(camss->genpd);
+
+	ret = camss_icc_set(camss, false);
+	if (ret)
+		dev_err(dev, "failed to remove interconnect votes: %d\n", ret);
+
+	return 0;
 }
 
 static int __maybe_unused camss_runtime_resume(struct device *dev)
 {
 	struct camss *camss = dev_get_drvdata(dev);
-	const struct resources_icc *icc_res = camss->res->icc_res;
-	int i;
 	int ret;
+
+	ret = camss_icc_set(camss, true);
+	if (ret)
+		goto err_icc;
+
+	if (camss->genpd) {
+		ret = pm_runtime_resume_and_get(camss->genpd);
+		if (ret < 0)
+			goto err_icc;
+	}
 
 #if IS_ENABLED(CONFIG_PM_CLK)
 	ret = pm_clk_resume(dev);
 	if (ret)
-		return ret;
+		goto err_genpd;
 #endif
 
-	for (i = 0; i < camss->res->icc_path_num; i++) {
-		ret = icc_set_bw(camss->icc_path[i],
-				 icc_res[i].icc_bw_tbl.avg,
-				 icc_res[i].icc_bw_tbl.peak);
-		if (ret)
-			return ret;
-	}
-
 	return 0;
+
+#if IS_ENABLED(CONFIG_PM_CLK)
+err_genpd:
+	if (camss->genpd)
+		pm_runtime_put_sync(camss->genpd);
+#endif
+err_icc:
+	camss_icc_set(camss, false);
+
+	return ret;
 }
 
 static const struct dev_pm_ops camss_pm_ops = {

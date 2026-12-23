@@ -957,6 +957,8 @@ void vfe_pm_domain_off(struct vfe_device *vfe)
 
 	device_link_del(vfe->genpd_link);
 	vfe->genpd_link = NULL;
+	/* off now, while the interconnect votes are still in place */
+	pm_runtime_suspend(vfe->genpd);
 }
 
 /*
@@ -1209,22 +1211,23 @@ int vfe_get(struct vfe_device *vfe)
 	}
 
 	if (vfe->power_count == 0) {
-		ret = vfe->res->hw_ops->pm_domain_on(vfe);
+		/* places the interconnect votes: before any power domain */
+		ret = pm_runtime_resume_and_get(vfe->camss->dev);
 		if (ret < 0)
 			goto error_pm_domain;
 
-		ret = pm_runtime_resume_and_get(vfe->camss->dev);
+		ret = vfe->res->hw_ops->pm_domain_on(vfe);
 		if (ret < 0)
-			goto error_domain_off;
+			goto error_pm_runtime_put;
 
 		ret = vfe_set_clock_rates(vfe);
 		if (ret < 0)
-			goto error_pm_runtime_get;
+			goto error_domain_off;
 
 		ret = camss_enable_clocks(vfe->nclocks, vfe->clock,
 					  vfe->camss->dev);
 		if (ret < 0)
-			goto error_pm_runtime_get;
+			goto error_domain_off;
 
 		ret = vfe_reset(vfe);
 		if (ret < 0)
@@ -1259,10 +1262,10 @@ int vfe_get(struct vfe_device *vfe)
 error_reset:
 	camss_disable_clocks(vfe->nclocks, vfe->clock);
 
-error_pm_runtime_get:
-	pm_runtime_put_sync(vfe->camss->dev);
 error_domain_off:
 	vfe->res->hw_ops->pm_domain_off(vfe);
+error_pm_runtime_put:
+	pm_runtime_put_sync(vfe->camss->dev);
 
 error_pm_domain:
 	mutex_unlock(&vfe->power_lock);
@@ -1287,8 +1290,8 @@ void vfe_put(struct vfe_device *vfe)
 			vfe->res->hw_ops->vfe_halt(vfe);
 		}
 		camss_disable_clocks(vfe->nclocks, vfe->clock);
-		pm_runtime_put_sync(vfe->camss->dev);
 		vfe->res->hw_ops->pm_domain_off(vfe);
+		pm_runtime_put_sync(vfe->camss->dev);
 	}
 
 	vfe->power_count--;
