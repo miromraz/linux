@@ -3310,19 +3310,16 @@ static int ath10k_htt_rx_in_ord_ind(struct ath10k *ar, struct sk_buff *skb)
 		return -EINVAL;
 	}
 
-	if (!skb_queue_empty(&htt->rx_in_ord_split)) {
-		/* It might still be possible to handle this case if there is
-		 * only one peer that splits at each given moment. We are
-		 * bailing out because we should have a test case for this
-		 * before trying to fix it.
-		 */
-		if (tid != htt->rx_in_ord_split_tid
-		 || peer_id != htt->rx_in_ord_split_peer_id
-		 || offload) {
-			ath10k_warn(ar, "split amsdu did not resume immediately\n");
-			htt->rx_confused = true;
-			return -EIO;
-		}
+	/* The rest of a split A-MSDU has to come with the next indication for
+	 * the same peer and TID. If another one comes first, drop the part
+	 * that is here: its buffers are off the ring and unmapped already.
+	 */
+	if (!skb_queue_empty(&htt->rx_in_ord_split) &&
+	    (offload || tid != htt->rx_in_ord_split_tid ||
+	     peer_id != htt->rx_in_ord_split_peer_id)) {
+		ath10k_warn(ar, "dropping %u msdus of an unfinished amsdu\n",
+			    skb_queue_len(&htt->rx_in_ord_split));
+		__skb_queue_purge(&htt->rx_in_ord_split);
 	}
 
 	/* The event can deliver more than 1 A-MSDU. Each A-MSDU is later
