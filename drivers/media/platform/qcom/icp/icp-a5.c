@@ -427,12 +427,39 @@ static void icp_expire(struct icp_a5 *icp)
 	spin_unlock_irqrestore(&icp->reply_lock, flags);
 }
 
+#if IS_ENABLED(CONFIG_VIDEO_QCOM_ICP_HW_TEST)
+/*
+ * To test icp_recover(): give up on the next fail_frames frames fail_after_ms
+ * after their start, whatever became of them. A short time leaves the engines
+ * at work, a long one tests the sequence on idle engines.
+ */
+static unsigned int fail_frames, fail_after_ms = 100;
+module_param(fail_frames, uint, 0600);
+module_param(fail_after_ms, uint, 0600);
+
+static bool icp_test_give_up(struct icp_a5 *icp)
+{
+	lockdep_assert_held(&icp->command_lock);
+	if (!READ_ONCE(fail_frames))
+		return false;
+	WRITE_ONCE(fail_frames, fail_frames - 1);
+	fsleep(1000 * READ_ONCE(fail_after_ms));
+	return true;
+}
+#else
+static bool icp_test_give_up(struct icp_a5 *icp)
+{
+	return false;
+}
+#endif
+
 static int icp_transaction_reply(struct icp_a5 *icp, const void *packet, size_t bytes,
 				 u32 reply_type, u32 opcode, u64 cookie1, u64 cookie2,
 				 struct icp_hfi_session_result *result,
 				 struct icp_hfi_frame_result *frame_result, bool *published)
 {
 	unsigned long flags;
+	bool give_up = false;
 	int ret;
 
 	if (published)
@@ -456,11 +483,12 @@ static int icp_transaction_reply(struct icp_a5 *icp, const void *packet, size_t 
 	else {
 		if (published)
 			*published = true;
-		if (!wait_for_completion_timeout(&icp->reply, msecs_to_jiffies(1000)))
+		give_up = published && icp_test_give_up(icp);
+		if (give_up || !wait_for_completion_timeout(&icp->reply, msecs_to_jiffies(1000)))
 			icp_expire(icp);
 	}
 	spin_lock_irqsave(&icp->reply_lock, flags);
-	ret = icp->result;
+	ret = give_up ? -ETIMEDOUT : icp->result;
 	spin_unlock_irqrestore(&icp->reply_lock, flags);
 	if (!ret)
 		ret = atomic_read(&icp->fault);
