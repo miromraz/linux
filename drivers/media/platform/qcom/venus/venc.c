@@ -842,6 +842,29 @@ static u32 venc_hevc_level(struct venus_inst *inst)
 	return max_t(u32, ctr->level.hevc, venc_hevc_limits[i].level);
 }
 
+/*
+ * What downstream adds to a CBR session on AR50, next to work mode 1 (see
+ * venus_helper_set_work_mode()): low latency, and a VBV buffer of 500 ms up to
+ * 720p30 and 1000 ms above. Low latency is also switched off explicitly: the
+ * properties are set twice, at session init and at STREAMON, and the client
+ * may change the bitrate mode in between.
+ */
+static int venc_set_cbr_config(struct venus_inst *inst, bool cbr)
+{
+	u32 mbs = DIV_ROUND_UP(inst->width, 16) * DIV_ROUND_UP(inst->height, 16);
+	struct hfi_vbv_hrd_buf_size vbv;
+	struct hfi_enable en = { .enable = cbr };
+	int ret;
+
+	ret = hfi_session_set_property(inst, HFI_PROPERTY_PARAM_VENC_LOW_LATENCY_MODE, &en);
+	if (ret || !cbr)
+		return ret;
+
+	vbv.size_ms = mbs * inst->fps <= 80 * 45 * 30 ? 500 : 1000;
+
+	return hfi_session_set_property(inst, HFI_PROPERTY_CONFIG_VENC_VBV_HRD_BUF_SIZE, &vbv);
+}
+
 static int venc_set_properties(struct venus_inst *inst)
 {
 	struct venc_controls *ctr = &inst->controls.enc;
@@ -1018,6 +1041,15 @@ static int venc_set_properties(struct venus_inst *inst)
 	ret = hfi_session_set_property(inst, ptype, &rate_control);
 	if (ret)
 		return ret;
+
+	if (IS_AR50(inst->core) && inst->hfi_codec != HFI_VIDEO_CODEC_VP8) {
+		bool cbr = rate_control == HFI_RATE_CONTROL_CBR_CFR ||
+			   rate_control == HFI_RATE_CONTROL_CBR_VFR;
+
+		ret = venc_set_cbr_config(inst, cbr);
+		if (ret)
+			return ret;
+	}
 
 	if (rate_control == HFI_RATE_CONTROL_CQ && ctr->const_quality) {
 		struct hfi_heic_frame_quality quality = {};
