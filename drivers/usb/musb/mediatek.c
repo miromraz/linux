@@ -569,6 +569,37 @@ static void mtk_musb_remove(struct platform_device *pdev)
 	usb_phy_generic_unregister(usb_phy);
 }
 
+/* The controller below is suspended by now and has its interrupts off. */
+static int mtk_musb_suspend(struct device *dev)
+{
+	struct mtk_glue *glue = dev_get_drvdata(dev);
+
+	if (glue->role != USB_ROLE_NONE)
+		phy_power_off(glue->phy);
+	clk_bulk_disable_unprepare(glue->data->num_clocks, glue->clks);
+
+	return 0;
+}
+
+static int mtk_musb_resume(struct device *dev)
+{
+	struct mtk_glue *glue = dev_get_drvdata(dev);
+	int ret;
+
+	ret = clk_bulk_prepare_enable(glue->data->num_clocks, glue->clks);
+	if (ret)
+		return ret;
+	if (glue->role != USB_ROLE_NONE) {
+		phy_power_on(glue->phy);
+		phy_set_mode(glue->phy, glue->phy_mode);
+	}
+
+	return 0;
+}
+
+static DEFINE_SIMPLE_DEV_PM_OPS(mtk_musb_pm_ops, mtk_musb_suspend,
+				mtk_musb_resume);
+
 #ifdef CONFIG_OF
 static const struct of_device_id mtk_musb_match[] = {
 	{ .compatible = "mediatek,mt6797-usb11", .data = &mt6797_usb11_data },
@@ -584,6 +615,7 @@ static struct platform_driver mtk_musb_driver = {
 	.driver = {
 		   .name = "musb-mtk",
 		   .of_match_table = of_match_ptr(mtk_musb_match),
+		   .pm = pm_sleep_ptr(&mtk_musb_pm_ops),
 	},
 };
 
