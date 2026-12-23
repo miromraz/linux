@@ -19,6 +19,7 @@
 #include <linux/module.h>
 #include <linux/pm_runtime.h>
 #include <linux/regulator/consumer.h>
+#include <linux/workqueue.h>
 
 #include <drm/drm_panel.h>
 
@@ -167,6 +168,7 @@ struct stmfts_data {
 	 * panel's prepare/unprepare instead of the system sleep callbacks.
 	 */
 	struct drm_panel_follower panel_follower;
+	struct work_struct panel_work;
 };
 
 struct stmfts_chip_ops {
@@ -677,7 +679,7 @@ static int stmfts_input_open(struct input_dev *dev)
 
 	/*
 	 * A panel follower whose panel is off starts scanning from
-	 * stmfts_panel_prepared() once the panel is back on.
+	 * stmfts_panel_work() once the panel is back on.
 	 */
 	if (sdata->powered) {
 		err = sdata->ops->set_scan(sdata, true);
@@ -1092,15 +1094,18 @@ static int stmfts_enable_led(struct stmfts_data *sdata)
 	return 0;
 }
 
-static int stmfts_panel_prepared(struct drm_panel_follower *follower)
+static void stmfts_panel_work(struct work_struct *work)
 {
-	struct stmfts_data *sdata = container_of(follower, struct stmfts_data,
-						 panel_follower);
+	struct stmfts_data *sdata = container_of(work, struct stmfts_data,
+						 panel_work);
 	int err;
+
+	/* Keep the input device from being opened or closed meanwhile */
+	guard(mutex)(&sdata->input->mutex);
 
 	err = stmfts_power_on(sdata);
 	if (err)
-		return err;
+		goto err_out;
 
 	/*
 	 * stmfts_power_on() leaves the controller in SLEEP_IN, uncalibrated
@@ -1111,12 +1116,31 @@ static int stmfts_panel_prepared(struct drm_panel_follower *follower)
 	if (sdata->running) {
 		err = sdata->ops->runtime_resume(sdata);
 		if (err)
-			return err;
+			goto err_out;
 
 		err = sdata->ops->set_scan(sdata, true);
+		if (err)
+			goto err_out;
 	}
 
-	return err;
+	return;
+
+err_out:
+	dev_err(&sdata->client->dev, "failed to power on: %d\n", err);
+}
+
+/*
+ * Powering the controller on takes long enough to be noticed when the display
+ * is switched on, so don't make the panel wait for it.
+ */
+static int stmfts_panel_prepared(struct drm_panel_follower *follower)
+{
+	struct stmfts_data *sdata = container_of(follower, struct stmfts_data,
+						 panel_follower);
+
+	schedule_work(&sdata->panel_work);
+
+	return 0;
 }
 
 static int stmfts_panel_unpreparing(struct drm_panel_follower *follower)
@@ -1124,6 +1148,9 @@ static int stmfts_panel_unpreparing(struct drm_panel_follower *follower)
 	struct stmfts_data *sdata = container_of(follower, struct stmfts_data,
 						 panel_follower);
 
+	cancel_work_sync(&sdata->panel_work);
+
+	guard(mutex)(&sdata->input->mutex);
 	stmfts_power_off(sdata);
 
 	return 0;
@@ -1223,6 +1250,7 @@ static int stmfts_probe(struct i2c_client *client)
 	 * away if the panel is already prepared, otherwise once it is.
 	 */
 	if (drm_is_panel_follower(dev)) {
+		INIT_WORK(&sdata->panel_work, stmfts_panel_work);
 		sdata->panel_follower.funcs = &stmfts_panel_follower_funcs;
 		err = devm_drm_panel_add_follower(dev, &sdata->panel_follower);
 		if (!err) {
