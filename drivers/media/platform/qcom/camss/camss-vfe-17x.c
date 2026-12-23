@@ -384,6 +384,8 @@ MODULE_PARM_DESC(titan170_cpu_latency_us,
 #define VFE_HDR_BHIST_WM	12
 #define VFE_TL_BG_WM		13
 #define VFE_BG_WM		15
+/* AWB_BG threshold of the stock white balance (com.google.stats.ghawb), all channels */
+#define VFE_BG_SATURATION	0x3eff
 #define VFE_BAF_WM		14
 #define VFE_STATS_CFG		0xaac
 #define VFE_BHIST_OFFSET	0xbe4
@@ -1194,10 +1196,30 @@ static void vfe_bg_capture_snapshot(struct vfe_stats *stats,
 		vfe_bg_mode_verified(source, code, width, height);
 }
 
+/* Half a region as the hardware writes it: R, B, Gr, Gb of the normal or saturated pixels. */
+struct vfe_bg_half {
+	u32 sum[4];
+	u16 cnt[4];
+};
+
+static_assert(2 * sizeof(struct vfe_bg_half) == sizeof(struct camss_ife_bg_region_stats));
+
+static void vfe_bg_add_half(struct vfe_bg_half *dst, const u8 *src)
+{
+	unsigned int i;
+
+	for (i = 0; i < 4; i++) {
+		dst->sum[i] += get_unaligned_le32(src + 4 * i) & GENMASK(29, 0);
+		dst->cnt[i] += get_unaligned_le16(src + 16 + 2 * i);
+	}
+}
+
 static void vfe_bg_serialize(struct camss_stats_awb_bg *dst, const u8 *src,
 			     const struct vfe_stats *stats, u16 type)
 {
 	bool tl = type == CAMSS_STATS_TL_BG_EXPERIMENTAL;
+	bool sat = type == CAMSS_STATS_AWB_BG_SAT_EXPERIMENTAL;
+	bool halves = !vfe170_3a && !tl;
 	unsigned int i, n = tl ? VFE_TL_BG_REGIONS : VFE_BG_REGIONS;
 	const struct vfe_bg_geometry *grid;
 
@@ -1218,20 +1240,15 @@ static void vfe_bg_serialize(struct camss_stats_awb_bg *dst, const u8 *src,
 	dst->region_width = vfe170_3a ? (tl ? 144 : 72) : grid->region_width;
 	dst->region_height = vfe170_3a ? (tl ? 144 : 72) : grid->region_height;
 	for (i = 0; i < 4; i++)
-		dst->high[i] = (!vfe170_3a || tl) ? 0x3fff :
+		dst->high[i] = sat ? VFE_BG_SATURATION : (!vfe170_3a || tl) ? 0x3fff :
 			type == CAMSS_STATS_HDR_BE_EXPERIMENTAL ? 0x3f9d : 0x3c3f;
 	dst->sample_pattern = 0xffff;
-	for (i = 0; i < n; i++, src += 24) {
-		struct camss_ife_bg_region_stats *r = &dst->regions[i];
+	for (i = 0; i < n; i++, src += halves ? 48 : 24) {
+		struct vfe_bg_half *r = (struct vfe_bg_half *)&dst->regions[i];
 
-		r->r_sum = get_unaligned_le32(src) & GENMASK(29, 0);
-		r->b_sum = get_unaligned_le32(src + 4) & GENMASK(29, 0);
-		r->gr_sum = get_unaligned_le32(src + 8) & GENMASK(29, 0);
-		r->gb_sum = get_unaligned_le32(src + 12) & GENMASK(29, 0);
-		r->r_cnt = get_unaligned_le16(src + 16);
-		r->b_cnt = get_unaligned_le16(src + 18);
-		r->gr_cnt = get_unaligned_le16(src + 20);
-		r->gb_cnt = get_unaligned_le16(src + 22);
+		vfe_bg_add_half(r, src);
+		if (halves)
+			vfe_bg_add_half(sat ? r + 1 : r, src + 24);
 	}
 }
 
@@ -1289,6 +1306,11 @@ static int vfe_bhist_copy(struct vfe_device *vfe, struct vfe_pix_ring *ring,
 				 frame->cpu + VFE_TL_BG_OFFSET, &ring->line->stats,
 				 CAMSS_STATS_TL_BG_EXPERIMENTAL);
 	}
+	if (vfe_stats_has_sat())
+		vfe_bg_serialize((void *)(dst + 1) + VFE_BG_BLOCK_SIZE +
+				 (vfe_stats_has_tl() ? VFE_TL_BG_BLOCK_SIZE : 0),
+				 frame->cpu + VFE_STATS_DMA_SIZE, &ring->line->stats,
+				 CAMSS_STATS_AWB_BG_SAT_EXPERIMENTAL);
 	if (baf) {
 		ret = vfe_baf_serialize((void *)dst + size - VFE_BAF_BLOCK_SIZE,
 					frame->cpu + VFE_BAF_OFFSET,
@@ -1341,7 +1363,9 @@ static void vfe_bhist_config(struct vfe_device *vfe, u32 w, u32 h)
 	if (vfe_stats_has_bg()) {
 		const struct vfe_bg_geometry *bg = &vfe->line[VFE_LINE_PIX].stats.bg;
 
-		/* Normal R/B/Gr/Gb sums, no Y, saturation or output shift. */
+		u32 high = vfe170_3a ? 0x3c3f : VFE_BG_SATURATION;
+
+		/* R/B/Gr/Gb sums, no Y or output shift. Stock splits off the saturated pixels. */
 		writel_relaxed(vfe170_3a ? 0 : bg->left | bg->top << 16,
 			       vfe->base + 0xbc8);
 		writel_relaxed((VFE_BG_COLS - 1) | (VFE_BG_ROWS - 1) << 16,
@@ -1349,12 +1373,12 @@ static void vfe_bhist_config(struct vfe_device *vfe, u32 w, u32 h)
 		writel_relaxed(vfe170_3a ? 71 | 71 << 16 :
 			       (bg->region_width - 1) | (bg->region_height - 1) << 16,
 			       vfe->base + 0xbd0);
-		writel_relaxed(vfe170_3a ? 0x3c3f3c3f : 0x3fff3fff, vfe->base + 0xbd4);
-		writel_relaxed(vfe170_3a ? 0x3c3f3c3f : 0x3fff3fff, vfe->base + 0xbd8);
+		writel_relaxed(high | high << 16, vfe->base + 0xbd4);
+		writel_relaxed(high | high << 16, vfe->base + 0xbd8);
 		writel_relaxed(0, vfe->base + 0xbdc);
 		writel_relaxed(0, vfe->base + 0xbe0);
 		writel_relaxed(0, vfe->base + 0xc14);
-		writel_relaxed(0xffff00, vfe->base + 0xcb0);
+		writel_relaxed(vfe170_3a ? 0xffff00 : 0xffff01, vfe->base + 0xcb0);
 		vfe_pix_wm_config(vfe, VFE_BG_WM, 0, 0, VFE_BG_DMA_SIZE);
 		writel_relaxed(0xa, vfe->base + VFE_BUS_WM_PACKER_CFG(VFE_BG_WM));
 		writel_relaxed(VFE_BG_DMA_SIZE,
