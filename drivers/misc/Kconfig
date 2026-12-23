@@ -602,6 +602,19 @@ source "drivers/misc/amd-sbi/Kconfig"
 source "drivers/misc/rp1/Kconfig"
 source "drivers/misc/issei/Kconfig"
 
+config CITADEL_SPI
+	tristate "Google Titan M security chip"
+	depends on SPI && OF
+	depends on GPIOLIB || COMPILE_TEST
+	help
+	  Say Y here to support the Titan M security chip of the Google Pixel
+	  3 to 5a phones. The driver passes SPI datagrams between the chip and
+	  user space through /dev/citadel0; the protocol on top of them is left
+	  to user space.
+
+	  To compile this driver as a module, choose M here: the module will be
+	  called citadel-spi.
+
 config FPC1020
 	tristate "FPC fingerprint sensor behind a QSEE trustlet"
 	depends on OF && GPIOLIB
