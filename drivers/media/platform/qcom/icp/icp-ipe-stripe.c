@@ -24,6 +24,7 @@
 #define IPE_STRIPE_ANR_MARGIN	12
 #define IPE_STRIPE_ANR_BYPASS_MARGIN	6
 #define IPE_STRIPE_LTM_MARGIN	2
+#define IPE_STRIPE_CAC_MARGIN	6
 #define IPE_STRIPE_TF_MARGIN	6
 #define IPE_STRIPE_TF_NO_GHOST_MARGIN	2
 #define IPE_STRIPE_ALLOC_UNIT	200
@@ -387,7 +388,6 @@ static void ipe_axis_set(struct ipe_axis *axis, u32 length, u32 fetch_length,
 	if (!vertical) {
 		ipe_range_set(&axis->crop[6], ext_start - fetch_start,
 			      ext_start - fetch_start + ext_length - 1);
-		ipe_range_set(&axis->crop[7], 0, fetch_length - 1);
 	}
 	if (contrast) {
 		u32 span = length + left + right;
@@ -427,6 +427,8 @@ static u32 ipe_stripe_margin(u32 asf)
 		margin += 4;
 	if (asf & ICP_IPE_STRIPE_LTM)
 		margin += IPE_STRIPE_LTM_MARGIN;
+	if (asf & ICP_IPE_STRIPE_CAC)
+		margin += IPE_STRIPE_CAC_MARGIN;
 	return margin;
 }
 
@@ -462,6 +464,8 @@ static void ipe_stripe_set(struct ipe_stripe *stripe,
 	u32 tf_margin = asf & ICP_IPE_STRIPE_TF ?
 			((asf & ICP_IPE_STRIPE_TF_GHOST_DISABLE) ?
 			 IPE_STRIPE_TF_NO_GHOST_MARGIN : IPE_STRIPE_TF_MARGIN) : 0;
+	/* Only the stages before the correction see its margin: TF and ANR. */
+	u32 cac = asf & ICP_IPE_STRIPE_CAC ? IPE_STRIPE_CAC_MARGIN : 0;
 	u32 tf_crop = margin - tf_margin;
 	/* The ANR full pass widens only the fetch and its own start; every other view keeps the ASF margin. */
 	u32 anr = ipe_stripe_anr_margin(asf);
@@ -475,13 +479,14 @@ static void ipe_stripe_set(struct ipe_stripe *stripe,
 	u32 base_margin = margin - tf_margin;
 	u32 base_fetch_start = start > base_margin ? start - base_margin : 0;
 	u32 base_fetch_end = min(width, end + base_margin);
-	u32 extra = base_margin - IPE_STRIPE_FETCH_MARGIN;
+	u32 extra = base_margin - cac - IPE_STRIPE_FETCH_MARGIN;
 	u32 ext_start = start > extra ? start - extra : 0;
 	u32 ext_end = min(width, end + extra);
 	/* The ASF radial view does not see the LTM margin. */
 	u32 asf_extra = extra - (asf & ICP_IPE_STRIPE_LTM ? IPE_STRIPE_LTM_MARGIN : 0);
 	u32 asf_start = start > asf_extra ? start - asf_extra : 0;
 	u32 tf_ext_start = ext_start > tf_margin ? ext_start - tf_margin : 0;
+	u32 face_start = tf_ext_start > cac ? tf_ext_start - cac : 0;
 	s32 x = (s32)asf_start - (s32)(width / 2);
 	s32 y = -(s32)(height / 2);
 	s32 hnr_x = (s32)base_fetch_start - (s32)(width / 2) + 2;
@@ -496,13 +501,17 @@ static void ipe_stripe_set(struct ipe_stripe *stripe,
 	ipe_axis_set(&stripe->horizontal, end - start, base_fetch_end - base_fetch_start, start,
 		     base_fetch_start, ext_start, ext_end - ext_start, profile->cell_x, false,
 		     asf & ICP_IPE_STRIPE_ASF_CONTRAST, start, end < width);
+	/* The correction trims its own margin in this crop. */
+	ipe_range_set(&stripe->horizontal.crop[7], 0,
+		      min(width, end + base_margin - cac) -
+		      (start > base_margin - cac ? start - base_margin + cac : 0) - 1);
+	stripe->horizontal.anr.face_offset = cpu_to_le16(face_start);
 	if (asf & ICP_IPE_STRIPE_TF) {
 		ipe_range_set(&stripe->pixels[1], fetch_start, fetch_end - 1);
 		ipe_range_set(&stripe->pixels[7], start, end - 1);
 		ipe_range_set(&stripe->pixels[8], start, end - 1);
 		ipe_range_set(&stripe->horizontal.tf_image, 0, fetch_length - 1);
 		stripe->horizontal.tf_motion = stripe->horizontal.tf_image;
-		stripe->horizontal.anr.face_offset = cpu_to_le16(tf_ext_start);
 		stripe->horizontal.anr.lnr_start = cpu_to_le16(fetch_start);
 		ipe_range_set(&stripe->horizontal.crop[6], tf_ext_start - fetch_start,
 			      tf_ext_start - fetch_start + ext_end - ext_start - 1);
@@ -514,7 +523,7 @@ static void ipe_stripe_set(struct ipe_stripe *stripe,
 	}
 	if (anr) {
 		stripe->horizontal.anr.face_offset =
-			cpu_to_le16(ext_start > tf_margin + anr ? ext_start - tf_margin - anr : 0);
+			cpu_to_le16(face_start > anr ? face_start - anr : 0);
 		stripe->horizontal.anr.lnr_start = cpu_to_le16(anr_start);
 	}
 	/*

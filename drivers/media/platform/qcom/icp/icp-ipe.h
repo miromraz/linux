@@ -341,6 +341,7 @@ struct icp_ipe_tf_history {
 static_assert(sizeof(struct qcom_icp_ipe_tdl) == 4 * (11 + ICP_IPE_TDL_WORDS));
 static_assert(sizeof(struct qcom_icp_ipe_cs) == 168);
 static_assert(sizeof(struct qcom_icp_ipe_gra) == 408);
+static_assert(sizeof(struct qcom_icp_ipe_cac) == 16);
 
 /* Optional per-frame IQ stages. A NULL icp_ipe_iq, or all disabled, is bypass. */
 struct icp_ipe_iq {
@@ -355,9 +356,11 @@ struct icp_ipe_iq {
 	bool tdl_enable;
 	bool cs_enable;
 	bool gra_enable;
+	bool cac_enable;
 	struct qcom_icp_ipe_tdl tdl;
 	struct qcom_icp_ipe_cs cs;
 	struct qcom_icp_ipe_gra gra;
+	struct qcom_icp_ipe_cac cac;
 	struct icp_ipe_ccm ccm;
 	struct icp_ipe_cst cst;
 	struct icp_ipe_cv cv;
@@ -384,7 +387,7 @@ struct icp_ipe_iq {
 
 /*
  * Host CDM programs for the enabled stages, separate from firmware CDM
- * workspace: the pre-LTM colour transform, the post-LTM colour correction,
+ * workspace: the pre-LTM aberration correction and colour transform, the post-LTM colour correction,
  * 2D LUT, chroma enhancement, chroma suppression and ASF registers, and the
  * DMI commands of the gamma, 2D LUT, ASF and grain LUTs with their data. The
  * LUT data is 64-byte aligned. The ASF LUT holds eight 256-word tables and the
@@ -396,8 +399,8 @@ struct icp_ipe_iq {
 #define ICP_IPE_ASF_DMI_TABLES		9
 #define ICP_IPE_ASF_LUT_WORDS		(8 * 256 + ICP_IPE_ASF_SKIN_ENTRIES)
 struct icp_ipe_iq_program {
-	__le32 pre[14];
-	__le32 post[160];
+	__le32 pre[18];
+	__le32 post[156];
 	__le32 glut_dmi[9];
 	__le32 asf_dmi[3 * ICP_IPE_ASF_DMI_TABLES];
 	__le32 tdl_dmi[3 * ICP_IPE_TDL_TABLES];
@@ -547,7 +550,7 @@ struct icp_ipe_iq_settings {
 	__le32 tf[4][ICP_IPE_TF_PARAMS];
 	__le32 tf_rounding[2];
 	__le32 disabled_ds4[20];
-	__le32 disabled_cac[3];
+	__le32 cac_enable[3];
 	__le32 chroma_upscaler[2];
 	__le32 color_transform_enable;
 	__le32 ltm[ICP_IPE_LTM_PARAMS];
@@ -647,6 +650,7 @@ static_assert(offsetof(struct icp_ipe_ica_settings, shift_x_q16) ==
 static_assert(sizeof(struct icp_ipe_iq_settings) == 2584);
 static_assert(offsetof(struct icp_ipe_iq_settings, color_correct_enable) == 2188);
 static_assert(sizeof(struct icp_ipe_ccm_program) == 44);
+static_assert(offsetof(struct icp_ipe_iq_settings, cac_enable) == 2072);
 static_assert(offsetof(struct icp_ipe_iq_settings, color_transform_enable) == 2092);
 static_assert(offsetof(struct icp_ipe_iq_settings, gamma_enable) == 2192);
 static_assert(offsetof(struct icp_ipe_iq_settings, chroma_enhancement_enable) == 2200);
