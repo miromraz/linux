@@ -1851,8 +1851,12 @@ config SND_SOC_RT5514
 	select SND_SOC_RL6231
 
 config SND_SOC_RT5514_SPI
-	tristate
+	tristate "Realtek RT5514 Codec DSP - SPI"
 	depends on SPI_MASTER
+	depends on SND_SOC_RT5514 || COMPILE_TEST
+	help
+	  The SPI port of the RT5514 gives access to its DSP, which can listen
+	  for a hotword while the rest of the system sleeps.
 
 config SND_SOC_RT5514_SPI_BUILTIN
 	bool # force RT5514_SPI to be built-in to avoid link errors
