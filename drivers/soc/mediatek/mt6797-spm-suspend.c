@@ -14,6 +14,7 @@
  */
 
 #include <linux/bits.h>
+#include <linux/cpu_pm.h>
 #include <linux/dma-mapping.h>
 #include <linux/interrupt.h>
 #include <linux/io.h>
@@ -692,6 +693,14 @@ static int spm_sleep_once(struct spm_sleep *sl, u32 flags, u32 timer,
 	else
 		flags &= ~SPM_FLAG_DIS_MD_INFRA_PDN;
 
+	/*
+	 * With a wake-up already pending the program neither powers the CPU off
+	 * nor on again, and the CPU would stay in the firmware for good.
+	 */
+	regmap_read(map, SPM_WAKEUP_STA, &val);
+	if (val & wake_src)
+		flags |= SPM_FLAG_DIS_CPU_PDN;
+
 	/* __spm_set_power_control(), mt_spm_internal.c:623-777 */
 	regmap_update_bits(map, SPM_AP_STANDBY_CON, (u32)~SRCCLKENI_MASK_B,
 			   SUSPEND_AP_STANDBY_CON);
@@ -738,15 +747,25 @@ static int spm_sleep_once(struct spm_sleep *sl, u32 flags, u32 timer,
 	 * power-down the PCM program powers the cluster off once the CPU is in
 	 * the PSCI power-down WFI, and back on at the wake-up; the CPU then
 	 * resumes through cpu_resume. The CPU PM notifiers already ran as a
-	 * syscore suspend step. A refused CPU_SUSPEND falls back to plain WFI,
-	 * which the running program also accepts.
+	 * syscore suspend step. There is no plain WFI after a refused
+	 * CPU_SUSPEND: the program would cut the power without a saved context.
 	 */
 	t0 = __arch_counter_get_cntvct();
 	w->pdn_ret = 0;
 	if (!(flags & SPM_FLAG_DIS_CPU_PDN)) {
 		w->pdn_ret = psci_cpu_suspend_enter(MT6797_PSCI_CLUSTER_PDN);
-		if (!w->pdn_ret)
+		if (w->pdn_ret)
 			goto woken;
+
+		/* The program still runs for a moment after it powers the CPU on. */
+		read_poll_timeout_atomic(mt6797_spm_read, val,
+					 val & ISRS_PCM_RETURN, 10, 5000, false,
+					 sl->spm, SPM_IRQ_STA);
+
+		/* The next sleep may be a WFI, which needs the GIC interface. */
+		cpu_pm_exit();
+		cpu_pm_enter();
+		goto woken;
 	}
 	writel(readl(sl->mcucfg + MP0_AXI_CONFIG) | ACINACTM, sl->mcucfg + MP0_AXI_CONFIG);
 	writel(readl(sl->mcucfg + MP1_AXI_CONFIG) | ACINACTM, sl->mcucfg + MP1_AXI_CONFIG);
@@ -829,9 +848,12 @@ static int spm_suspend_enter(suspend_state_t state)
 			ret = -EIO;
 			break;
 		}
-		if (w.pdn_ret)
-			dev_warn(sl->spm->dev, "CPU_SUSPEND %#x refused (%d), slept in WFI\n",
-				 MT6797_PSCI_CLUSTER_PDN, w.pdn_ret);
+		if (w.pdn_ret) {
+			dev_err(sl->spm->dev, "CPU_SUSPEND %#x refused (%d)\n",
+				MT6797_PSCI_CLUSTER_PDN, w.pdn_ret);
+			ret = w.pdn_ret;
+			break;
+		}
 		sleeps++;
 		ticks += w.ticks;
 		pcm_ticks += w.timer_out;

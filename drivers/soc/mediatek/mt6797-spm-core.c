@@ -58,7 +58,7 @@ MODULE_PARM_DESC(load_verify,
  * regmap_read_poll_timeout_atomic() does not use ktime_get(): the suspend
  * entry runs with timekeeping suspended.
  */
-static u32 mt6797_spm_read(struct mt6797_spm *spm, unsigned int reg)
+u32 mt6797_spm_read(struct mt6797_spm *spm, unsigned int reg)
 {
 	u32 val;
 
