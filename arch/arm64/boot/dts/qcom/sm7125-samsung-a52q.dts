@@ -852,6 +852,9 @@
 
 /* main: Samsung S5KGW1P, 3-trio C-PHY, CSIPHY0, MCLK0 19.2 MHz */
 &cci0_i2c0 {
+	/* the vendor sensor module runs this sensor in I2C fast mode */
+	clock-frequency = <400000>;
+
 	cam_main: camera@2d {
 		compatible = "samsung,s5kgw1p";
 		reg = <0x2d>;
