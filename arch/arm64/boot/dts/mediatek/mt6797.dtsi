@@ -2756,7 +2756,7 @@
 		compatible = "mediatek,mt6797-mjc";
 		reg = <0 0x12001000 0 0x1000>;
 		interrupts = <GIC_SPI 243 IRQ_TYPE_LEVEL_LOW>;
-		mboxes = <&gce 0 CMDQ_THR_PRIO_HIGHEST>;
+		mboxes = <&gce 0 CMDQ_THR_PRIO_NORMAL>;
 		iommus = <&m4u M4U_PORT_MJC_MV_RD>,
 			 <&m4u M4U_PORT_MJC_MV_WR>,
 			 <&m4u M4U_PORT_MJC_DMA_RD>,
