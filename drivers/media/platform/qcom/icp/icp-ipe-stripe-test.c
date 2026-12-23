@@ -593,12 +593,49 @@ static void ipe_stripe_anr_seeds(struct kunit *test)
 	}
 }
 
+/* The stripes of the original routine with the aberration correction on. */
+static void ipe_stripe_cac_native(struct kunit *test)
+{
+	static const struct {
+		u32 width, height, flags, seed;
+		const char *sha256;
+	} rows[] = {
+		{ 2016, 1512, ICP_IPE_STRIPE_CAC, 0,
+		  "420e720468912be73793c33497ae7479403e1e320dfa671939d1ad0249da7122" },
+		{ 4032, 3024, ICP_IPE_STRIPE_CAC | ICP_IPE_STRIPE_ANR, 23,
+		  "bbcb02d2141b1a054050be0e7c7dbe9a762fc5b25a170dbf75db6b63d1fb422f" },
+		{ 2016, 1512, ICP_IPE_STRIPE_CAC | ICP_IPE_STRIPE_ANR | ICP_IPE_STRIPE_ANR_BYPASS |
+		  ICP_IPE_STRIPE_LTM | ICP_IPE_STRIPE_ASF_LAYER1 | ICP_IPE_STRIPE_ASF_LAYER2 |
+		  ICP_IPE_STRIPE_ASF_EDGE_ALIGN, 0,
+		  "c22b71a4cfc43b42a4e90ce8b7535e47662a810adad8acf5ac7874adce22f965" },
+	};
+	struct icp_ipe_stripe_info info;
+	char hex[2 * SHA256_DIGEST_SIZE + 1];
+	u8 digest[SHA256_DIGEST_SIZE];
+	unsigned int i;
+	void *data;
+
+	data = kunit_kzalloc(test, 20624, GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, data);
+	for (i = 0; i < ARRAY_SIZE(rows); i++) {
+		struct icp_ipe_stripe_params params = { .flags = rows[i].flags,
+							.anr_seed = rows[i].seed };
+
+		KUNIT_ASSERT_EQ(test, icp_ipe_stripe_generate_params(data, 20624, rows[i].width,
+								     rows[i].height, &params,
+								     &info), 0);
+		sha256(data, info.bytes, digest);
+		snprintf(hex, sizeof(hex), "%*phN", (int)sizeof(digest), digest);
+		KUNIT_EXPECT_STREQ(test, hex, rows[i].sha256);
+	}
+}
+
 static void ipe_stripe_asf_flags(struct kunit *test)
 {
 	struct icp_ipe_stripe_info info;
 	int ret;
 
-	ret = icp_ipe_stripe_generate(NULL, 0, 2016, 1512, BIT(9), &info);
+	ret = icp_ipe_stripe_generate(NULL, 0, 2016, 1512, BIT(10), &info);
 	KUNIT_EXPECT_EQ(test, ret, -EINVAL);
 	/* 128x96 is one stripe at any margin. */
 	ret = icp_ipe_stripe_generate(NULL, 0, 128, 96, ICP_IPE_STRIPE_ASF_MASK, &info);
@@ -694,6 +731,7 @@ static struct kunit_case ipe_stripe_cases[] = {
 	KUNIT_CASE(ipe_stripe_anr_lnr),
 	KUNIT_CASE(ipe_stripe_anr_lnr_range),
 	KUNIT_CASE(ipe_stripe_anr_seeds),
+	KUNIT_CASE(ipe_stripe_cac_native),
 	KUNIT_CASE(ipe_stripe_asf_flags),
 	KUNIT_CASE(ipe_stripe_failure_preserves_output),
 	KUNIT_CASE(ipe_stripe_rejects_noncanonical),
