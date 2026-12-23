@@ -325,16 +325,6 @@ static enum power_supply_property smb_properties[] = {
 	POWER_SUPPLY_PROP_USB_TYPE,
 };
 
-static bool smb_is_charging(struct smb_chip *chip)
-{
-	int rc;
-	union power_supply_propval status;
-
-	rc = power_supply_get_property(chip->chg_psy, POWER_SUPPLY_PROP_STATUS,
-				       &status);
-	return !(rc < 0 || status.intval != POWER_SUPPLY_STATUS_CHARGING);
-}
-
 static int smb_get_prop_usb_online(struct smb_chip *chip, int *val)
 {
 	unsigned int stat;
@@ -544,6 +534,7 @@ static inline int smb_get_current_now(struct smb_chip *chip,
 {
 	unsigned int stat;
 	bool sink_connected;
+	int usb_online = 0;
 	int rc = iio_read_channel_processed(chip->usb_in_i_chan, val);
 	if (rc < 0 || chip->gen == SMB2)
 		return rc;
@@ -581,7 +572,8 @@ static inline int smb_get_current_now(struct smb_chip *chip,
 		return rc;
 	}
 
-	if (!smb_is_charging(chip)) {
+	rc = smb_get_prop_usb_online(chip, &usb_online);
+	if (!usb_online) {
 		*val = 0;
 		return rc;
 	}
@@ -851,9 +843,13 @@ static void smb_status_change_work(struct work_struct *work)
 static int smb_get_iio_chan(struct smb_chip *chip, struct iio_channel *chan,
 			     int *val)
 {
-	if (!smb_is_charging(chip)) {
+	int usb_online = 0;
+	int rc;
+
+	rc = smb_get_prop_usb_online(chip, &usb_online);
+	if (!usb_online) {
 		*val = 0;
-		return 0;
+		return rc;
 	}
 
 	if (IS_ERR(chan)) {
