@@ -110,29 +110,52 @@ static int qcom_qg_get_voltage(struct qcom_qg_chip *chip, u8 offset, int *val)
 }
 
 /*
- * Yes, this function simply calculates the capacity based on
- * the current voltage. This will be rewritten in the future.
+ * Look the open circuit voltage up in the battery's table and scale the result
+ * so that 0 is the minimum design voltage and 100 the voltage the charger stops
+ * at. Without a table assume that the capacity is linear in the voltage.
  */
 static int qcom_qg_get_capacity(struct qcom_qg_chip *chip, int *val)
 {
-	int ret, voltage_now;
-	int voltage_min = chip->batt_info->voltage_min_design_uv;
-	int voltage_max = chip->batt_info->voltage_max_design_uv;
+	struct power_supply_battery_info *info = chip->batt_info;
+	int ret, ocv, current_ua, temp, soc, empty, full;
+	int voltage_min = info->voltage_min_design_uv;
+	int voltage_max = info->constant_charge_voltage_max_uv > 0 ?
+			  info->constant_charge_voltage_max_uv :
+			  info->voltage_max_design_uv;
 
-	ret = qcom_qg_get_voltage(chip,
-				QG_S2_NORMAL_AVG_V_DATA0_REG, &voltage_now);
-	if (ret) {
-		dev_err(chip->dev, "Failed to get current voltage: %d\n", ret);
+	ret = qcom_qg_get_voltage(chip, QG_S2_NORMAL_AVG_V_DATA0_REG, &ocv);
+	if (ret)
 		return ret;
+
+	if (info->factory_internal_resistance_uohm > 0) {
+		ret = qcom_qg_get_current(chip, QG_S2_NORMAL_AVG_I_DATA0_REG,
+					  &current_ua);
+		if (ret)
+			return ret;
+
+		ocv -= div_s64((s64)current_ua *
+			       info->factory_internal_resistance_uohm, 1000000);
 	}
 
-	if (voltage_now <= voltage_min)
-		*val = 0;
-	else if (voltage_now >= voltage_max)
-		*val = 100;
-	else
-		*val = (((voltage_now - voltage_min) * 100) /
-						(voltage_max - voltage_min));
+	soc = ocv;
+	empty = voltage_min;
+	full = voltage_max;
+
+	if (info->ocv_table[0]) {
+		ret = iio_read_channel_processed(chip->batt_therm_chan, &temp);
+		if (ret < 0)
+			return ret;
+		temp /= 1000;
+
+		soc = power_supply_batinfo_ocv2cap(info, ocv, temp);
+		empty = power_supply_batinfo_ocv2cap(info, voltage_min, temp);
+		full = power_supply_batinfo_ocv2cap(info, voltage_max, temp);
+	}
+
+	if (full <= empty)
+		return -EINVAL;
+
+	*val = clamp(div_s64((s64)(soc - empty) * 100, full - empty), 0, 100);
 
 	return 0;
 }
