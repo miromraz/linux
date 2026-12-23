@@ -16,6 +16,7 @@
 #include <linux/platform_device.h>
 #include <linux/pm_opp.h>
 #include <linux/regulator/consumer.h>
+#include <linux/suspend.h>
 #include <linux/units.h>
 
 struct mtk_cpufreq_platform_data {
@@ -834,6 +835,54 @@ static void mtk_cpufreq_exit(struct cpufreq_policy *policy)
 	dev_pm_opp_free_cpufreq_table(info->cpu_dev, &policy->freq_table);
 }
 
+/*
+ * A cluster with a firmware PLL may lose its power with its last CPU. On the
+ * next CPU_ON the PLL starts at a rate of its own, and the firmware may set the
+ * SRAM voltage. The OPP marked with opp-suspend has the voltages which cover
+ * that, so go there first and keep the supplies as they are while the cluster
+ * is off.
+ */
+static int mtk_cpufreq_park(struct cpufreq_policy *policy)
+{
+	struct mtk_cpu_dvfs_info *info = policy->driver_data;
+	unsigned int khz = policy->suspend_freq;
+	int idx, ret;
+
+	if (!khz || info->current_freq == khz * HZ_PER_KHZ)
+		return 0;
+
+	/* not cpufreq_driver_target(): a thermal limit must not apply */
+	idx = cpufreq_frequency_table_get_index(policy, khz);
+	if (idx < 0)
+		return idx;
+	ret = mtk_cpufreq_set_target(policy, idx);
+	if (!ret)
+		policy->cur = khz;
+
+	return ret;
+}
+
+/*
+ * Only suspend-to-RAM takes the CPUs offline. It does so when the I2C bus of
+ * the regulator is already suspended, so park early.
+ */
+static int mtk_cpufreq_park_suspend(struct cpufreq_policy *policy)
+{
+	if (pm_suspend_target_state == PM_SUSPEND_TO_IDLE)
+		return 0;
+
+	return mtk_cpufreq_park(policy);
+}
+
+/*
+ * The clock driver has set the rate again. Unlike .init this does not touch the
+ * supplies, which would fail on resume, before the I2C bus is back.
+ */
+static int mtk_cpufreq_light_online(struct cpufreq_policy *policy)
+{
+	return 0;
+}
+
 static struct cpufreq_driver mtk_cpufreq_driver = {
 	.flags = CPUFREQ_NEED_INITIAL_FREQ_CHECK |
 		 CPUFREQ_HAVE_GOVERNOR_PER_POLICY |
@@ -908,6 +957,12 @@ static int mtk_cpufreq_probe(struct platform_device *pdev)
 			goto release_dvfs_info_list;
 
 		list_add(&info->list_head, &dvfs_info_list);
+	}
+
+	if (data->firmware_pll) {
+		mtk_cpufreq_driver.online = mtk_cpufreq_light_online;
+		mtk_cpufreq_driver.offline = mtk_cpufreq_park;
+		mtk_cpufreq_driver.suspend = mtk_cpufreq_park_suspend;
 	}
 
 	ret = cpufreq_register_driver(&mtk_cpufreq_driver);
