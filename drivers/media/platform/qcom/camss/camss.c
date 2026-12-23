@@ -2056,7 +2056,21 @@ static const struct camss_subdev_resources csid_res_7150[] = {
 		}
 	},
 	/* CSID2 (lite) */
-	/* TODO */
+	{
+		.regulators = {},
+		.clock = { "vfe_lite_csid", "vfe_lite_cphy_rx", "vfe_lite" },
+		.clock_rate = { { 300000000, 384000000, 400000000 },
+				{ 0 },
+				{ 320000000, 400000000, 480000000, 600000000 } },
+		.reg = { "vfe_lite" },
+		.interrupt = { "csid_lite" },
+		.csid = {
+			.is_lite = true,
+			.hw_ops = &csid_ops_gen2,
+			.parent_dev_ops = &vfe_parent_dev_ops,
+			.formats = &csid_formats_gen2
+		}
+	},
 };
 
 static const struct camss_subdev_resources vfe_res_7150[] = {
@@ -2139,9 +2153,17 @@ static const struct camss_subdev_resources vfe_res_7150[] = {
 	/* VFE2 (lite) */
 	{
 		.regulators = {},
-		.clock = { "vfe_lite", "vfe_lite_src", },
-		.clock_rate = { { 19200000, 320000000, 400000000, 480000000, 600000000 },
-				{ 19200000, 320000000, 400000000, 480000000, 600000000 }, },
+		.clock = { "cam_hf_axi", "cam_sf_axi", "slow_ahb_src", "cpas_ahb",
+			   "vfe_lite", "vfe_lite_src",
+			   "camnoc_axi_src", "camnoc_axi" },
+		.clock_rate = { { 0 },
+				{ 0 },
+				{ 19200000, 80000000 },
+				{ 0 },
+				{ 19200000, 320000000, 400000000, 480000000, 600000000 },
+				{ 19200000, 320000000, 400000000, 480000000, 600000000 },
+				{ 19200000, 150000000, 240000000, 320000000, 400000000, 480000000 },
+				{ 19200000, 150000000, 240000000, 320000000, 400000000, 480000000 } },
 		.reg = { "vfe_lite" },
 		.interrupt = { "vfe_lite" },
 		.vfe = {
