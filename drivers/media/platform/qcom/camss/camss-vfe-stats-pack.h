@@ -1,0 +1,85 @@
+/* SPDX-License-Identifier: GPL-2.0 */
+/* Titan170 statistics grid registers: offset, number, size. */
+#ifndef CAMSS_VFE_STATS_PACK_H
+#define CAMSS_VFE_STATS_PACK_H
+
+#include <linux/compiler_attributes.h>
+#include <linux/types.h>
+
+/* Register order: RGN_OFFSET, RGN_NUM, RGN_SIZE; counts and sizes minus one. */
+static inline void vfe_stats_pack_grid(u32 left, u32 top, u32 cols, u32 rows,
+				       u32 width, u32 height, u32 val[3])
+{
+	val[0] = left | top << 16;
+	val[1] = (cols - 1) | (rows - 1) << 16;
+	val[2] = (width - 1) | (height - 1) << 16;
+}
+
+/*
+ * BF (AF, BAF v2.3) profile of the stock main sensor at 4624x3468, as CamX
+ * programmed it from request 5 on (identical in three recordings), bank 0.
+ * Registers that depend on the IFE stripe are set for one IFE of the full
+ * width: 0xba4 = width / 2 - 1, 0xca8 = width - 128 | (height - 32) << 16.
+ */
+static const struct { u16 off; u32 val; } vfe_bf_stock[] __maybe_unused = {
+	{ 0xae4, 0x00002212 },
+	{ 0xae8, 0 }, { 0xaec, 0 }, { 0xaf0, 0 }, { 0xaf4, 0 },
+	{ 0xaf8, 0 }, { 0xafc, 0 },
+	{ 0xb00, 0x00000500 }, { 0xb04, 0xef8afb00 }, { 0xb08, 0xc9ff6f11 },
+	{ 0xb0c, 0x00001076 }, { 0xb10, 0xcf5b5e89 },
+	{ 0xb40, 0x00000500 }, { 0xb44, 0xef8afb00 }, { 0xb48, 0xc9ff6f11 },
+	{ 0xb4c, 0x00030003 }, { 0xb50, 0x00000190 }, { 0xb54, 0 },
+	{ 0xb58, 0x03081040 }, { 0xb5c, 0x0b247144 }, { 0xb60, 0x0000040d },
+	{ 0xb78, 0x00000190 }, { 0xb7c, 0 },
+	{ 0xb80, 0x03081040 }, { 0xb84, 0x0b247144 }, { 0xb88, 0x0000040d },
+	{ 0xb8c, 0x00000010 }, { 0xb90, 0x00000010 },
+	{ 0xb94, 0x04830907 }, { 0xb98, 0x30040000 }, { 0xb9c, 0 }, { 0xba0, 0 },
+	{ 0xba4, 2311 }, { 0xba8, 0 },
+	{ 0xc9c, 0x00001076 }, { 0xca0, 0xcf5b5e89 },
+	{ 0xca4, 0x00200080 }, { 0xca8, 4496 | 3436 << 16 },
+};
+
+/* 32-entry BF input gamma (value | delta << 14), stock tuning. */
+static const u32 vfe_bf_gamma[32] __maybe_unused = {
+	0x034f8000, 0x013a0d3e, 0x00eb1226, 0x00c355d2,
+	0x00aa18df, 0x00981b87, 0x008b1de7, 0x0080a013,
+	0x00782215, 0x0070e3f5, 0x006b25b8, 0x0065e764,
+	0x006128fb, 0x005d6a7f, 0x0059abf4, 0x0056ad5a,
+	0x0053aeb4, 0x00513002, 0x004e7146, 0x004c727f,
+	0x004a73b0, 0x004874d9, 0x0046b5fa, 0x00453714,
+	0x00437828, 0x0041f935, 0x0040ba3c, 0x003f7b3e,
+	0x003e3c3b, 0x003cfd33, 0x003bfe26, 0x07ffff15,
+};
+
+#define VFE_BF_GRID		5
+#define VFE_BF_REGIONS		(VFE_BF_GRID * VFE_BF_GRID)
+/* tag entry, regions, end entry */
+#define VFE_BF_ROI_ENTRIES	(VFE_BF_REGIONS + 2)
+
+/*
+ * ROI index LUT entry: id 54..62, left 41..53, top 27..40, width 14..25,
+ * height 0..12. The stock 5x5 windows are 275x209 (field values); region id
+ * is row * 5 + column.
+ */
+static inline u64 vfe_stats_pack_bf_roi(unsigned int region)
+{
+	static const u16 left[VFE_BF_GRID] = { 1620, 1896, 2172, 2448, 2728 };
+	static const u16 top[VFE_BF_GRID] = { 1214, 1424, 1636, 1846, 2058 };
+
+	return (u64)region << 54 |
+	       (u64)left[region % VFE_BF_GRID] << 41 |
+	       (u64)top[region / VFE_BF_GRID] << 27 |
+	       (u64)275 << 14 | 209;
+}
+
+/*
+ * RS (row sums) for one IFE: 16 columns x 867 rows of 289 x 4 pixels, the
+ * grid stock's init packet programs across its two IFEs (9 + 7 columns).
+ * In steady state stock measures columns 0..3 and 8..11 of it.
+ */
+#define VFE_RS_COLS		16
+#define VFE_RS_ROWS		867
+#define VFE_RS_REGION_WIDTH	289
+#define VFE_RS_REGION_HEIGHT	4
+
+#endif

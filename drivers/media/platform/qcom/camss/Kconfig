@@ -16,3 +16,8 @@ config VIDEO_QCOM_CAMSS_IFE_KUNIT_TEST
 	depends on VIDEO_QCOM_CAMSS && KUNIT
 	depends on KUNIT=y || VIDEO_QCOM_CAMSS=m
 	default KUNIT_ALL_TESTS
+
+config VIDEO_QCOM_CAMSS_STATS_KUNIT_TEST
+	tristate "KUnit tests for CAMSS statistics register packing" if !KUNIT_ALL_TESTS
+	depends on KUNIT
+	default KUNIT_ALL_TESTS

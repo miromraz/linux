@@ -153,6 +153,11 @@ static bool params_iq_allowed(u32 offset)
 	if (vfe170_3a && ((offset >= 0xbc8 && offset <= 0xbe8) ||
 			  offset == 0xaac || offset == 0xc14 || offset == 0xcb0))
 		return false;
+	if (vfe170_bf && ((offset >= 0xae4 && offset <= 0xba8) ||
+			  (offset >= 0xc9c && offset <= 0xca8)))
+		return false;
+	if (vfe170_rs && offset >= 0xbec && offset <= 0xbf4)
+		return false;
 	for (i = 0; i < vfe_iq_nranges; i++)
 		if (offset >= vfe_iq_ranges[i][0] && offset <= vfe_iq_ranges[i][1])
 			return true;

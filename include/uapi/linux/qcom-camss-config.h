@@ -235,6 +235,9 @@ struct camss_params_gtm {
  * 144x144 at (0,0), thresholds 0x3fff. Stock taps it before white balance.
  */
 #define CAMSS_STATS_TL_BG_EXPERIMENTAL 0x8005
+/* BF (titan170_bf) and RS (titan170_rs): struct camss_stats_bf / _rs. */
+#define CAMSS_STATS_BF_EXPERIMENTAL 0x8006
+#define CAMSS_STATS_RS_EXPERIMENTAL 0x8007
 #define CAMSS_AWB_BG_SCALE_UNVERIFIED 1
 
 /* Compatible field layout with the October 7 IFE region proposal. Saturated
@@ -269,6 +272,26 @@ struct camss_stats_hdr_bhist {
 	__u32 mbus_code;
 	__u16 left, top, width, height;
 	__u32 bins[256][3];
+} __attribute__((aligned(8)));
+
+/*
+ * Bayer focus: the hardware's 32-byte records, unmodified, in region id
+ * order for the fixed 5x5 grid. Bits: word 0: H1 sum 0..36, H1 count 39..61,
+ * sel 63; word 1: H1 sharpness 0..39, region id 54..61; word 2: V sum 0..36,
+ * V count 39..61; word 3: V sharpness 0..39.
+ */
+struct camss_stats_bf {
+	struct v4l2_isp_block_header header;
+	__u32 num_regions;
+	__u32 reserved;
+	__u64 regions[25][4];
+} __attribute__((aligned(8)));
+
+/* Row sums, row-major, 16 columns x 867 rows from the top left pixel. */
+struct camss_stats_rs {
+	struct v4l2_isp_block_header header;
+	__u16 columns, rows, region_width, region_height;
+	__u16 sums[867 * 16];
 } __attribute__((aligned(8)));
 
 #endif

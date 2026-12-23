@@ -38,3 +38,5 @@ qcom-camss-objs += \
 qcom-camss-$(CONFIG_VIDEO_QCOM_CAMSS_IFE_KUNIT_TEST) += camss-vfe-ife-test.o
 
 obj-$(CONFIG_VIDEO_QCOM_CAMSS) += qcom-camss.o
+
+obj-$(CONFIG_VIDEO_QCOM_CAMSS_STATS_KUNIT_TEST) += camss-vfe-stats-pack-test.o
