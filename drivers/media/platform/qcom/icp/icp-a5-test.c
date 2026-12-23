@@ -1179,6 +1179,7 @@ static void icp_session_force_sleep_retires_handles(struct kunit *test)
 	KUNIT_ASSERT_EQ(test, icp_ipe_session_create(ctx->icp.dev, &session), 0);
 	KUNIT_ASSERT_EQ(test,
 		icp_ipe_session_configure(session, &icp_session_test_config, &requirements), 0);
+	KUNIT_EXPECT_FALSE(test, icp_ipe_session_retired(session));
 	/* Run real force-PM callbacks; the fixture's A5 is already stopped. */
 	ctx->icp.dev->driver->pm = &icp_pm_ops;
 	pm_runtime_put_noidle(ctx->icp.dev);
@@ -1193,6 +1194,7 @@ static void icp_session_force_sleep_retires_handles(struct kunit *test)
 	KUNIT_EXPECT_TRUE(test, pm_runtime_enabled(ctx->icp.dev));
 	KUNIT_EXPECT_EQ(test,
 		icp_ipe_session_configure(session, &icp_session_test_config, &requirements), -ENODEV);
+	KUNIT_EXPECT_TRUE(test, icp_ipe_session_retired(session));
 	KUNIT_EXPECT_EQ(test, icp_ipe_session_destroy(session), 0);
 	KUNIT_EXPECT_EQ(test, atomic_read(&ctx->icp.dev->power.usage_count), 0);
 }

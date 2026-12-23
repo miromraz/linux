@@ -243,7 +243,8 @@ static void icp_m2m_work(struct work_struct *work)
 		 * work-owned state and must not block S_CTRL.
 		 */
 		mutex_unlock(ctx->ctrls.lock);
-		if (ctx->session && ctx->session_tf != ctx->job_iq.tf_enable) {
+		if (ctx->session && (ctx->session_tf != ctx->job_iq.tf_enable ||
+				     icp_ipe_session_retired(ctx->session))) {
 			ret = icp_ipe_session_destroy(ctx->session);
 			ctx->session = NULL;
 			ctx->session_tf = false;
