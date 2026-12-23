@@ -969,6 +969,55 @@ static const struct thermal_zone_device_ops mtk_thermal_ops = {
 	.get_temp = mtk_read_temp,
 };
 
+static int mtk_read_bank_temp(struct thermal_zone_device *tz, int *temperature)
+{
+	struct mtk_thermal_bank *bank = thermal_zone_device_priv(tz);
+	int temp;
+
+	mtk_thermal_get_bank(bank);
+	temp = mtk_thermal_bank_temperature(bank);
+	mtk_thermal_put_bank(bank);
+
+	/* Out of range, see mtk_thermal_bank_temperature(): read again soon */
+	if (temp == THERMAL_TEMP_INVALID)
+		return -EAGAIN;
+
+	*temperature = temp;
+
+	return 0;
+}
+
+static const struct thermal_zone_device_ops mtk_thermal_bank_ops = {
+	.get_temp = mtk_read_bank_temp,
+};
+
+/*
+ * Sensor 0 is the maximum of all banks. Where there is more than one bank,
+ * sensor n is bank n - 1. Device trees need not have a zone for each of them.
+ */
+static void mtk_thermal_register_banks(struct mtk_thermal *mt)
+{
+	struct thermal_zone_device *tzdev;
+	int i;
+
+	if (mt->conf->num_banks < 2)
+		return;
+
+	for (i = 0; i < mt->conf->num_banks; i++) {
+		tzdev = devm_thermal_of_zone_register(mt->dev, i + 1, &mt->banks[i],
+						      &mtk_thermal_bank_ops);
+		if (IS_ERR(tzdev)) {
+			/* The zone of the maximum still protects the SoC. */
+			if (PTR_ERR(tzdev) != -ENODEV)
+				dev_warn(mt->dev, "no thermal zone for bank %d: %pe\n",
+					 i, tzdev);
+			continue;
+		}
+
+		devm_thermal_add_hwmon_sysfs(mt->dev, tzdev);
+	}
+}
+
 static void mtk_thermal_init_bank(struct mtk_thermal *mt, int num,
 				  u32 apmixed_phys_base, u32 auxadc_phys_base,
 				  int ctrl_id)
@@ -1448,6 +1497,8 @@ static int mtk_thermal_probe(struct platform_device *pdev)
 	ret = devm_thermal_add_hwmon_sysfs(&pdev->dev, tzdev);
 	if (ret)
 		dev_warn(&pdev->dev, "error in thermal_add_hwmon_sysfs");
+
+	mtk_thermal_register_banks(mt);
 
 	return 0;
 }
