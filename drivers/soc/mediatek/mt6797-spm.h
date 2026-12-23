@@ -42,6 +42,13 @@
 #define  PCM_FSM_STA_MASK		GENMASK(22, 0)
 #define  PCM_FSM_IM_STATE		GENMASK(9, 7)
 #define  PCM_FSM_PCM_KICK		BIT(21)
+#define SPM_CPU_IDLE_STA2		0x178
+#define  MP2_CPU_STANDBYWFI(n)		BIT(10 + (n))
+#define SPM_MP2_CPUSYS_PWR_CON		0x218
+#define  PWR_CON_RST_B			BIT(0)
+#define  PWR_CON_ON			BIT(2)
+#define SPM_CPU_EXT_BUCK_ISO		0x290
+#define  MP2_EXT_BUCK_ISO		GENMASK(1, 0)
 /* PCM_FSM_STA after a PCM reset, include/spm_v2/mt_spm_internal.h:39 */
 #define PCM_FSM_STA_DEF			0x48490
 
@@ -69,5 +76,7 @@ int mt6797_spm_load_verify(struct mt6797_spm *spm,
 			   const struct mt6797_pcm_image *img);
 
 extern struct platform_driver mt6797_vcorefs_driver;
+
+bool mt6797_cpus_can_power_off(void);
 
 #endif

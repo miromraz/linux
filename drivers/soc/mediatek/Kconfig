@@ -46,13 +46,15 @@ config MTK_INFRACFG
 	  directly associated to any device.
 
 config MTK_MT6797_CPU_HOTPLUG
-	bool "MediaTek MT6797 Cortex-A72 hotplug restriction" if COMPILE_TEST
+	bool "MediaTek MT6797 Cortex-A72 hotplug" if COMPILE_TEST
 	default ARCH_MEDIATEK
 	depends on ARM64 && HOTPLUG_CPU
+	select MFD_SYSCON
 	help
-	  The secure firmware of the MediaTek MT6797 hangs the SoC when a
-	  Cortex-A72 CPU is taken offline, or brought up when the boot left it
-	  off. This makes the kernel refuse both.
+	  The secure firmware of the MediaTek MT6797 needs help to switch the
+	  Cortex-A72 CPUs off and on. Without it the SoC hangs. This provides
+	  the help where the device tree describes the power sequencer, and
+	  makes the kernel refuse the hotplug of these CPUs elsewhere.
 
 	  Say Y if the kernel has to run on this SoC.
 
