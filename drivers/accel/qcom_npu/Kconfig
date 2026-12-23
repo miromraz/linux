@@ -1,0 +1,23 @@
+# SPDX-License-Identifier: GPL-2.0-only
+
+config DRM_ACCEL_QCOM_NPU
+	tristate "Qualcomm SM7150 NPU"
+	depends on DRM_ACCEL
+	depends on (ARCH_QCOM && ARM64) || COMPILE_TEST
+	depends on IOMMU_DMA
+	depends on INTERCONNECT || !INTERCONNECT
+	depends on MMU
+	depends on PM
+	select DRM_GEM_SHMEM_HELPER
+	select QCOM_MDT_LOADER
+	select QCOM_PAS
+	help
+	  Driver for the neural processing unit (NPU) of the Qualcomm SM7150
+	  SoC. It boots the firmware of the NPU and runs quantised networks
+	  that were compiled for it.
+
+	  The interface exposed to user space is described in
+	  include/uapi/drm/qcom_npu_accel.h.
+
+	  To compile this driver as a module, choose M here: the module will
+	  be called qcom_npu.
