@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: GPL-2.0-only
 config VIDEO_QCOM_ICP
-	tristate "Qualcomm SM7150 image control processor"
+	tristate "Qualcomm SM7150/SM7125 image control processor"
 	depends on (ARCH_QCOM && IOMMU_API) || COMPILE_TEST
 	depends on OF && PM && VIDEO_DEV
 	select REGMAP_MMIO
@@ -8,13 +8,15 @@ config VIDEO_QCOM_ICP
 	select V4L2_MEM2MEM_DEV
 	select VIDEOBUF2_VMALLOC
 	help
-	  Firmware and Host Firmware Interface support for the SM7150 A5 image
+	  Firmware and Host Firmware Interface support for the SM7150/SM7125 A5 image
 	  control processor. This initial provider initializes the processor,
 	  checks the supported protocol and PING, and supports runtime shutdown.
 	  Private typed IPE sessions can construct and submit bounded single-frame
 	  NV12 jobs. A V4L2 mem2mem video node runs NV12 frames through the
 	  IPE colour stages (colour transform, correction, gamma, chroma
-	  enhancement).
+	  enhancement). On SM7125 a second mem2mem node runs the BPS on
+	  4624x3468 Bayer stills, using template firmware from userspace's
+	  firmware directory.
 	  The optional private hardware smoke client is separately configured
 	  and requires explicit opt-in.
 	  The provider binds idle and touches no hardware unless the qcom-icp
@@ -38,5 +40,18 @@ config VIDEO_QCOM_ICP_HW_TEST
 	  only when the qcom-icp enable and hw_test module parameters are both set.
 	  A failed transaction can retain its buffers and power until a cold
 	  reset; this is not an image-engine recovery mechanism.
+
+	  If unsure, say N.
+
+config VIDEO_QCOM_ICP_REPLAY
+	bool "Debug: replay captured ICP frame packets through debugfs"
+	depends on VIDEO_QCOM_ICP && DEBUG_KERNEL && DEBUG_FS
+	default n
+	help
+	  Test interface only, not an ABI and not for production kernels.
+	  Adds debugfs qcom-icp/replay, through which root (CAP_SYS_RAWIO)
+	  submits a captured firmware program with its buffers and reads the
+	  outputs back, to compare the engines with stock. The program words
+	  are not audited: whoever can write them can misprogram BPS and IPE.
 
 	  If unsure, say N.

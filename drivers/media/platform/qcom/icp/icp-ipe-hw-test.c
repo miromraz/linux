@@ -97,6 +97,7 @@ static struct ipe_hw_test_context *ipe_hw_test_init(struct kunit *test)
 	ctx->hw.dev = kunit_device_register(test, "ipe-reset");
 	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, ctx->hw.dev);
 	mutex_init(&ctx->hw.lock);
+	ctx->hw.num_cores = ICP_IPE_NUM_CORES;
 	ctx->hw.software_control = ipe_hw_test_software_control;
 	for (core = 0; core < ICP_IPE_NUM_CORES; core++) {
 		config.name = names[core];
@@ -107,6 +108,20 @@ static struct ipe_hw_test_context *ipe_hw_test_init(struct kunit *test)
 		KUNIT_ASSERT_EQ(test, ret, 0);
 	}
 	return ctx;
+}
+
+static void ipe_hw_one_core_stays_on_core0(struct kunit *test)
+{
+	struct ipe_hw_test_context *ctx = ipe_hw_test_init(test);
+	struct icp_ipe_reset_result result;
+
+	KUNIT_ASSERT_NOT_NULL(test, ctx);
+	ctx->hw.num_cores = 1;
+	KUNIT_ASSERT_EQ(test, icp_ipe_hw_start(&ctx->hw, &result), 0);
+	KUNIT_EXPECT_EQ(test, result.cdm_done, 1);
+	KUNIT_EXPECT_EQ(test, result.top_done, 1);
+	KUNIT_EXPECT_EQ(test, ctx->core[1].writes, 0);
+	KUNIT_EXPECT_EQ(test, icp_ipe_hw_reset(&ctx->hw, BIT(1), &result), -EINVAL);
 }
 
 static void ipe_hw_start_resets_both_cores(struct kunit *test)
@@ -308,6 +323,7 @@ static void ipe_hw_repeated_start_stop_resets_again(struct kunit *test)
 }
 
 static struct kunit_case ipe_hw_test_cases[] = {
+	KUNIT_CASE(ipe_hw_one_core_stays_on_core0),
 	KUNIT_CASE(ipe_hw_start_resets_both_cores),
 	KUNIT_CASE(ipe_hw_selected_core_only),
 	KUNIT_CASE(ipe_hw_invalid_mask_has_no_io),

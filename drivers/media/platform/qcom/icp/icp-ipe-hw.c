@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0-only
-/* SM7150 IPE register ownership and bounded CDM/TOP reset. */
+/* Titan 170 IPE register ownership and bounded CDM/TOP reset. */
 
 #include <linux/device.h>
 #include <linux/err.h>
@@ -27,6 +27,7 @@
 
 struct icp_ipe_hw {
 	struct device *dev;
+	unsigned int num_cores;
 	struct device *domain[ICP_IPE_NUM_CORES];
 	struct resource *region[ICP_IPE_NUM_CORES];
 	void __iomem *base[ICP_IPE_NUM_CORES];
@@ -94,10 +95,10 @@ int icp_ipe_hw_reset(struct icp_ipe_hw *hw, u32 cores,
 	bool done;
 	int ret, error = 0;
 
-	if (!hw || !result || !cores || cores & ~ICP_IPE_ALL_CORES)
+	if (!hw || !result || !cores || cores & ~GENMASK(hw->num_cores - 1, 0))
 		return -EINVAL;
 	mutex_lock(&hw->lock);
-	for (core = 0; core < ICP_IPE_NUM_CORES; core++) {
+	for (core = 0; core < hw->num_cores; core++) {
 		if (!(cores & BIT(core)))
 			continue;
 		ret = hw->software_control(hw, core);
@@ -126,12 +127,12 @@ int icp_ipe_hw_reset(struct icp_ipe_hw *hw, u32 cores,
 
 int icp_ipe_hw_start(struct icp_ipe_hw *hw, struct icp_ipe_reset_result *result)
 {
-	return icp_ipe_hw_reset(hw, ICP_IPE_ALL_CORES, result);
+	return hw ? icp_ipe_hw_reset(hw, GENMASK(hw->num_cores - 1, 0), result) : -EINVAL;
 }
 
 int icp_ipe_hw_stop(struct icp_ipe_hw *hw, struct icp_ipe_reset_result *result)
 {
-	return icp_ipe_hw_reset(hw, ICP_IPE_ALL_CORES, result);
+	return hw ? icp_ipe_hw_reset(hw, GENMASK(hw->num_cores - 1, 0), result) : -EINVAL;
 }
 
 void icp_ipe_hw_put(struct icp_ipe_hw *hw)
@@ -153,7 +154,7 @@ void icp_ipe_hw_put(struct icp_ipe_hw *hw)
 }
 
 int icp_ipe_hw_get(struct platform_device *pdev,
-		   struct device * const domains[ICP_IPE_NUM_CORES],
+		   struct device * const *domains, unsigned int num_cores,
 		   struct icp_ipe_hw **out)
 {
 	static const char * const names[] = { "ipe0", "ipe1" };
@@ -163,19 +164,20 @@ int icp_ipe_hw_get(struct platform_device *pdev,
 	unsigned int core;
 	int ret;
 
-	if (!pdev || !domains || !out)
+	if (!pdev || !domains || !out || !num_cores || num_cores > ICP_IPE_NUM_CORES)
 		return -EINVAL;
 	*out = NULL;
-	for (core = 0; core < ICP_IPE_NUM_CORES; core++)
+	for (core = 0; core < num_cores; core++)
 		if (IS_ERR_OR_NULL(domains[core]))
 			return -EINVAL;
 	hw = kzalloc(sizeof(*hw), GFP_KERNEL);
 	if (!hw)
 		return -ENOMEM;
 	hw->dev = get_device(&pdev->dev);
+	hw->num_cores = num_cores;
 	hw->software_control = icp_ipe_software_control;
 	mutex_init(&hw->lock);
-	for (core = 0; core < ICP_IPE_NUM_CORES; core++) {
+	for (core = 0; core < num_cores; core++) {
 		hw->domain[core] = domains[core];
 		region = platform_get_resource_byname(pdev, IORESOURCE_MEM, names[core]);
 		if (!region || resource_size(region) < IPE_TOP_IRQ_CLEAR_CMD + 4) {
