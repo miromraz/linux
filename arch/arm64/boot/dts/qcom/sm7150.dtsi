@@ -971,6 +971,11 @@
 				reg = <0x1a2 0x2>;
 				bits = <5 8>;
 			};
+
+			npu_fmax: npu-fmax@1c8 {
+				reg = <0x1c8 0x1>;
+				bits = <2 2>;
+			};
 		};
 
 		gpi_dma0: dma-controller@800000 {
@@ -3513,6 +3518,9 @@
 
 			interconnects = <&compute_noc MASTER_NPU QCOM_ICC_TAG_ALWAYS
 					 &mc_virt SLAVE_EBI_CH0 QCOM_ICC_TAG_ALWAYS>;
+
+			nvmem-cells = <&npu_fmax>;
+			nvmem-cell-names = "fmax";
 		};
 
 		npucc: clock-controller@9910000 {
