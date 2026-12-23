@@ -277,6 +277,8 @@ struct vfe_device {
 	 */
 	bool pix_active;
 	u8 companions;
+	/* companions stopped beside PIX: no restart until its reset (bitmask) */
+	u8 companions_used;
 	/* A reset was not acknowledged; sticky until reboot (titan170_pix) */
 	bool wedged;
 	/* Titan170 first error trace captured since global reset (IRQ-owned). */

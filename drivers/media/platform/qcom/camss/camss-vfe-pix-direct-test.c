@@ -57,15 +57,9 @@ static void pix_stub_sync(struct vfe_device *vfe, size_t size, struct vfe_pix_fr
 {
 }
 
-/* Start a PIX stream of @ow x @oh on @vfe, check what it programs, stop it */
-static void pix_stream(struct kunit *test, struct vfe_device *vfe, u32 ow, u32 oh,
-		       u32 sizeimage, bool ds)
+static void pix_format(struct vfe_line *line, u32 ow, u32 oh, u32 sizeimage)
 {
-	struct vfe_line *line = &vfe->line[VFE_LINE_PIX];
 	struct v4l2_pix_format_mplane *pix = &line->video_out.active_fmt.fmt.pix_mp;
-	u32 mask = BIT(VFE_PIX_WM_Y) | BIT(VFE_PIX_WM_C) |
-		   (ds ? BIT(VFE_PIX_WM_DS(0)) | BIT(VFE_PIX_WM_DS(1)) : 0);
-	unsigned int i;
 
 	line->fmt[MSM_VFE_PAD_SINK].width = 4624;
 	line->fmt[MSM_VFE_PAD_SINK].height = 3468;
@@ -78,7 +72,18 @@ static void pix_stream(struct kunit *test, struct vfe_device *vfe, u32 ow, u32 o
 	pix->height = oh;
 	pix->plane_fmt[0].bytesperline = ow;
 	pix->plane_fmt[0].sizeimage = sizeimage;
+}
 
+/* Start a PIX stream of @ow x @oh on @vfe, check what it programs, stop it */
+static void pix_stream(struct kunit *test, struct vfe_device *vfe, u32 ow, u32 oh,
+		       u32 sizeimage, bool ds)
+{
+	struct vfe_line *line = &vfe->line[VFE_LINE_PIX];
+	u32 mask = BIT(VFE_PIX_WM_Y) | BIT(VFE_PIX_WM_C) |
+		   (ds ? BIT(VFE_PIX_WM_DS(0)) | BIT(VFE_PIX_WM_DS(1)) : 0);
+	unsigned int i;
+
+	pix_format(line, ow, oh, sizeimage);
 	KUNIT_ASSERT_EQ(test, vfe_pix_enable(line), 0);
 	KUNIT_EXPECT_EQ(test, line->output.wm_num, ds ? 4 : 2);
 	KUNIT_EXPECT_EQ(test, readl(vfe->base + VFE_BUS_COMP_MASK(VFE_PIX_COMP_GRP)), mask);
@@ -134,6 +139,7 @@ static struct vfe_device *pix_test_vfe(struct kunit *test)
 	for (i = 0; i < ARRAY_SIZE(vfe->line); i++) {
 		vfe->line[i].id = i;
 		INIT_LIST_HEAD(&vfe->line[i].output.pending_bufs);
+		INIT_LIST_HEAD(&vfe->line[i].subdev.entity.links);
 	}
 	return vfe;
 }
@@ -277,11 +283,76 @@ static void pix_stats_dma_fit(struct kunit *test)
 			VFE_BF_DMA_SIZE);
 }
 
+static bool pix_stub_companion(struct vfe_line *line)
+{
+	return line->id == VFE_LINE_RDI1;
+}
+
+/* Phase-detect data on RDI1 beside PIX, in every start and stop order */
+static void pix_companion(struct kunit *test)
+{
+	struct vfe_device *vfe = pix_test_vfe(test);
+	struct vfe_subdev_resources *res = (void *)vfe->res;
+	struct vfe_line *pd = &vfe->line[VFE_LINE_RDI1], *pix = &vfe->line[VFE_LINE_PIX];
+	struct camss_buffer *bufs = kunit_kcalloc(test, 2, sizeof(*bufs), GFP_KERNEL);
+	int latency = vfe170_cpu_latency_us;
+	unsigned int i;
+
+	KUNIT_ASSERT_NOT_NULL(test, bufs);
+	kunit_activate_static_stub(test, vfe_line_is_companion, pix_stub_companion);
+	res->hw_ops = &vfe_ops_170;
+	vfe170_cpu_latency_us = -1;
+	pix_format(pix, 1920, 1080, 1920 * 1080 * 3 / 2);
+	for (i = 0; i < 2; i++) {
+		bufs[i].addr[0] = 0x100000 * (i + 1);
+		list_add_tail(&bufs[i].queue, &pd->output.pending_bufs);
+	}
+
+	/* armed first: nothing is written before PIX starts */
+	pd->output.state = VFE_OUTPUT_RESERVED;
+	KUNIT_ASSERT_EQ(test, vfe_enable(pd), 0);
+	KUNIT_EXPECT_EQ(test, readl(vfe->base + VFE_BUS_WM_CFG(1)), 0);
+	KUNIT_EXPECT_EQ(test, readl(vfe->base + VFE_BUS_WM_IMAGE_ADDR(1)), 0);
+	KUNIT_EXPECT_EQ(test, readl(vfe->base + VFE_REG_UPDATE_CMD), 0);
+
+	for (i = 0; i < 2; i++) {
+		/* PIX start, the second time after the reset of its stop */
+		pix->output.state = VFE_OUTPUT_RESERVED;
+		KUNIT_ASSERT_EQ(test, vfe_enable(pix), 0);
+		KUNIT_EXPECT_EQ(test, readl(vfe->base + VFE_IRQ_MASK_0), ~0u);
+		KUNIT_EXPECT_NE(test, readl(vfe->base + VFE_BUS_WM_CFG(1)), 0);
+		KUNIT_EXPECT_EQ(test, readl(vfe->base + VFE_BUS_WM_IMAGE_ADDR(1)),
+				bufs[1].addr[0]);
+		/* one path per register update, PIX's still pending */
+		KUNIT_EXPECT_EQ(test, vfe->reg_update, REG_UPDATE_PIX | REG_UPDATE_RDI(1));
+		KUNIT_EXPECT_EQ(test, readl(vfe->base + VFE_REG_UPDATE_CMD), REG_UPDATE_RDI(1));
+		if (i)
+			break;
+
+		/* PIX stop, short of the reset handshake */
+		memset((void __force *)vfe->base, 0, SZ_64K);
+		vfe_put_output(pix);
+		vfe->pix_active = false;
+		vfe->stream_count--;
+		vfe->reg_update = 0;
+	}
+
+	/* stopped beside PIX: off, and no restart on its stale address slots */
+	KUNIT_EXPECT_EQ(test, vfe_disable(pd), 0);
+	KUNIT_EXPECT_EQ(test, readl(vfe->base + VFE_BUS_WM_CFG(1)), 0);
+	KUNIT_EXPECT_NE(test, readl(vfe->base + VFE_BUS_WM_CFG(VFE_PIX_WM_Y)), 0);
+	KUNIT_EXPECT_EQ(test, vfe->stream_count, 1);
+	pd->output.state = VFE_OUTPUT_RESERVED;
+	KUNIT_EXPECT_EQ(test, vfe_enable(pd), -EBUSY);
+	vfe170_cpu_latency_us = latency;
+}
+
 static struct kunit_case pix_direct_cases[] = {
 	KUNIT_CASE(pix_direct_slots),
 	KUNIT_CASE(pix_ds_per_stream),
 	KUNIT_CASE(pix_stats_dma_fit),
 	KUNIT_CASE(pix_late_irq),
+	KUNIT_CASE(pix_companion),
 	{}
 };
 

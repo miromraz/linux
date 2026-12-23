@@ -347,8 +347,10 @@ static int video_start_streaming(struct vb2_queue *q, unsigned int count)
 			break;
 
 		/* a companion of PIX: the pixel path starts everything upstream */
-		if (msm_csid_pad_is_companion(pad))
+		if (msm_csid_pad_is_companion(pad)) {
+			msm_csid_companion_stream(pad, true);
 			break;
+		}
 
 		entity = pad->entity;
 		subdev = media_entity_to_v4l2_subdev(entity);
@@ -403,9 +405,14 @@ static void video_stop_streaming(struct vb2_queue *q)
 			break;
 
 		pad = media_pad_remote_pad_first(pad);
-		if (!pad || !is_media_entity_v4l2_subdev(pad->entity) ||
-		    msm_csid_pad_is_companion(pad))
+		if (!pad || !is_media_entity_v4l2_subdev(pad->entity))
 			break;
+
+		/* its data stops first: PIX may go on for long */
+		if (msm_csid_pad_is_companion(pad)) {
+			msm_csid_companion_stream(pad, false);
+			break;
+		}
 
 		entity = pad->entity;
 		subdev = media_entity_to_v4l2_subdev(entity);

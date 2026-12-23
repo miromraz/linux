@@ -23,6 +23,8 @@
 #include <media/v4l2-event.h>
 #include <media/v4l2-subdev.h>
 
+#include <kunit/static_stub.h>
+
 #include "camss-vfe.h"
 #include "camss.h"
 
@@ -315,7 +317,11 @@ bool vfe_line_is_pix(struct vfe_line *line)
 /* Fed by a CSID port that runs beside the pixel path, see camss-csid.c */
 bool vfe_line_is_companion(struct vfe_line *line)
 {
-	struct media_pad *pad = media_pad_remote_pad_first(&line->pads[MSM_VFE_PAD_SINK]);
+	struct media_pad *pad;
+
+	KUNIT_STATIC_STUB_REDIRECT(vfe_line_is_companion, line);
+
+	pad = media_pad_remote_pad_first(&line->pads[MSM_VFE_PAD_SINK]);
 
 	return pad && msm_csid_pad_is_companion(pad);
 }
@@ -1258,6 +1264,7 @@ int vfe_get(struct vfe_device *vfe)
 		vfe->stream_count = 0;
 		vfe->pix_active = false;
 		vfe->companions = 0;
+		vfe->companions_used = 0;
 		mutex_unlock(&vfe->stream_lock);
 
 		vfe->res->hw_ops->hw_version(vfe);

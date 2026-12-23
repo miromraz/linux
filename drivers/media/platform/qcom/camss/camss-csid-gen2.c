@@ -9,6 +9,7 @@
 #include <linux/completion.h>
 #include <linux/interrupt.h>
 #include <linux/io.h>
+#include <linux/iopoll.h>
 #include <linux/kernel.h>
 #include <linux/of.h>
 
@@ -120,6 +121,7 @@
 #define		RDI_CTRL_HALT_CMD		0
 #define			HALT_CMD_HALT_AT_FRAME_BOUNDARY		0
 #define			HALT_CMD_RESUME_AT_FRAME_BOUNDARY	1
+#define			HALT_CMD_HALT_IMMEDIATELY		2
 #define		RDI_CTRL_HALT_MODE		2
 
 #define CSID_RDI_FRM_DROP_PATTERN(rdi)			((csid_is_lite(csid) ? 0x20C : 0x30C)\
@@ -138,6 +140,14 @@
 							+ 0x100 * (rdi))
 #define CSID_RDI_RPP_LINE_DROP_PERIOD(rdi)		((csid_is_lite(csid) ? 0x230 : 0x330)\
 							+ 0x100 * (rdi))
+
+/* Full CSID 170 (cam_ife_csid170.h); lite: 0x250 */
+#define CSID_RDI_STATUS(rdi)				((csid_is_lite(csid) ? 0x250 : 0x350)\
+							+ 0x100 * (rdi))
+#define		RDI_STATUS_HALTED		BIT(0)
+/* Poll period and limit of the stock driver, 100 ms */
+#define		RDI_HALT_POLL_US		1000
+#define		RDI_HALT_TIMEOUT_US		100000
 
 #define CSID_TPG_CTRL		0x600
 #define		TPG_CTRL_TEST_EN		0
@@ -401,6 +411,45 @@ static void __csid_ctrl_ipp(struct csid_device *csid, int enable)
 	writel_relaxed(val, csid->base + CSID_IPP_CTRL);
 }
 
+/*
+ * csid_companion_stream - One RDI port beside a streaming PIX
+ *
+ * The stop is stock's: halt at the frame boundary and wait for it, so that
+ * the VFE line behind the port has no transfer left when it is stopped and
+ * its buffers go back. A frame longer than the wait is cut.
+ */
+static void csid_companion_stream(struct csid_device *csid, u8 port, bool on)
+{
+	void __iomem *status = csid->base + CSID_RDI_STATUS(port);
+	u32 cfg, val;
+	int vc;
+
+	if (on) {
+		vc = msm_csid_port_vc(csid, port);
+		if (vc < 0)
+			return;	/* see csid_configure_stream() */
+		__csid_configure_rdi_stream(csid, 1, port, vc);
+		__csid_ctrl_rdi(csid, 1, port);
+		return;
+	}
+
+	cfg = readl_relaxed(csid->base + CSID_RDI_CFG0(port));
+	if (!(cfg & BIT(RDI_CFG0_ENABLE)))
+		return;
+
+	__csid_ctrl_rdi(csid, 0, port);
+	if (readl_poll_timeout(status, val, val & RDI_STATUS_HALTED,
+			       RDI_HALT_POLL_US, RDI_HALT_TIMEOUT_US)) {
+		writel(HALT_CMD_HALT_IMMEDIATELY << RDI_CTRL_HALT_CMD,
+		       csid->base + CSID_RDI_CTRL(port));
+		if (readl_poll_timeout(status, val, val & RDI_STATUS_HALTED,
+				       RDI_HALT_POLL_US, RDI_HALT_TIMEOUT_US))
+			dev_warn(csid->camss->dev, "CSID%u RDI%u did not halt\n",
+				 csid->id, port);
+	}
+	writel(cfg & ~BIT(RDI_CFG0_ENABLE), csid->base + CSID_RDI_CFG0(port));
+}
+
 static void csid_configure_stream(struct csid_device *csid, u8 enable)
 {
 	struct csid_testgen_config *tg = &csid->testgen;
@@ -433,17 +482,17 @@ static void csid_configure_stream(struct csid_device *csid, u8 enable)
 			}
 
 			vc = tg->enabled ? 0 : msm_csid_port_vc(csid, i);
-			if (vc < 0) {
-				/*
-				 * Beside PIX, a port without a matching stream
-				 * would capture the image into a buffer sized
-				 * for something else: leave it off.
-				 */
-				if (enable &&
-				    msm_csid_pad_is_companion(&csid->pads[MSM_CSID_PAD_FIRST_SRC + i]))
-					continue;
+			/*
+			 * Beside PIX, a port without a matching stream would
+			 * capture the image into a buffer sized for something
+			 * else, and one whose video node does not stream has
+			 * no buffer at all: leave them off.
+			 */
+			if (enable && (vc < 0 || !(csid->companions & BIT(i))) &&
+			    msm_csid_pad_is_companion(&csid->pads[MSM_CSID_PAD_FIRST_SRC + i]))
+				continue;
+			if (vc < 0)
 				vc = 0;
-			}
 
 			__csid_configure_rdi_stream(csid, enable, i, vc);
 			__csid_configure_rx(csid, &csid->phy, 0);
@@ -541,6 +590,7 @@ static void csid_subdev_init(struct csid_device *csid)
 
 const struct csid_hw_ops csid_ops_gen2 = {
 	.configure_stream = csid_configure_stream,
+	.companion_stream = csid_companion_stream,
 	.configure_testgen_pattern = csid_configure_testgen_pattern,
 	.hw_version = csid_hw_version,
 	.isr = csid_isr,
@@ -548,3 +598,7 @@ const struct csid_hw_ops csid_ops_gen2 = {
 	.src_pad_code = csid_src_pad_code,
 	.subdev_init = csid_subdev_init,
 };
+
+#if IS_ENABLED(CONFIG_VIDEO_QCOM_CAMSS_IFE_KUNIT_TEST)
+#include "camss-csid-gen2-test.c"
+#endif

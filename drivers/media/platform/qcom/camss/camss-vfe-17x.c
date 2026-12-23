@@ -455,9 +455,24 @@ static void vfe_bus_common_init(struct vfe_device *vfe)
 	writel_relaxed(val, vfe->base + VFE_BUS_WM_ADDR_SYNC_NO_SYNC);
 }
 
+/*
+ * A companion RDI line touches the hardware only while PIX streams. Its
+ * start before PIX is deferred to vfe_pix_start_companions(), which also
+ * restores it after a PIX stop, whose reset takes the whole bus down.
+ * Locked.
+ */
+static bool vfe_line_is_deferred(struct vfe_line *line)
+{
+	return line->companion &&
+	       to_vfe(line)->line[VFE_LINE_PIX].output.state != VFE_OUTPUT_ON;
+}
+
 static void vfe_wm_start(struct vfe_device *vfe, u8 wm, struct vfe_line *line)
 {
 	u32 val;
+
+	if (vfe_line_is_deferred(line))
+		return;
 
 	vfe_bus_common_init(vfe);
 
@@ -484,6 +499,11 @@ static void vfe_wm_start(struct vfe_device *vfe, u8 wm, struct vfe_line *line)
 
 static void vfe_wm_stop(struct vfe_device *vfe, u8 wm)
 {
+	/* The address slots keep the old buffers until the next reset. */
+	if (wm < VFE_LINE_PIX && vfe->line[wm].companion &&
+	    !vfe_line_is_deferred(&vfe->line[wm]))
+		vfe->companions_used |= BIT(wm);
+
 	/* Disable WM */
 	writel_relaxed(0, vfe->base + VFE_BUS_WM_CFG(wm));
 }
@@ -494,6 +514,9 @@ static void vfe_wm_update(struct vfe_device *vfe, u8 wm, u32 addr,
 	struct v4l2_pix_format_mplane *pix =
 		&line->video_out.active_fmt.fmt.pix_mp;
 	u32 stride = pix->plane_fmt[0].bytesperline;
+
+	if (vfe_line_is_deferred(line))
+		return;
 
 	writel_relaxed(addr, vfe->base + VFE_BUS_WM_IMAGE_ADDR(wm));
 	writel_relaxed(stride * pix->height, vfe->base + VFE_BUS_WM_FRAME_INC(wm));
@@ -509,12 +532,18 @@ static u32 vfe_reg_update_bit(struct vfe_device *vfe, enum vfe_line_id line_id)
 
 static void vfe_reg_update(struct vfe_device *vfe, enum vfe_line_id line_id)
 {
-	vfe->reg_update |= vfe_reg_update_bit(vfe, line_id);
+	u32 bit = vfe_reg_update_bit(vfe, line_id);
+
+	if (vfe_line_is_deferred(&vfe->line[line_id]))
+		return;
+
+	vfe->reg_update |= bit;
 
 	/* Enforce ordering between previous reg writes and reg update */
 	wmb();
 
-	writel_relaxed(vfe->reg_update, vfe->base + VFE_REG_UPDATE_CMD);
+	/* Each path on its own, as stock, not again those still pending */
+	writel_relaxed(bit, vfe->base + VFE_REG_UPDATE_CMD);
 
 	/* Enforce ordering between reg update and subsequent reg writes */
 	wmb();
@@ -1939,6 +1968,29 @@ static void vfe_pix_diag_enable(struct vfe_device *vfe)
 }
 
 /*
+ * Start the companion lines armed so far, behind PIX and its register
+ * update: the order stock starts the pixel path and the RDIs in. Locked.
+ */
+static void vfe_pix_start_companions(struct vfe_device *vfe)
+{
+	unsigned int i, j;
+
+	for (i = VFE_LINE_RDI0; i < VFE_LINE_PIX; i++) {
+		struct vfe_line *line = &vfe->line[i];
+		struct vfe_output *output = &line->output;
+
+		if (!line->companion || output->state != VFE_OUTPUT_ON || !output->buf[0])
+			continue;
+		vfe_wm_start(vfe, output->wm_idx[0], line);
+		/* both slots, see vfe_enable_output_v2() */
+		for (j = 0; j < ARRAY_SIZE(output->buf); j++)
+			vfe_wm_update(vfe, output->wm_idx[0],
+				      (output->buf[j] ?: output->buf[0])->addr[0], line);
+		vfe_reg_update(vfe, line->id);
+	}
+}
+
+/*
  * vfe_pix_enable - Configure and arm the PIX path
  *
  * Runs before the CSID IPP and the sensor start (the video node starts the
@@ -2134,6 +2186,7 @@ static int vfe_pix_enable(struct vfe_line *line)
 	}
 
 	vfe_reg_update(vfe, line->id);
+	vfe_pix_start_companions(vfe);
 
 	spin_unlock_irqrestore(&vfe->output_lock, flags);
 
@@ -2838,18 +2891,21 @@ static int vfe_enable(struct vfe_line *line)
 			 vfe->stream_count != vfe->companions + vfe->pix_active :
 			 vfe->stream_count)
 			ret = -EBUSY;
+		else if (companion && vfe->companions_used & BIT(line->id))
+			ret = -EBUSY;
 		if (ret) {
 			mutex_unlock(&vfe->stream_lock);
 			dev_err(vfe->camss->dev, "VFE%u: %s\n", vfe->id,
 				ret == -EIO ? "wedged, reboot required" :
-				"one line streams at a time");
+				"busy, one line streams at a time and companions restart with PIX");
 			return ret;
 		}
 		if (vfe_line_is_pix(line))
 			vfe->pix_active = true;
 	}
 
-	if (!vfe->stream_count)
+	/* a PIX stop masks every interrupt, also with companions left on */
+	if (!vfe->stream_count || vfe_line_is_pix(line))
 		vfe_enable_irq_common(vfe);
 
 	vfe->stream_count++;
@@ -3113,6 +3169,7 @@ static int vfe_pix_disable(struct vfe_line *line)
 
 	mutex_lock(&vfe->stream_lock);
 	vfe->pix_active = false;
+	vfe->companions_used = 0;
 	vfe->stream_count--;
 	mutex_unlock(&vfe->stream_lock);
 

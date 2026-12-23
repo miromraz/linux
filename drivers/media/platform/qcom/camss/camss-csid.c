@@ -22,6 +22,8 @@
 #include <media/v4l2-event.h>
 #include <media/v4l2-subdev.h>
 
+#include <kunit/static_stub.h>
+
 #include "camss-csid.h"
 #include "camss-csid-gen1.h"
 #include "camss.h"
@@ -790,6 +792,8 @@ static int csid_set_stream(struct v4l2_subdev *sd, int enable)
 	struct csid_device *csid = v4l2_get_subdevdata(sd);
 	int ret;
 
+	guard(mutex)(&csid->stream_lock);
+
 	if (enable) {
 		struct media_pad *remote;
 
@@ -829,6 +833,7 @@ static int csid_set_stream(struct v4l2_subdev *sd, int enable)
 	 */
 	if (!enable && csid->res->has_ipp && camss_titan170_pix &&
 	    (csid->phy.en_vc & BIT(3))) {
+		csid->pix_streaming = false;
 		csid->res->hw_ops->configure_stream(csid, 0);
 		csid->phy.need_vc_update = true;
 		return 0;
@@ -841,6 +846,8 @@ static int csid_set_stream(struct v4l2_subdev *sd, int enable)
 	} else if (csid->phy.need_vc_update) {
 		csid->res->hw_ops->configure_stream(csid, enable);
 		csid->phy.need_vc_update = false;
+		csid->pix_streaming = enable && csid->res->has_ipp &&
+				      camss_titan170_pix && (csid->phy.en_vc & BIT(3));
 	}
 
 	return 0;
@@ -1259,6 +1266,7 @@ int msm_csid_subdev_init(struct camss *camss, struct csid_device *csid,
 	if (ret)
 		return ret;
 
+	mutex_init(&csid->stream_lock);
 	init_completion(&csid->reset_complete);
 
 	return 0;
@@ -1441,12 +1449,15 @@ static const struct media_entity_operations csid_media_ops = {
  */
 int msm_csid_port_vc(struct csid_device *csid, u8 port)
 {
-	struct media_pad *pad = camss_find_sensor_pad(&csid->subdev.entity);
 	const struct v4l2_mbus_framefmt *fmt =
 		&csid->fmt[MSM_CSID_PAD_FIRST_SRC + port];
 	struct v4l2_mbus_frame_desc fd = {};
+	struct media_pad *pad;
 	unsigned int i;
 
+	KUNIT_STATIC_STUB_REDIRECT(msm_csid_port_vc, csid, port);
+
+	pad = camss_find_sensor_pad(&csid->subdev.entity);
 	if (!pad ||
 	    v4l2_subdev_call(media_entity_to_v4l2_subdev(pad->entity), pad,
 			     get_frame_desc, pad->index, &fd) ||
@@ -1467,13 +1478,15 @@ int msm_csid_port_vc(struct csid_device *csid, u8 port)
 /*
  * msm_csid_pad_is_companion - Is this an RDI source pad running beside PIX?
  *
- * Such a port is configured, started and stopped with the pixel path: its
- * video node only arms its own VFE line.
+ * The pixel path starts and stops everything upstream of the CSID; the video
+ * node of such a port only its own VFE line and msm_csid_companion_stream().
  */
 bool msm_csid_pad_is_companion(const struct media_pad *pad)
 {
 	struct csid_device *csid;
 	unsigned int port;
+
+	KUNIT_STATIC_STUB_REDIRECT(msm_csid_pad_is_companion, pad);
 
 	if (pad->entity->ops != &csid_media_ops ||
 	    pad->index < MSM_CSID_PAD_FIRST_SRC)
@@ -1485,6 +1498,29 @@ bool msm_csid_pad_is_companion(const struct media_pad *pad)
 	/* port 3 is the IPP */
 	return csid->res->has_ipp && camss_titan170_pix &&
 	       port != 0 && port != 3 && (csid->phy.en_vc & BIT(3));
+}
+
+/*
+ * msm_csid_companion_stream - The video node of a companion port streams
+ *
+ * Called after its VFE line was armed and before it is disarmed, so the port
+ * never sends data to a write master that has no buffer. The port runs while
+ * PIX streams as well.
+ */
+void msm_csid_companion_stream(const struct media_pad *pad, bool on)
+{
+	struct csid_device *csid =
+		v4l2_get_subdevdata(media_entity_to_v4l2_subdev(pad->entity));
+	unsigned int port = pad->index - MSM_CSID_PAD_FIRST_SRC;
+
+	guard(mutex)(&csid->stream_lock);
+
+	if (on)
+		csid->companions |= BIT(port);
+	else
+		csid->companions &= ~BIT(port);
+	if (csid->pix_streaming && csid->res->hw_ops->companion_stream)
+		csid->res->hw_ops->companion_stream(csid, port, on);
 }
 
 /*

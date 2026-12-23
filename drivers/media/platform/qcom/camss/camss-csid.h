@@ -12,6 +12,7 @@
 
 #include <linux/clk.h>
 #include <linux/interrupt.h>
+#include <linux/mutex.h>
 #include <media/media-entity.h>
 #include <media/v4l2-ctrls.h>
 #include <media/v4l2-device.h>
@@ -86,6 +87,15 @@ struct csid_hw_ops {
 	 * @csid: CSID device
 	 */
 	void (*configure_stream)(struct csid_device *csid, u8 enable);
+
+	/*
+	 * companion_stream - Start or stop one RDI port while PIX streams
+	 * @csid: CSID device
+	 * @port: RDI source port
+	 *
+	 * A stop returns once the port sends nothing more to the VFE.
+	 */
+	void (*companion_stream)(struct csid_device *csid, u8 port, bool on);
 
 	/*
 	 * configure_testgen_pattern - Validates and configures output pattern mode
@@ -171,6 +181,10 @@ struct csid_device {
 	struct csid_testgen_config testgen;
 	bool tpg_linked;
 	struct csid_phy_config phy;
+	/* companion ports whose video node streams, and PIX itself */
+	struct mutex stream_lock;
+	u8 companions;
+	bool pix_streaming;
 	struct v4l2_mbus_framefmt fmt[MSM_CSID_PADS_NUM];
 	struct v4l2_ctrl_handler ctrls;
 	struct v4l2_ctrl *testgen_mode;
@@ -215,6 +229,8 @@ void msm_csid_unregister_entity(struct csid_device *csid);
 int msm_csid_port_vc(struct csid_device *csid, u8 port);
 
 bool msm_csid_pad_is_companion(const struct media_pad *pad);
+
+void msm_csid_companion_stream(const struct media_pad *pad, bool on);
 
 void msm_csid_get_csid_id(struct media_entity *entity, u8 *id);
 
