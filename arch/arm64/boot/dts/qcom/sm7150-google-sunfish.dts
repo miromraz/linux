@@ -2036,7 +2036,14 @@
 &spi1 {
 	status = "okay";
 
-	/* google,citadel @ 0 */
+	security-chip@0 {
+		compatible = "google,citadel";
+		reg = <0>;
+		spi-max-frequency = <1200000>;
+		interrupts-extended = <&tlmm 4 IRQ_TYPE_EDGE_RISING>;
+		reset-gpios = <&tlmm 25 GPIO_ACTIVE_HIGH>;
+	};
+
 	/* st,st54j_se @ 1 */
 };
 
