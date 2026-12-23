@@ -10,7 +10,6 @@
 
 #include <linux/bitfield.h>
 #include <linux/bits.h>
-#include <linux/devm-helpers.h>
 #include <linux/iio/consumer.h>
 #include <linux/interrupt.h>
 #include <linux/kernel.h>
@@ -1078,12 +1077,8 @@ static void smb_external_power_changed(struct power_supply *psy)
 {
 	struct smb_chip *chip = power_supply_get_drvdata(psy);
 
-	/* Can fire while probe is still bringing the chip up */
-	if (!chip->batt_info)
-		return;
-
 	/* Must pre-empt a pending temperature poll, not be swallowed by it */
-	mod_delayed_work(system_wq, &chip->status_change_work, 0);
+	mod_delayed_work(system_percpu_wq, &chip->status_change_work, 0);
 }
 
 static const struct power_supply_desc smb_psy_desc = {
@@ -1334,6 +1329,13 @@ static int smb5_set_recharge_voltage(struct smb_chip *chip, int uv)
 				  SMB5_RECHG_MASK, SMB5_VBAT_BASED_RECHG_BIT);
 }
 
+static void smb_stop_works(void *data)
+{
+	struct smb_chip *chip = data;
+
+	disable_delayed_work_sync(&chip->status_change_work);
+}
+
 static void smb_restore_charge_enable(void *data)
 {
 	struct smb_chip *chip = data;
@@ -1464,21 +1466,22 @@ static int smb_probe(struct platform_device *pdev)
 		return -ENOMEM;
 
 	/*
-	 * Must be live before the power supply is registered: registering it
-	 * makes smb_external_power_changed() reachable, and that schedules
-	 * this work.
+	 * Registering the power supply makes smb_external_power_changed()
+	 * reachable, but the work needs a complete probe.
 	 */
-	rc = devm_delayed_work_autocancel(chip->dev, &chip->status_change_work,
-					  smb_status_change_work);
-	if (rc)
-		return dev_err_probe(chip->dev, rc,
-				     "Failed to init status change work\n");
+	INIT_DELAYED_WORK(&chip->status_change_work, smb_status_change_work);
+	disable_delayed_work(&chip->status_change_work);
 
 	chip->chg_psy =
 		devm_power_supply_register(chip->dev, desc, &supply_config);
 	if (IS_ERR(chip->chg_psy))
 		return dev_err_probe(chip->dev, PTR_ERR(chip->chg_psy),
 				     "failed to register power supply\n");
+
+	/* Uses the power supply: stop it before that goes away */
+	rc = devm_add_action_or_reset(chip->dev, smb_stop_works, chip);
+	if (rc)
+		return rc;
 
 	rc = power_supply_get_battery_info(chip->chg_psy, &chip->batt_info);
 	if (rc)
@@ -1576,6 +1579,7 @@ skip_float_voltage:
 				     "Couldn't write fast AICL rerun time");
 
 	/* Initialise charger state */
+	enable_delayed_work(&chip->status_change_work);
 	schedule_delayed_work(&chip->status_change_work, 0);
 
 	return 0;
