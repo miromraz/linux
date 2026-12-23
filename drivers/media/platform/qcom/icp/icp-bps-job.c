@@ -21,7 +21,8 @@
 #include "icp-bps-job.h"
 
 static_assert(sizeof(struct icp_bps_template) == 15988);
-static_assert(sizeof(struct icp_bps_params) == 3980);
+static_assert(sizeof(struct icp_bps_params) == 3988);
+static_assert(offsetof(struct icp_bps_params, gic_scale) == 3980);
 
 /* Word index of each register block in struct icp_bps_template.regs */
 #define BPS_REG_ABF		0
@@ -34,6 +35,7 @@ static_assert(sizeof(struct icp_bps_params) == 3980);
 #define BPS_REG_PDPC_2		72
 #define BPS_REG_DEMUX		75
 #define BPS_REG_GIC		82
+#define BPS_REG_GIC_SCALE	99
 #define BPS_REG_GIC_PNR		103
 #define BPS_REG_WB		111
 #define BPS_REG_DEMOSAIC	115
@@ -406,6 +408,9 @@ static int bps_params_check_more(const struct icp_bps_params *p)
 		return -ERANGE;
 	if (p->valid & ICP_BPS_SET_HNR && !bps_hnr_valid(&p->hnr))
 		return -ERANGE;
+	if (p->valid & ICP_BPS_SET_GIC_SCALE &&
+	    !bps_in(p->gic_scale.pnr_scale, 4, 0, 1023))
+		return -ERANGE;
 	return 0;
 }
 
@@ -627,6 +632,9 @@ static void bps_pack_regs_more(u32 *r, const struct icp_bps_params *p)
 		r[BPS_REG_GIC + 1] = p->gic.offset;
 		r[BPS_REG_GIC_PNR] = p->gic.pnr;
 	}
+	if (p->valid & ICP_BPS_SET_GIC_SCALE)
+		for (i = 0; i < 4; i++)
+			r[BPS_REG_GIC_SCALE + i] = p->gic_scale.pnr_scale[i];
 	if (p->valid & ICP_BPS_SET_HNR) {
 		const struct icp_bps_hnr *h = &p->hnr;
 

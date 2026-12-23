@@ -46,6 +46,7 @@
 #define V4L2_CID_QCOM_ICP_BPS_PDPC	(V4L2_CID_QCOM_ICP_BPS_BASE + 12)
 #define V4L2_CID_QCOM_ICP_BPS_GIC	(V4L2_CID_QCOM_ICP_BPS_BASE + 13)
 #define V4L2_CID_QCOM_ICP_BPS_HNR	(V4L2_CID_QCOM_ICP_BPS_BASE + 14)
+#define V4L2_CID_QCOM_ICP_BPS_GIC_SCALE	(V4L2_CID_QCOM_ICP_BPS_BASE + 15)
 
 /* Bits of V4L2_CID_QCOM_ICP_BPS_BLOCKS */
 #define QCOM_ICP_BPS_BLOCK_WB		(1U << 0)
@@ -62,6 +63,7 @@
 #define QCOM_ICP_BPS_BLOCK_PDPC		(1U << 11)
 #define QCOM_ICP_BPS_BLOCK_GIC		(1U << 12)
 #define QCOM_ICP_BPS_BLOCK_HNR		(1U << 13)
+#define QCOM_ICP_BPS_BLOCK_GIC_SCALE	(1U << 14)
 
 /* White balance gains, Q10, 1..32767 */
 struct qcom_icp_bps_wb {
@@ -212,6 +214,15 @@ struct qcom_icp_bps_hnr {
 	__u8 cnr_gain[25];	/* 6 bit */
 	__u8 smoothing;		/* 0x3ca8 bits 29:28, firmware policy */
 	__u8 reserved[2];
+};
+
+/*
+ * Added after the blocks above, so that their controls keep their size: a
+ * userspace that does not know it leaves the template's 1.0 in the registers.
+ */
+struct qcom_icp_bps_gic_scale {
+	/* second noise scale, registers 0x20b4..0x20c0 */
+	__u16 pnr_scale[4];		/* Q6, <= 1023; 64 is 1.0 */
 };
 
 #endif

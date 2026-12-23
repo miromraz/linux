@@ -90,7 +90,8 @@ struct icp_bps_template {
 #define ICP_BPS_SET_PDPC	BIT(11)
 #define ICP_BPS_SET_GIC		BIT(12)
 #define ICP_BPS_SET_HNR		BIT(13)
-#define ICP_BPS_SET_ALL		GENMASK(13, 0)
+#define ICP_BPS_SET_GIC_SCALE	BIT(14)
+#define ICP_BPS_SET_ALL		GENMASK(14, 0)
 
 struct icp_bps_wb {
 	u16 r, g, b;		/* Q10, 1..32767 */
@@ -240,6 +241,12 @@ struct icp_bps_hnr {
 	u8 reserved[2];
 };
 
+struct icp_bps_gic_scale {
+	/* second noise scale, registers 0x20b4..0x20c0 */
+	u16 pnr_scale[4];		/* Q6, <= 1023; 64 is 1.0 */
+};
+
+/* Blocks only ever get appended: userspace knows the offsets of the others. */
 struct icp_bps_params {
 	u32 valid;		/* ICP_BPS_SET_* */
 	struct icp_bps_wb wb;
@@ -256,6 +263,7 @@ struct icp_bps_params {
 	struct icp_bps_pdpc pdpc;
 	struct icp_bps_gic gic;
 	struct icp_bps_hnr hnr;
+	struct icp_bps_gic_scale gic_scale;
 };
 
 /* Device addresses, page aligned. Kernel owned. */

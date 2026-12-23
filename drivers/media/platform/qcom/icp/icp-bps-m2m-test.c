@@ -56,6 +56,29 @@ static void bps_m2m_formats(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, f->fmt.pix_mp.xfer_func, V4L2_XFER_FUNC_DEFAULT);
 }
 
+/* The controls of libcamera a52q11 and older keep their sizes and offsets. */
+static void bps_m2m_ctrl_old_abi(struct kunit *test)
+{
+	static const struct {
+		u32 id;
+		u16 offset, size;
+	} old[] = {
+		{ V4L2_CID_QCOM_ICP_BPS_WB, 4, 8 },
+		{ V4L2_CID_QCOM_ICP_BPS_PDPC, 3516, 40 },
+		{ V4L2_CID_QCOM_ICP_BPS_GIC, 3556, 140 },
+		{ V4L2_CID_QCOM_ICP_BPS_HNR, 3696, 284 },
+	};
+	unsigned int i;
+
+	for (i = 0; i < ARRAY_SIZE(old); i++) {
+		const struct icp_bps_ctrl *c = icp_bps_ctrl_find(old[i].id);
+
+		KUNIT_ASSERT_NOT_NULL(test, c);
+		KUNIT_EXPECT_EQ(test, c->offset, old[i].offset);
+		KUNIT_EXPECT_EQ(test, c->size, old[i].size);
+	}
+}
+
 static void bps_m2m_ctrl_defaults(struct kunit *test)
 {
 	struct icp_bps_ctx *ctx = bps_m2m_ctx(test);
@@ -117,8 +140,8 @@ static void bps_m2m_ctrl_values(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, bps_m2m_set(ctx, V4L2_CID_QCOM_ICP_BPS_DEMOSAIC, &dm),
 			-ERANGE);
 	KUNIT_EXPECT_EQ(test, bps_m2m_set(ctx, V4L2_CID_QCOM_ICP_BPS_CC, &cc), -ERANGE);
-	/* Bit 14 is not a block. */
-	KUNIT_EXPECT_EQ(test, v4l2_ctrl_s_ctrl(blocks, BIT(14)), 0);
+	/* Bit 15 is not a block. */
+	KUNIT_EXPECT_EQ(test, v4l2_ctrl_s_ctrl(blocks, BIT(15)), 0);
 	KUNIT_EXPECT_EQ(test, ctx->params.valid, 0);
 	v4l2_ctrl_handler_free(&ctx->ctrls);
 }
@@ -173,6 +196,7 @@ static void bps_m2m_replies(struct kunit *test)
 static struct kunit_case bps_m2m_cases[] = {
 	KUNIT_CASE(bps_m2m_formats),
 	KUNIT_CASE(bps_m2m_ctrl_defaults),
+	KUNIT_CASE(bps_m2m_ctrl_old_abi),
 	KUNIT_CASE(bps_m2m_ctrl_values),
 	KUNIT_CASE(bps_m2m_ctrl_wide),
 	KUNIT_CASE(bps_m2m_replies),

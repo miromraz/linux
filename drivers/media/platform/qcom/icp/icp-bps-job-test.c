@@ -158,6 +158,7 @@ static void icp_bps_reject_test(struct kunit *test)
 	BPS_T_BAD(ICP_BPS_SET_GIC, p->gic.noise[64] = 2049);
 	BPS_T_BAD(ICP_BPS_SET_HNR, p->hnr.config[1] = BIT(10));
 	BPS_T_BAD(ICP_BPS_SET_HNR, p->hnr.snr[16] = 32);
+	BPS_T_BAD(ICP_BPS_SET_GIC_SCALE, p->gic_scale.pnr_scale[3] = 1024);
 #undef BPS_T_BAD
 	p->valid = 0;
 	a.ds64 += 4;
@@ -208,6 +209,46 @@ static void icp_bps_pdpc_ratio_test(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, le32_to_cpu(cdm[70]), 0xa5000000 + 70);
 }
 
+/*
+ * The second green imbalance scale: 0x20b4..0x20c0 and no other word. A
+ * userspace that knows only the first 14 blocks keeps the template's values.
+ */
+static void icp_bps_gic_scale_test(struct kunit *test)
+{
+	struct icp_bps_template *t = kunit_kzalloc(test, sizeof(*t), GFP_KERNEL);
+	struct icp_bps_params *p = kunit_kzalloc(test, sizeof(*p), GFP_KERNEL);
+	struct icp_bps_buffers b = icp_bps_t_buffers(test);
+	struct icp_bps_addrs a = icp_bps_t_addrs();
+	/* the run 0x2070 is the sixth of the program; two header words each */
+	const unsigned int at = 82 + 6 * 2;
+	const __le32 *cdm = b.cdm;
+	unsigned int i;
+
+	KUNIT_ASSERT_NOT_NULL(test, t);
+	KUNIT_ASSERT_NOT_NULL(test, p);
+	KUNIT_EXPECT_EQ(test, offsetof(struct icp_bps_params, gic_scale), 3980);
+	for (i = 0; i < ICP_BPS_REG_WORDS; i++)
+		t->regs[i] = cpu_to_le32(0xa5000000 + i);
+	p->gic_scale = (struct icp_bps_gic_scale){ { 64, 100, 1023, 0 } };
+
+	p->valid = ICP_BPS_SET_GIC;
+	KUNIT_ASSERT_EQ(test, icp_bps_build(t, p, &a, &b), 0);
+	KUNIT_EXPECT_EQ(test, le32_to_cpu(cdm[at - 1]), 0x2070);
+	for (i = 0; i < 4; i++)
+		KUNIT_EXPECT_EQ(test, le32_to_cpu(cdm[at + (0x20b4 - 0x2070) / 4 + i]),
+				0xa5000000 + 82 + 17 + i);
+
+	p->valid = ICP_BPS_SET_GIC_SCALE;
+	KUNIT_ASSERT_EQ(test, icp_bps_build(t, p, &a, &b), 0);
+	for (i = 0; i < 22; i++) {
+		u32 want = 0xa5000000 + 82 + i;
+
+		if (i >= 17 && i < 21)
+			want = p->gic_scale.pnr_scale[i - 17];
+		KUNIT_EXPECT_EQ(test, le32_to_cpu(cdm[at + i]), want);
+	}
+}
+
 /* Poison what @valid must rewrite, so that a skipped word fails the compare. */
 static void icp_bps_t_poison(struct icp_bps_template *t, u32 valid)
 {
@@ -233,6 +274,7 @@ static void icp_bps_t_poison(struct icp_bps_template *t, u32 valid)
 		{ ICP_BPS_SET_PDPC, BPS_REG_PDPC_WB, 4 },
 		{ ICP_BPS_SET_GIC, BPS_REG_GIC, 2, BPS_DMI_GIC, 1 },
 		{ ICP_BPS_SET_GIC, BPS_REG_GIC_PNR, 1 },
+		{ ICP_BPS_SET_GIC_SCALE, BPS_REG_GIC_SCALE, 4 },
 		{ ICP_BPS_SET_HNR, BPS_REG_HNR, 19, BPS_DMI_HNR, 6 },
 		{ ICP_BPS_SET_HNR, BPS_REG_HNR_2, 17 },
 	};
@@ -315,6 +357,7 @@ static struct kunit_case icp_bps_job_cases[] = {
 	KUNIT_CASE(icp_bps_structure_test),
 	KUNIT_CASE(icp_bps_reject_test),
 	KUNIT_CASE(icp_bps_pdpc_ratio_test),
+	KUNIT_CASE(icp_bps_gic_scale_test),
 	KUNIT_CASE(icp_bps_stock_test),
 	{}
 };

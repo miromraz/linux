@@ -41,9 +41,11 @@ static_assert(sizeof(struct qcom_icp_bps_abf) == sizeof(struct icp_bps_abf));
 static_assert(sizeof(struct qcom_icp_bps_pdpc) == sizeof(struct icp_bps_pdpc));
 static_assert(sizeof(struct qcom_icp_bps_gic) == sizeof(struct icp_bps_gic));
 static_assert(sizeof(struct qcom_icp_bps_hnr) == sizeof(struct icp_bps_hnr));
+static_assert(sizeof(struct qcom_icp_bps_gic_scale) == sizeof(struct icp_bps_gic_scale));
 static_assert(QCOM_ICP_BPS_BLOCK_WB == ICP_BPS_SET_WB);
 static_assert(QCOM_ICP_BPS_BLOCK_GAMMA == ICP_BPS_SET_GAMMA);
 static_assert(QCOM_ICP_BPS_BLOCK_HNR == ICP_BPS_SET_HNR);
+static_assert(QCOM_ICP_BPS_BLOCK_GIC_SCALE == ICP_BPS_SET_GIC_SCALE);
 
 /*
  * One row per block control; a new block needs only a row here. def is the
@@ -77,6 +79,7 @@ static const struct icp_bps_ctrl {
 	BPS_CTRL(PDPC, "Defective Pixels", pdpc, ICP_BPS_SET_PDPC, 1),
 	BPS_CTRL(GIC, "Green Imbalance", gic, ICP_BPS_SET_GIC, 0),
 	BPS_CTRL(HNR, "Noise Reduction", hnr, ICP_BPS_SET_HNR, 0),
+	BPS_CTRL(GIC_SCALE, "Green Imbalance Scale", gic_scale, ICP_BPS_SET_GIC_SCALE, 64),
 };
 
 struct icp_bps_plane {
