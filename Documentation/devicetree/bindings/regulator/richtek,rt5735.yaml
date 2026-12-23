@@ -24,6 +24,11 @@ properties:
   reg:
     maxItems: 1
 
+  regulator-allowed-modes:
+    description: 0 lets the converter skip pulses at light load, 1 forces PWM.
+    items:
+      enum: [0, 1]
+
 required:
   - compatible
   - reg
