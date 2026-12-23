@@ -345,6 +345,24 @@ static const struct snd_soc_dapm_widget sunfish_snd_widgets[] = {
 	SND_SOC_DAPM_REGULATOR_SUPPLY("vdd-mic2", 0, 0),
 };
 
+/*
+ * The DSP of the RT5514 delivers sound over SPI and not through the ADSP, so
+ * its link has no back end.
+ */
+static void sunfish_add_hotword_ops(struct snd_soc_card *card)
+{
+	struct snd_soc_dai_link *link;
+	int i;
+
+	for_each_card_prelinks(card, i, link) {
+		if (of_device_is_compatible(link->cpus->of_node, "realtek,rt5514p")) {
+			link->dynamic = 0;
+			link->nonatomic = 0;
+			link->capture_only = 1;
+		}
+	}
+}
+
 static int sunfish_snd_card_probe(struct snd_soc_card *card)
 {
 	return snd_soc_dapm_new_controls(snd_soc_card_to_dapm(card),
@@ -382,8 +400,10 @@ static int sm8250_platform_probe(struct platform_device *pdev)
 		card->driver_name = mdata->driver_name;
 		data->is_sunfish = mdata->is_sunfish;
 	}
-	if (data->is_sunfish)
+	if (data->is_sunfish) {
 		card->probe = sunfish_snd_card_probe;
+		sunfish_add_hotword_ops(card);
+	}
 	sm8250_add_be_ops(card);
 	return devm_snd_soc_register_card(dev, card);
 }
