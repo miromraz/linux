@@ -11,6 +11,7 @@
 #include <linux/completion.h>
 #include <linux/cleanup.h>
 #include <linux/cpu.h>
+#include <linux/cpuhotplug.h>
 #include <linux/cpufreq.h>
 #include <linux/cpuidle.h>
 #include <linux/debugfs.h>
@@ -154,7 +155,7 @@ static DEFINE_SPINLOCK(svs_lock);
 static int svs_mt6797_mode;
 module_param_named(mt6797, svs_mt6797_mode, int, 0444);
 MODULE_PARM_DESC(mt6797,
-		 "MT6797: 0 = off (default), 1 = only log the voltages of the detectors");
+		 "MT6797: 0 = off (default), 1 = only log the voltages of the detectors, 2 = use them for the CPUs and the CCI");
 
 #ifdef CONFIG_DEBUG_FS
 #define debug_fops_ro(name)						\
@@ -457,6 +458,11 @@ struct svs_fusemap {
  * @irq: interrupt of the svs banks
  * @thermal: thermal controller, if it shares the bank selection
  * @init01: runs init01 on all banks
+ * @big_cpus: CPUs of the cluster that loses its power when they are offline
+ * @big_bank: index of its bank
+ * @big_mode: modes of its bank while the cluster is off, else 0
+ * @cpuhp_state: CPU hotplug state, 0 if not used
+ * @suspended: set from suspend to resume
  */
 struct svs_platform {
 	void __iomem *base;
@@ -474,6 +480,11 @@ struct svs_platform {
 	int irq;
 	struct device *thermal;
 	int (*init01)(struct svs_platform *svsp);
+	struct cpumask big_cpus;
+	u16 big_bank;
+	u8 big_mode;
+	int cpuhp_state;
+	bool suspended;
 };
 
 struct svs_platform_data {
@@ -2001,11 +2012,30 @@ static int svs_mt6797_init01(struct svs_platform *svsp)
 	return svs_mode_available(svsp, SVSB_MODE_INIT01) ? 0 : -EIO;
 }
 
+static int svs_init02_bank(struct svs_platform *svsp, u32 idx)
+{
+	struct svs_bank *svsb = &svsp->banks[idx];
+	unsigned long flags, time_left;
+
+	reinit_completion(&svsb->init_completion);
+	svs_lock_banks(svsp, &flags);
+	svs_set_bank_phase(svsp, idx, SVSB_PHASE_INIT02);
+	svs_unlock_banks(svsp, &flags);
+
+	time_left = wait_for_completion_timeout(&svsb->init_completion,
+						msecs_to_jiffies(5000));
+	if (!time_left) {
+		dev_err(svsb->dev, "init02 completion timeout\n");
+		return -EBUSY;
+	}
+
+	return 0;
+}
+
 static int svs_init02(struct svs_platform *svsp)
 {
 	const struct svs_bank_pdata *bdata;
 	struct svs_bank *svsb;
-	unsigned long flags, time_left;
 	int ret;
 	u32 idx;
 
@@ -2018,18 +2048,9 @@ static int svs_init02(struct svs_platform *svsp)
 		if (!(svsb->mode_support & SVSB_MODE_INIT02))
 			continue;
 
-		reinit_completion(&svsb->init_completion);
-		svs_lock_banks(svsp, &flags);
-		svs_set_bank_phase(svsp, idx, SVSB_PHASE_INIT02);
-		svs_unlock_banks(svsp, &flags);
-
-		time_left = wait_for_completion_timeout(&svsb->init_completion,
-							msecs_to_jiffies(5000));
-		if (!time_left) {
-			dev_err(svsb->dev, "init02 completion timeout\n");
-			ret = -EBUSY;
+		ret = svs_init02_bank(svsp, idx);
+		if (ret)
 			goto out_of_init02;
-		}
 	}
 
 	/*
@@ -2082,6 +2103,58 @@ static void svs_mon_mode(struct svs_platform *svsp)
 	}
 }
 
+static struct svs_platform *svs_cpuhp_svsp;
+
+/*
+ * A cluster that is off gets no new voltages: give it back the defaults, with
+ * which it also comes up again. Suspend takes the CPUs offline too, but then
+ * svs_suspend() has already done that and the regulators are out of reach.
+ */
+static int svs_big_cpu_offline(unsigned int cpu)
+{
+	struct svs_platform *svsp = svs_cpuhp_svsp;
+	struct svs_bank *svsb = &svsp->banks[svsp->big_bank];
+	unsigned int other;
+
+	if (svsp->suspended || !cpumask_test_cpu(cpu, &svsp->big_cpus))
+		return 0;
+
+	for_each_cpu_and(other, &svsp->big_cpus, cpu_online_mask)
+		if (other != cpu)
+			return 0;
+
+	svs_bank_disable_and_restore_default_volts(svsp, svsb);
+	svsp->big_mode = svsb->mode_support;
+	svsb->mode_support = SVSB_MODE_ALL_DISABLE;
+
+	return 0;
+}
+
+static int svs_big_cpu_online(unsigned int cpu)
+{
+	struct svs_platform *svsp = svs_cpuhp_svsp;
+	struct svs_bank *svsb = &svsp->banks[svsp->big_bank];
+	unsigned long flags;
+
+	if (svsp->suspended || !svsp->big_mode ||
+	    !cpumask_test_cpu(cpu, &svsp->big_cpus))
+		return 0;
+
+	svsb->mode_support = svsp->big_mode;
+	svsp->big_mode = 0;
+
+	if (svs_init02_bank(svsp, svsp->big_bank)) {
+		svs_bank_disable_and_restore_default_volts(svsp, svsb);
+		svsb->mode_support = SVSB_MODE_ALL_DISABLE;
+	} else if (svsb->mode_support & SVSB_MODE_MON) {
+		svs_lock_banks(svsp, &flags);
+		svs_set_bank_phase(svsp, svsp->big_bank, SVSB_PHASE_MON);
+		svs_unlock_banks(svsp, &flags);
+	}
+
+	return 0;
+}
+
 static int svs_start(struct svs_platform *svsp)
 {
 	int ret;
@@ -2105,6 +2178,8 @@ static int svs_suspend(struct device *dev)
 	int ret;
 	u32 idx;
 
+	svsp->suspended = true;
+
 	for (idx = 0; idx < svsp->bank_max; idx++) {
 		struct svs_bank *svsb = &svsp->banks[idx];
 
@@ -2126,6 +2201,9 @@ static int svs_resume(struct device *dev)
 {
 	struct svs_platform *svsp = dev_get_drvdata(dev);
 	int ret;
+
+	/* All CPUs that suspend took offline are back by now */
+	svsp->suspended = false;
 
 	ret = clk_prepare_enable(svsp->main_clk);
 	if (ret) {
@@ -2758,7 +2836,13 @@ static int svs_mt6797_platform_probe(struct svs_platform *svsp)
 		struct svs_bank *svsb = &svsp->banks[idx];
 		struct cpufreq_policy *policy;
 
-		svsb->measure_only = true;
+		/*
+		 * The opp core sets the supply of the GPU only when it changes
+		 * the frequency. When the chip gets cold a higher voltage would
+		 * come too late, so leave the GPU alone.
+		 */
+		svsb->measure_only = svs_mt6797_mode < 2 ||
+				     svsb->pdata.sw_id == SVSB_SWID_GPU;
 
 		if (svsb->pdata.sw_id == SVSB_SWID_CCI ||
 		    svsb->pdata.sw_id == SVSB_SWID_GPU)
@@ -2767,6 +2851,10 @@ static int svs_mt6797_platform_probe(struct svs_platform *svsp)
 		/* cpufreq selects the opps of the speed bin, so wait for it */
 		policy = cpufreq_cpu_get(svsb->pdata.cpu_id);
 		if (policy) {
+			if (svsb->pdata.sw_id == SVSB_SWID_CPU_BIG) {
+				cpumask_copy(&svsp->big_cpus, policy->related_cpus);
+				svsp->big_bank = idx;
+			}
 			cpufreq_cpu_put(policy);
 			continue;
 		}
@@ -3523,6 +3611,17 @@ static const struct of_device_id svs_of_match[] = {
 };
 MODULE_DEVICE_TABLE(of, svs_of_match);
 
+static void svs_stop(struct svs_platform *svsp)
+{
+	u32 idx;
+
+	for (idx = 0; idx < svsp->bank_max; idx++)
+		svs_bank_disable_and_restore_default_volts(svsp,
+							   &svsp->banks[idx]);
+
+	devm_free_irq(svsp->dev, svsp->irq, svsp);
+}
+
 static int svs_probe(struct platform_device *pdev)
 {
 	struct svs_platform *svsp;
@@ -3609,16 +3708,36 @@ static int svs_probe(struct platform_device *pdev)
 		goto svs_probe_iounmap;
 	}
 
+	if (!cpumask_empty(&svsp->big_cpus)) {
+		svs_cpuhp_svsp = svsp;
+		ret = cpuhp_setup_state_nocalls(CPUHP_AP_ONLINE_DYN,
+						"soc/mediatek/svs:online",
+						svs_big_cpu_online,
+						svs_big_cpu_offline);
+		if (ret < 0) {
+			dev_err_probe(svsp->dev, ret, "no cpu hotplug state\n");
+			goto svs_probe_disable_banks;
+		}
+		svsp->cpuhp_state = ret;
+	}
+
 #ifdef CONFIG_DEBUG_FS
 	ret = svs_create_debug_cmds(svsp);
 	if (ret) {
 		dev_err_probe(svsp->dev, ret, "svs create debug cmds fail\n");
-		goto svs_probe_iounmap;
+		goto svs_probe_remove_cpuhp;
 	}
 #endif
 
 	return 0;
 
+#ifdef CONFIG_DEBUG_FS
+svs_probe_remove_cpuhp:
+	if (svsp->cpuhp_state)
+		cpuhp_remove_state_nocalls(svsp->cpuhp_state);
+#endif
+svs_probe_disable_banks:
+	svs_stop(svsp);
 svs_probe_iounmap:
 	iounmap(svsp->base);
 svs_probe_clk_disable:
@@ -3633,15 +3752,11 @@ svs_probe_free_efuse:
 static void svs_remove(struct platform_device *pdev)
 {
 	struct svs_platform *svsp = platform_get_drvdata(pdev);
-	u32 idx;
 
 	debugfs_lookup_and_remove("svs", NULL);
-
-	for (idx = 0; idx < svsp->bank_max; idx++)
-		svs_bank_disable_and_restore_default_volts(svsp,
-							   &svsp->banks[idx]);
-
-	devm_free_irq(svsp->dev, svsp->irq, svsp);
+	if (svsp->cpuhp_state)
+		cpuhp_remove_state_nocalls(svsp->cpuhp_state);
+	svs_stop(svsp);
 	iounmap(svsp->base);
 	clk_disable_unprepare(svsp->main_clk);
 	kfree(svsp->tefuse);
