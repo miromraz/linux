@@ -1627,6 +1627,8 @@
  * maximum-speed below caps enumeration at high speed.
  */
 &u3port0 {
+	/* As for u2port0, so that the PHY does not hold SSUSB_REF without MTU3. */
+	clocks = <&clk26m>;
 	status = "okay";
 };
 
