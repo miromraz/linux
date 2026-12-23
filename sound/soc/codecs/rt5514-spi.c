@@ -555,6 +555,13 @@ static const struct of_device_id rt5514_of_match[] = {
 };
 MODULE_DEVICE_TABLE(of, rt5514_of_match);
 
+static const struct spi_device_id rt5514_spi_id[] = {
+	{ "rt5514" },
+	{ "rt5514p" },
+	{ }
+};
+MODULE_DEVICE_TABLE(spi, rt5514_spi_id);
+
 static struct spi_driver rt5514_spi_driver = {
 	.driver = {
 		.name = "rt5514",
@@ -562,6 +569,7 @@ static struct spi_driver rt5514_spi_driver = {
 		.of_match_table = of_match_ptr(rt5514_of_match),
 	},
 	.probe = rt5514_spi_probe,
+	.id_table = rt5514_spi_id,
 };
 module_spi_driver(rt5514_spi_driver);
 
