@@ -2837,6 +2837,9 @@
 		reg = <0 0x14000000 0 0x1000>;
 		#clock-cells = <1>;
 		#reset-cells = <1>;
+		/* Threads 0 and 8 belong to MJC and MDP3. */
+		mboxes = <&gce 1 CMDQ_THR_PRIO_HIGHEST>,
+			 <&gce 2 CMDQ_THR_PRIO_HIGHEST>;
 		mediatek,gce-client-reg = <&gce SUBSYS_1400XXXX 0 0x1000>;
 	};
 
