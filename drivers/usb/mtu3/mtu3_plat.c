@@ -101,6 +101,14 @@ static int ssusb_phy_exit(struct ssusb_mtk *ssusb)
 	return 0;
 }
 
+void ssusb_phy_set_mode(struct ssusb_mtk *ssusb, enum phy_mode mode)
+{
+	int i;
+
+	for (i = 0; i < ssusb->num_phys; i++)
+		phy_set_mode(ssusb->phys[i], mode);
+}
+
 static int ssusb_phy_power_on(struct ssusb_mtk *ssusb)
 {
 	int i;
@@ -110,16 +118,22 @@ static int ssusb_phy_power_on(struct ssusb_mtk *ssusb)
 		ret = phy_power_on(ssusb->phys[i]);
 		if (ret)
 			goto power_off_phy;
-
-		/*
-		 * A peripheral-only port must present a B-device ID to its PHY.
-		 * On SoCs that cannot sense the ID pin (e.g. MT6797) the PHY
-		 * otherwise stays in host mode and the gadget never enumerates.
-		 * Host-only ports keep the ID handling they had before.
-		 */
-		if (ssusb->dr_mode == USB_DR_MODE_PERIPHERAL)
-			phy_set_mode(ssusb->phys[i], PHY_MODE_USB_DEVICE);
 	}
+
+	/*
+	 * A peripheral-only port must present a B-device ID to its PHY.
+	 * On SoCs that cannot sense the ID pin (e.g. MT6797) the PHY
+	 * otherwise stays in host mode and the gadget never enumerates.
+	 * A port with a role switch gets the ID of its current role.
+	 * Host-only ports keep the ID handling they had before.
+	 */
+	if (ssusb->dr_mode == USB_DR_MODE_PERIPHERAL)
+		ssusb_phy_set_mode(ssusb, PHY_MODE_USB_DEVICE);
+	else if (ssusb->dr_mode == USB_DR_MODE_OTG &&
+		 ssusb->otg_switch.role_sw_used)
+		ssusb_phy_set_mode(ssusb, ssusb->is_host ?
+				   PHY_MODE_USB_HOST : PHY_MODE_USB_DEVICE);
+
 	return 0;
 
 power_off_phy:
@@ -369,6 +383,14 @@ static int mtu3_probe(struct platform_device *pdev)
 
 	device_init_wakeup(dev, true);
 
+	if (IS_ENABLED(CONFIG_USB_MTU3_HOST))
+		ssusb->dr_mode = USB_DR_MODE_HOST;
+	else if (IS_ENABLED(CONFIG_USB_MTU3_GADGET))
+		ssusb->dr_mode = USB_DR_MODE_PERIPHERAL;
+
+	/* default as host */
+	ssusb->is_host = !(ssusb->dr_mode == USB_DR_MODE_PERIPHERAL);
+
 	ret = ssusb_rscs_init(ssusb);
 	if (ret)
 		goto comm_init_err;
@@ -390,14 +412,6 @@ static int mtu3_probe(struct platform_device *pdev)
 
 	ssusb_ip_sw_reset(ssusb);
 	ssusb_u3_drd_check(ssusb);
-
-	if (IS_ENABLED(CONFIG_USB_MTU3_HOST))
-		ssusb->dr_mode = USB_DR_MODE_HOST;
-	else if (IS_ENABLED(CONFIG_USB_MTU3_GADGET))
-		ssusb->dr_mode = USB_DR_MODE_PERIPHERAL;
-
-	/* default as host */
-	ssusb->is_host = !(ssusb->dr_mode == USB_DR_MODE_PERIPHERAL);
 
 	switch (ssusb->dr_mode) {
 	case USB_DR_MODE_PERIPHERAL:

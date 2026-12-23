@@ -153,6 +153,8 @@ static void ssusb_mode_sw_work(struct work_struct *work)
 	switch (desired_role) {
 	case USB_ROLE_HOST:
 		ssusb_set_force_mode(ssusb, MTU3_DR_FORCE_HOST);
+		if (otg_sx->role_sw_used)
+			ssusb_phy_set_mode(ssusb, PHY_MODE_USB_HOST);
 		mtu3_stop(mtu);
 		switch_port_to_host(ssusb);
 		ssusb_set_vbus(otg_sx, 1);
@@ -160,6 +162,8 @@ static void ssusb_mode_sw_work(struct work_struct *work)
 		break;
 	case USB_ROLE_DEVICE:
 		ssusb_set_force_mode(ssusb, MTU3_DR_FORCE_DEVICE);
+		if (otg_sx->role_sw_used)
+			ssusb_phy_set_mode(ssusb, PHY_MODE_USB_DEVICE);
 		ssusb->is_host = false;
 		ssusb_set_vbus(otg_sx, 0);
 		switch_port_to_device(ssusb);
