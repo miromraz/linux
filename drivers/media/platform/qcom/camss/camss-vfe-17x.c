@@ -23,6 +23,7 @@
 
 #include "camss.h"
 #include "camss-vfe.h"
+#include "camss-vfe-ife-pack.h"
 
 /* Experimental, fixed-mode uniform-Y histogram alongside PIX. */
 bool vfe170_bhist;
@@ -589,7 +590,8 @@ static void vfe_violation_read(struct vfe_device *vfe)
 
 /*
  * Titan 170 PIX path: CSID IPP -> CAMIF -> demux -> demosaic/WB -> linear
- * RGB LUT -> CST (BT.601 full range) -> MNDS -> crop/round/clamp -> FULL NV12
+ * RGB LUT -> CST (stock BT.601 full range) -> MNDS (isotropic) -> centre
+ * crop/round/clamp -> FULL NV12
  * on WM3 (Y) and WM4 (CbCr), completed through bus composite group 0.
  *
  * Register layout from the stock Titan 170 kernel (cam_vfe170.h,
@@ -610,13 +612,6 @@ static const struct vfe_pix_bayer vfe_pix_bayer[] = {
 	{ MEDIA_BUS_FMT_SGRBG10_1X10, CFG_PIXEL_PATTERN_GRGRGR, 0x9c, 0xca },
 	{ MEDIA_BUS_FMT_SBGGR10_1X10, CFG_PIXEL_PATTERN_BGBGBG, 0xca, 0x9c },
 	{ MEDIA_BUS_FMT_SGBRG10_1X10, CFG_PIXEL_PATTERN_GBGBGB, 0xac, 0xc9 },
-};
-
-/* BT.601 full range RGB -> YCbCr, Q10, CST input channel order G, B, R */
-static const s16 vfe_pix_cst[3][3] = {
-	{  601,  117,  306 },	/* Y */
-	{ -339,  512, -173 },	/* Cb */
-	{ -429,  -83,  512 },	/* Cr */
 };
 
 static const struct vfe_pix_bayer *vfe_pix_find_bayer(u32 code)
@@ -654,14 +649,15 @@ static void vfe_pix_scale(struct vfe_device *vfe, u32 base, u32 in_w, u32 in_h,
 	vfe_pix_scale_dir(vfe, base + SCALE_V, in_h, out_h);
 }
 
-/* 10-bit pipeline to 8-bit output, full output window */
-static void vfe_pix_out_rnd_clamp(struct vfe_device *vfe, u32 base, u32 width,
-				  u32 height, bool interleaved)
+/* 10-bit pipeline to 8-bit output, window of @width x @height at (@x, @y) */
+static void vfe_pix_out_rnd_clamp(struct vfe_device *vfe, u32 base, u32 x,
+				  u32 y, u32 width, u32 height,
+				  bool interleaved)
 {
 	writel_relaxed(OUT_CROP_EN | OUT_ROUND_EN | OUT_CLAMP_EN,
 		       vfe->base + base + OUT_CROP_RND_CLAMP_CFG);
-	writel_relaxed(height - 1, vfe->base + base + OUT_CROP_LINE_CFG);
-	writel_relaxed(width - 1, vfe->base + base + OUT_CROP_PIXEL_CFG);
+	writel_relaxed(vfe_pix_crop(y, height), vfe->base + base + OUT_CROP_LINE_CFG);
+	writel_relaxed(vfe_pix_crop(x, width), vfe->base + base + OUT_CROP_PIXEL_CFG);
 	writel_relaxed(255 << OUT_CLAMP_MAX_SHIFT, vfe->base + base + OUT_CLAMP_CFG);
 	writel_relaxed((interleaved ? OUT_ROUND_INTERLEAVED : 0) |
 		       OUT_ROUND_PATTERN(3) | OUT_ROUND_OFF_BITS(10 - 8),
@@ -881,6 +877,7 @@ static void vfe_pix_config(struct vfe_device *vfe, const struct vfe_pix_bayer *b
 			   u32 w, u32 h, u32 ow, u32 oh,
 			   const struct vfe_pix_params *params)
 {
+	u32 sw, sh, x, y;
 	unsigned int i;
 
 	/* clock gating off for bring-up, as the stock HAL does */
@@ -951,31 +948,33 @@ static void vfe_pix_config(struct vfe_device *vfe, const struct vfe_pix_bayer *b
 	writel_relaxed(0, vfe->base + VFE_RGB_LUT_CFG);
 	/* Single stripe, GBR row-major matrix; offsets are validated zero. */
 	for (i = 0; i < 9; i++)
-		writel_relaxed(params->ccm[i], vfe->base + 0x760 + 4 * i);
+		writel_relaxed(vfe_pix_ccm_word(params->ccm[i]),
+			       vfe->base + 0x760 + 4 * i);
 	for (i = 0; i < 3; i++)
 		writel_relaxed(0, vfe->base + 0x784 + 4 * i);
 	writel_relaxed(params->qfactor, vfe->base + 0x790);
 
 	for (i = 0; i < 3; i++) {
-		u32 ch = VFE_COLOR_XFORM_CH(i);
+		u32 ch = VFE_COLOR_XFORM_CH(i), cst[4];
 
-		writel_relaxed((vfe_pix_cst[i][0] & 0x1fff) |
-			       (vfe_pix_cst[i][1] & 0x1fff) << 16,
-			       vfe->base + ch + CST_COEFF_CFG_0);
-		writel_relaxed(vfe_pix_cst[i][2] & 0x1fff,
-			       vfe->base + ch + CST_COEFF_CFG_1);
-		/* chroma centred at 512 in the 10-bit domain */
-		writel_relaxed((i ? 512 : 0) << 16, vfe->base + ch + CST_OFFSET_CFG);
-		writel_relaxed(1023 << 16, vfe->base + ch + CST_CLAMP_CFG);
+		vfe_pix_cst_words(i, cst);
+		writel_relaxed(cst[0], vfe->base + ch + CST_COEFF_CFG_0);
+		writel_relaxed(cst[1], vfe->base + ch + CST_COEFF_CFG_1);
+		writel_relaxed(cst[2], vfe->base + ch + CST_OFFSET_CFG);
+		writel_relaxed(cst[3], vfe->base + ch + CST_CLAMP_CFG);
 	}
 
-	/* Single-stripe MN scale to the source pad, chroma 4:2:0 */
-	vfe_pix_scale(vfe, VFE_SCALE_VID_Y, w, h, ow, oh);
-	vfe_pix_scale(vfe, VFE_SCALE_VID_CBCR, w, h, ow / 2, oh / 2);
+	/*
+	 * Single-stripe MN scale covering the source pad at one ratio for both
+	 * directions, chroma 4:2:0; the output crop takes the centre.
+	 */
+	vfe_pix_scaled(w, h, ow, oh, &sw, &sh, &x, &y);
+	vfe_pix_scale(vfe, VFE_SCALE_VID_Y, w, h, sw, sh);
+	vfe_pix_scale(vfe, VFE_SCALE_VID_CBCR, w, h, sw / 2, sh / 2);
 
 	/* chroma is interleaved CbCr: ow samples per line, oh / 2 lines */
-	vfe_pix_out_rnd_clamp(vfe, VFE_FULL_OUT_Y, ow, oh, false);
-	vfe_pix_out_rnd_clamp(vfe, VFE_FULL_OUT_C, ow, oh / 2, true);
+	vfe_pix_out_rnd_clamp(vfe, VFE_FULL_OUT_Y, x, y, ow, oh, false);
+	vfe_pix_out_rnd_clamp(vfe, VFE_FULL_OUT_C, x, y / 2, ow, oh / 2, true);
 
 	writel_relaxed(LENS_EN_DEMUX | LENS_EN_DEMO |
 		       (params->mask & VFE_PARAMS_BPC ? LENS_EN_BPC : 0) |
@@ -1041,7 +1040,7 @@ static int vfe_pix_ds_geometry(u32 ow, u32 oh, struct vfe_pix_ds ds[2])
 }
 
 static void vfe_pix_ds_config(struct vfe_device *vfe, u32 ow, u32 oh,
-			      const struct vfe_pix_ds ds[2])
+			      u32 x, u32 y, const struct vfe_pix_ds ds[2])
 {
 	/* Stage inputs: the video output, then the DS4 output. */
 	const u32 in_w[2] = { ow, ds[0].w }, in_h[2] = { oh, ds[0].h };
@@ -1057,8 +1056,10 @@ static void vfe_pix_ds_config(struct vfe_device *vfe, u32 ow, u32 oh,
 		writel_relaxed(pace[n], vfe->base + VFE_DS_4TO1_CFG(n) + 12);
 		for (c = 0; c < 2; c++) {
 			base = VFE_DS_CROP(n, c);
-			writel_relaxed((in_h[n] >> c) - 1, vfe->base + base + DS_CROP_PRE_LINE);
-			writel_relaxed(in_w[n] - 1, vfe->base + base + DS_CROP_PRE_PIXEL);
+			writel_relaxed(vfe_pix_crop(n ? 0 : y >> c, in_h[n] >> c),
+				       vfe->base + base + DS_CROP_PRE_LINE);
+			writel_relaxed(vfe_pix_crop(n ? 0 : x, in_w[n]),
+				       vfe->base + base + DS_CROP_PRE_PIXEL);
 			writel_relaxed(OUT_CROP_EN | OUT_ROUND_EN | OUT_CLAMP_EN,
 				       vfe->base + base + DS_CROP_RND_CLAMP);
 			writel_relaxed((ds[n].h >> c) - 1, vfe->base + base + DS_CROP_LINE);
@@ -1721,6 +1722,7 @@ static int vfe_pix_enable(struct vfe_line *line)
 	u32 ow = src->width, oh = src->height;
 	u32 bpl = pix->plane_fmt[0].bytesperline;
 	struct vfe_bg_geometry bg = {};
+	u32 sw, sh, x, y;
 	unsigned long flags;
 	size_t size;
 	int ret;
@@ -1827,8 +1829,10 @@ static int vfe_pix_enable(struct vfe_line *line)
 	vfe_pix_diag_enable(vfe);
 	vfe_pix_wm_config(vfe, VFE_PIX_WM_Y, ow, oh, bpl);
 	vfe_pix_wm_config(vfe, VFE_PIX_WM_C, ow, oh / 2, bpl);
-	if (vfe170_ds)
-		vfe_pix_ds_config(vfe, ow, oh, ds);
+	if (vfe170_ds) {
+		vfe_pix_scaled(w, h, ow, oh, &sw, &sh, &x, &y);
+		vfe_pix_ds_config(vfe, ow, oh, x, y, ds);
+	}
 
 	vfe_pix_ring_start(vfe, img, &vfe_pix_image_ops, &output->pending_bufs,
 			   frame, size);
@@ -2065,7 +2069,8 @@ int vfe170_params_commit(struct vfe_line *line, const struct vfe_pix_params *con
 	}
 	if (config->mask & BIT(CAMSS_PARAMS_COLOR_CORRECT)) {
 		for (i = 0; i < 9; i++)
-			writel_relaxed(config->ccm[i], vfe->base + 0x760 + 4 * i);
+			writel_relaxed(vfe_pix_ccm_word(config->ccm[i]),
+				       vfe->base + 0x760 + 4 * i);
 		writel_relaxed(config->qfactor, vfe->base + 0x790);
 		color = readl_relaxed(vfe->base + VFE_MODULE_COLOR_EN);
 		color &= ~COLOR_EN_CCM;
