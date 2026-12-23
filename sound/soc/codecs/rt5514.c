@@ -7,6 +7,7 @@
  */
 
 #include <linux/acpi.h>
+#include <linux/cleanup.h>
 #include <linux/fs.h>
 #include <linux/module.h>
 #include <linux/moduleparam.h>
@@ -17,6 +18,7 @@
 #include <linux/i2c.h>
 #include <linux/platform_device.h>
 #include <linux/firmware.h>
+#include <linux/unaligned.h>
 #include <sound/core.h>
 #include <sound/pcm.h>
 #include <sound/pcm_params.h>
@@ -175,6 +177,32 @@ static void rt5514_enable_dsp_prepare(struct rt5514_priv *rt5514)
 	/* Reduce DSP power */
 	regmap_write(rt5514->i2c_regmap, 0x18001118, 0x00000001);
 }
+
+static const struct reg_sequence rt5514p_dsp_prepare[] = {
+	{0x18002004, 0x00808f81},
+	{0x18002008, 0x00770000},
+	/* LDO_I_limit */
+	{0x18002200, 0x00028704},
+	/* PIN config: DMIC, GPIO5 as GPIO */
+	{0x18002070, 0x00000140},
+	/* GPIO5 low: the SPI bus belongs to us and not to a sensor hub */
+	{0x18002074, 0x00c04000},
+	/* PLL3 = 1.3 MHz RC oscillator * 31 = 40 MHz */
+	{0x18002240, 0x0000001e},
+	/* PLL3 source=RCOSC, fsi=rt_clk */
+	{0x18002100, 0x0000000b},
+	/* DSP clk source = pll3, ENABLE DSP clk */
+	{0x18002f08, 0x00000005},
+	/* Reduce DSP power */
+	{0x18001118, 0x00000001},
+	/* Mono buffer */
+	{0x18002fcc, 0x00000001},
+	/* DFLL: reset, m/n, release */
+	{0x18002124, 0x00220012},
+	{0x18002110, 0x000104c4},
+	{0x18002124, 0x80220012},
+	{0x18002124, 0xc0220012},
+};
 
 static bool rt5514_volatile_register(struct device *dev, unsigned int reg)
 {
@@ -358,6 +386,123 @@ static int rt5514_calibration(struct rt5514_priv *rt5514, bool on)
 	return 0;
 }
 
+/* The SPI transfers are multiples of 8 bytes, a firmware file need not be */
+static int rt5514_dsp_write(u32 addr, const void *data, size_t size)
+{
+#if IS_ENABLED(CONFIG_SND_SOC_RT5514_SPI)
+	size_t len = round_up(size, 8);
+	u8 *buf __free(kfree) = kzalloc(len, GFP_KERNEL);
+
+	if (!buf)
+		return -ENOMEM;
+
+	memcpy(buf, data, size);
+	return rt5514_spi_burst_write(addr, buf, len);
+#else
+	return -EOPNOTSUPP;
+#endif
+}
+
+static int rt5514p_dsp_load(struct rt5514_priv *rt5514)
+{
+	static const char * const name[] = {
+		RT5514P_FIRMWARE1, RT5514P_FIRMWARE2,
+		RT5514P_FIRMWARE3, RT5514P_FIRMWARE4,
+	};
+	u32 addr[] = { 0x4fe00000, 0x4ff00000, 0x4fe98000, 0x4fea8000 };
+	struct device *dev = rt5514->component->dev;
+	int i, ret;
+
+	for (i = 0; i < ARRAY_SIZE(name); i++) {
+		const struct firmware *fw __free(firmware) = NULL;
+
+		ret = request_firmware(&fw, name[i], dev);
+		if (ret)
+			return ret;
+
+		ret = rt5514_dsp_write(addr[i], fw->data, fw->size);
+		if (ret)
+			return dev_err_probe(dev, ret, "Failed to load %s\n",
+					     name[i]);
+
+		/*
+		 * The program starts with the address of the hotword model.
+		 * If it is set, the music model follows the hotword model and
+		 * the DSP reads both addresses from there.
+		 */
+		if (i == 0 && fw->size >= 0x108) {
+			u32 model = get_unaligned_le32(fw->data);
+
+			if (model)
+				addr[2] = model;
+			else
+				addr[0] = 0;
+			dev_info(dev, "DSP firmware %u.%u.%u.%u\n",
+				 get_unaligned_le16(fw->data + 0x100),
+				 get_unaligned_le16(fw->data + 0x102),
+				 get_unaligned_le16(fw->data + 0x104),
+				 get_unaligned_le16(fw->data + 0x106));
+		} else if (i == 2 && addr[0]) {
+			__le32 models[2];
+
+			addr[3] = addr[2] + (fw->size / 8 + 1) * 8;
+			models[0] = cpu_to_le32(addr[2]);
+			models[1] = cpu_to_le32(addr[3]);
+			ret = rt5514_dsp_write(addr[0], models, sizeof(models));
+			if (ret)
+				return ret;
+		}
+	}
+
+	return 0;
+}
+
+static int rt5514p_dsp_enable(struct rt5514_priv *rt5514)
+{
+	struct device *dev = rt5514->component->dev;
+	unsigned int val;
+	int ret;
+
+	regmap_multi_reg_write(rt5514->i2c_regmap, rt5514p_i2c_patch,
+			       ARRAY_SIZE(rt5514p_i2c_patch));
+	ret = regmap_multi_reg_write(rt5514->i2c_regmap, rt5514p_dsp_prepare,
+				     ARRAY_SIZE(rt5514p_dsp_prepare));
+	if (ret)
+		return ret;
+
+	regmap_write(rt5514->i2c_regmap, RT5514P_DSP_WOV_TYPE,
+		     RT5514P_DSP_WOV_HOTWORD);
+
+	ret = rt5514p_dsp_load(rt5514);
+	if (ret)
+		return ret;
+
+	/* DSP clk = mux_out (40 MHz) */
+	regmap_write(rt5514->i2c_regmap, 0x18002f08, 0x0000000b);
+	/* DSP run */
+	regmap_write(rt5514->i2c_regmap, 0x18002f00, 0x00055148);
+	usleep_range(10000, 11000);
+	regmap_write(rt5514->i2c_regmap, RT5514P_DSP_FUNC, RT5514P_DSP_FUNC_WOV);
+	/* Filter reset. The running firmware clears the bit. */
+	regmap_write(rt5514->i2c_regmap, RT5514P_DSP_FILTER_RESET, 1);
+
+	ret = regmap_read_poll_timeout(rt5514->i2c_regmap,
+				       RT5514P_DSP_FILTER_RESET, val, !val,
+				       10000, 200000);
+	if (ret)
+		dev_err(dev, "The DSP does not run\n");
+
+	return ret;
+}
+
+static void rt5514p_dsp_disable(struct rt5514_priv *rt5514)
+{
+	regmap_multi_reg_write(rt5514->i2c_regmap, rt5514p_i2c_patch,
+			       ARRAY_SIZE(rt5514p_i2c_patch));
+	regcache_mark_dirty(rt5514->regmap);
+	regcache_sync(rt5514->regmap);
+}
+
 static int rt5514_dsp_voice_wake_up_put(struct snd_kcontrol *kcontrol,
 		struct snd_ctl_elem_value *ucontrol)
 {
@@ -369,6 +514,24 @@ static int rt5514_dsp_voice_wake_up_put(struct snd_kcontrol *kcontrol,
 
 	if (ucontrol->value.integer.value[0] == rt5514->dsp_enabled)
 		return 0;
+
+	if (rt5514->v_p) {
+		int ret = 0;
+
+		/* A recording needs the filters for itself */
+		if (snd_soc_dapm_get_bias_level(dapm) != SND_SOC_BIAS_OFF)
+			return -EBUSY;
+
+		if (ucontrol->value.integer.value[0])
+			ret = rt5514p_dsp_enable(rt5514);
+		if (ret || !ucontrol->value.integer.value[0])
+			rt5514p_dsp_disable(rt5514);
+		if (ret)
+			return ret;
+
+		rt5514->dsp_enabled = ucontrol->value.integer.value[0];
+		return 1;
+	}
 
 	if (snd_soc_dapm_get_bias_level(dapm) == SND_SOC_BIAS_OFF) {
 		rt5514->dsp_enabled = ucontrol->value.integer.value[0];
@@ -449,17 +612,8 @@ static int rt5514_dsp_voice_wake_up_put(struct snd_kcontrol *kcontrol,
 					0xe0220042);
 			}
 		} else {
-			const struct reg_sequence *patch;
-			int num;
-
-			if (rt5514->v_p) {
-				patch = rt5514p_i2c_patch;
-				num = ARRAY_SIZE(rt5514p_i2c_patch);
-			} else {
-				patch = rt5514_i2c_patch;
-				num = ARRAY_SIZE(rt5514_i2c_patch);
-			}
-			regmap_multi_reg_write(rt5514->i2c_regmap, patch, num);
+			regmap_multi_reg_write(rt5514->i2c_regmap,
+				rt5514_i2c_patch, ARRAY_SIZE(rt5514_i2c_patch));
 			regcache_mark_dirty(rt5514->regmap);
 			regcache_sync(rt5514->regmap);
 		}
