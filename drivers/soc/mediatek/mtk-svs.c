@@ -1568,6 +1568,7 @@ static irqreturn_t svs_isr(int irq, void *data)
 	struct svs_bank *svsb = NULL;
 	unsigned long flags;
 	u32 idx, int_sts, svs_en;
+	bool init_done;
 
 	for (idx = 0; idx < svsp->bank_max; idx++) {
 		svsb = &svsp->banks[idx];
@@ -1601,10 +1602,13 @@ static irqreturn_t svs_isr(int irq, void *data)
 		break;
 	}
 
+	/* Without a temperature the adjustment changes the phase */
+	init_done = svsb->phase == SVSB_PHASE_INIT01 ||
+		    svsb->phase == SVSB_PHASE_INIT02;
+
 	svs_adjust_pm_opp_volts(svsb);
 
-	if (svsb->phase == SVSB_PHASE_INIT01 ||
-	    svsb->phase == SVSB_PHASE_INIT02)
+	if (init_done)
 		complete(&svsb->init_completion);
 
 	return IRQ_HANDLED;
