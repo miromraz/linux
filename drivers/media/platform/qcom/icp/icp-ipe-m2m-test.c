@@ -32,20 +32,38 @@ static void ipe_m2m_asf_defaults(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, V4L2_CID_QCOM_ICP_IPE_ASF_PARAMS, V4L2_CID_USER_BASE + 0x1305);
 	KUNIT_EXPECT_EQ(test, V4L2_CID_QCOM_ICP_IPE_ASF_REGS, V4L2_CID_USER_BASE + 0x1306);
 	KUNIT_EXPECT_EQ(test, V4L2_CID_QCOM_ICP_IPE_ASF_LUT, V4L2_CID_USER_BASE + 0x1307);
-	KUNIT_EXPECT_EQ(test, stages->maximum, 0x7ff);
+	KUNIT_EXPECT_EQ(test, stages->maximum, 0xfff);
 	KUNIT_EXPECT_TRUE(test, ctx->iq.ccm_enable);
 	KUNIT_EXPECT_FALSE(test, ctx->iq.asf_enable);
 	KUNIT_EXPECT_EQ(test, ctx->iq.asf.params[ICP_IPE_ASF_EN], 1);
 	KUNIT_EXPECT_EQ(test, icp_ipe_iq_validate(&ctx->iq), 0);
 	KUNIT_EXPECT_EQ(test, ipe_m2m_find(ctx, V4L2_CID_QCOM_ICP_IPE_ASF_LUT)->elems,
 			ICP_IPE_ASF_LUT_ROWS * ICP_IPE_ASF_LUT_SIZE);
-	/* Bit 4 turns the stage on; bit 11 is not a stage and is masked off. */
+	/* Bit 4 turns the stage on; bit 12 is not a stage and is masked off. */
 	KUNIT_EXPECT_EQ(test, v4l2_ctrl_s_ctrl(stages, QCOM_ICP_IPE_STAGE_ASF), 0);
 	KUNIT_EXPECT_TRUE(test, ctx->iq.asf_enable);
 	KUNIT_EXPECT_FALSE(test, ctx->iq.ccm_enable);
-	KUNIT_EXPECT_EQ(test, v4l2_ctrl_s_ctrl(stages, BIT(11)), 0);
+	KUNIT_EXPECT_EQ(test, v4l2_ctrl_s_ctrl(stages, BIT(12)), 0);
 	KUNIT_EXPECT_EQ(test, v4l2_ctrl_g_ctrl(stages), 0);
 	KUNIT_EXPECT_FALSE(test, ctx->iq.asf_enable);
+	v4l2_ctrl_handler_free(&ctx->ctrls);
+}
+
+static void ipe_m2m_cac(struct kunit *test)
+{
+	struct icp_m2m_ctx *ctx = ipe_m2m_ctx(test);
+	struct v4l2_ctrl *cac = ipe_m2m_find(ctx, V4L2_CID_QCOM_ICP_IPE_CAC);
+	u32 words[] = { 10, 480, 10, 5 };
+
+	KUNIT_EXPECT_EQ(test, V4L2_CID_QCOM_ICP_IPE_CAC, V4L2_CID_USER_BASE + 0x131a);
+	KUNIT_EXPECT_EQ(test, v4l2_ctrl_s_ctrl_compound(cac, V4L2_CTRL_TYPE_U32, words), 0);
+	KUNIT_EXPECT_EQ(test, ctx->iq.cac.y_saturation, 480);
+	KUNIT_EXPECT_EQ(test, ctx->iq.cac.c_saturation, 5);
+	words[3] = 512;
+	KUNIT_EXPECT_EQ(test, v4l2_ctrl_s_ctrl_compound(cac, V4L2_CTRL_TYPE_U32, words), -ERANGE);
+	KUNIT_EXPECT_EQ(test, v4l2_ctrl_s_ctrl(ipe_m2m_find(ctx, V4L2_CID_QCOM_ICP_IPE_STAGES),
+					       QCOM_ICP_IPE_STAGE_CAC), 0);
+	KUNIT_EXPECT_TRUE(test, ctx->iq.cac_enable);
 	v4l2_ctrl_handler_free(&ctx->ctrls);
 }
 
@@ -743,6 +761,7 @@ static struct kunit_case ipe_m2m_test_cases[] = {
 	KUNIT_CASE(ipe_m2m_stock),
 	KUNIT_CASE(ipe_m2m_format_sizes),
 	KUNIT_CASE(ipe_m2m_asf_defaults),
+	KUNIT_CASE(ipe_m2m_cac),
 	KUNIT_CASE(ipe_m2m_asf_payloads),
 	KUNIT_CASE(ipe_m2m_ltm_payloads),
 	KUNIT_CASE(ipe_m2m_ltm_preserves_colour),
