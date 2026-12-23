@@ -54,6 +54,7 @@
 #include <linux/gpio/consumer.h>
 #include <linux/i2c.h>
 #include <linux/input.h>
+#include <linux/minmax.h>
 #include <linux/module.h>
 #include <linux/mutex.h>
 #include <linux/property.h>
@@ -520,9 +521,8 @@ static int drv2624_play(struct input_dev *input, void *data,
 	struct drv2624_data *h = input_get_drvdata(input);
 	u16 mag;
 
-	mag = effect->u.rumble.strong_magnitude;
-	if (!mag)
-		mag = effect->u.rumble.weak_magnitude;
+	mag = max(effect->u.rumble.strong_magnitude,
+		  effect->u.rumble.weak_magnitude);
 
 	h->magnitude = mag >> 9;	/* u16 → 0..0x7F RTP range */
 
