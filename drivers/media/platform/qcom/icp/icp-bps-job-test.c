@@ -121,6 +121,12 @@ static void icp_bps_reject_test(struct kunit *test)
 		p->demux.gain_go = 1024;				\
 		p->demux.gain_b = 1024;					\
 		memset16(&p->lsc.gain[0][0], 1024, 4 * 221);		\
+		p->pdpc.exp_ratio = 1024;				\
+		p->pdpc.exp_recip = 256;				\
+		p->pdpc.rg = 0x80;					\
+		p->pdpc.bg = 4096;					\
+		p->pdpc.gr = 4096;					\
+		p->pdpc.gb = 0x1ffff;					\
 		p->valid = (bit);					\
 		KUNIT_EXPECT_EQ(test, icp_bps_build(t, p, &a, &b), 0);	\
 		(spoil);						\
@@ -143,6 +149,12 @@ static void icp_bps_reject_test(struct kunit *test)
 	BPS_T_BAD(ICP_BPS_SET_ABF, p->abf.curve_offset[3] = 128);
 	BPS_T_BAD(ICP_BPS_SET_ABF, p->abf.noise[64] = 512);
 	BPS_T_BAD(ICP_BPS_SET_PDPC, p->pdpc.cross = 2);
+	BPS_T_BAD(ICP_BPS_SET_PDPC, p->pdpc.exp_ratio = 0);
+	BPS_T_BAD(ICP_BPS_SET_PDPC, p->pdpc.exp_recip = 0);
+	BPS_T_BAD(ICP_BPS_SET_PDPC, p->pdpc.rg = 0x7f);
+	BPS_T_BAD(ICP_BPS_SET_PDPC, p->pdpc.bg = 0x20000);
+	BPS_T_BAD(ICP_BPS_SET_PDPC, p->pdpc.gr = 0);
+	BPS_T_BAD(ICP_BPS_SET_PDPC, p->pdpc.gb = U32_MAX);
 	BPS_T_BAD(ICP_BPS_SET_GIC, p->gic.noise[64] = 2049);
 	BPS_T_BAD(ICP_BPS_SET_HNR, p->hnr.config[1] = BIT(10));
 	BPS_T_BAD(ICP_BPS_SET_HNR, p->hnr.snr[16] = 32);
@@ -156,6 +168,44 @@ static void icp_bps_reject_test(struct kunit *test)
 	a = icp_bps_t_addrs();
 	a.work_size = ICP_BPS_WORK_MAX + 1;
 	KUNIT_EXPECT_EQ(test, icp_bps_build(t, p, &a, &b), -ERANGE);
+}
+
+/*
+ * The per-shot ratios land at 0x1a6c and 0x1a78..0x1a84 and nowhere else in the
+ * 0x1a68 run. Synthetic values; stock3/4/6/7 are in the private golden blob.
+ */
+static void icp_bps_pdpc_ratio_test(struct kunit *test)
+{
+	struct icp_bps_template *t = kunit_kzalloc(test, sizeof(*t), GFP_KERNEL);
+	struct icp_bps_params *p = kunit_kzalloc(test, sizeof(*p), GFP_KERNEL);
+	struct icp_bps_buffers b = icp_bps_t_buffers(test);
+	struct icp_bps_addrs a = icp_bps_t_addrs();
+	/* two earlier register blocks and this one, two header words each */
+	const unsigned int hdr = 3 * 2;
+	const __le32 *cdm;
+	unsigned int i;
+
+	KUNIT_ASSERT_NOT_NULL(test, t);
+	KUNIT_ASSERT_NOT_NULL(test, p);
+	t->magic = cpu_to_le32(ICP_BPS_TEMPLATE_MAGIC);
+	t->version = cpu_to_le32(ICP_BPS_TEMPLATE_VERSION);
+	for (i = 0; i < ICP_BPS_REG_WORDS; i++)
+		t->regs[i] = cpu_to_le32(0xa5000000 + i);
+	p->pdpc = (struct icp_bps_pdpc){
+		.exp_ratio = 2048, .exp_recip = 128,
+		.rg = 2000, .bg = 2500, .gr = 8389, .gb = 0x1ffff,
+	};
+	p->valid = ICP_BPS_SET_PDPC;
+	KUNIT_ASSERT_EQ(test, icp_bps_build(t, p, &a, &b), 0);
+	cdm = b.cdm;
+	cdm += hdr;
+	KUNIT_EXPECT_EQ(test, le32_to_cpu(cdm[62]), 0xa5000000 + 62);
+	KUNIT_EXPECT_EQ(test, le32_to_cpu(cdm[63]), 2048U << 16 | 128);
+	KUNIT_EXPECT_EQ(test, le32_to_cpu(cdm[66]), 2000);
+	KUNIT_EXPECT_EQ(test, le32_to_cpu(cdm[67]), 2500);
+	KUNIT_EXPECT_EQ(test, le32_to_cpu(cdm[68]), 8389);
+	KUNIT_EXPECT_EQ(test, le32_to_cpu(cdm[69]), 0x1ffff);
+	KUNIT_EXPECT_EQ(test, le32_to_cpu(cdm[70]), 0xa5000000 + 70);
 }
 
 /* Poison what @valid must rewrite, so that a skipped word fails the compare. */
@@ -179,6 +229,8 @@ static void icp_bps_t_poison(struct icp_bps_template *t, u32 valid)
 		{ ICP_BPS_SET_ABF, BPS_REG_ABF, 42, BPS_DMI_ABF, 4 },
 		{ ICP_BPS_SET_PDPC, BPS_REG_PDPC, 2 },
 		{ ICP_BPS_SET_PDPC, BPS_REG_PDPC_2, 2 },
+		{ ICP_BPS_SET_PDPC, BPS_REG_PDPC_EXP, 1 },
+		{ ICP_BPS_SET_PDPC, BPS_REG_PDPC_WB, 4 },
 		{ ICP_BPS_SET_GIC, BPS_REG_GIC, 2, BPS_DMI_GIC, 1 },
 		{ ICP_BPS_SET_GIC, BPS_REG_GIC_PNR, 1 },
 		{ ICP_BPS_SET_HNR, BPS_REG_HNR, 19, BPS_DMI_HNR, 6 },
@@ -262,6 +314,7 @@ static void icp_bps_stock_test(struct kunit *test)
 static struct kunit_case icp_bps_job_cases[] = {
 	KUNIT_CASE(icp_bps_structure_test),
 	KUNIT_CASE(icp_bps_reject_test),
+	KUNIT_CASE(icp_bps_pdpc_ratio_test),
 	KUNIT_CASE(icp_bps_stock_test),
 	{}
 };
