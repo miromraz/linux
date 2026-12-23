@@ -4021,6 +4021,8 @@
 			iommus = <&apps_smmu 0x11c0 0x0>,
 				 <&apps_smmu 0x1240 0x0>;
 			memory-region = <&lrme_iova_low>, <&lrme_iova_high>;
+
+			status = "disabled";
 		};
 
 		camss: camss@ace0000 {
