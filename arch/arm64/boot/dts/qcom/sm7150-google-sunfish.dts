@@ -41,6 +41,7 @@
 		bluetooth0 = &bluetooth;
 		hsuart0 = &uart3;
 		serial0 = &uart8;
+		watchdog0 = &pm6150_wdt;
 		wifi0 = &wifi;
 	};
 
@@ -1709,7 +1710,7 @@
 
 &pm6150_pon {
 	/* Resets the phone when every CPU is stuck; the bark interrupt is not verified */
-	watchdog {
+	pm6150_wdt: watchdog {
 		compatible = "qcom,pm8916-wdt";
 		timeout-sec = <60>;
 	};
