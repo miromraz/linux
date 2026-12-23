@@ -90,6 +90,23 @@ properties:
   constant-charge-voltage-max-microvolt:
     description: maximum constant input voltage
 
+  charge-limit-celsius:
+    description: |
+      Ascending bounds of the battery temperature ranges in degree Celsius for
+      charge-limit-microamp. The battery must not be charged below the first
+      and at or above the last temperature.
+    minItems: 2
+
+  charge-limit-microvolt:
+    description:
+      Ascending upper bounds of the battery voltage ranges for
+      charge-limit-microamp.
+
+  charge-limit-microamp:
+    description:
+      Maximum charge current for each temperature range, and within it for each
+      voltage range. Zero means that the battery must not be charged.
+
   factory-internal-resistance-micro-ohms:
     description: battery factory internal resistance
 
@@ -145,6 +162,9 @@ properties:
 
 required:
   - compatible
+
+dependentRequired:
+  charge-limit-microamp: [ charge-limit-celsius, charge-limit-microvolt ]
 
 patternProperties:
   '^ocv-capacity-table-[0-9]+$':
