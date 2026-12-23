@@ -529,7 +529,7 @@ static void stmfts_parse_events(struct stmfts_data *sdata)
 
 		case STMFTS_EV_ERROR:
 			dev_warn(&sdata->client->dev,
-				 "error code: 0x%x%x%x%x%x%x",
+				 "error code: 0x%02x%02x%02x%02x%02x%02x\n",
 				 event[6], event[5], event[4],
 				 event[3], event[2], event[1]);
 			break;
@@ -627,7 +627,7 @@ static void stmfts5_parse_events(struct stmfts_data *sdata)
 
 		case STMFTS5_EV_ERROR:
 			dev_warn(&sdata->client->dev,
-				 "error code: 0x%x%x%x%x%x%x",
+				 "error code: 0x%02x%02x%02x%02x%02x%02x\n",
 				 event[6], event[5], event[4],
 				 event[3], event[2], event[1]);
 			if (stmfts5_reset_on_error(sdata, event[1]))
