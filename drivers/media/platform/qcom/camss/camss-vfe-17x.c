@@ -56,9 +56,10 @@ bool vfe170_rs;
 module_param_named(titan170_rs, vfe170_rs, bool, 0444);
 MODULE_PARM_DESC(titan170_rs, "Add row-sum statistics (WM17, 16x867) to titan170_3a");
 
-static bool vfe170_ds;
-module_param_named(titan170_ds, vfe170_ds, bool, 0444);
-MODULE_PARM_DESC(titan170_ds, "Append stock DS4/DS16 PD10 outputs to each PIX NV12 frame");
+/* Tells userspace a PIX format with room for DS4/DS16 gets them */
+static bool vfe170_ds_sizeimage = true;
+module_param_named(titan170_ds_sizeimage, vfe170_ds_sizeimage, bool, 0444);
+MODULE_PARM_DESC(titan170_ds_sizeimage, "DS4/DS16 follow NV12 when sizeimage has room for them (read only)");
 
 static bool vfe170_iq_readback;
 module_param_named(titan170_iq_readback, vfe170_iq_readback, bool, 0444);
@@ -1058,6 +1059,34 @@ static int vfe_pix_ds_geometry(u32 ow, u32 oh, struct vfe_pix_ds ds[2])
 	return ow % 16 || oh % 8 ? -EINVAL : 0;
 }
 
+/*
+ * vfe_pix_layout - What the write masters fill for this stream
+ *
+ * Stock acquires the IFE DS4/DS16 output ports per usecase, only when the
+ * pipeline links them to a consumer. A stream asks for them here by giving
+ * its format a sizeimage with room for both, page aligned, after NV12; any
+ * other stream gets NV12 alone. Returns the bytes of a frame; ds_offset[]
+ * stays 0 without DS.
+ */
+static size_t vfe_pix_layout(u32 ow, u32 oh, u32 bpl, u32 sizeimage,
+			     struct vfe_pix_ds ds[2], u32 ds_offset[2])
+{
+	size_t size = (size_t)bpl * oh * 3 / 2, ds4, ds16, end;
+
+	ds_offset[0] = 0;
+	ds_offset[1] = 0;
+	if (vfe_pix_ds_geometry(ow, oh, ds))
+		return size;
+	ds4 = ALIGN(size, PAGE_SIZE);
+	ds16 = ALIGN(ds4 + ds[0].stride * ds[0].lines, PAGE_SIZE);
+	end = ds16 + ds[1].stride * ds[1].lines;
+	if (end > sizeimage)
+		return size;
+	ds_offset[0] = ds4;
+	ds_offset[1] = ds16;
+	return end;
+}
+
 static void vfe_pix_ds_config(struct vfe_device *vfe, u32 ow, u32 oh,
 			      u32 x, u32 y, const struct vfe_pix_ds ds[2])
 {
@@ -1933,6 +1962,7 @@ static int vfe_pix_enable(struct vfe_line *line)
 	u32 sw, sh, x, y;
 	unsigned long flags;
 	size_t size;
+	bool use_ds;
 	int ret;
 
 	if ((vfe170_tlbg || vfe170_bf || vfe170_rs) && !vfe170_3a)
@@ -1956,20 +1986,8 @@ static int vfe_pix_enable(struct vfe_line *line)
 		return -EINVAL;
 	}
 
-	size = (size_t)bpl * oh * 3 / 2;
-	/* Optional PD10 pyramid after the NV12 planes, each page aligned. */
-	if (vfe170_ds) {
-		if (vfe_pix_ds_geometry(ow, oh, ds))
-			return -EINVAL;
-		ds_offset[0] = ALIGN(size, PAGE_SIZE);
-		ds_offset[1] = ALIGN(ds_offset[0] + ds[0].stride * ds[0].lines, PAGE_SIZE);
-		size = ds_offset[1] + ds[1].stride * ds[1].lines;
-		if (size > pix->plane_fmt[0].sizeimage) {
-			dev_err(vfe->camss->dev, "VFE%u PIX: DS needs sizeimage %zu\n",
-				vfe->id, size);
-			return -EINVAL;
-		}
-	}
+	size = vfe_pix_layout(ow, oh, bpl, pix->plane_fmt[0].sizeimage, ds, ds_offset);
+	use_ds = ds_offset[0];
 	ret = vfe_pix_ring_alloc(vfe, frame, size,
 				 line->video_out.direct ? VFE_PIX_DROP : 0);
 	if (ret)
@@ -1989,7 +2007,7 @@ static int vfe_pix_enable(struct vfe_line *line)
 	if (output->state > VFE_OUTPUT_RESERVED ||
 	    vfe->wm_output_map[VFE_PIX_WM_Y] != VFE_LINE_NONE ||
 	    vfe->wm_output_map[VFE_PIX_WM_C] != VFE_LINE_NONE ||
-	    (vfe170_ds && (vfe->wm_output_map[VFE_PIX_WM_DS(0)] != VFE_LINE_NONE ||
+	    (use_ds && (vfe->wm_output_map[VFE_PIX_WM_DS(0)] != VFE_LINE_NONE ||
 			   vfe->wm_output_map[VFE_PIX_WM_DS(1)] != VFE_LINE_NONE))) {
 		spin_unlock_irqrestore(&vfe->output_lock, flags);
 		dev_err(vfe->camss->dev, "VFE%u PIX: output busy\n", vfe->id);
@@ -2020,7 +2038,7 @@ static int vfe_pix_enable(struct vfe_line *line)
 	output->wm_idx[1] = VFE_PIX_WM_C;
 	vfe->wm_output_map[VFE_PIX_WM_Y] = line->id;
 	vfe->wm_output_map[VFE_PIX_WM_C] = line->id;
-	if (vfe170_ds) {
+	if (use_ds) {
 		output->wm_num = 4;
 		output->wm_idx[2] = VFE_PIX_WM_DS(0);
 		output->wm_idx[3] = VFE_PIX_WM_DS(1);
@@ -2038,7 +2056,7 @@ static int vfe_pix_enable(struct vfe_line *line)
 	vfe_pix_diag_enable(vfe);
 	vfe_pix_wm_config(vfe, VFE_PIX_WM_Y, ow, oh, bpl);
 	vfe_pix_wm_config(vfe, VFE_PIX_WM_C, ow, oh / 2, bpl);
-	if (vfe170_ds) {
+	if (use_ds) {
 		vfe_pix_scaled(w, h, ow, oh, &sw, &sh, &x, &y);
 		vfe_pix_ds_config(vfe, ow, oh, x, y, ds);
 	}
@@ -2099,12 +2117,12 @@ static int vfe_pix_enable(struct vfe_line *line)
 	 * composite done covers NV12 and the DS pyramid of a frame.
 	 */
 	writel_relaxed(BIT(VFE_PIX_WM_Y) | BIT(VFE_PIX_WM_C) |
-		       (vfe170_ds ? BIT(VFE_PIX_WM_DS(0)) | BIT(VFE_PIX_WM_DS(1)) : 0),
+		       (use_ds ? BIT(VFE_PIX_WM_DS(0)) | BIT(VFE_PIX_WM_DS(1)) : 0),
 		       vfe->base + VFE_BUS_COMP_MASK(VFE_PIX_COMP_GRP));
 	wmb();
 	writel_relaxed(WM_CFG_LINE_MODE_EN, vfe->base + VFE_BUS_WM_CFG(VFE_PIX_WM_Y));
 	writel_relaxed(WM_CFG_LINE_MODE_EN, vfe->base + VFE_BUS_WM_CFG(VFE_PIX_WM_C));
-	if (vfe170_ds) {
+	if (use_ds) {
 		writel_relaxed(WM_CFG_LINE_MODE_EN, vfe->base + VFE_BUS_WM_CFG(VFE_PIX_WM_DS(0)));
 		writel_relaxed(WM_CFG_LINE_MODE_EN, vfe->base + VFE_BUS_WM_CFG(VFE_PIX_WM_DS(1)));
 	}
