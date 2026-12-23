@@ -551,7 +551,12 @@ venc_encoder_cmd(struct file *file, void *fh, struct v4l2_encoder_cmd *cmd)
 		fdata.flags |= HFI_BUFFERFLAG_EOS;
 		fdata.device_addr = 0xdeadb000;
 
+		ret = venc_pm_get(inst);
+		if (ret)
+			goto unlock;
+
 		ret = hfi_session_process_buf(inst, &fdata);
+		venc_pm_put(inst, true);
 
 		inst->enc_state = VENUS_ENC_STATE_DRAIN;
 	} else if (cmd->cmd == V4L2_ENC_CMD_START) {
@@ -601,7 +606,7 @@ static const struct v4l2_ioctl_ops venc_ioctl_ops = {
 	.vidioc_encoder_cmd = venc_encoder_cmd,
 };
 
-static int venc_pm_get(struct venus_inst *inst)
+int venc_pm_get(struct venus_inst *inst)
 {
 	struct venus_core *core = inst->core;
 	struct device *dev = core->dev_enc;
@@ -614,7 +619,7 @@ static int venc_pm_get(struct venus_inst *inst)
 	return ret < 0 ? ret : 0;
 }
 
-static int venc_pm_put(struct venus_inst *inst, bool autosuspend)
+int venc_pm_put(struct venus_inst *inst, bool autosuspend)
 {
 	struct venus_core *core = inst->core;
 	struct device *dev = core->dev_enc;
@@ -1500,6 +1505,19 @@ unlock:
 		venc_pm_put(inst, true);
 }
 
+static void venc_stop_streaming(struct vb2_queue *q)
+{
+	struct venus_inst *inst = vb2_get_drv_priv(q);
+	int pm_ret;
+
+	pm_ret = venc_pm_get(inst);
+
+	venus_helper_vb2_stop_streaming(q);
+
+	if (!pm_ret)
+		venc_pm_put(inst, true);
+}
+
 static const struct vb2_ops venc_vb2_ops = {
 	.queue_setup = venc_queue_setup,
 	.buf_init = venc_buf_init,
@@ -1507,7 +1525,7 @@ static const struct vb2_ops venc_vb2_ops = {
 	.buf_prepare = venus_helper_vb2_buf_prepare,
 	.buf_finish = venc_vb2_buf_finish,
 	.start_streaming = venc_start_streaming,
-	.stop_streaming = venus_helper_vb2_stop_streaming,
+	.stop_streaming = venc_stop_streaming,
 	.buf_queue = venc_vb2_buf_queue,
 };
 
