@@ -248,9 +248,10 @@ struct mt6797_isp_aao {
  * @reserved: not written by the driver
  * @aao: the AE/AWB statistics
  * @pad: unused
- * @flko: per window and line, the 16-bit sum of the window's pixels on that
- *	line; window w (row-major over the 3 x 3 grid) starts at
- *	flko[w * flk_h]. Only the first 9 * @flk_h entries are written.
+ * @flko: per line and window, the 16-bit sum of the window's pixels on that
+ *	line, in raster order: line l of the window in row r and column c of
+ *	the 3 x 3 grid is flko[(r * flk_h + l) * 3 + c]. Only the first
+ *	9 * @flk_h entries are written.
  *
  * The window geometry follows the input frame size.
  */
