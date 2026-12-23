@@ -1,0 +1,59 @@
+# SPDX-License-Identifier: GPL-2.0-only OR BSD-2-Clause
+%YAML 1.2
+---
+$id: http://devicetree.org/schemas/misc/google,citadel.yaml#
+$schema: http://devicetree.org/meta-schemas/core.yaml#
+
+title: Google Titan M security chip
+
+maintainers:
+  - Miroslav Mraz <mraz.miro@seznam.cz>
+
+description:
+  Security chip of the Google Pixel 3 to 5a phones, codename Citadel. It
+  stores the verified boot state and holds keys for the lock screen and the
+  key store. The host talks to it over SPI in mode 0.
+
+allOf:
+  - $ref: /schemas/spi/spi-peripheral-props.yaml#
+
+properties:
+  compatible:
+    const: google,citadel
+
+  reg:
+    maxItems: 1
+
+  interrupts:
+    maxItems: 1
+    description: Raised by the chip when a request has finished.
+
+  reset-gpios:
+    maxItems: 1
+    description: Resets the chip while active.
+
+required:
+  - compatible
+  - reg
+  - reset-gpios
+
+unevaluatedProperties: false
+
+examples:
+  - |
+    #include <dt-bindings/gpio/gpio.h>
+    #include <dt-bindings/interrupt-controller/irq.h>
+
+    spi {
+        #address-cells = <1>;
+        #size-cells = <0>;
+
+        security-chip@0 {
+            compatible = "google,citadel";
+            reg = <0>;
+            spi-max-frequency = <1200000>;
+            interrupts-extended = <&tlmm 4 IRQ_TYPE_EDGE_RISING>;
+            reset-gpios = <&tlmm 25 GPIO_ACTIVE_HIGH>;
+        };
+    };
+...
