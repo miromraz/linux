@@ -482,14 +482,20 @@ static int icp_ipe_gra_validate(const struct qcom_icp_ipe_gra *gra)
 	return gra->dither_c > 1 || gra->dither_y > 1 || gra->strength > 255 ? -ERANGE : 0;
 }
 
+static int icp_ipe_cac_validate(const struct qcom_icp_ipe_cac *cac)
+{
+	return cac->y_spot > 63 || cac->y_saturation > 1023 ||
+	       cac->c_spot > 1023 || cac->c_saturation > 511 ? -ERANGE : 0;
+}
+
 bool icp_ipe_iq_active(const struct icp_ipe_iq *iq)
 {
 	return iq && (iq->ccm_enable || iq->cst_enable || iq->glut_enable || iq->cv_enable ||
 		      iq->asf_enable || iq->anr_enable || iq->ltm_enable || iq->tf_enable ||
-		      iq->tdl_enable || iq->cs_enable || iq->gra_enable);
+		      iq->tdl_enable || iq->cs_enable || iq->gra_enable || iq->cac_enable);
 }
 
-/* The modules that change the stripes (ASF layers, ANR), for icp_ipe_stripe_generate(). */
+/* The modules that change the stripes (ASF layers, ANR, CAC), for icp_ipe_stripe_generate(). */
 u32 icp_ipe_iq_stripe_asf(const struct icp_ipe_iq *iq)
 {
 	u32 flags = 0;
@@ -506,6 +512,8 @@ u32 icp_ipe_iq_stripe_asf(const struct icp_ipe_iq *iq)
 	 */
 	if (iq->ltm_enable && iq->ltm.params[ICP_IPE_LTM_IP_EN])
 		flags |= ICP_IPE_STRIPE_LTM;
+	if (iq->cac_enable)
+		flags |= ICP_IPE_STRIPE_CAC;
 	if (!iq->asf_enable)
 		return flags;
 	if (iq->asf.params[ICP_IPE_ASF_LAYER_1_EN])
@@ -684,6 +692,8 @@ int icp_ipe_iq_validate(const struct icp_ipe_iq *iq)
 		ret = icp_ipe_cs_validate(&iq->cs);
 	if (!ret && iq->gra_enable)
 		ret = icp_ipe_gra_validate(&iq->gra);
+	if (!ret && iq->cac_enable)
+		ret = icp_ipe_cac_validate(&iq->cac);
 	if (!ret)
 		ret = icp_ipe_ica_validate(iq->ica1);
 	return ret;
@@ -729,6 +739,15 @@ static void icp_ipe_tf_build(__le32 *p, const struct icp_ipe_tf *tf)
 	p = icp_ipe_reg_cont(p, ICP_IPE_TF_REG_BASE, ICP_IPE_TF_REGS);
 	for (i = 0; i < ICP_IPE_TF_REGS; i++)
 		*p++ = cpu_to_le32(tf->reg[i]);
+}
+
+/* Chromatic aberration correction registers at 0x5268: luma and chroma thresholds. */
+static __le32 *icp_ipe_cac_build(__le32 *p, const struct qcom_icp_ipe_cac *cac)
+{
+	p = icp_ipe_reg_cont(p, 0x5268, 2);
+	*p++ = cpu_to_le32(cac->y_spot | (cac->y_saturation << 16));
+	*p++ = cpu_to_le32(cac->c_spot | (cac->c_saturation << 16));
+	return p;
 }
 
 /* Colour transform registers at 0x5a68: per channel two coefficient words, offsets, clamp. */
@@ -962,6 +981,8 @@ static void icp_ipe_iq_program_build(struct icp_ipe_iq_program *program, u64 iov
 
 	memset(program, 0, sizeof(*program));
 	p = program->pre;
+	if (iq->cac_enable)
+		p = icp_ipe_cac_build(p, &iq->cac);
 	if (iq->cst_enable)
 		p = icp_ipe_cst_build(p, &iq->cst);
 	*pre_bytes = (p - program->pre) * sizeof(*p);
@@ -1237,10 +1258,11 @@ static int icp_ipe_video_preflight(const struct icp_ipe_config *config,
 	unsigned int i, j;
 	int ret;
 
-	/* The template's modules; grain is off in the stock preview. */
+	/* The template's modules; grain is off in the stock preview, the stripes are without CAC. */
 	if (!iq->cst_enable || !iq->ccm_enable || !iq->anr_enable || !iq->ltm_enable ||
 	    !iq->tf_enable || !iq->tf_dc[0].params[0] || !iq->tf_dc[1].params[0] ||
-	    !iq->anr_dc[0].params[0] || !iq->anr_dc[1].params[0] || iq->gra_enable)
+	    !iq->anr_dc[0].params[0] || !iq->anr_dc[1].params[0] || iq->gra_enable ||
+	    iq->cac_enable)
 		return -EINVAL;
 	for (i = 0; i < ARRAY_SIZE(all); i++) {
 		ret = icp_ipe_buffer_validate(all[i].buffer, all[i].minimum, all[i].alignment,
@@ -1440,6 +1462,10 @@ static void icp_ipe_iq_init(struct icp_ipe_iq_settings *iq,
 	} else if (tf_first) {
 		memset(&iq->ica[1].zoom, 0, sizeof(iq->ica[1].zoom));
 	}
+	/* As the original with the correction on; the firmware reads the first word. */
+	if (active && stages->cac_enable)
+		for (i = 0; i < ARRAY_SIZE(iq->cac_enable); i++)
+			iq->cac_enable[i] = cpu_to_le32(1);
 	iq->color_transform_enable = cpu_to_le32(active && stages->cst_enable);
 	iq->color_correct_enable = cpu_to_le32(active && stages->ccm_enable);
 	iq->gamma_enable = cpu_to_le32(active && stages->glut_enable);
