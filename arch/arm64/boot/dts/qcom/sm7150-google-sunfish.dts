@@ -112,6 +112,11 @@
 		 * before it is trusted.
 		 */
 		constant-charge-current-max-microamp = <1500000>;
+		/*
+		 * Google's last sunfish kernel limits the LSN pack to 3.95 V
+		 * because of an overheating risk. This phone has that pack.
+		 */
+		constant-charge-voltage-max-microvolt = <3950000>;
 		voltage-min-design-microvolt = <3300000>;
 		voltage-max-design-microvolt = <4450000>;
 		charge-full-design-microamp-hours = <3080000>;
