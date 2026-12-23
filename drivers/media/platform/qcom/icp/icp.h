@@ -16,6 +16,8 @@ struct icp_ipe_process_status {
 	bool frame_completed;
 	bool dma_retained;
 	bool dma_uncertain;
+	/* The provider is at fault: no frame can succeed until all sessions are closed. */
+	bool provider_failed;
 };
 
 /*
