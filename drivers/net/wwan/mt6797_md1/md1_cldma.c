@@ -64,6 +64,7 @@
 #define CLDMA_L3RISAR1			0x474
 #define CLDMA_L3RIMCR0			0x480
 #define CLDMA_L3RIMCR1			0x484
+#define CLDMA_IP_BUSY			0x4b4
 
 #define CLDMA_INT_DONE			GENMASK(7, 0)
 #define CLDMA_INT_ERROR			GENMASK(23, 16)
@@ -213,6 +214,8 @@ static int cldma_poll(struct napi_struct *napi, int budget)
 	/* Acknowledge first: what completes from here on interrupts again. */
 	writel(tx, c->pdn + CLDMA_L2TISAR0);
 	writel(rx, c->pdn + CLDMA_L2RISAR0);
+	/* This keeps the wake-up request to the SPM up until it is cleared. */
+	writel(readl(c->pdn + CLDMA_IP_BUSY), c->pdn + CLDMA_IP_BUSY);
 	if ((tx | rx) & CLDMA_INT_ERROR)
 		dev_err_ratelimited(c->dev, "CLDMA error: tx %#x %#x %#x, rx %#x %#x %#x\n",
 				    tx, readl(c->pdn + CLDMA_L3TISAR0),
