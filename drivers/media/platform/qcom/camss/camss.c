@@ -6192,6 +6192,11 @@ module_param_named(titan170_pix, camss_titan170_pix, bool, 0444);
 MODULE_PARM_DESC(titan170_pix,
 		 "Experimental: route the full CSID IPP into the Titan 170 VFE pixel pipeline (SC7180 family)");
 
+bool camss_titan170_pix_direct;
+module_param_named(titan170_pix_direct, camss_titan170_pix_direct, bool, 0444);
+MODULE_PARM_DESC(titan170_pix_direct,
+		 "PIX writes frames into the vb2 buffers (MMAP, DMA-BUF export and import) instead of CPU-copying them from driver frames");
+
 static int camss_icc_set(struct camss *camss, bool on)
 {
 	const struct resources_icc *icc_res = camss->res->icc_res;

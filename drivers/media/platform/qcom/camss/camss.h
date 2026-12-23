@@ -169,6 +169,7 @@ struct parent_dev_ops {
 };
 
 extern bool camss_titan170_pix;
+extern bool camss_titan170_pix_direct;
 
 void camss_add_clock_margin(u64 *rate);
 int camss_enable_clocks(int nclocks, struct camss_clock *clock,

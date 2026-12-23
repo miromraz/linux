@@ -7,6 +7,7 @@
  * Copyright (C) 2020-2021 Linaro Ltd.
  */
 
+#include <linux/dma-buf.h>
 #include <linux/dma-mapping.h>
 #include <linux/interrupt.h>
 #include <linux/io.h>
@@ -1350,13 +1351,27 @@ static void vfe_bhist_config(struct vfe_device *vfe, u32 w, u32 h,
 
 }
 
-/* A free staging frame for the hardware, else the drop frame. Locked. */
+/*
+ * A free staging frame for the hardware, else the drop frame. A direct ring
+ * puts the oldest queued vb2 buffer in the slot. Locked.
+ */
 static u8 vfe_pix_take_frame(struct vfe_pix_ring *ring)
 {
 	unsigned long idx = find_first_bit(&ring->free, VFE_PIX_STAGING_NUM);
 
 	if (idx >= VFE_PIX_STAGING_NUM)
 		return VFE_PIX_DROP;
+
+	if (!ring->ops->copy) {
+		struct camss_buffer *buf =
+			list_first_entry_or_null(ring->bufs, struct camss_buffer, queue);
+
+		if (!buf)
+			return VFE_PIX_DROP;
+		list_del(&buf->queue);
+		ring->frame[idx].buf = buf;
+		ring->frame[idx].dma = buf->addr[0];
+	}
 
 	clear_bit(idx, &ring->free);
 	return idx;
@@ -1405,6 +1420,44 @@ static LIST_HEAD(vfe_pix_quarantine_list);
 static DEFINE_MUTEX(vfe_pix_quarantine_lock);
 
 /*
+ * Keep a vb2 buffer the hardware may still write to: a DMA-BUF reference that
+ * is never dropped. For MMAP it also keeps the device mapping. An imported
+ * buffer is unmapped by vb2, so a late write can only fault in the SMMU or hit
+ * a later camss mapping; its pages are not reused.
+ */
+static void vfe_pix_pin_buf(struct camss_buffer *buf)
+{
+	struct vb2_buffer *vb = &buf->vb.vb2_buf;
+
+	if (vb->planes[0].dbuf)
+		get_dma_buf(vb->planes[0].dbuf);
+	else
+		WARN_ON(IS_ERR_OR_NULL(vb->vb2_queue->mem_ops->get_dmabuf(vb,
+						vb->planes[0].mem_priv, O_RDWR)));
+}
+
+/* Put a direct ring's buffers back on its queue, for the vb2 flush to return */
+static void vfe_pix_release_bufs(struct vfe_device *vfe, struct vfe_pix_ring *ring,
+				 bool quarantine)
+{
+	unsigned long flags;
+	unsigned int i;
+
+	for (i = 0; i < VFE_PIX_STAGING_NUM; i++) {
+		struct camss_buffer *buf = ring->frame[i].buf;
+
+		if (!buf)
+			continue;
+		ring->frame[i].buf = NULL;
+		if (quarantine)
+			vfe_pix_pin_buf(buf);
+		spin_lock_irqsave(&vfe->output_lock, flags);
+		list_add_tail(&buf->queue, ring->bufs);
+		spin_unlock_irqrestore(&vfe->output_lock, flags);
+	}
+}
+
+/*
  * vfe_pix_release_frames - Free a ring's DMA frames, or retain them for good
  * @quarantine: the bus was not confirmed idle; the hardware may still
  *              write to any of them, so none may ever be reused or freed
@@ -1417,6 +1470,8 @@ static void vfe_pix_release_frames(struct vfe_device *vfe, struct vfe_pix_ring *
 	struct vfe_pix_quarantine *q;
 	unsigned int i;
 
+	if (ring->ops && !ring->ops->copy)
+		vfe_pix_release_bufs(vfe, ring, quarantine);
 	ring->ops = NULL;
 
 	if (!quarantine) {
@@ -1477,6 +1532,12 @@ static const struct vfe_pix_ring_ops vfe_pix_image_ops = {
 	.copy = vfe_pix_copy,
 };
 
+/* titan170_pix_direct: the frames are the vb2 buffers, nothing to copy */
+static const struct vfe_pix_ring_ops vfe_pix_direct_ops = {
+	.queue_addr = vfe_pix_queue_addr,
+	.stop = vfe_pix_image_stop,
+};
+
 static void vfe_pix_frame_to_cpu(struct vfe_device *vfe, size_t size,
 			       struct vfe_pix_frame *f)
 {
@@ -1521,7 +1582,7 @@ static void vfe_pix_return_buf(struct camss_buffer *buf, enum vb2_buffer_state s
  *
  * Each frame goes to the ring's oldest queued vb2 buffer, or is dropped if
  * none is queued. Only then does the staging frame become available to the
- * hardware again.
+ * hardware again. A direct ring's frame already is its vb2 buffer.
  */
 static void vfe_pix_copy_work(struct work_struct *work)
 {
@@ -1531,6 +1592,7 @@ static void vfe_pix_copy_work(struct work_struct *work)
 	struct camss_buffer *buf;
 	struct vfe_pix_frame *f;
 	bool stats = ring->ops == &vfe_bhist_ops;
+	bool direct;
 	unsigned long flags;
 	u8 idx;
 	int ret;
@@ -1543,19 +1605,29 @@ static void vfe_pix_copy_work(struct work_struct *work)
 		}
 		idx = ring->ready[0];
 		memmove(&ring->ready[0], &ring->ready[1], --ring->nready);
-		buf = !stats || ring->line->stats.streaming ?
-			list_first_entry_or_null(ring->bufs, struct camss_buffer, queue) : NULL;
-		if (buf) {
-			list_del(&buf->queue);
-			if (stats)
-				atomic_inc(&ring->line->stats.copying);
+		f = &ring->frame[idx];
+		direct = !ring->ops->copy;
+		if (direct) {
+			buf = f->buf;
+			f->buf = NULL;
+		} else {
+			buf = !stats || ring->line->stats.streaming ?
+				list_first_entry_or_null(ring->bufs, struct camss_buffer,
+							 queue) : NULL;
+			if (buf) {
+				list_del(&buf->queue);
+				if (stats)
+					atomic_inc(&ring->line->stats.copying);
+			}
 		}
 		spin_unlock_irqrestore(&vfe->output_lock, flags);
 
-		f = &ring->frame[idx];
 		if (buf) {
-			vfe_pix_frame_to_cpu(vfe, ring->size, f);
-			ret = ring->ops->copy(vfe, ring, f, buf);
+			ret = 0;
+			if (!direct) {
+				vfe_pix_frame_to_cpu(vfe, ring->size, f);
+				ret = ring->ops->copy(vfe, ring, f, buf);
+			}
 			buf->vb.vb2_buf.timestamp = f->token.timestamp;
 			buf->vb.sequence = f->token.sequence;
 			vfe_pix_return_buf(buf, ret || f->error ? VB2_BUF_STATE_ERROR :
@@ -1568,7 +1640,9 @@ static void vfe_pix_copy_work(struct work_struct *work)
 					    vfe->id, f->token.sequence);
 		}
 
-		vfe_pix_frame_to_device(vfe, ring->size, f);
+		/* vb2 syncs a direct ring's buffers */
+		if (!direct)
+			vfe_pix_frame_to_device(vfe, ring->size, f);
 
 		spin_lock_irqsave(&vfe->output_lock, flags);
 		set_bit(idx, &ring->free);
@@ -1591,16 +1665,17 @@ static void vfe_pix_frames_free(struct vfe_device *vfe, struct vfe_pix_frame *fr
 /*
  * vfe_pix_ring_alloc - Allocate a ring's staging frames and drop frame
  * @frame: VFE_PIX_STAGING_NUM + 1 zeroed entries
+ * @first: first entry to allocate, VFE_PIX_DROP for a direct ring
  *
  * Each frame is handed to the device before any address is published. On
  * failure nothing stays allocated.
  */
 static int vfe_pix_ring_alloc(struct vfe_device *vfe, struct vfe_pix_frame *frame,
-			      size_t size)
+			      size_t size, unsigned int first)
 {
 	unsigned int i;
 
-	for (i = 0; i < VFE_PIX_STAGING_NUM + 1; i++) {
+	for (i = first; i < VFE_PIX_STAGING_NUM + 1; i++) {
 		frame[i].cpu = vfe_pix_frame_alloc(vfe, size, &frame[i].dma);
 		if (!frame[i].cpu) {
 			vfe_pix_frames_free(vfe, frame, size);
@@ -1762,13 +1837,14 @@ static int vfe_pix_enable(struct vfe_line *line)
 			return -EINVAL;
 		}
 	}
-	ret = vfe_pix_ring_alloc(vfe, frame, size);
+	ret = vfe_pix_ring_alloc(vfe, frame, size,
+				 line->video_out.direct ? VFE_PIX_DROP : 0);
 	if (ret)
 		return ret;
 
 
 	if (vfe170_bhist) {
-		ret = vfe_pix_ring_alloc(vfe, stats_frame, vfe_stats_dma_size());
+		ret = vfe_pix_ring_alloc(vfe, stats_frame, vfe_stats_dma_size(), 0);
 		if (ret) {
 			vfe_pix_frames_free(vfe, frame, size);
 			return ret;
@@ -1834,8 +1910,9 @@ static int vfe_pix_enable(struct vfe_line *line)
 		vfe_pix_ds_config(vfe, ow, oh, x, y, ds);
 	}
 
-	vfe_pix_ring_start(vfe, img, &vfe_pix_image_ops, &output->pending_bufs,
-			   frame, size);
+	vfe_pix_ring_start(vfe, img, line->video_out.direct ?
+			   &vfe_pix_direct_ops : &vfe_pix_image_ops,
+			   &output->pending_bufs, frame, size);
 
 
 	if (vfe170_bhist) {
@@ -2772,11 +2849,12 @@ out:
  * vfe_pix_disable - Stop the PIX line
  *
  * Once STOPPING is set under output_lock no IRQ queues copy work, so the
- * cancels below leave none behind. vb2 buffers are never DMA targets (the
- * node uses vb2-vmalloc), so they can always be returned. The driver frames
- * of every ring in use can be freed only once a reset confirmed the bus
- * idle; otherwise all of them are abandoned for good and the VFE stays
- * wedged until reboot.
+ * cancels below leave none behind. The driver frames of every ring in use
+ * can be freed only once a reset confirmed the bus idle; otherwise all of
+ * them are abandoned for good and the VFE stays wedged until reboot. vb2
+ * buffers can always be returned: by default they are never DMA targets (the
+ * node uses vb2-vmalloc), and a direct ring pins the ones in its slots first
+ * if the reset was not confirmed.
  */
 static int vfe_pix_disable(struct vfe_line *line)
 {
@@ -2884,3 +2962,7 @@ const struct vfe_hw_ops vfe_ops_170 = {
 	.vfe_wm_stop = vfe_wm_stop,
 	.vfe_wm_update = vfe_wm_update,
 };
+
+#if IS_ENABLED(CONFIG_VIDEO_QCOM_CAMSS_IFE_KUNIT_TEST)
+#include "camss-vfe-pix-direct-test.c"
+#endif

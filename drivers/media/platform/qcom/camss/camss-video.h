@@ -50,6 +50,7 @@ struct camss_video {
 	bool raw_full_range_yuv;
 	/* Filled by the CPU (vb2-vmalloc), never a DMA target */
 	bool cpu_sink;
+	bool direct;	/* cpu_sink line writing vb2 buffers by DMA */
 	const struct camss_format_info *formats;
 	unsigned int nformats;
 };

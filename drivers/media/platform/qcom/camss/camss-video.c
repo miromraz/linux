@@ -158,7 +158,7 @@ static int video_buf_init(struct vb2_buffer *vb)
 	unsigned int i;
 
 	/* CPU-only buffers have no device address */
-	if (video->cpu_sink)
+	if (video->cpu_sink && !video->direct)
 		return 0;
 
 	for (i = 0; i < format->num_planes; i++) {
@@ -167,6 +167,22 @@ static int video_buf_init(struct vb2_buffer *vb)
 			return -EFAULT;
 
 		buffer->addr[i] = sg_dma_address(sgt->sgl);
+
+		/*
+		 * The PIX write masters take one address for a whole frame,
+		 * and the buffer may be an imported one.
+		 */
+		if (video->direct) {
+			dma_addr_t next = buffer->addr[i];
+			struct scatterlist *sg;
+			unsigned int j;
+
+			for_each_sgtable_dma_sg(sgt, sg, j) {
+				if (sg_dma_address(sg) != next)
+					return -EINVAL;
+				next += sg_dma_len(sg);
+			}
+		}
 	}
 
 	if (format->pixelformat == V4L2_PIX_FMT_NV12 ||
@@ -257,11 +273,14 @@ static int video_prepare_streaming(struct vb2_queue *q)
  * A CPU sink (Titan 170 PIX staging) cannot import DMA-BUFs: writing one
  * means CPU access waits on its fences, without bound, in the copy worker
  * that STREAMOFF has to wait for. ponytail: MMAP/READ until bounded,
- * cancellable import (or zero-copy capture) exists.
+ * cancellable import exists.
+ *
+ * With titan170_pix_direct the CPU never touches the buffers, the hardware
+ * writes them like any other line's, and DMA-BUFs work both ways.
  */
 static unsigned int video_io_modes(const struct camss_video *video)
 {
-	if (video->cpu_sink)
+	if (video->cpu_sink && !video->direct)
 		return VB2_MMAP | VB2_READ;
 
 	return VB2_DMABUF | VB2_MMAP | VB2_READ;
@@ -798,7 +817,8 @@ int msm_video_register(struct camss_video *video, struct v4l2_device *v4l2_dev,
 
 	q = &video->vb2_q;
 	q->drv_priv = video;
-	q->mem_ops = video->cpu_sink ? &vb2_vmalloc_memops : &vb2_dma_sg_memops;
+	q->mem_ops = video->cpu_sink && !video->direct ?
+		     &vb2_vmalloc_memops : &vb2_dma_sg_memops;
 	q->ops = &msm_video_vb2_q_ops;
 	q->type = V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE;
 	q->io_modes = video_io_modes(video);
@@ -808,7 +828,8 @@ int msm_video_register(struct camss_video *video, struct v4l2_device *v4l2_dev,
 	 * The VFE write master needs a buffer address before it is armed, so
 	 * only start streaming once at least one buffer has been queued.
 	 */
-	q->min_queued_buffers = 1;
+	/* direct PIX: both address slots get a real buffer from the first frame */
+	q->min_queued_buffers = video->direct ? 2 : 1;
 	q->dev = video->camss->dev;
 	q->lock = &video->q_lock;
 	ret = vb2_queue_init(q);
