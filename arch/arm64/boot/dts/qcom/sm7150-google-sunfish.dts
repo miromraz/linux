@@ -1388,6 +1388,14 @@
 	status = "okay";
 };
 
+&pm6150_pon {
+	/* Resets the phone when every CPU is stuck; the bark interrupt is not verified */
+	watchdog {
+		compatible = "qcom,pm8916-wdt";
+		timeout-sec = <60>;
+	};
+};
+
 &pm6150_resin {
 	linux,code = <KEY_VOLUMEDOWN>;
 	status = "okay";
