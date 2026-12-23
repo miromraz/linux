@@ -17,19 +17,23 @@ static bool csid_test_companion(const struct media_pad *pad)
 static void csid_companion(struct kunit *test)
 {
 	struct csid_device *csid = kunit_kzalloc(test, sizeof(*csid), GFP_KERNEL);
-	struct csid_subdev_resources *res = kunit_kzalloc(test, sizeof(*res), GFP_KERNEL);
+	struct camss_subdev_resources *res = kunit_kzalloc(test, sizeof(*res), GFP_KERNEL);
+	struct camss_resources *soc = kunit_kzalloc(test, sizeof(*soc), GFP_KERNEL);
 	struct camss *camss = kunit_kzalloc(test, sizeof(*camss), GFP_KERNEL);
 	bool pix = camss_titan170_pix;
 	unsigned int i;
 
 	KUNIT_ASSERT_NOT_NULL(test, csid);
 	KUNIT_ASSERT_NOT_NULL(test, res);
+	KUNIT_ASSERT_NOT_NULL(test, soc);
 	KUNIT_ASSERT_NOT_NULL(test, camss);
 	kunit_activate_static_stub(test, msm_csid_port_vc, csid_test_port_vc);
 	kunit_activate_static_stub(test, msm_csid_pad_is_companion, csid_test_companion);
-	res->has_ipp = true;
-	res->formats = &csid_formats_gen2;
-	csid->res = res;
+	res->csid.has_ipp = true;
+	res->csid.formats = &csid_formats_gen2;
+	soc->csid_res = res;
+	camss->res = soc;
+	csid->res = &res->csid;
 	csid->camss = camss;
 	csid->base = (void __iomem *)kunit_kzalloc(test, SZ_4K, GFP_KERNEL);
 	KUNIT_ASSERT_NOT_NULL(test, (void __force *)csid->base);
