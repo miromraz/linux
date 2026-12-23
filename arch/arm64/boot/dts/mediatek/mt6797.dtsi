@@ -2193,6 +2193,14 @@
 			bits = <0 4>;
 		};
 
+		/*
+		 * The same function code tells the variants of the SoC apart.
+		 * There is no efuse with the chip ID itself.
+		 */
+		socinfo-data1@71c,2 {
+			reg = <0x71c 0x4>;
+		};
+
 		/* Date code, devinfo word 61[7:4]; selects A72 voltages. */
 		cpu_date_code: date-code@98c {
 			reg = <0x98c 0x1>;
