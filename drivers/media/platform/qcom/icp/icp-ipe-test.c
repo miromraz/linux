@@ -130,9 +130,9 @@ static void ipe_frame_layout(struct kunit *test)
 	const u32 expected[][2] = {
 		{ 0, 0x12000000 }, { 4, 0x11000000 }, { 8, 0x14000000 }, { 12, 192 },
 		{ 24, 0x15000000 }, { 32, 1 }, { 36, 0 }, { 40, 0x10000ee8 },
-		{ 44, 640 }, { 48, 720 }, { 52, 0 }, { 68, 320 }, { 84, 0x12345678 },
+		{ 44, 1024 }, { 48, 1152 }, { 52, 0 }, { 68, 512 }, { 84, 0x12345678 },
 		{ 88, 1 }, { 92, 0x20000000 }, { 96, 0x24000000 }, { 220, 0x28000000 },
-		{ 224, 0x2c000000 }, { 316, 800 }, { 320, 880 },
+		{ 224, 0x2c000000 }, { 316, 1280 }, { 320, 1408 },
 	};
 	const u8 *bytes;
 	unsigned int i;
@@ -146,8 +146,8 @@ static void ipe_frame_layout(struct kunit *test)
 	KUNIT_EXPECT_PTR_EQ(test, memchr_inv(bytes + 324, 0, 3480), NULL);
 	KUNIT_EXPECT_EQ(test, get_unaligned_le64(bytes + 3808), 0x1122334455667788ULL);
 	for (i = 0; i < 12; i++) {
-		KUNIT_EXPECT_EQ(test, get_unaligned_le32(bytes + 3820 + 80 * i), 1U);
-		KUNIT_EXPECT_EQ(test, get_unaligned_le32(bytes + 3832 + 80 * i), 255U);
+		KUNIT_EXPECT_EQ(test, get_unaligned_le32(bytes + 3820 + 128 * i), 1U);
+		KUNIT_EXPECT_EQ(test, get_unaligned_le32(bytes + 3832 + 128 * i), 255U);
 	}
 }
 
@@ -581,9 +581,9 @@ static void ipe_iq_stage_words(struct kunit *test)
 		0x00aa00b7, 0x0fec0fe2, 0x200, 0x200,
 	};
 	static const u32 dmi[] = {
-		0x010003ff, 0x16000280, 0x01006008,
-		0x010003ff, 0x16000680, 0x02006008,
-		0x010003ff, 0x16000a80, 0x03006008,
+		0x010003ff, 0x16000400, 0x01006008,
+		0x010003ff, 0x16000800, 0x02006008,
+		0x010003ff, 0x16000c00, 0x03006008,
 	};
 	/* CST, CC, gamma and CV enables in IpeIQSettings. */
 	static const u32 enables[] = { 2092, 2188, 2192, 2200 };
@@ -629,7 +629,7 @@ static void ipe_iq_stage_words(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, le32_to_cpu(array->count), 2);
 	KUNIT_EXPECT_EQ(test, le64_to_cpu(array->program[0].base_length), 0x0005300016000038ULL);
 	KUNIT_EXPECT_EQ(test, le32_to_cpu(array->program[0].type), 20);
-	KUNIT_EXPECT_EQ(test, le64_to_cpu(array->program[1].base_length), 0x00023000160001b8ULL);
+	KUNIT_EXPECT_EQ(test, le64_to_cpu(array->program[1].base_length), 0x00023000160002b8ULL);
 	KUNIT_EXPECT_EQ(test, le32_to_cpu(array->program[1].type), 12);
 	KUNIT_EXPECT_EQ(test, array->program[1].uid, 0);
 
@@ -880,7 +880,7 @@ static void ipe_asf_programs(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, le32_to_cpu(array->count), 2);
 	KUNIT_EXPECT_EQ(test, le64_to_cpu(array->program[0].base_length), 0x0012300016000038ULL);
 	KUNIT_EXPECT_EQ(test, le32_to_cpu(array->program[0].type), 20);
-	KUNIT_EXPECT_EQ(test, le64_to_cpu(array->program[1].base_length), 0x0006b000160001dcULL);
+	KUNIT_EXPECT_EQ(test, le64_to_cpu(array->program[1].base_length), 0x0006b000160002dcULL);
 	KUNIT_EXPECT_EQ(test, le32_to_cpu(array->program[1].type), 14);
 	KUNIT_EXPECT_EQ(test, array->program[1].uid, 0);
 	KUNIT_EXPECT_EQ(test, get_unaligned_le32((u8 *)frame->buffers.package.vaddr +

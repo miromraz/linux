@@ -1,9 +1,10 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /*
  * IPE memory-to-memory video device: linear NV12 in, linear NV12 out, one
- * IPE frame per job in a session owned by the streaming context. The colour
- * stages (CST, CC, gamma LUT, CV, ASF, ANR, LTM and opt-in full-pass TF) are
- * set through private array controls in the integer layouts of struct icp_ipe_iq.
+ * IPE frame per job in a session owned by the streaming context. The stages
+ * (CST, LTM, CC, gamma LUT, 2D LUT, CV, chroma suppression, ASF, ANR, grain and
+ * opt-in full-pass TF) are set through private array controls, see
+ * include/uapi/linux/qcom-icp-ipe.h.
  */
 
 #include <linux/dma-buf.h>
@@ -24,37 +25,6 @@
 #include "icp-ipe-m2m.h"
 
 #define ICP_M2M_NAME		"qcom-icp-ipe"
-
-/* Local control IDs; no range is reserved upstream for this driver yet. */
-#define ICP_M2M_CID_BASE	(V4L2_CID_USER_BASE + 0x1300)
-#define ICP_M2M_CID_STAGES	(ICP_M2M_CID_BASE + 0)
-#define ICP_M2M_CID_CCM		(ICP_M2M_CID_BASE + 1)
-#define ICP_M2M_CID_CST		(ICP_M2M_CID_BASE + 2)
-#define ICP_M2M_CID_CV		(ICP_M2M_CID_BASE + 3)
-#define ICP_M2M_CID_GAMMA	(ICP_M2M_CID_BASE + 4)
-#define ICP_M2M_CID_ASF_PARAMS	(ICP_M2M_CID_BASE + 5)
-#define ICP_M2M_CID_ASF_REGS	(ICP_M2M_CID_BASE + 6)
-#define ICP_M2M_CID_ASF_LUT	(ICP_M2M_CID_BASE + 7)
-#define ICP_M2M_CID_ANR_PARAMS	(ICP_M2M_CID_BASE + 8)
-#define ICP_M2M_CID_ANR_REGS	(ICP_M2M_CID_BASE + 9)
-#define ICP_M2M_CID_LTM_PARAMS	(ICP_M2M_CID_BASE + 10)
-#define ICP_M2M_CID_LTM_LUTS	(ICP_M2M_CID_BASE + 11)
-#define ICP_M2M_CID_TF_PARAMS	(ICP_M2M_CID_BASE + 12)
-#define ICP_M2M_CID_TF_REGS	(ICP_M2M_CID_BASE + 13)
-#define ICP_M2M_CID_TF_REFINEMENT	(ICP_M2M_CID_BASE + 14)
-#define ICP_M2M_CID_TF_RESET	(ICP_M2M_CID_BASE + 15)
-#define ICP_M2M_CID_TF_ICA	(ICP_M2M_CID_BASE + 16)
-#define ICP_M2M_CID_INPUT_ICA	(ICP_M2M_CID_BASE + 17)
-
-/* Stage bits of the STAGES control. */
-#define ICP_M2M_STAGE_CCM	BIT(0)
-#define ICP_M2M_STAGE_CST	BIT(1)
-#define ICP_M2M_STAGE_CV	BIT(2)
-#define ICP_M2M_STAGE_GAMMA	BIT(3)
-#define ICP_M2M_STAGE_ASF	BIT(4)
-#define ICP_M2M_STAGE_ANR	BIT(5)
-#define ICP_M2M_STAGE_LTM	BIT(6)
-#define ICP_M2M_STAGE_TF	BIT(7)
 
 /* The stripe generator has profiles for these geometries only. */
 static const struct v4l2_frmsize_discrete icp_m2m_sizes[] = {
@@ -442,23 +412,26 @@ static void icp_m2m_ctrl_to_iq(struct icp_ipe_iq *iq, const struct v4l2_ctrl *ct
 	unsigned int i;
 
 	switch (ctrl->id) {
-	case ICP_M2M_CID_STAGES:
-		iq->ccm_enable = *v & ICP_M2M_STAGE_CCM;
-		iq->cst_enable = *v & ICP_M2M_STAGE_CST;
-		iq->cv_enable = *v & ICP_M2M_STAGE_CV;
-		iq->glut_enable = *v & ICP_M2M_STAGE_GAMMA;
-		iq->asf_enable = *v & ICP_M2M_STAGE_ASF;
-		iq->anr_enable = *v & ICP_M2M_STAGE_ANR;
-		iq->ltm_enable = *v & ICP_M2M_STAGE_LTM;
-		iq->tf_enable = *v & ICP_M2M_STAGE_TF;
+	case V4L2_CID_QCOM_ICP_IPE_STAGES:
+		iq->ccm_enable = *v & QCOM_ICP_IPE_STAGE_CCM;
+		iq->cst_enable = *v & QCOM_ICP_IPE_STAGE_CST;
+		iq->cv_enable = *v & QCOM_ICP_IPE_STAGE_CV;
+		iq->glut_enable = *v & QCOM_ICP_IPE_STAGE_GAMMA;
+		iq->asf_enable = *v & QCOM_ICP_IPE_STAGE_ASF;
+		iq->anr_enable = *v & QCOM_ICP_IPE_STAGE_ANR;
+		iq->ltm_enable = *v & QCOM_ICP_IPE_STAGE_LTM;
+		iq->tf_enable = *v & QCOM_ICP_IPE_STAGE_TF;
+		iq->tdl_enable = *v & QCOM_ICP_IPE_STAGE_TDL;
+		iq->cs_enable = *v & QCOM_ICP_IPE_STAGE_CS;
+		iq->gra_enable = *v & QCOM_ICP_IPE_STAGE_GRA;
 		break;
-	case ICP_M2M_CID_CCM:
+	case V4L2_CID_QCOM_ICP_IPE_CCM:
 		for (i = 0; i < 9; i++)
 			iq->ccm.coefficient[i / 3][i % 3] = v[i];
 		for (i = 0; i < 3; i++)
 			iq->ccm.offset[i] = v[9 + i];
 		break;
-	case ICP_M2M_CID_CST:
+	case V4L2_CID_QCOM_ICP_IPE_CST:
 		for (i = 0; i < 9; i++)
 			iq->cst.coefficient[i / 3][i % 3] = v[i];
 		for (i = 0; i < 3; i++) {
@@ -468,7 +441,7 @@ static void icp_m2m_ctrl_to_iq(struct icp_ipe_iq *iq, const struct v4l2_ctrl *ct
 			iq->cst.clamp_max[i] = v[18 + i];
 		}
 		break;
-	case ICP_M2M_CID_CV:
+	case V4L2_CID_QCOM_ICP_IPE_CV:
 		for (i = 0; i < 3; i++)
 			iq->cv.luma[i] = v[i];
 		iq->cv.luma_offset = v[3];
@@ -481,48 +454,57 @@ static void icp_m2m_ctrl_to_iq(struct icp_ipe_iq *iq, const struct v4l2_ctrl *ct
 		iq->cv.kcb = v[12];
 		iq->cv.kcr = v[13];
 		break;
-	case ICP_M2M_CID_GAMMA:
+	case V4L2_CID_QCOM_ICP_IPE_GAMMA:
 		memcpy(iq->glut.knot, p.p_u16, sizeof(iq->glut.knot));
 		break;
-	case ICP_M2M_CID_ASF_PARAMS:
+	case V4L2_CID_QCOM_ICP_IPE_ASF_PARAMS:
 		for (i = 0; i < ICP_IPE_ASF_PARAMS; i++)
 			iq->asf.params[i] = v[i];
 		break;
-	case ICP_M2M_CID_ASF_REGS:
+	case V4L2_CID_QCOM_ICP_IPE_ASF_REGS:
 		memcpy(iq->asf.reg, p.p_u32, sizeof(iq->asf.reg));
 		break;
-	case ICP_M2M_CID_ASF_LUT:
+	case V4L2_CID_QCOM_ICP_IPE_ASF_LUT:
 		memcpy(iq->asf.lut, p.p_u8, sizeof(iq->asf.lut));
 		break;
-	case ICP_M2M_CID_ANR_PARAMS:
+	case V4L2_CID_QCOM_ICP_IPE_ANR_PARAMS:
 		for (i = 0; i < ICP_IPE_ANR_PARAMS; i++)
 			iq->anr.params[i] = v[i];
 		break;
-	case ICP_M2M_CID_ANR_REGS:
+	case V4L2_CID_QCOM_ICP_IPE_ANR_REGS:
 		memcpy(iq->anr.reg, p.p_u32, sizeof(iq->anr.reg));
 		break;
-	case ICP_M2M_CID_LTM_PARAMS:
+	case V4L2_CID_QCOM_ICP_IPE_LTM_PARAMS:
 		for (i = 0; i < ICP_IPE_LTM_PARAMS; i++)
 			iq->ltm.params[i] = v[i];
 		break;
-	case ICP_M2M_CID_LTM_LUTS:
+	case V4L2_CID_QCOM_ICP_IPE_LTM_LUTS:
 		memcpy(iq->ltm.lut, p.p_u32, sizeof(iq->ltm.lut));
 		break;
-	case ICP_M2M_CID_TF_PARAMS:
+	case V4L2_CID_QCOM_ICP_IPE_TF_PARAMS:
 		for (i = 0; i < ICP_IPE_TF_PARAMS; i++)
 			iq->tf.params[i] = v[i];
 		break;
-	case ICP_M2M_CID_TF_REGS:
+	case V4L2_CID_QCOM_ICP_IPE_TF_REGS:
 		memcpy(iq->tf.reg, p.p_u32, sizeof(iq->tf.reg));
 		break;
-	case ICP_M2M_CID_TF_REFINEMENT:
+	case V4L2_CID_QCOM_ICP_IPE_TF_REFINEMENT:
 		memcpy(iq->tf.refinement, p.p_u32, sizeof(iq->tf.refinement));
 		break;
-	case ICP_M2M_CID_TF_ICA:
+	case V4L2_CID_QCOM_ICP_IPE_TF_ICA:
 		memcpy(iq->tf.ica, p.p_u32, sizeof(iq->tf.ica));
 		break;
-	case ICP_M2M_CID_INPUT_ICA:
+	case V4L2_CID_QCOM_ICP_IPE_INPUT_ICA:
 		memcpy(iq->ica1, p.p_u32, sizeof(iq->ica1));
+		break;
+	case V4L2_CID_QCOM_ICP_IPE_TDL:
+		memcpy(&iq->tdl, p.p_u32, sizeof(iq->tdl));
+		break;
+	case V4L2_CID_QCOM_ICP_IPE_CS:
+		memcpy(&iq->cs, p.p_u32, sizeof(iq->cs));
+		break;
+	case V4L2_CID_QCOM_ICP_IPE_GRA:
+		memcpy(&iq->gra, p.p_u32, sizeof(iq->gra));
 		break;
 	}
 }
@@ -533,36 +515,43 @@ static int icp_m2m_try_ctrl(struct v4l2_ctrl *ctrl)
 	struct icp_ipe_iq *iq;
 	int ret;
 
-	if (ctrl->id == ICP_M2M_CID_STAGES)
+	if (ctrl->id == V4L2_CID_QCOM_ICP_IPE_STAGES)
 		return 0;
 	iq = kzalloc_obj(*iq);
 	if (!iq)
 		return -ENOMEM;
 	icp_m2m_ctrl_to_iq(iq, ctrl, ctrl->p_new);
-	iq->ccm_enable = ctrl->id == ICP_M2M_CID_CCM;
-	iq->cst_enable = ctrl->id == ICP_M2M_CID_CST;
-	iq->cv_enable = ctrl->id == ICP_M2M_CID_CV;
-	iq->glut_enable = ctrl->id == ICP_M2M_CID_GAMMA;
-	iq->asf_enable = ctrl->id >= ICP_M2M_CID_ASF_PARAMS && ctrl->id <= ICP_M2M_CID_ASF_LUT;
+	iq->ccm_enable = ctrl->id == V4L2_CID_QCOM_ICP_IPE_CCM;
+	iq->cst_enable = ctrl->id == V4L2_CID_QCOM_ICP_IPE_CST;
+	iq->cv_enable = ctrl->id == V4L2_CID_QCOM_ICP_IPE_CV;
+	iq->glut_enable = ctrl->id == V4L2_CID_QCOM_ICP_IPE_GAMMA;
+	iq->tdl_enable = ctrl->id == V4L2_CID_QCOM_ICP_IPE_TDL;
+	iq->cs_enable = ctrl->id == V4L2_CID_QCOM_ICP_IPE_CS;
+	iq->gra_enable = ctrl->id == V4L2_CID_QCOM_ICP_IPE_GRA;
+	iq->asf_enable = ctrl->id >= V4L2_CID_QCOM_ICP_IPE_ASF_PARAMS &&
+			 ctrl->id <= V4L2_CID_QCOM_ICP_IPE_ASF_LUT;
 	/* Registers and tables are checked with the stage enabled, as they will be used. */
-	if (ctrl->id != ICP_M2M_CID_ASF_PARAMS)
+	if (ctrl->id != V4L2_CID_QCOM_ICP_IPE_ASF_PARAMS)
 		iq->asf.params[ICP_IPE_ASF_EN] = 1;
-	iq->anr_enable = ctrl->id == ICP_M2M_CID_ANR_PARAMS || ctrl->id == ICP_M2M_CID_ANR_REGS;
-	if (ctrl->id != ICP_M2M_CID_ANR_PARAMS)
+	iq->anr_enable = ctrl->id == V4L2_CID_QCOM_ICP_IPE_ANR_PARAMS ||
+			ctrl->id == V4L2_CID_QCOM_ICP_IPE_ANR_REGS;
+	if (ctrl->id != V4L2_CID_QCOM_ICP_IPE_ANR_PARAMS)
 		iq->anr.params[0] = 1;
-	iq->ltm_enable = ctrl->id == ICP_M2M_CID_LTM_PARAMS || ctrl->id == ICP_M2M_CID_LTM_LUTS;
-	if (ctrl->id != ICP_M2M_CID_LTM_PARAMS) {
+	iq->ltm_enable = ctrl->id == V4L2_CID_QCOM_ICP_IPE_LTM_PARAMS ||
+			ctrl->id == V4L2_CID_QCOM_ICP_IPE_LTM_LUTS;
+	if (ctrl->id != V4L2_CID_QCOM_ICP_IPE_LTM_PARAMS) {
 		iq->ltm.params[0] = 1;
 		iq->ltm.params[ICP_IPE_LTM_DC_EN] = 1;
 	}
-	iq->tf_enable = (ctrl->id >= ICP_M2M_CID_TF_PARAMS && ctrl->id <= ICP_M2M_CID_TF_REFINEMENT) ||
-			ctrl->id == ICP_M2M_CID_TF_ICA;
+	iq->tf_enable = (ctrl->id >= V4L2_CID_QCOM_ICP_IPE_TF_PARAMS &&
+			 ctrl->id <= V4L2_CID_QCOM_ICP_IPE_TF_REFINEMENT) ||
+			ctrl->id == V4L2_CID_QCOM_ICP_IPE_TF_ICA;
 	if (iq->tf_enable) {
-		if (ctrl->id != ICP_M2M_CID_TF_PARAMS) {
+		if (ctrl->id != V4L2_CID_QCOM_ICP_IPE_TF_PARAMS) {
 			iq->tf.params[0] = 1;
 			iq->tf.params[43] = 256;
 		}
-		if (ctrl->id != ICP_M2M_CID_TF_REFINEMENT)
+		if (ctrl->id != V4L2_CID_QCOM_ICP_IPE_TF_REFINEMENT)
 			iq->tf.refinement[27] = 1;
 	}
 	ret = icp_ipe_iq_validate(iq);
@@ -574,7 +563,7 @@ static int icp_m2m_s_ctrl(struct v4l2_ctrl *ctrl)
 {
 	struct icp_m2m_ctx *ctx = container_of(ctrl->handler, struct icp_m2m_ctx, ctrls);
 
-	if (ctrl->id == ICP_M2M_CID_TF_RESET)
+	if (ctrl->id == V4L2_CID_QCOM_ICP_IPE_TF_RESET)
 		ctx->tf_reset = true;
 	else
 		icp_m2m_ctrl_to_iq(&ctx->iq, ctrl, ctrl->p_new);
@@ -604,80 +593,97 @@ static const struct v4l2_ctrl_ops icp_m2m_ctrl_ops = {
  * stage bit 7 (off by default), a button that resets only session history, and
  * the ICA2 reference-fetch settings ica[30] (U32, struct icp_ipe_tf; zero by default).
  * The input ICA1 settings ica1[30] (U32, same layout) apply while any stage is
- * on; zero by default, which keeps 8-bit input LSB-aligned.
+ * on; zero by default, which keeps 8-bit input LSB-aligned. The 2D LUT, chroma
+ * suppression and grain controls are U32 arrays over struct qcom_icp_ipe_tdl,
+ * _cs and _gra (stage bits 8..10); all zero by default.
  */
 static const struct v4l2_ctrl_config icp_m2m_ctrls[] = {
 	{
-		.ops = &icp_m2m_ctrl_ops, .id = ICP_M2M_CID_STAGES,
+		.ops = &icp_m2m_ctrl_ops, .id = V4L2_CID_QCOM_ICP_IPE_STAGES,
 		.name = "IPE Colour Stages", .type = V4L2_CTRL_TYPE_BITMASK,
-		.max = 0xff, .def = ICP_M2M_STAGE_CCM,
+		.max = 0x7ff, .def = QCOM_ICP_IPE_STAGE_CCM,
 	}, {
-		.ops = &icp_m2m_ctrl_ops, .id = ICP_M2M_CID_CCM,
+		.ops = &icp_m2m_ctrl_ops, .id = V4L2_CID_QCOM_ICP_IPE_CCM,
 		.name = "IPE Colour Correction", .type = V4L2_CTRL_TYPE_INTEGER,
 		.min = -2048, .max = 2047, .step = 1, .dims = { 12 },
 	}, {
-		.ops = &icp_m2m_ctrl_ops, .id = ICP_M2M_CID_CST,
+		.ops = &icp_m2m_ctrl_ops, .id = V4L2_CID_QCOM_ICP_IPE_CST,
 		.name = "IPE Colour Transform", .type = V4L2_CTRL_TYPE_INTEGER,
 		.min = -4096, .max = 4095, .step = 1, .dims = { 21 },
 	}, {
-		.ops = &icp_m2m_ctrl_ops, .id = ICP_M2M_CID_CV,
+		.ops = &icp_m2m_ctrl_ops, .id = V4L2_CID_QCOM_ICP_IPE_CV,
 		.name = "IPE Chroma Enhancement", .type = V4L2_CTRL_TYPE_INTEGER,
 		.min = -4096, .max = 4095, .step = 1, .dims = { 14 },
 	}, {
-		.ops = &icp_m2m_ctrl_ops, .id = ICP_M2M_CID_GAMMA,
+		.ops = &icp_m2m_ctrl_ops, .id = V4L2_CID_QCOM_ICP_IPE_GAMMA,
 		.name = "IPE Gamma LUT", .type = V4L2_CTRL_TYPE_U16,
 		.max = 1024, .step = 1, .dims = { 3, ICP_IPE_GLUT_KNOTS },
 	}, {
-		.ops = &icp_m2m_ctrl_ops, .id = ICP_M2M_CID_ASF_PARAMS,
+		.ops = &icp_m2m_ctrl_ops, .id = V4L2_CID_QCOM_ICP_IPE_ASF_PARAMS,
 		.name = "IPE Sharpening Parameters", .type = V4L2_CTRL_TYPE_INTEGER,
 		.max = 255, .step = 1, .dims = { ICP_IPE_ASF_PARAMS },
 	}, {
-		.ops = &icp_m2m_ctrl_ops, .id = ICP_M2M_CID_ASF_REGS,
+		.ops = &icp_m2m_ctrl_ops, .id = V4L2_CID_QCOM_ICP_IPE_ASF_REGS,
 		.name = "IPE Sharpening Registers", .type = V4L2_CTRL_TYPE_U32,
 		.max = U32_MAX, .step = 1, .dims = { ICP_IPE_ASF_REGS },
 	}, {
-		.ops = &icp_m2m_ctrl_ops, .id = ICP_M2M_CID_ASF_LUT,
+		.ops = &icp_m2m_ctrl_ops, .id = V4L2_CID_QCOM_ICP_IPE_ASF_LUT,
 		.name = "IPE Sharpening Tables", .type = V4L2_CTRL_TYPE_U8,
 		.max = 255, .step = 1, .dims = { ICP_IPE_ASF_LUT_ROWS, ICP_IPE_ASF_LUT_SIZE },
 	}, {
-		.ops = &icp_m2m_ctrl_ops, .id = ICP_M2M_CID_ANR_PARAMS,
+		.ops = &icp_m2m_ctrl_ops, .id = V4L2_CID_QCOM_ICP_IPE_ANR_PARAMS,
 		.name = "IPE Noise Reduction Parameters", .type = V4L2_CTRL_TYPE_U32,
 		.max = U32_MAX, .step = 1, .dims = { ICP_IPE_ANR_PARAMS },
 	}, {
-		.ops = &icp_m2m_ctrl_ops, .id = ICP_M2M_CID_ANR_REGS,
+		.ops = &icp_m2m_ctrl_ops, .id = V4L2_CID_QCOM_ICP_IPE_ANR_REGS,
 		.name = "IPE Noise Reduction Registers", .type = V4L2_CTRL_TYPE_U32,
 		.max = U32_MAX, .step = 1, .dims = { ICP_IPE_ANR_REGS },
 	}, {
-		.ops = &icp_m2m_ctrl_ops, .id = ICP_M2M_CID_LTM_PARAMS,
+		.ops = &icp_m2m_ctrl_ops, .id = V4L2_CID_QCOM_ICP_IPE_LTM_PARAMS,
 		.name = "IPE Tone Mapping Parameters", .type = V4L2_CTRL_TYPE_U32,
 		.max = U32_MAX, .step = 1, .dims = { ICP_IPE_LTM_PARAMS },
 	}, {
-		.ops = &icp_m2m_ctrl_ops, .id = ICP_M2M_CID_LTM_LUTS,
+		.ops = &icp_m2m_ctrl_ops, .id = V4L2_CID_QCOM_ICP_IPE_LTM_LUTS,
 		.name = "IPE Tone Mapping Tables", .type = V4L2_CTRL_TYPE_U32,
 		.max = U32_MAX, .step = 1, .dims = { ICP_IPE_LTM_LUT_WORDS },
 	}, {
-		.ops = &icp_m2m_ctrl_ops, .id = ICP_M2M_CID_TF_PARAMS,
+		.ops = &icp_m2m_ctrl_ops, .id = V4L2_CID_QCOM_ICP_IPE_TF_PARAMS,
 		.name = "IPE Temporal Filter Parameters", .type = V4L2_CTRL_TYPE_U32,
 		.max = U32_MAX, .step = 1, .dims = { ICP_IPE_TF_PARAMS },
 	}, {
-		.ops = &icp_m2m_ctrl_ops, .id = ICP_M2M_CID_TF_REGS,
+		.ops = &icp_m2m_ctrl_ops, .id = V4L2_CID_QCOM_ICP_IPE_TF_REGS,
 		.name = "IPE Temporal Filter Registers", .type = V4L2_CTRL_TYPE_U32,
 		.max = U32_MAX, .step = 1, .dims = { ICP_IPE_TF_REGS },
 	}, {
-		.ops = &icp_m2m_ctrl_ops, .id = ICP_M2M_CID_TF_REFINEMENT,
+		.ops = &icp_m2m_ctrl_ops, .id = V4L2_CID_QCOM_ICP_IPE_TF_REFINEMENT,
 		.name = "IPE Temporal Filter Refinement", .type = V4L2_CTRL_TYPE_U32,
 		.max = U32_MAX, .step = 1, .dims = { ICP_IPE_TF_REFINEMENT },
 	}, {
-		.ops = &icp_m2m_ctrl_ops, .id = ICP_M2M_CID_TF_RESET,
+		.ops = &icp_m2m_ctrl_ops, .id = V4L2_CID_QCOM_ICP_IPE_TF_RESET,
 		.name = "Reset IPE Temporal Filter History", .type = V4L2_CTRL_TYPE_BUTTON,
 	}, {
-		.ops = &icp_m2m_ctrl_ops, .id = ICP_M2M_CID_TF_ICA,
+		.ops = &icp_m2m_ctrl_ops, .id = V4L2_CID_QCOM_ICP_IPE_TF_ICA,
 		.name = "IPE Temporal Filter Reference ICA", .type = V4L2_CTRL_TYPE_U32,
 		.max = U32_MAX, .step = 1, .dims = { ICP_IPE_ICA_WORDS },
 	}, {
-		.ops = &icp_m2m_ctrl_ops, .id = ICP_M2M_CID_INPUT_ICA,
+		.ops = &icp_m2m_ctrl_ops, .id = V4L2_CID_QCOM_ICP_IPE_INPUT_ICA,
 		.name = "IPE Input ICA", .type = V4L2_CTRL_TYPE_U32,
 		.max = U32_MAX, .step = 1, .dims = { ICP_IPE_ICA_WORDS },
+	}, {
+		.ops = &icp_m2m_ctrl_ops, .id = V4L2_CID_QCOM_ICP_IPE_TDL,
+		.name = "IPE 2D Colour LUT", .type = V4L2_CTRL_TYPE_U32,
+		.max = U32_MAX, .step = 1,
+		.dims = { sizeof(struct qcom_icp_ipe_tdl) / sizeof(u32) },
+	}, {
+		.ops = &icp_m2m_ctrl_ops, .id = V4L2_CID_QCOM_ICP_IPE_CS,
+		.name = "IPE Chroma Suppression", .type = V4L2_CTRL_TYPE_U32,
+		.max = U32_MAX, .step = 1,
+		.dims = { sizeof(struct qcom_icp_ipe_cs) / sizeof(u32) },
+	}, {
+		.ops = &icp_m2m_ctrl_ops, .id = V4L2_CID_QCOM_ICP_IPE_GRA,
+		.name = "IPE Grain Adder", .type = V4L2_CTRL_TYPE_U32,
+		.max = U32_MAX, .step = 1,
+		.dims = { sizeof(struct qcom_icp_ipe_gra) / sizeof(u32) },
 	},
 };
 
@@ -699,17 +705,17 @@ static int icp_m2m_setup_ctrls(struct icp_m2m_ctx *ctx)
 	for (i = 0; i < ARRAY_SIZE(icp_m2m_ctrls); i++) {
 		struct v4l2_ctrl *ctrl = v4l2_ctrl_new_custom(hdl, &icp_m2m_ctrls[i], NULL);
 
-		if (icp_m2m_ctrls[i].id == ICP_M2M_CID_CCM)
+		if (icp_m2m_ctrls[i].id == V4L2_CID_QCOM_ICP_IPE_CCM)
 			ccm = ctrl;
-		else if (icp_m2m_ctrls[i].id == ICP_M2M_CID_ASF_PARAMS)
+		else if (icp_m2m_ctrls[i].id == V4L2_CID_QCOM_ICP_IPE_ASF_PARAMS)
 			asf = ctrl;
-		else if (icp_m2m_ctrls[i].id == ICP_M2M_CID_ANR_PARAMS)
+		else if (icp_m2m_ctrls[i].id == V4L2_CID_QCOM_ICP_IPE_ANR_PARAMS)
 			anr = ctrl;
-		else if (icp_m2m_ctrls[i].id == ICP_M2M_CID_LTM_PARAMS)
+		else if (icp_m2m_ctrls[i].id == V4L2_CID_QCOM_ICP_IPE_LTM_PARAMS)
 			ltm = ctrl;
-		else if (icp_m2m_ctrls[i].id == ICP_M2M_CID_TF_PARAMS)
+		else if (icp_m2m_ctrls[i].id == V4L2_CID_QCOM_ICP_IPE_TF_PARAMS)
 			tf = ctrl;
-		else if (icp_m2m_ctrls[i].id == ICP_M2M_CID_TF_REFINEMENT)
+		else if (icp_m2m_ctrls[i].id == V4L2_CID_QCOM_ICP_IPE_TF_REFINEMENT)
 			refine = ctrl;
 	}
 	ret = hdl->error;

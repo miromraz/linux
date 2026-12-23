@@ -402,10 +402,65 @@ static int icp_ipe_asf_validate(const struct icp_ipe_asf *asf)
 	return 0;
 }
 
+/* 2D colour LUT: register field masks and the signed range of each table. */
+static const u32 icp_ipe_tdl_control_mask[11] = {
+	7, 3, 2047, 2047, 2047, 2047, 2047, 2047, 31, 255, 255,
+};
+
+static const u8 icp_ipe_tdl_entries[ICP_IPE_TDL_TABLES] = {
+	112, 112, 112, 112, 112, 112, 112, 112, 24, 15, 25, 16,
+};
+
+static int icp_ipe_tdl_validate(const struct qcom_icp_ipe_tdl *tdl)
+{
+	static const struct {
+		s16 min;
+		u16 max;
+	} range[ICP_IPE_TDL_TABLES] = {
+		{ -511, 511 }, { -511, 511 }, { -511, 511 }, { -511, 511 },
+		{ -511, 511 }, { -511, 511 }, { -511, 511 }, { -511, 511 },
+		{ 0, 16383 }, { 0, 2047 }, { 0, 12288 }, { 0, 2048 },
+	};
+	const s32 *v = &tdl->bank[0][0];
+	unsigned int t, i;
+
+	for (i = 0; i < ARRAY_SIZE(tdl->control); i++)
+		if (tdl->control[i] & ~icp_ipe_tdl_control_mask[i])
+			return -ERANGE;
+	for (t = 0; t < ICP_IPE_TDL_TABLES; t++)
+		for (i = 0; i < icp_ipe_tdl_entries[t]; i++, v++)
+			if (*v < range[t].min || *v > range[t].max)
+				return -ERANGE;
+	return 0;
+}
+
+static int icp_ipe_cs_validate(const struct qcom_icp_ipe_cs *cs)
+{
+	unsigned int i;
+
+	for (i = 0; i < 16; i++)
+		if (cs->knee[i] > 0x3ff || cs->weight[i] > 0x7ff || cs->threshold[i] > 0x1ff ||
+		    cs->slope[i] > 0xfff || cs->inverse[i] > 0xfff)
+			return -ERANGE;
+	return cs->q[0] > 3 || cs->q[1] > 3 ? -ERANGE : 0;
+}
+
+static int icp_ipe_gra_validate(const struct qcom_icp_ipe_gra *gra)
+{
+	unsigned int i, j;
+
+	for (i = 0; i < ICP_IPE_GRA_TABLES; i++)
+		for (j = 0; j < ICP_IPE_GRA_ENTRIES; j++)
+			if (gra->lut[i][j] > 255)
+				return -ERANGE;
+	return gra->dither_c > 1 || gra->dither_y > 1 || gra->strength > 255 ? -ERANGE : 0;
+}
+
 bool icp_ipe_iq_active(const struct icp_ipe_iq *iq)
 {
 	return iq && (iq->ccm_enable || iq->cst_enable || iq->glut_enable || iq->cv_enable ||
-		      iq->asf_enable || iq->anr_enable || iq->ltm_enable || iq->tf_enable);
+		      iq->asf_enable || iq->anr_enable || iq->ltm_enable || iq->tf_enable ||
+		      iq->tdl_enable || iq->cs_enable || iq->gra_enable);
 }
 
 /* The modules that change the stripes (ASF layers, ANR), for icp_ipe_stripe_generate(). */
@@ -476,6 +531,12 @@ int icp_ipe_iq_validate(const struct icp_ipe_iq *iq)
 		ret = icp_ipe_ltm_validate(&iq->ltm);
 	if (!ret && iq->tf_enable)
 		ret = icp_ipe_tf_validate(&iq->tf);
+	if (!ret && iq->tdl_enable)
+		ret = icp_ipe_tdl_validate(&iq->tdl);
+	if (!ret && iq->cs_enable)
+		ret = icp_ipe_cs_validate(&iq->cs);
+	if (!ret && iq->gra_enable)
+		ret = icp_ipe_gra_validate(&iq->gra);
 	if (!ret)
 		ret = icp_ipe_ica_validate(iq->ica1);
 	return ret;
@@ -578,6 +639,70 @@ static void icp_ipe_glut_build(struct icp_ipe_iq_program *program, u64 iova,
 		program->glut_dmi[ch * 3 + 1] =
 			cpu_to_le32((u32)iova + offsetof(struct icp_ipe_iq_program, glut_lut[ch]));
 		program->glut_dmi[ch * 3 + 2] = cpu_to_le32(0x6008 | ((ch + 1) << 24));
+	}
+}
+
+/* 2D colour LUT registers at 0x6268. */
+static __le32 *icp_ipe_tdl_build(__le32 *p, const struct qcom_icp_ipe_tdl *tdl)
+{
+	unsigned int i;
+
+	p = icp_ipe_reg_cont(p, 0x6268, ARRAY_SIZE(tdl->control));
+	for (i = 0; i < ARRAY_SIZE(tdl->control); i++)
+		*p++ = cpu_to_le32(tdl->control[i]);
+	return p;
+}
+
+/* Twelve 2D LUT uploads (DMI_CFG 0x6208, select 1..12). */
+static void icp_ipe_tdl_lut_build(struct icp_ipe_iq_program *program, u64 iova,
+				  const struct qcom_icp_ipe_tdl *tdl)
+{
+	const s32 *v = &tdl->bank[0][0];
+	unsigned int t, i, offset = 0;
+
+	for (i = 0; i < ICP_IPE_TDL_WORDS; i++)
+		program->tdl_lut[i] = cpu_to_le32(v[i]);
+	for (t = 0; t < ICP_IPE_TDL_TABLES; t++) {
+		program->tdl_dmi[t * 3] =
+			cpu_to_le32(0x01000000 | (4 * icp_ipe_tdl_entries[t] - 1));
+		program->tdl_dmi[t * 3 + 1] =
+			cpu_to_le32((u32)iova + offsetof(struct icp_ipe_iq_program, tdl_lut) +
+				    4 * offset);
+		program->tdl_dmi[t * 3 + 2] = cpu_to_le32(0x6208 | ((t + 1) << 24));
+		offset += icp_ipe_tdl_entries[t];
+	}
+}
+
+/* Chroma suppression: 42 registers at 0x6668, the tables as halfword pairs. */
+static __le32 *icp_ipe_cs_build(__le32 *p, const struct qcom_icp_ipe_cs *cs)
+{
+	const u16 *tables[] = { cs->knee, cs->weight, cs->threshold, cs->slope, cs->inverse };
+	unsigned int t, i;
+
+	p = icp_ipe_reg_cont(p, 0x6668, 8 * ARRAY_SIZE(tables) + 2);
+	for (t = 0; t < ARRAY_SIZE(tables); t++)
+		for (i = 0; i < 16; i += 2)
+			*p++ = cpu_to_le32(tables[t][i] | ((u32)tables[t][i + 1] << 16));
+	*p++ = cpu_to_le32(cs->q[0]);
+	*p++ = cpu_to_le32(cs->q[1]);
+	return p;
+}
+
+/* Grain LUTs: Y, Cb, Cr (DMI_CFG 0x7008, select 1..3). */
+static void icp_ipe_gra_lut_build(struct icp_ipe_iq_program *program, u64 iova,
+				  const struct qcom_icp_ipe_gra *gra)
+{
+	unsigned int t, i;
+
+	for (t = 0; t < ICP_IPE_GRA_TABLES; t++) {
+		for (i = 0; i < ICP_IPE_GRA_ENTRIES; i++)
+			program->gra_lut[t * ICP_IPE_GRA_ENTRIES + i] = cpu_to_le32(gra->lut[t][i]);
+		program->gra_dmi[t * 3] = cpu_to_le32(0x01000000 |
+						      (4 * ICP_IPE_GRA_ENTRIES - 1));
+		program->gra_dmi[t * 3 + 1] =
+			cpu_to_le32((u32)iova + offsetof(struct icp_ipe_iq_program, gra_lut) +
+				    4 * t * ICP_IPE_GRA_ENTRIES);
+		program->gra_dmi[t * 3 + 2] = cpu_to_le32(0x7008 | ((t + 1) << 24));
 	}
 }
 
@@ -699,13 +824,21 @@ static void icp_ipe_iq_program_build(struct icp_ipe_iq_program *program, u64 iov
 		icp_ipe_ccm_build((struct icp_ipe_ccm_program *)p, &iq->ccm);
 		p += sizeof(struct icp_ipe_ccm_program) / sizeof(*p);
 	}
+	if (iq->tdl_enable)
+		p = icp_ipe_tdl_build(p, &iq->tdl);
 	if (iq->cv_enable)
 		p = icp_ipe_cv_build(p, &iq->cv);
+	if (iq->cs_enable)
+		p = icp_ipe_cs_build(p, &iq->cs);
 	if (iq->asf_enable)
 		p = icp_ipe_asf_build(p, &iq->asf);
 	*post_bytes = (p - program->post) * sizeof(*p);
 	if (iq->glut_enable)
 		icp_ipe_glut_build(program, iova, &iq->glut);
+	if (iq->tdl_enable)
+		icp_ipe_tdl_lut_build(program, iova, &iq->tdl);
+	if (iq->gra_enable)
+		icp_ipe_gra_lut_build(program, iova, &iq->gra);
 	if (iq->asf_enable)
 		icp_ipe_asf_lut_build(program, iova, &iq->asf);
 	if (iq->anr_enable)
@@ -960,6 +1093,16 @@ static void icp_ipe_iq_init(struct icp_ipe_iq_settings *iq,
 	if (active && stages->anr_enable)
 		for (i = 0; i < ICP_IPE_ANR_PARAMS; i++)
 			iq->anr[i] = cpu_to_le32(stages->anr.params[i]);
+	iq->tdl_enable = cpu_to_le32(active && stages->tdl_enable);
+	iq->chroma_suppression_enable = cpu_to_le32(active && stages->cs_enable);
+	if (active && stages->gra_enable) {
+		const struct qcom_icp_ipe_gra *gra = &stages->gra;
+		const u32 grain[] = { 1, gra->dither_c, gra->dither_y, gra->strength,
+				      gra->frame_seed, gra->seed[0], gra->seed[1] };
+
+		for (i = 0; i < ARRAY_SIZE(grain); i++)
+			iq->grain[i] = cpu_to_le32(grain[i]);
+	}
 	if (active && stages->ltm_enable)
 		for (i = 0; i < ICP_IPE_LTM_PARAMS; i++)
 			iq->ltm[i] = cpu_to_le32(stages->ltm.params[i]);
@@ -1000,8 +1143,8 @@ static __le32 icp_ipe_array_offset(unsigned int index)
 
 /*
  * Every array holds one SKIP program unless an enabled stage owns it. The
- * post-LTM GENERIC program precedes the gamma LUT and ASF LUT programs, as in
- * stock.
+ * post-LTM GENERIC program precedes the gamma, 2D, ASF and grain LUT programs,
+ * as in stock.
  * LUT programs keep uID 0: the firmware skips a repeated nonzero uID.
  */
 static void icp_ipe_arrays_fill(struct icp_ipe_program_array *arrays,
@@ -1023,6 +1166,8 @@ static void icp_ipe_arrays_fill(struct icp_ipe_program_array *arrays,
 	bool ltm = icp_ipe_iq_active(iq) && iq->ltm_enable &&
 		iq->ltm.params[ICP_IPE_LTM_EN];
 	bool tf = icp_ipe_iq_active(iq) && iq->tf_enable;
+	bool tdl = icp_ipe_iq_active(iq) && iq->tdl_enable;
+	bool gra = icp_ipe_iq_active(iq) && iq->gra_enable;
 	unsigned int i;
 
 	memset(arrays, 0, ICP_IPE_NUM_PROGRAM_ARRAYS * sizeof(*arrays));
@@ -1056,16 +1201,28 @@ static void icp_ipe_arrays_fill(struct icp_ipe_program_array *arrays,
 								 ltm_dmi));
 			continue;
 		}
-		if (i == ICP_IPE_ARRAY_POST_LTM && (post_bytes || glut || asf)) {
+		if (i == ICP_IPE_ARRAY_POST_LTM && (post_bytes || glut || tdl || asf || gra)) {
 			if (post_bytes)
 				icp_ipe_program_set(array, ICP_IPE_PROGRAM_GENERIC, iova + post,
 						    post_bytes);
 			if (glut)
 				icp_ipe_program_set(array, ICP_IPE_PROGRAM_GLUT_LUT, iova + dmi,
 						    dmi_bytes);
+			if (tdl)
+				icp_ipe_program_set(array, ICP_IPE_PROGRAM_TDL_LUT,
+						    iova + offsetof(struct icp_ipe_iq_program,
+								    tdl_dmi),
+						    sizeof_field(struct icp_ipe_iq_program,
+								 tdl_dmi));
 			if (asf)
 				icp_ipe_program_set(array, ICP_IPE_PROGRAM_ASF_LUT,
 						    iova + asf_dmi, asf_dmi_bytes);
+			if (gra)
+				icp_ipe_program_set(array, ICP_IPE_PROGRAM_GRA_LUT,
+						    iova + offsetof(struct icp_ipe_iq_program,
+								    gra_dmi),
+						    sizeof_field(struct icp_ipe_iq_program,
+								 gra_dmi));
 			continue;
 		}
 		array->count = cpu_to_le32(1);

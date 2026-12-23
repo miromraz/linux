@@ -5,6 +5,7 @@
 #include <linux/build_bug.h>
 #include <linux/stddef.h>
 #include <linux/types.h>
+#include <linux/qcom-icp-ipe.h>
 #include "icp-ipe-stripe.h"
 
 #define ICP_IPE_NUM_PORTS		14
@@ -20,10 +21,12 @@
 #define ICP_IPE_TF_REGS			94
 #define ICP_IPE_FORMAT_LINEAR_NV12	20
 #define ICP_IPE_NUM_PROGRAM_ARRAYS	12
-#define ICP_IPE_MAX_PROGRAMS		3
+#define ICP_IPE_MAX_PROGRAMS		5
 #define ICP_IPE_PROGRAM_LTM_LUT		11
 #define ICP_IPE_PROGRAM_GLUT_LUT	12
+#define ICP_IPE_PROGRAM_TDL_LUT		13
 #define ICP_IPE_PROGRAM_ASF_LUT		14
+#define ICP_IPE_PROGRAM_GRA_LUT		15
 #define ICP_IPE_PROGRAM_ANR		18
 #define ICP_IPE_PROGRAM_TF		19
 #define ICP_IPE_PROGRAM_GENERIC		20
@@ -253,6 +256,14 @@ struct icp_ipe_tf_history {
 	bool valid;
 };
 
+#define ICP_IPE_TDL_TABLES		12
+#define ICP_IPE_TDL_WORDS		(8 * 112 + 24 + 15 + 25 + 16)
+#define ICP_IPE_GRA_TABLES		3
+#define ICP_IPE_GRA_ENTRIES		32
+static_assert(sizeof(struct qcom_icp_ipe_tdl) == 4 * (11 + ICP_IPE_TDL_WORDS));
+static_assert(sizeof(struct qcom_icp_ipe_cs) == 168);
+static_assert(sizeof(struct qcom_icp_ipe_gra) == 408);
+
 /* Optional per-frame IQ stages. A NULL icp_ipe_iq, or all disabled, is bypass. */
 struct icp_ipe_iq {
 	bool ccm_enable;
@@ -263,6 +274,12 @@ struct icp_ipe_iq {
 	bool anr_enable;
 	bool ltm_enable;
 	bool tf_enable;
+	bool tdl_enable;
+	bool cs_enable;
+	bool gra_enable;
+	struct qcom_icp_ipe_tdl tdl;
+	struct qcom_icp_ipe_cs cs;
+	struct qcom_icp_ipe_gra gra;
 	struct icp_ipe_ccm ccm;
 	struct icp_ipe_cst cst;
 	struct icp_ipe_cv cv;
@@ -284,10 +301,11 @@ struct icp_ipe_iq {
 /*
  * Host CDM programs for the enabled stages, separate from firmware CDM
  * workspace: the pre-LTM colour transform, the post-LTM colour correction,
- * chroma enhancement and ASF registers, and the DMI commands of the gamma
- * and ASF LUTs with their data. The LUT data is 64-byte aligned. The ASF
- * LUT holds eight 256-word tables and the 17-word skin table. The ANR program
- * is its nine register runs, each behind its continuous write header.
+ * 2D LUT, chroma enhancement, chroma suppression and ASF registers, and the
+ * DMI commands of the gamma, 2D LUT, ASF and grain LUTs with their data. The
+ * LUT data is 64-byte aligned. The ASF LUT holds eight 256-word tables and the
+ * 17-word skin table. The ANR program is its nine register runs, each behind
+ * its continuous write header.
  */
 #define ICP_IPE_ANR_PROGRAM_WORDS	(2 * ICP_IPE_ANR_RUNS + ICP_IPE_ANR_REGS)
 #define ICP_IPE_TF_PROGRAM_WORDS	(ICP_IPE_TF_REGS + 2)
@@ -295,10 +313,12 @@ struct icp_ipe_iq {
 #define ICP_IPE_ASF_LUT_WORDS		(8 * 256 + ICP_IPE_ASF_SKIN_ENTRIES)
 struct icp_ipe_iq_program {
 	__le32 pre[14];
-	__le32 post[96];
+	__le32 post[160];
 	__le32 glut_dmi[9];
 	__le32 asf_dmi[3 * ICP_IPE_ASF_DMI_TABLES];
-	__le32 padding[14];
+	__le32 tdl_dmi[3 * ICP_IPE_TDL_TABLES];
+	__le32 gra_dmi[3 * ICP_IPE_GRA_TABLES];
+	__le32 padding[1];
 	__le32 glut_lut[3][256];
 	__le32 asf_lut[ICP_IPE_ASF_LUT_WORDS];
 	__le32 anr[ICP_IPE_ANR_PROGRAM_WORDS];
@@ -306,6 +326,9 @@ struct icp_ipe_iq_program {
 	__le32 padding_ltm[15];
 	__le32 ltm_lut[ICP_IPE_LTM_LUT_WORDS];
 	__le32 tf[ICP_IPE_TF_PROGRAM_WORDS];
+	__le32 padding_tf[4];
+	__le32 tdl_lut[ICP_IPE_TDL_WORDS];
+	__le32 gra_lut[ICP_IPE_GRA_TABLES * ICP_IPE_GRA_ENTRIES];
 };
 
 struct icp_ipe_image_info {
@@ -441,14 +464,14 @@ struct icp_ipe_iq_settings {
 	__le32 ltm[ICP_IPE_LTM_PARAMS];
 	__le32 color_correct_enable;
 	__le32 gamma_enable;
-	__le32 disabled_lut2d;
+	__le32 tdl_enable;
 	__le32 chroma_enhancement_enable;
-	__le32 disabled_chroma_suppression;
+	__le32 chroma_suppression_enable;
 	__le32 disabled_skin_enhancement;
 	__le32 asf[ICP_IPE_ASF_PARAMS];
 	__le32 disabled_upscaler[24];
 	__le32 disabled_upscaler_lite[5];
-	__le32 disabled_grain[7];
+	__le32 grain[7];
 	__le32 video_scaler[2];
 	__le32 display_scaler[2];
 	__le32 video_rounding[2];
@@ -531,15 +554,17 @@ static_assert(offsetof(struct icp_ipe_iq_settings, color_transform_enable) == 20
 static_assert(offsetof(struct icp_ipe_iq_settings, gamma_enable) == 2192);
 static_assert(offsetof(struct icp_ipe_iq_settings, chroma_enhancement_enable) == 2200);
 static_assert(offsetof(struct icp_ipe_iq_settings, asf) == 2212);
-static_assert(offsetof(struct icp_ipe_iq_program, glut_dmi) == 440);
-static_assert(offsetof(struct icp_ipe_iq_program, asf_dmi) == 476);
-static_assert(offsetof(struct icp_ipe_iq_program, glut_lut) == 640);
-static_assert(offsetof(struct icp_ipe_iq_program, asf_lut) == 3712);
-static_assert(offsetof(struct icp_ipe_iq_program, anr) == 11972);
-static_assert(offsetof(struct icp_ipe_iq_program, ltm_dmi) == 13352);
-static_assert(offsetof(struct icp_ipe_iq_program, ltm_lut) == 13568);
-static_assert(offsetof(struct icp_ipe_iq_program, tf) == 16304);
-static_assert(sizeof(struct icp_ipe_iq_program) == 16688);
+static_assert(offsetof(struct icp_ipe_iq_program, glut_dmi) == 696);
+static_assert(offsetof(struct icp_ipe_iq_program, asf_dmi) == 732);
+static_assert(offsetof(struct icp_ipe_iq_program, glut_lut) == 1024);
+static_assert(offsetof(struct icp_ipe_iq_program, asf_lut) == 4096);
+static_assert(offsetof(struct icp_ipe_iq_program, anr) == 12356);
+static_assert(offsetof(struct icp_ipe_iq_program, ltm_dmi) == 13736);
+static_assert(offsetof(struct icp_ipe_iq_program, ltm_lut) == 13952);
+static_assert(offsetof(struct icp_ipe_iq_program, tf) == 16688);
+static_assert(offsetof(struct icp_ipe_iq_program, tdl_lut) == 17088);
+static_assert(offsetof(struct icp_ipe_iq_program, gra_lut) == 20992);
+static_assert(sizeof(struct icp_ipe_iq_program) == 21376);
 static_assert(offsetof(struct icp_ipe_iq_settings, ltm) == 2096);
 static_assert(offsetof(struct icp_ipe_iq_settings, anr) == 384);
 static_assert(offsetof(struct icp_ipe_iq_settings, disabled_anr_passes) == 440);
@@ -547,9 +572,9 @@ static_assert(offsetof(struct icp_ipe_iq_settings, tf) == 608);
 static_assert(offsetof(struct icp_ipe_iq_settings, video_clamp) == 2440);
 static_assert(offsetof(struct icp_ipe_iq_settings, display_clamp) == 2456);
 static_assert(sizeof(struct icp_ipe_program) == 24);
-static_assert(sizeof(struct icp_ipe_program_array) == 80);
+static_assert(sizeof(struct icp_ipe_program_array) == 128);
 static_assert(offsetof(struct icp_ipe_program_array, program) == 8);
-static_assert(sizeof(struct icp_ipe_frame_package) == 4776);
+static_assert(sizeof(struct icp_ipe_frame_package) == 5352);
 static_assert(offsetof(struct icp_ipe_frame_package, array) == 3816);
 
 void icp_ipe_tf_history_reset(struct icp_ipe_tf_history *history);
