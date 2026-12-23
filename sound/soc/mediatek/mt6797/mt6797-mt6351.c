@@ -106,6 +106,16 @@ SND_SOC_DAILINK_DEFS(btcvsd,
 		     DAILINK_COMP_ARRAY(COMP_DUMMY()),
 		     DAILINK_COMP_ARRAY(COMP_EMPTY()));
 
+SND_SOC_DAILINK_DEFS(playback_hdmi,
+	DAILINK_COMP_ARRAY(COMP_CPU("HDMI")),
+	DAILINK_COMP_ARRAY(COMP_DUMMY()),
+	DAILINK_COMP_ARRAY(COMP_EMPTY()));
+
+SND_SOC_DAILINK_DEFS(tdm,
+	DAILINK_COMP_ARRAY(COMP_CPU("TDM")),
+	DAILINK_COMP_ARRAY(COMP_CODEC(NULL, "i2s-hifi")),
+	DAILINK_COMP_ARRAY(COMP_EMPTY()));
+
 static struct snd_soc_dai_link mt6797_mt6351_dai_links[] = {
 	/* FE */
 	{
@@ -209,13 +219,34 @@ static struct snd_soc_dai_link mt6797_mt6351_dai_links[] = {
 		SND_SOC_DAILINK_REG(pcm2),
 	},
 	/*
-	 * Bluetooth voice, coded in userspace. Optional, so it has to stay the
-	 * last link: without mediatek,btcvsd it is left out.
+	 * Optional links. They stay at the end, so that the PCM numbers of the
+	 * others do not depend on them.
+	 *
+	 * Bluetooth voice, coded in userspace. Needs mediatek,btcvsd.
 	 */
 	{
 		.name = "BTCVSD",
 		.stream_name = "BTCVSD",
 		SND_SOC_DAILINK_REG(btcvsd),
+	},
+	/* HDMI transmitter on the TDM pins. Needs mediatek,hdmi-codec. */
+	{
+		.name = "Playback_HDMI",
+		.stream_name = "Playback_HDMI",
+		.trigger = {SND_SOC_DPCM_TRIGGER_PRE,
+			    SND_SOC_DPCM_TRIGGER_PRE},
+		.dynamic = 1,
+		.playback_only = 1,
+		SND_SOC_DAILINK_REG(playback_hdmi),
+	},
+	{
+		.name = "TDM",
+		.no_pcm = 1,
+		.playback_only = 1,
+		/* the TDM output inverts LRCK for stereo */
+		.dai_fmt = SND_SOC_DAIFMT_I2S | SND_SOC_DAIFMT_NB_IF |
+			   SND_SOC_DAIFMT_CBC_CFC,
+		SND_SOC_DAILINK_REG(tdm),
 	},
 };
 
@@ -260,8 +291,13 @@ static int mt6797_mt6351_dev_probe(struct platform_device *pdev)
 	struct snd_soc_card *card = &mt6797_mt6351_card;
 	struct device_node *np = pdev->dev.of_node;
 	struct device_node *platform_node, *codec_node, *accdet_node;
-	struct device_node *btcvsd_node;
+	struct device_node *btcvsd_node, *hdmi_node;
 	struct snd_soc_dai_link *dai_link;
+	/* the optional links, see mt6797_mt6351_dai_links */
+	struct snd_soc_dai_link *btcvsd_link =
+		&mt6797_mt6351_dai_links[ARRAY_SIZE(mt6797_mt6351_dai_links) - 3];
+	struct snd_soc_dai_link *hdmi_link = btcvsd_link + 1;
+	struct snd_soc_dai_link *tdm_link = btcvsd_link + 2;
 	struct mt6797_mt6351_priv *priv;
 	struct snd_soc_aux_dev *aux;
 	int ret, i, num_aux;
@@ -311,8 +347,6 @@ static int mt6797_mt6351_dev_probe(struct platform_device *pdev)
 	card->aux_dev = aux;
 	card->num_aux_devs = num_aux;
 
-	/* The last link is the Bluetooth voice one. */
-	card->num_links = ARRAY_SIZE(mt6797_mt6351_dai_links);
 	btcvsd_node = of_parse_phandle(np, "mediatek,btcvsd", 0);
 	if (btcvsd_node) {
 		ret = devm_add_action_or_reset(&pdev->dev,
@@ -320,9 +354,32 @@ static int mt6797_mt6351_dev_probe(struct platform_device *pdev)
 					       btcvsd_node);
 		if (ret)
 			return ret;
-	} else {
-		card->num_links--;
 	}
+	btcvsd_link->ignore = !btcvsd_node;
+
+	hdmi_node = of_parse_phandle(np, "mediatek,hdmi-codec", 0);
+	if (hdmi_node) {
+		ret = devm_add_action_or_reset(&pdev->dev,
+					       mt6797_mt6351_put_node,
+					       hdmi_node);
+		if (ret)
+			return ret;
+
+		/*
+		 * Wait for the HDMI transmitter, but do not lose the speakers
+		 * and the headset when it never shows up.
+		 */
+		tdm_link->codecs->of_node = hdmi_node;
+		if (!snd_soc_find_dai_with_mutex(tdm_link->codecs)) {
+			ret = driver_deferred_probe_check_state(&pdev->dev);
+			if (ret == -EPROBE_DEFER)
+				return ret;
+			dev_warn(&pdev->dev, "no HDMI transmitter, continue without HDMI audio\n");
+			hdmi_node = NULL;
+		}
+	}
+	hdmi_link->ignore = !hdmi_node;
+	tdm_link->ignore = !hdmi_node;
 
 	if (of_property_present(np, "audio-routing")) {
 		ret = snd_soc_of_parse_audio_routing(card, "audio-routing");
@@ -343,10 +400,8 @@ static int mt6797_mt6351_dev_probe(struct platform_device *pdev)
 	}
 
 	/* Unlike the others, this link has the BTCVSD as its platform. */
-	if (btcvsd_node) {
-		dai_link = &mt6797_mt6351_dai_links[card->num_links - 1];
-		dai_link->platforms->of_node = btcvsd_node;
-	}
+	if (btcvsd_node)
+		btcvsd_link->platforms->of_node = btcvsd_node;
 
 	codec_node = of_parse_phandle(pdev->dev.of_node,
 				      "mediatek,audio-codec", 0);
@@ -357,7 +412,8 @@ static int mt6797_mt6351_dev_probe(struct platform_device *pdev)
 		goto put_platform_node;
 	}
 	for_each_card_prelinks(card, i, dai_link) {
-		if (!dai_link->num_codecs || dai_link->codecs->name)
+		if (!dai_link->num_codecs || dai_link->codecs->name ||
+		    dai_link == tdm_link)
 			continue;
 		dai_link->codecs->of_node = codec_node;
 	}
