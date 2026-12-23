@@ -6,6 +6,7 @@
 #include <linux/mutex.h>
 #include <linux/platform_device.h>
 #include <linux/regmap.h>
+#include <linux/seq_file.h>
 
 #include "mt6797-spm-pcm.h"
 
@@ -213,6 +214,7 @@ bool mt6797_spm_pcm_in_use(struct mt6797_spm *spm);
 int mt6797_spm_load_verify(struct mt6797_spm *spm,
 			   const struct mt6797_pcm_image *img);
 void mt6797_spm_read_status(struct mt6797_spm *spm, u32 *val);
+void mt6797_spm_show_clocks(struct seq_file *s, const char *title, const u32 *on);
 extern const char * const mt6797_spm_r13_names[32];
 
 #ifdef CONFIG_MTK_MT6797_SPM_SUSPEND
@@ -233,6 +235,12 @@ static inline int mt6797_spm_suspend_init(struct platform_device *pdev,
 {
 	return 0;
 }
+#endif
+
+#ifdef CONFIG_MTK_MT6797_SPM_SODI
+int mt6797_spm_sodi_init(struct mt6797_spm *spm);
+#else
+static inline int mt6797_spm_sodi_init(struct mt6797_spm *spm) { return 0; }
 #endif
 
 extern struct platform_driver mt6797_vcorefs_driver;
