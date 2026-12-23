@@ -1036,6 +1036,31 @@
 	status = "okay";
 };
 
+/* The bootloader reserves the memory of the modem and loads its firmware. */
+&md1 {
+	vsram-md-supply = <&mt6351_vsram_md_reg>;
+	vmd1-supply = <&mt6351_vmd1_reg>;
+	vmodem-supply = <&mt6351_vmodem_reg>;
+	#address-cells = <1>;
+	#size-cells = <0>;
+	status = "okay";
+
+	/*
+	 * Card detect wiring of the tray, values of the stock device tree.
+	 * Slot 2 is a soldered eSIM. The stock tree also describes a detect
+	 * input for it, but that one always reads "no card", and the modem
+	 * then drops the eSIM right after it has started it.
+	 */
+	sim@1 {
+		reg = <1>;
+		mediatek,eint = <0 IRQ_TYPE_LEVEL_HIGH>;
+		debounce-delay-ms = <100>;
+		mediatek,socket-type = <0>;
+		mediatek,dedicated-eint = <0>;
+		mediatek,source-pin = <1>;
+	};
+};
+
 &mfg_async {
 	/*
 	 * Keep the GPU (MFG) rail up while the MFG_ASYNC/MFG power domains
@@ -1101,6 +1126,30 @@
 };
 
 &mt6351regulator {
+	mt6351_vmodem_reg: buck-vmodem {
+		regulator-name = "vmodem";
+		regulator-min-microvolt = <600000>;
+		regulator-max-microvolt = <1393750>;
+		regulator-ramp-delay = <6250>;
+		regulator-enable-ramp-delay = <180>;
+	};
+
+	mt6351_vmd1_reg: buck-vmd1 {
+		regulator-name = "vmd1";
+		regulator-min-microvolt = <600000>;
+		regulator-max-microvolt = <1393750>;
+		regulator-ramp-delay = <6250>;
+		regulator-enable-ramp-delay = <180>;
+	};
+
+	mt6351_vsram_md_reg: buck-vsram-md {
+		regulator-name = "vsram_md";
+		regulator-min-microvolt = <600000>;
+		regulator-max-microvolt = <1393750>;
+		regulator-ramp-delay = <6250>;
+		regulator-enable-ramp-delay = <180>;
+	};
+
 	mt6351_vcn18_reg: ldo-vcn18 {
 		regulator-name = "vcn18";
 		regulator-min-microvolt = <1800000>;
