@@ -73,6 +73,11 @@ static int pm8916_wdt_configure_timers(struct watchdog_device *wdev)
 	struct pm8916_wdt *wdt = watchdog_get_drvdata(wdev);
 	int err;
 
+	/* A running counter may already be past a shorter timeout */
+	err = pm8916_wdt_ping(wdev);
+	if (err)
+		return err;
+
 	err = regmap_write(wdt->regmap,
 			   wdt->baseaddr + PON_PMIC_WD_RESET_S1_TIMER,
 			   wdev->timeout - wdev->pretimeout);
