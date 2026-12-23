@@ -24,7 +24,8 @@ struct vfe_bhist_buffer {
 #define VFE_BG_COLS 64
 #define VFE_BG_ROWS 48
 #define VFE_BG_REGIONS (VFE_BG_COLS * VFE_BG_ROWS)
-#define VFE_BG_DMA_SIZE (VFE_BG_REGIONS * 24)
+/* Saturation statistics write a second half per region, the stock emulation has none. */
+#define VFE_BG_DMA_SIZE (VFE_BG_REGIONS * (vfe170_3a ? 24 : 48))
 #define VFE_BG_BLOCK_SIZE (sizeof(struct camss_stats_awb_bg) + \
 	VFE_BG_REGIONS * sizeof(struct camss_ife_bg_region_stats))
 
@@ -60,12 +61,19 @@ static inline bool vfe_stats_has_tl(void)
 	return vfe_stats_has_bg() && vfe170_tlbg;
 }
 
+/* The BG grid split at the saturation threshold, next to the totals. */
+static inline bool vfe_stats_has_sat(void)
+{
+	return vfe170_awbbg && !vfe170_3a;
+}
+
 static inline size_t vfe_stats_payload_size(void)
 {
 	return sizeof(struct vfe_bhist_buffer) +
 		(vfe_stats_has_bg() ? VFE_BG_BLOCK_SIZE : 0) +
 		(vfe170_3a ? VFE_BG_BLOCK_SIZE + sizeof(struct camss_stats_hdr_bhist) : 0) +
 		(vfe_stats_has_tl() ? VFE_TL_BG_BLOCK_SIZE : 0) +
+		(vfe_stats_has_sat() ? VFE_BG_BLOCK_SIZE : 0) +
 		(vfe170_baf ? VFE_BAF_BLOCK_SIZE : 0);
 }
 
