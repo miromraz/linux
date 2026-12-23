@@ -1134,7 +1134,12 @@
 	#size-cells = <0>;
 	status = "okay";
 
-	/* Card detect wiring, values of the stock device tree. */
+	/*
+	 * Card detect wiring of the tray, values of the stock device tree.
+	 * Slot 2 is a soldered eSIM. The stock tree also describes a detect
+	 * input for it, but that one always reads "no card", and the modem
+	 * then drops the eSIM right after it has started it.
+	 */
 	sim@1 {
 		reg = <1>;
 		mediatek,eint = <0 IRQ_TYPE_LEVEL_HIGH>;
@@ -1142,15 +1147,6 @@
 		mediatek,socket-type = <0>;
 		mediatek,dedicated-eint = <0>;
 		mediatek,source-pin = <1>;
-	};
-
-	sim@2 {
-		reg = <2>;
-		mediatek,eint = <1 IRQ_TYPE_LEVEL_HIGH>;
-		debounce-delay-ms = <100>;
-		mediatek,socket-type = <0>;
-		mediatek,dedicated-eint = <0>;
-		mediatek,source-pin = <0>;
 	};
 };
 
