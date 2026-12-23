@@ -20,6 +20,7 @@
 #include <linux/io.h>
 #include <linux/thermal.h>
 #include <linux/reset.h>
+#include <linux/soc/mediatek/auxadc-thermal.h>
 #include <linux/types.h>
 
 #include "../thermal_hwmon.h"
@@ -906,6 +907,34 @@ static void mtk_thermal_put_bank(struct mtk_thermal_bank *bank)
 }
 
 /**
+ * auxadc_thermal_lock_banks - keep the thermal driver off the bank select
+ * @dev:	The thermal controller, with its driver bound
+ *
+ * The voltage detectors (SVS) are in the same register block and behind the
+ * same bank select register as the thermal controller. Their driver has to hold
+ * this lock from the selection of a bank to the last access to it.
+ */
+void auxadc_thermal_lock_banks(struct device *dev)
+{
+	struct mtk_thermal *mt = dev_get_drvdata(dev);
+
+	mutex_lock(&mt->lock);
+}
+EXPORT_SYMBOL_GPL(auxadc_thermal_lock_banks);
+
+/**
+ * auxadc_thermal_unlock_banks - undo auxadc_thermal_lock_banks()
+ * @dev:	The thermal controller
+ */
+void auxadc_thermal_unlock_banks(struct device *dev)
+{
+	struct mtk_thermal *mt = dev_get_drvdata(dev);
+
+	mutex_unlock(&mt->lock);
+}
+EXPORT_SYMBOL_GPL(auxadc_thermal_unlock_banks);
+
+/**
  * mtk_thermal_bank_temperature - get the temperature of a bank
  * @bank:	The bank
  *
@@ -1419,6 +1448,7 @@ static int mtk_thermal_probe(struct platform_device *pdev)
 	mutex_init(&mt->lock);
 
 	mt->dev = &pdev->dev;
+	platform_set_drvdata(pdev, mt);
 
 	auxadc = of_parse_phandle(np, "mediatek,auxadc", 0);
 	if (!auxadc) {

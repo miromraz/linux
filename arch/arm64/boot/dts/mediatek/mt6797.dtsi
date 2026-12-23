@@ -2201,6 +2201,10 @@
 			reg = <0x71c 0x4>;
 		};
 
+		svs_calibration: calib@960 {
+			reg = <0x960 0x44>;
+		};
+
 		/* Date code, devinfo word 61[7:4]; selects A72 voltages. */
 		cpu_date_code: date-code@98c {
 			reg = <0x98c 0x1>;
@@ -2404,6 +2408,17 @@
 		#thermal-sensor-cells = <1>;
 		nvmem-cells = <&thermal_calibration>;
 		nvmem-cell-names = "calibration-data";
+	};
+
+	/* Within the registers of the thermal controller */
+	svs: svs@1100b200 {
+		compatible = "mediatek,mt6797-svs";
+		reg = <0 0x1100b200 0 0x300>;
+		interrupts = <GIC_SPI 129 IRQ_TYPE_LEVEL_LOW>;
+		clocks = <&infrasys CLK_INFRA_THERM>;
+		clock-names = "main";
+		nvmem-cells = <&svs_calibration>, <&thermal_calibration>;
+		nvmem-cell-names = "svs-calibration-data", "t-calibration-data";
 	};
 
 	btif: serial@1100c000 {

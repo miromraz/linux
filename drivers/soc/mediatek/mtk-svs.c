@@ -11,8 +11,11 @@
 #include <linux/completion.h>
 #include <linux/cleanup.h>
 #include <linux/cpu.h>
+#include <linux/cpuhotplug.h>
+#include <linux/cpufreq.h>
 #include <linux/cpuidle.h>
 #include <linux/debugfs.h>
+#include <linux/delay.h>
 #include <linux/device.h>
 #include <linux/init.h>
 #include <linux/interrupt.h>
@@ -27,11 +30,13 @@
 #include <linux/platform_device.h>
 #include <linux/pm_domain.h>
 #include <linux/pm_opp.h>
+#include <linux/pm_qos.h>
 #include <linux/pm_runtime.h>
 #include <linux/regulator/consumer.h>
 #include <linux/reset.h>
 #include <linux/seq_file.h>
 #include <linux/slab.h>
+#include <linux/soc/mediatek/auxadc-thermal.h>
 #include <linux/spinlock.h>
 #include <linux/thermal.h>
 
@@ -111,6 +116,12 @@
 #define SVSB_TSCALCS_FLD_MTS		GENMASK(11, 0)
 #define SVSB_TSCALCS_FLD_BTS		GENMASK(23, 12)
 
+/* AGECHAR */
+#define SVSB_AGECHAR_FLD_AGEDELTA	GENMASK(15, 8)
+
+/* CORESEL */
+#define SVSB_CORESEL_FLD_BANK		GENMASK(3, 0)
+
 /* INIT2VALS */
 #define SVSB_INIT2VALS_FLD_DCVOFFSETIN	GENMASK(15, 0)
 #define SVSB_INIT2VALS_FLD_AGEVOFFSETIN	GENMASK(31, 16)
@@ -132,12 +143,19 @@
 #define BITS8				8
 #define MAX_OPP_ENTRIES			16
 #define REG_BYTES			4
+#define SVSB_NUM_POINTS			8
 #define SVSB_DC_SIGNED_BIT		BIT(15)
 #define SVSB_DET_CLK_EN			BIT(31)
+#define SVS_NUM_TS			6
 #define SVSB_TEMP_LOWER_BOUND		0xb2
 #define SVSB_TEMP_UPPER_BOUND		0x64
 
 static DEFINE_SPINLOCK(svs_lock);
+
+static int svs_mt6797_mode;
+module_param_named(mt6797, svs_mt6797_mode, int, 0444);
+MODULE_PARM_DESC(mt6797,
+		 "MT6797: 0 = off (default), 1 = only log the voltages of the detectors, 2 = use them for the CPUs and the CCI");
 
 #ifdef CONFIG_DEBUG_FS
 #define debug_fops_ro(name)						\
@@ -180,6 +198,7 @@ static DEFINE_SPINLOCK(svs_lock);
  * @SVSB_SWID_CPU_BIG:    CPU big cluster Bank
  * @SVSB_SWID_CCI:        Cache Coherent Interconnect Bank
  * @SVSB_SWID_GPU:        GPU Bank
+ * @SVSB_SWID_CPU_MID:    CPU middle cluster Bank
  * @SVSB_SWID_MAX:        Total number of Banks
  */
 enum svsb_sw_id {
@@ -187,6 +206,7 @@ enum svsb_sw_id {
 	SVSB_SWID_CPU_BIG,
 	SVSB_SWID_CCI,
 	SVSB_SWID_GPU,
+	SVSB_SWID_CPU_MID,
 	SVSB_SWID_MAX
 };
 
@@ -285,6 +305,53 @@ enum svs_reg_index {
 	SVS_REG_MAX,
 };
 
+/* Registers which are not listed do not exist. */
+static const u32 svs_regs_v1[SVS_REG_MAX] = {
+	[DESCHAR]		= 0x00,
+	[TEMPCHAR]		= 0x04,
+	[DETCHAR]		= 0x08,
+	[AGECHAR]		= 0x0c,
+	[DCCONFIG]		= 0x10,
+	[AGECONFIG]		= 0x14,
+	[FREQPCT30]		= 0x18,
+	[FREQPCT74]		= 0x1c,
+	[LIMITVALS]		= 0x20,
+	[VBOOT]			= 0x24,
+	[DETWINDOW]		= 0x28,
+	[CONFIG]		= 0x2c,
+	[TSCALCS]		= 0x30,
+	[RUNCONFIG]		= 0x34,
+	[SVSEN]			= 0x38,
+	[INIT2VALS]		= 0x3c,
+	[DCVALUES]		= 0x40,
+	[AGEVALUES]		= 0x44,
+	[VOP30]			= 0x48,
+	[VOP74]			= 0x4c,
+	[TEMP]			= 0x50,
+	[INTSTS]		= 0x54,
+	[INTSTSRAW]		= 0x58,
+	[INTEN]			= 0x5c,
+	[CHKSHIFT]		= 0x64,
+	[VDESIGN30]		= 0x6c,
+	[VDESIGN74]		= 0x70,
+	[AGECOUNT]		= 0x7c,
+	[SMSTATE0]		= 0x80,
+	[SMSTATE1]		= 0x84,
+	[CORESEL]		= 0x200,
+	[THERMINTST]		= 0x204,
+	[INTST]			= 0x208,
+	[THSTAGE0ST]		= 0x20c,
+	[THSTAGE1ST]		= 0x210,
+	[THSTAGE2ST]		= 0x214,
+	[THAHBST0]		= 0x218,
+	[THAHBST1]		= 0x21c,
+	[SPARE0]		= 0x220,
+	[SPARE1]		= 0x224,
+	[SPARE2]		= 0x228,
+	[SPARE3]		= 0x22c,
+	[THSLPEVEB]		= 0x230,
+};
+
 static const u32 svs_regs_v2[] = {
 	[DESCHAR]		= 0x00,
 	[TEMPCHAR]		= 0x04,
@@ -343,7 +410,8 @@ static const u32 svs_regs_v2[] = {
 };
 
 static const char * const svs_swid_names[SVSB_SWID_MAX] = {
-	"SVSB_CPU_LITTLE", "SVSB_CPU_BIG", "SVSB_CCI", "SVSB_GPU"
+	"SVSB_CPU_LITTLE", "SVSB_CPU_BIG", "SVSB_CCI", "SVSB_GPU",
+	"SVSB_CPU_MID"
 };
 
 static const char * const svs_type_names[SVSB_TYPE_MAX] = {
@@ -356,6 +424,9 @@ enum svs_fusemap_dev {
 	BDEV_MTDES,
 	BDEV_DCBDET,
 	BDEV_DCMDET,
+	BDEV_AGEDELTA,
+	BDEV_INITEN,
+	BDEV_MONEN,
 	BDEV_MAX
 };
 
@@ -384,6 +455,14 @@ struct svs_fusemap {
  * @tefuse: thermal efuse data received from NVMEM framework
  * @ts_coeff: thermal sensors coefficient
  * @bank_max: total number of svs banks
+ * @irq: interrupt of the svs banks
+ * @thermal: thermal controller, if it shares the bank selection
+ * @init01: runs init01 on all banks
+ * @big_cpus: CPUs of the cluster that loses its power when they are offline
+ * @big_bank: index of its bank
+ * @big_mode: modes of its bank while the cluster is off, else 0
+ * @cpuhp_state: CPU hotplug state, 0 if not used
+ * @suspended: set from suspend to resume
  */
 struct svs_platform {
 	void __iomem *base;
@@ -398,6 +477,14 @@ struct svs_platform {
 	u32 *tefuse;
 	u32 ts_coeff;
 	u16 bank_max;
+	int irq;
+	struct device *thermal;
+	int (*init01)(struct svs_platform *svsp);
+	struct cpumask big_cpus;
+	u16 big_bank;
+	u8 big_mode;
+	int cpuhp_state;
+	bool suspended;
 };
 
 struct svs_platform_data {
@@ -405,6 +492,7 @@ struct svs_platform_data {
 	struct svs_bank *banks;
 	bool (*efuse_parsing)(struct svs_platform *svsp, const struct svs_platform_data *pdata);
 	int (*probe)(struct svs_platform *svsp);
+	int (*init01)(struct svs_platform *svsp);
 	const struct svs_fusemap *glb_fuse_map;
 	const u32 *regs;
 	u32 ts_coeff;
@@ -427,9 +515,11 @@ struct svs_platform_data {
  * @volt_base: Bank voltage base
  * @tzone_htemp_voffset: Thermal zone high temperature voltage offset
  * @tzone_ltemp_voffset: Thermal zone low temperature voltage offset
+ * @det_window: Bank detection window, 0 for the common value
  * @chk_shift: Bank chicken shift
+ * @chk_shift_keep: Bits of the chicken shift register to keep
  * @cpu_id: CPU core ID for SVS CPU bank use only
- * @opp_count: Bank opp count
+ * @opp_count: Bank opp count, 0 if it depends on the speed bin
  * @vboot: Voltage request for bank init01 only
  * @vco: Bank VCO value
  * @sw_id: Bank software identification
@@ -450,9 +540,11 @@ struct svs_bank_pdata {
 	u32 tzone_ltemp;
 	u32 volt_step;
 	u32 volt_base;
+	u32 det_window;
 	u16 tzone_htemp_voffset;
 	u16 tzone_ltemp_voffset;
 	u8 chk_shift;
+	u8 chk_shift_keep;
 	u8 cpu_id;
 	u8 opp_count;
 	u8 vboot;
@@ -481,6 +573,7 @@ struct svs_bank_pdata {
  * @pm_runtime_enabled_count: bank pm runtime enabled count
  * @mode_support: bank mode support
  * @freq_base: reference frequency for bank init
+ * @opp_count: number of entries in the opp tables below
  * @opp_dfreq: default opp frequency table
  * @opp_dvolt: default opp voltage table
  * @freq_pct: frequency percent table for bank init
@@ -502,6 +595,12 @@ struct svs_bank_pdata {
  * @dcmdet: svs efuse data
  * @turn_pt: 2-line turn point tells which opp_volt calculated by high/low bank
  * @vbin_turn_pt: voltage bin turn point helps know which svsb_volt should be overridden
+ * @agedelta: svs efuse data
+ * @measure_only: log the voltages, but leave the opp table alone
+ * @buck_mode: mode of the buck before init01, 0 if it was not changed
+ * @vboot_opp: opp that is raised to vboot during init01, or -1
+ * @cpu_qos: requests that hold a CPU bank at one frequency
+ * @dev_qos: requests that hold any other bank at one frequency
  *
  * Svs bank will generate suitable voltages by below general math equation
  * and provide these voltages to opp voltage table.
@@ -522,6 +621,7 @@ struct svs_bank {
 	enum svsb_phase phase;
 	u32 reg_data[SVSB_PHASE_MAX][SVS_REG_MAX];
 	u8 mode_support;
+	u32 opp_count;
 	u32 opp_dfreq[MAX_OPP_ENTRIES];
 	u32 opp_dvolt[MAX_OPP_ENTRIES];
 	u32 freq_pct[MAX_OPP_ENTRIES];
@@ -544,6 +644,12 @@ struct svs_bank {
 	u8 mtdes;
 	u8 dcbdet;
 	u8 dcmdet;
+	u8 agedelta;
+	bool measure_only;
+	unsigned int buck_mode;
+	int vboot_opp;
+	struct freq_qos_request cpu_qos[2];
+	struct dev_pm_qos_request dev_qos[2];
 };
 
 static u32 percent(u32 numerator, u32 denominator)
@@ -566,9 +672,28 @@ static void svs_writel_relaxed(struct svs_platform *svsp, u32 val,
 	writel_relaxed(val, svsp->base + svsp->regs[rg_i]);
 }
 
+/* Not for hard interrupt context: the lock of the thermal driver is a mutex. */
+static void svs_lock_banks(struct svs_platform *svsp, unsigned long *flags)
+{
+	if (svsp->thermal)
+		auxadc_thermal_lock_banks(svsp->thermal);
+	spin_lock_irqsave(&svs_lock, *flags);
+}
+
+static void svs_unlock_banks(struct svs_platform *svsp, unsigned long *flags)
+{
+	spin_unlock_irqrestore(&svs_lock, *flags);
+	if (svsp->thermal)
+		auxadc_thermal_unlock_banks(svsp->thermal);
+}
+
 static void svs_switch_bank(struct svs_platform *svsp, struct svs_bank *svsb)
 {
-	svs_writel_relaxed(svsp, svsb->core_sel, CORESEL);
+	u32 val = svsb->core_sel;
+
+	if (svsp->thermal)
+		val |= svs_readl_relaxed(svsp, CORESEL) & ~SVSB_CORESEL_FLD_BANK;
+	svs_writel_relaxed(svsp, val, CORESEL);
 }
 
 static u32 svs_bank_volt_to_opp_volt(u32 svsb_volt, u32 svsb_volt_step,
@@ -589,7 +714,7 @@ static int svs_sync_bank_volts_from_opp(struct svs_bank *svsb)
 	struct dev_pm_opp *opp;
 	u32 i, opp_u_volt;
 
-	for (i = 0; i < bdata->opp_count; i++) {
+	for (i = 0; i < svsb->opp_count; i++) {
 		opp = dev_pm_opp_find_freq_exact(svsb->opp_dev,
 						 svsb->opp_dfreq[i],
 						 true);
@@ -626,10 +751,10 @@ static int svs_adjust_pm_opp_volts(struct svs_bank *svsb)
 		opp_stop = svsb->turn_pt;
 	} else if (bdata->type == SVSB_TYPE_LOW) {
 		opp_start = svsb->turn_pt;
-		opp_stop = bdata->opp_count;
+		opp_stop = svsb->opp_count;
 	} else {
 		opp_start = 0;
-		opp_stop = bdata->opp_count;
+		opp_stop = svsb->opp_count;
 	}
 
 	/* Get thermal effect */
@@ -642,16 +767,16 @@ static int svs_adjust_pm_opp_volts(struct svs_bank *svsb)
 			svsb->phase = SVSB_PHASE_ERROR;
 		}
 
-		if (tzone_temp >= bdata->tzone_htemp)
+		if (tzone_temp >= (int)bdata->tzone_htemp)
 			temp_voffset += bdata->tzone_htemp_voffset;
-		else if (tzone_temp <= bdata->tzone_ltemp)
+		else if (tzone_temp <= (int)bdata->tzone_ltemp)
 			temp_voffset += bdata->tzone_ltemp_voffset;
 
 		/* 2-line bank update all opp volts when running mon mode */
 		if (svsb->phase == SVSB_PHASE_MON && (bdata->type == SVSB_TYPE_HIGH ||
 						      bdata->type == SVSB_TYPE_LOW)) {
 			opp_start = 0;
-			opp_stop = bdata->opp_count;
+			opp_stop = svsb->opp_count;
 		}
 	}
 
@@ -675,6 +800,15 @@ static int svs_adjust_pm_opp_volts(struct svs_bank *svsb)
 			dev_err(svsb->dev, "unknown phase: %u\n", svsb->phase);
 			ret = -EINVAL;
 			goto unlock_mutex;
+		}
+
+		if (svsb->measure_only) {
+			if (svsb->phase == SVSB_PHASE_INIT02)
+				dev_info(svsb->dev, "%u kHz: detector %u uV, opp %u uV\n",
+					 svsb->opp_dfreq[i] / 1000, opp_volt,
+					 svsb->opp_dvolt[i]);
+			ret = 0;
+			continue;
 		}
 
 		opp_volt = min(opp_volt, svsb->opp_dvolt[i]);
@@ -703,11 +837,11 @@ static void svs_bank_disable_and_restore_default_volts(struct svs_platform *svsp
 	if (svsb->mode_support == SVSB_MODE_ALL_DISABLE)
 		return;
 
-	spin_lock_irqsave(&svs_lock, flags);
+	svs_lock_banks(svsp, &flags);
 	svs_switch_bank(svsp, svsb);
 	svs_writel_relaxed(svsp, SVSB_PTPEN_OFF, SVSEN);
 	svs_writel_relaxed(svsp, SVSB_INTSTS_VAL_CLEAN, INTSTS);
-	spin_unlock_irqrestore(&svs_lock, flags);
+	svs_unlock_banks(svsp, &flags);
 
 	svsb->phase = SVSB_PHASE_ERROR;
 	svs_adjust_pm_opp_volts(svsb);
@@ -829,7 +963,7 @@ static int svs_status_debug_show(struct seq_file *m, void *v)
 			   svsb->name, tzone_temp, svsb->vbin_turn_pt,
 			   svsb->turn_pt);
 
-	for (i = 0; i < svsb->pdata.opp_count; i++) {
+	for (i = 0; i < svsb->opp_count; i++) {
 		opp = dev_pm_opp_find_freq_exact(svsb->opp_dev,
 						 svsb->opp_dfreq[i], true);
 		if (IS_ERR(opp)) {
@@ -842,8 +976,12 @@ static int svs_status_debug_show(struct seq_file *m, void *v)
 		seq_printf(m, "opp_freq[%02u]: %u, opp_volt[%02u]: %lu, ",
 			   i, svsb->opp_dfreq[i], i,
 			   dev_pm_opp_get_voltage(opp));
-		seq_printf(m, "svsb_volt[%02u]: 0x%x, freq_pct[%02u]: %u\n",
-			   i, svsb->volt[i], i, svsb->freq_pct[i]);
+		seq_printf(m, "svsb_volt[%02u]: 0x%x (%u uV), freq_pct[%02u]: %u\n",
+			   i, svsb->volt[i],
+			   svs_bank_volt_to_opp_volt(svsb->volt[i],
+						     svsb->pdata.volt_step,
+						     svsb->pdata.volt_base),
+			   i, svsb->freq_pct[i]);
 		dev_pm_opp_put(opp);
 	}
 
@@ -939,7 +1077,7 @@ static void svs_get_bank_volts_v3(struct svs_platform *svsp, struct svs_bank *sv
 	const struct svs_bank_pdata *bdata = &svsb->pdata;
 	u32 i, j, *vop, vop74, vop30, turn_pt = svsb->turn_pt;
 	u32 b_sft, shift_byte = 0, opp_start = 0, opp_stop = 0;
-	u32 middle_index = (bdata->opp_count / 2);
+	u32 middle_index = (svsb->opp_count / 2);
 
 	if (svsb->phase == SVSB_PHASE_MON &&
 	    svsb->volt_flags & SVSB_MON_VOLT_IGNORE)
@@ -961,10 +1099,10 @@ static void svs_get_bank_volts_v3(struct svs_platform *svsp, struct svs_bank *sv
 			}
 		} else if (bdata->type == SVSB_TYPE_LOW) {
 			/* volt[turn_pt] + volt[j] ~ volt[opp_count - 1] */
-			j = bdata->opp_count - 7;
+			j = svsb->opp_count - 7;
 			svsb->volt[turn_pt] = FIELD_GET(SVSB_VOPS_FLD_VOP0_4, vop30);
 			shift_byte++;
-			for (i = j; i < bdata->opp_count; i++) {
+			for (i = j; i < svsb->opp_count; i++) {
 				b_sft = BITS8 * (shift_byte % REG_BYTES);
 				vop = (shift_byte < REG_BYTES) ? &vop30 :
 								 &vop74;
@@ -1003,7 +1141,7 @@ static void svs_get_bank_volts_v3(struct svs_platform *svsp, struct svs_bank *sv
 							    svsb->freq_pct[i]);
 		} else if (bdata->type == SVSB_TYPE_LOW) {
 			/* volt[turn_pt] ~ volt[opp_count - 1] */
-			for (i = turn_pt; i < bdata->opp_count; i++) {
+			for (i = turn_pt; i < svsb->opp_count; i++) {
 				b_sft = BITS8 * (shift_byte % REG_BYTES);
 				vop = (shift_byte < REG_BYTES) ? &vop30 :
 								 &vop74;
@@ -1018,7 +1156,7 @@ static void svs_get_bank_volts_v3(struct svs_platform *svsp, struct svs_bank *sv
 		opp_stop = svsb->turn_pt;
 	} else if (bdata->type == SVSB_TYPE_LOW) {
 		opp_start = svsb->turn_pt;
-		opp_stop = bdata->opp_count;
+		opp_stop = svsb->opp_count;
 	}
 
 	for (i = opp_start; i < opp_stop; i++)
@@ -1032,7 +1170,7 @@ static void svs_get_bank_volts_v3(struct svs_platform *svsp, struct svs_bank *sv
 							  bdata->volt_base);
 
 		/* Find voltage bin turn point */
-		for (i = 0; i < bdata->opp_count; i++) {
+		for (i = 0; i < svsb->opp_count; i++) {
 			if (svsb->opp_dfreq[i] <= svsb->freq_base) {
 				svsb->vbin_turn_pt = i;
 				break;
@@ -1054,9 +1192,9 @@ static void svs_set_bank_freq_pct_v3(struct svs_platform *svsp, struct svs_bank 
 	const struct svs_bank_pdata *bdata = &svsb->pdata;
 	u32 i, j, *freq_pct, freq_pct74 = 0, freq_pct30 = 0;
 	u32 b_sft, shift_byte = 0, turn_pt;
-	u32 middle_index = (bdata->opp_count / 2);
+	u32 middle_index = (svsb->opp_count / 2);
 
-	for (i = 0; i < bdata->opp_count; i++) {
+	for (i = 0; i < svsb->opp_count; i++) {
 		if (svsb->opp_dfreq[i] <= bdata->turn_freq_base) {
 			svsb->turn_pt = i;
 			break;
@@ -1091,8 +1229,8 @@ static void svs_set_bank_freq_pct_v3(struct svs_platform *svsp, struct svs_bank 
 			 */
 			freq_pct30 = svsb->freq_pct[turn_pt];
 			shift_byte++;
-			j = bdata->opp_count - 7;
-			for (i = j; i < bdata->opp_count; i++) {
+			j = svsb->opp_count - 7;
+			for (i = j; i < svsb->opp_count; i++) {
 				b_sft = BITS8 * (shift_byte % REG_BYTES);
 				freq_pct = (shift_byte < REG_BYTES) ?
 					   &freq_pct30 : &freq_pct74;
@@ -1118,7 +1256,7 @@ static void svs_set_bank_freq_pct_v3(struct svs_platform *svsp, struct svs_bank 
 			}
 		} else if (bdata->type == SVSB_TYPE_LOW) {
 			/* freq_pct[turn_pt] ~ freq_pct[opp_count - 1] */
-			for (i = turn_pt; i < bdata->opp_count; i++) {
+			for (i = turn_pt; i < svsb->opp_count; i++) {
 				b_sft = BITS8 * (shift_byte % REG_BYTES);
 				freq_pct = (shift_byte < REG_BYTES) ?
 					   &freq_pct30 : &freq_pct74;
@@ -1162,7 +1300,7 @@ static void svs_get_bank_volts_v2(struct svs_platform *svsp, struct svs_bank *sv
 				     svsb->volt[14],
 				     svsb->freq_pct[15]);
 
-	for (i = 0; i < bdata->opp_count; i++)
+	for (i = 0; i < svsb->opp_count; i++)
 		svsb->volt[i] += svsb->volt_od;
 
 	/* For voltage bin support */
@@ -1172,7 +1310,7 @@ static void svs_get_bank_volts_v2(struct svs_platform *svsp, struct svs_bank *sv
 							  bdata->volt_base);
 
 		/* Find voltage bin turn point */
-		for (i = 0; i < bdata->opp_count; i++) {
+		for (i = 0; i < svsb->opp_count; i++) {
 			if (svsb->opp_dfreq[i] <= svsb->freq_base) {
 				svsb->vbin_turn_pt = i;
 				break;
@@ -1207,6 +1345,48 @@ static void svs_set_bank_freq_pct_v2(struct svs_platform *svsp, struct svs_bank 
 	svs_writel_relaxed(svsp, freqpct30_val, FREQPCT30);
 }
 
+/* The detector takes 8 points. Spread them over the table of any length. */
+static u32 svs_point_to_opp(struct svs_bank *svsb, u32 point)
+{
+	return point * (svsb->opp_count - 1) / (SVSB_NUM_POINTS - 1);
+}
+
+static void svs_get_bank_volts_v1(struct svs_platform *svsp, struct svs_bank *svsb)
+{
+	u32 vop[2], point, opp, prev = 0, i, v0;
+
+	vop[0] = svs_readl_relaxed(svsp, VOP30);
+	vop[1] = svs_readl_relaxed(svsp, VOP74);
+
+	for (point = 0; point < SVSB_NUM_POINTS; point++) {
+		opp = svs_point_to_opp(svsb, point);
+		svsb->volt[opp] = (vop[point / REG_BYTES] >>
+				   (BITS8 * (point % REG_BYTES))) & GENMASK(7, 0);
+
+		/* interpolate() needs voltages that do not rise */
+		v0 = max(svsb->volt[prev], svsb->volt[opp]);
+		for (i = prev + 1; i < opp; i++)
+			svsb->volt[i] = interpolate(svsb->freq_pct[prev],
+						    svsb->freq_pct[opp],
+						    v0, svsb->volt[opp],
+						    svsb->freq_pct[i]);
+		prev = opp;
+	}
+}
+
+static void svs_set_bank_freq_pct_v1(struct svs_platform *svsp, struct svs_bank *svsb)
+{
+	u32 pct[2] = {}, point;
+
+	for (point = 0; point < SVSB_NUM_POINTS; point++)
+		pct[point / REG_BYTES] |=
+			svsb->freq_pct[svs_point_to_opp(svsb, point)] <<
+			(BITS8 * (point % REG_BYTES));
+
+	svs_writel_relaxed(svsp, pct[1], FREQPCT74);
+	svs_writel_relaxed(svsp, pct[0], FREQPCT30);
+}
+
 static void svs_set_bank_phase(struct svs_platform *svsp,
 			       unsigned int bank_idx,
 			       enum svsb_phase target_phase)
@@ -1214,6 +1394,7 @@ static void svs_set_bank_phase(struct svs_platform *svsp,
 	struct svs_bank *svsb = &svsp->banks[bank_idx];
 	const struct svs_bank_pdata *bdata = &svsb->pdata;
 	u32 des_char, temp_char, det_char, limit_vals, init2vals, ts_calcs;
+	u32 chk_shift;
 
 	svs_switch_bank(svsp, svsb);
 
@@ -1230,6 +1411,10 @@ static void svs_set_bank_phase(struct svs_platform *svsp,
 		   FIELD_PREP(SVSB_DETCHAR_FLD_DCMDET, svsb->dcmdet);
 	svs_writel_relaxed(svsp, det_char, DETCHAR);
 
+	if (svsb->agedelta)
+		svs_writel_relaxed(svsp, FIELD_PREP(SVSB_AGECHAR_FLD_AGEDELTA,
+						    svsb->agedelta), AGECHAR);
+
 	svs_writel_relaxed(svsp, bdata->dc_config, DCCONFIG);
 	svs_writel_relaxed(svsp, bdata->age_config, AGECONFIG);
 	svs_writel_relaxed(svsp, SVSB_RUNCONFIG_DEFAULT, RUNCONFIG);
@@ -1242,10 +1427,14 @@ static void svs_set_bank_phase(struct svs_platform *svsp,
 		     FIELD_PREP(SVSB_LIMITVALS_FLD_VMAX, svsb->vmax);
 	svs_writel_relaxed(svsp, limit_vals, LIMITVALS);
 
-	svs_writel_relaxed(svsp, SVSB_DET_WINDOW, DETWINDOW);
+	svs_writel_relaxed(svsp, bdata->det_window ?: SVSB_DET_WINDOW, DETWINDOW);
 	svs_writel_relaxed(svsp, SVSB_DET_MAX, CONFIG);
-	svs_writel_relaxed(svsp, bdata->chk_shift, CHKSHIFT);
-	svs_writel_relaxed(svsp, bdata->ctl0, CTL0);
+	chk_shift = bdata->chk_shift;
+	if (bdata->chk_shift_keep)
+		chk_shift |= svs_readl_relaxed(svsp, CHKSHIFT) & bdata->chk_shift_keep;
+	svs_writel_relaxed(svsp, chk_shift, CHKSHIFT);
+	if (svsp->regs[CTL0])
+		svs_writel_relaxed(svsp, bdata->ctl0, CTL0);
 	svs_writel_relaxed(svsp, SVSB_INTSTS_VAL_CLEAN, INTSTS);
 
 	switch (target_phase) {
@@ -1385,11 +1574,11 @@ static irqreturn_t svs_isr(int irq, void *data)
 		bdata = &svsb->pdata;
 		WARN(!svsb, "%s: svsb(%s) is null", __func__, svsb->name);
 
-		spin_lock_irqsave(&svs_lock, flags);
+		svs_lock_banks(svsp, &flags);
 
 		/* Find out which svs bank fires interrupt */
 		if (bdata->int_st & svs_readl_relaxed(svsp, INTST)) {
-			spin_unlock_irqrestore(&svs_lock, flags);
+			svs_unlock_banks(svsp, &flags);
 			continue;
 		}
 
@@ -1408,7 +1597,7 @@ static irqreturn_t svs_isr(int irq, void *data)
 		else
 			svs_error_isr_handler(svsp, idx);
 
-		spin_unlock_irqrestore(&svs_lock, flags);
+		svs_unlock_banks(svsp, &flags);
 		break;
 	}
 
@@ -1501,7 +1690,7 @@ static int svs_init01(struct svs_platform *svsp)
 						      bdata->volt_step,
 						      bdata->volt_base);
 
-		for (i = 0; i < bdata->opp_count; i++) {
+		for (i = 0; i < svsb->opp_count; i++) {
 			opp_freq = svsb->opp_dfreq[i];
 			if (!search_done && svsb->opp_dvolt[i] <= opp_vboot) {
 				ret = dev_pm_opp_adjust_voltage(svsb->opp_dev,
@@ -1551,9 +1740,9 @@ static int svs_init01(struct svs_platform *svsp)
 			goto svs_init01_finish;
 		}
 
-		spin_lock_irqsave(&svs_lock, flags);
+		svs_lock_banks(svsp, &flags);
 		svs_set_bank_phase(svsp, idx, SVSB_PHASE_INIT01);
-		spin_unlock_irqrestore(&svs_lock, flags);
+		svs_unlock_banks(svsp, &flags);
 
 		time_left = wait_for_completion_timeout(&svsb->init_completion,
 							msecs_to_jiffies(5000));
@@ -1572,7 +1761,7 @@ svs_init01_finish:
 		if (!(svsb->mode_support & SVSB_MODE_INIT01))
 			continue;
 
-		for (i = 0; i < bdata->opp_count; i++) {
+		for (i = 0; i < svsb->opp_count; i++) {
 			r = dev_pm_opp_enable(svsb->opp_dev,
 					      svsb->opp_dfreq[i]);
 			if (r)
@@ -1607,11 +1796,246 @@ svs_init01_resume_cpuidle:
 	return ret;
 }
 
+/* Hold the CPU cluster, the CCI or the GPU of a bank at one frequency. */
+static int svs_pin_freq(struct svs_bank *svsb, u32 freq)
+{
+	static const enum freq_qos_req_type cpu_type[] = { FREQ_QOS_MAX, FREQ_QOS_MIN };
+	static const enum dev_pm_qos_req_type dev_type[] = {
+		DEV_PM_QOS_MAX_FREQUENCY, DEV_PM_QOS_MIN_FREQUENCY
+	};
+	const struct svs_bank_pdata *bdata = &svsb->pdata;
+	struct cpufreq_policy *policy;
+	s32 khz = freq / 1000;
+	int ret = 0, i;
+
+	if (bdata->sw_id == SVSB_SWID_CCI || bdata->sw_id == SVSB_SWID_GPU) {
+		for (i = 0; i < 2 && ret >= 0; i++) {
+			if (dev_pm_qos_request_active(&svsb->dev_qos[i]))
+				ret = dev_pm_qos_update_request(&svsb->dev_qos[i], khz);
+			else
+				ret = dev_pm_qos_add_request(svsb->opp_dev,
+							     &svsb->dev_qos[i],
+							     dev_type[i], khz);
+		}
+		return min(ret, 0);
+	}
+
+	policy = cpufreq_cpu_get(bdata->cpu_id);
+	if (!policy)
+		return -ENODEV;
+	for (i = 0; i < 2 && ret >= 0; i++) {
+		if (freq_qos_request_active(&svsb->cpu_qos[i]))
+			ret = freq_qos_update_request(&svsb->cpu_qos[i], khz);
+		else
+			ret = freq_qos_add_request(&policy->constraints,
+						   &svsb->cpu_qos[i],
+						   cpu_type[i], khz);
+	}
+	cpufreq_cpu_put(policy);
+
+	return min(ret, 0);
+}
+
+static void svs_unpin_freq(struct svs_bank *svsb)
+{
+	int i;
+
+	for (i = 0; i < 2; i++) {
+		if (dev_pm_qos_request_active(&svsb->dev_qos[i]))
+			dev_pm_qos_remove_request(&svsb->dev_qos[i]);
+		if (freq_qos_request_active(&svsb->cpu_qos[i]))
+			freq_qos_remove_request(&svsb->cpu_qos[i]);
+	}
+}
+
+static u32 svs_vboot(struct svs_bank *svsb)
+{
+	return svs_bank_volt_to_opp_volt(svsb->pdata.vboot,
+					 svsb->pdata.volt_step,
+					 svsb->pdata.volt_base);
+}
+
+/* Ask for the fastest opp that runs at vboot, which also sets the voltage. */
+static int svs_hold_vboot(struct svs_bank *svsb)
+{
+	u32 vboot = svs_vboot(svsb), i;
+	int ret;
+
+	for (i = 0; i < svsb->opp_count; i++)
+		if (svsb->opp_dvolt[i] <= vboot)
+			break;
+	if (i == svsb->opp_count)
+		return -ERANGE;
+
+	if (svsb->opp_dvolt[i] != vboot) {
+		/*
+		 * No opp has this voltage. Raise one for the time of init01,
+		 * while another one is in use: the next change of the
+		 * frequency then sets the voltage.
+		 */
+		if (i + 1 == svsb->opp_count)
+			return -ERANGE;
+		ret = svs_pin_freq(svsb, svsb->opp_dfreq[i + 1]);
+		if (ret)
+			return ret;
+		ret = dev_pm_opp_adjust_voltage(svsb->opp_dev, svsb->opp_dfreq[i],
+						vboot, vboot, vboot);
+		if (ret)
+			return ret;
+		svsb->vboot_opp = i;
+	}
+
+	return svs_pin_freq(svsb, svsb->opp_dfreq[i]);
+}
+
+static bool svs_at_vboot(struct svs_bank *svsb)
+{
+	return regulator_get_voltage(svsb->buck) == svs_vboot(svsb);
+}
+
+static int svs_prepare_init01(struct svs_bank *svsb)
+{
+	int ret;
+
+	svsb->vboot_opp = -1;
+	svsb->buck_mode = 0;
+
+	ret = regulator_enable(svsb->buck);
+	if (ret)
+		return ret;
+
+	if (svsb->volt_flags & SVSB_INIT01_PD_REQ) {
+		ret = pm_runtime_resume_and_get(svsb->opp_dev);
+		if (ret < 0) {
+			regulator_disable(svsb->buck);
+			return ret;
+		}
+	}
+
+	return 0;
+}
+
+static void svs_finish_init01(struct svs_bank *svsb)
+{
+	int i = svsb->vboot_opp;
+
+	if (i >= 0)
+		dev_pm_opp_adjust_voltage(svsb->opp_dev, svsb->opp_dfreq[i],
+					  svsb->opp_dvolt[i], svsb->opp_dvolt[i],
+					  svsb->opp_dvolt[i]);
+	svs_unpin_freq(svsb);
+	if (svsb->buck_mode)
+		regulator_set_mode(svsb->buck, svsb->buck_mode);
+	if (svsb->volt_flags & SVSB_INIT01_PD_REQ)
+		pm_runtime_put(svsb->opp_dev);
+	regulator_disable(svsb->buck);
+}
+
+/*
+ * Unlike svs_init01() this keeps the opp tables as they are and holds the
+ * frequencies with QoS requests. A bank that cannot get its voltage, for
+ * example since the board does not allow it, is left out.
+ */
+static int svs_mt6797_init01(struct svs_platform *svsp)
+{
+	bool prepared[SVSB_SWID_MAX] = {};
+	struct svs_bank *svsb;
+	unsigned long flags;
+	int ret, idx, i;
+
+	/* Keep the clusters on for the detectors in them */
+	cpus_read_lock();
+	cpuidle_pause_and_lock();
+
+	/* Banks may share a buck, so hold them all before the first check */
+	for (idx = 0; idx < svsp->bank_max; idx++) {
+		svsb = &svsp->banks[idx];
+		if (!(svsb->mode_support & SVSB_MODE_INIT01))
+			continue;
+
+		ret = svs_prepare_init01(svsb);
+		if (!ret) {
+			prepared[idx] = true;
+			ret = svs_hold_vboot(svsb);
+		}
+		if (ret) {
+			dev_warn(svsb->dev, "cannot hold the frequency: %d\n", ret);
+			svsb->mode_support = SVSB_MODE_ALL_DISABLE;
+		}
+	}
+
+	for (idx = 0; idx < svsp->bank_max; idx++) {
+		svsb = &svsp->banks[idx];
+		if (!(svsb->mode_support & SVSB_MODE_INIT01))
+			continue;
+
+		/* cpufreq handles the requests in a work item */
+		for (i = 0; i < 50 && !svs_at_vboot(svsb); i++)
+			msleep(20);
+
+		/* No pulse skipping: its ripple disturbs the measurement */
+		ret = regulator_get_mode(svsb->buck);
+		if (ret > 0 && !regulator_set_mode(svsb->buck, REGULATOR_MODE_FAST))
+			svsb->buck_mode = ret;
+		else
+			dev_notice(svsb->dev, "buck stays in its mode\n");
+
+		ret = -ERANGE;
+		if (svs_at_vboot(svsb)) {
+			svs_lock_banks(svsp, &flags);
+			svs_set_bank_phase(svsp, idx, SVSB_PHASE_INIT01);
+			svs_unlock_banks(svsp, &flags);
+
+			if (!wait_for_completion_timeout(&svsb->init_completion,
+							 msecs_to_jiffies(1000)))
+				ret = -ETIMEDOUT;
+			else if (svs_at_vboot(svsb))
+				ret = 0;
+		}
+		if (ret) {
+			dev_warn(svsb->dev, "no init01, buck at %d uV instead of %u uV: %d\n",
+				 regulator_get_voltage(svsb->buck),
+				 svs_vboot(svsb), ret);
+			svs_bank_disable_and_restore_default_volts(svsp, svsb);
+			svsb->mode_support = SVSB_MODE_ALL_DISABLE;
+		}
+	}
+
+	/* In reverse, so that a shared buck gets its first mode back */
+	for (idx = svsp->bank_max - 1; idx >= 0; idx--)
+		if (prepared[idx])
+			svs_finish_init01(&svsp->banks[idx]);
+
+	cpuidle_resume_and_unlock();
+	cpus_read_unlock();
+
+	return svs_mode_available(svsp, SVSB_MODE_INIT01) ? 0 : -EIO;
+}
+
+static int svs_init02_bank(struct svs_platform *svsp, u32 idx)
+{
+	struct svs_bank *svsb = &svsp->banks[idx];
+	unsigned long flags, time_left;
+
+	reinit_completion(&svsb->init_completion);
+	svs_lock_banks(svsp, &flags);
+	svs_set_bank_phase(svsp, idx, SVSB_PHASE_INIT02);
+	svs_unlock_banks(svsp, &flags);
+
+	time_left = wait_for_completion_timeout(&svsb->init_completion,
+						msecs_to_jiffies(5000));
+	if (!time_left) {
+		dev_err(svsb->dev, "init02 completion timeout\n");
+		return -EBUSY;
+	}
+
+	return 0;
+}
+
 static int svs_init02(struct svs_platform *svsp)
 {
 	const struct svs_bank_pdata *bdata;
 	struct svs_bank *svsb;
-	unsigned long flags, time_left;
 	int ret;
 	u32 idx;
 
@@ -1624,18 +2048,9 @@ static int svs_init02(struct svs_platform *svsp)
 		if (!(svsb->mode_support & SVSB_MODE_INIT02))
 			continue;
 
-		reinit_completion(&svsb->init_completion);
-		spin_lock_irqsave(&svs_lock, flags);
-		svs_set_bank_phase(svsp, idx, SVSB_PHASE_INIT02);
-		spin_unlock_irqrestore(&svs_lock, flags);
-
-		time_left = wait_for_completion_timeout(&svsb->init_completion,
-							msecs_to_jiffies(5000));
-		if (!time_left) {
-			dev_err(svsb->dev, "init02 completion timeout\n");
-			ret = -EBUSY;
+		ret = svs_init02_bank(svsp, idx);
+		if (ret)
 			goto out_of_init02;
-		}
 	}
 
 	/*
@@ -1682,17 +2097,69 @@ static void svs_mon_mode(struct svs_platform *svsp)
 		if (!(svsb->mode_support & SVSB_MODE_MON))
 			continue;
 
-		spin_lock_irqsave(&svs_lock, flags);
+		svs_lock_banks(svsp, &flags);
 		svs_set_bank_phase(svsp, idx, SVSB_PHASE_MON);
-		spin_unlock_irqrestore(&svs_lock, flags);
+		svs_unlock_banks(svsp, &flags);
 	}
+}
+
+static struct svs_platform *svs_cpuhp_svsp;
+
+/*
+ * A cluster that is off gets no new voltages: give it back the defaults, with
+ * which it also comes up again. Suspend takes the CPUs offline too, but then
+ * svs_suspend() has already done that and the regulators are out of reach.
+ */
+static int svs_big_cpu_offline(unsigned int cpu)
+{
+	struct svs_platform *svsp = svs_cpuhp_svsp;
+	struct svs_bank *svsb = &svsp->banks[svsp->big_bank];
+	unsigned int other;
+
+	if (svsp->suspended || !cpumask_test_cpu(cpu, &svsp->big_cpus))
+		return 0;
+
+	for_each_cpu_and(other, &svsp->big_cpus, cpu_online_mask)
+		if (other != cpu)
+			return 0;
+
+	svs_bank_disable_and_restore_default_volts(svsp, svsb);
+	svsp->big_mode = svsb->mode_support;
+	svsb->mode_support = SVSB_MODE_ALL_DISABLE;
+
+	return 0;
+}
+
+static int svs_big_cpu_online(unsigned int cpu)
+{
+	struct svs_platform *svsp = svs_cpuhp_svsp;
+	struct svs_bank *svsb = &svsp->banks[svsp->big_bank];
+	unsigned long flags;
+
+	if (svsp->suspended || !svsp->big_mode ||
+	    !cpumask_test_cpu(cpu, &svsp->big_cpus))
+		return 0;
+
+	svsb->mode_support = svsp->big_mode;
+	svsp->big_mode = 0;
+
+	if (svs_init02_bank(svsp, svsp->big_bank)) {
+		svs_bank_disable_and_restore_default_volts(svsp, svsb);
+		svsb->mode_support = SVSB_MODE_ALL_DISABLE;
+	} else if (svsb->mode_support & SVSB_MODE_MON) {
+		svs_lock_banks(svsp, &flags);
+		svs_set_bank_phase(svsp, svsp->big_bank, SVSB_PHASE_MON);
+		svs_unlock_banks(svsp, &flags);
+	}
+
+	return 0;
 }
 
 static int svs_start(struct svs_platform *svsp)
 {
 	int ret;
 
-	ret = svs_init01(svsp);
+	ret = svsp->init01(svsp);
 	if (ret)
 		return ret;
 
@@ -1710,6 +2177,8 @@ static int svs_suspend(struct device *dev)
 	struct svs_platform *svsp = dev_get_drvdata(dev);
 	int ret;
 	u32 idx;
+
+	svsp->suspended = true;
 
 	for (idx = 0; idx < svsp->bank_max; idx++) {
 		struct svs_bank *svsb = &svsp->banks[idx];
@@ -1732,6 +2201,9 @@ static int svs_resume(struct device *dev)
 {
 	struct svs_platform *svsp = dev_get_drvdata(dev);
 	int ret;
+
+	/* All CPUs that suspend took offline are back by now */
+	svsp->suspended = false;
 
 	ret = clk_prepare_enable(svsp->main_clk);
 	if (ret) {
@@ -1830,14 +2302,18 @@ static int svs_bank_resource_setup(struct svs_platform *svsp)
 		}
 
 		count = dev_pm_opp_get_opp_count(svsb->opp_dev);
-		if (bdata->opp_count != count) {
+		if (count > MAX_OPP_ENTRIES ||
+		    (bdata->opp_count && bdata->opp_count != count)) {
 			dev_err(svsb->dev,
 				"opp_count not \"%u\" but get \"%d\"?\n",
 				bdata->opp_count, count);
 			return count;
 		}
+		if (count <= 0)
+			return count ?: -ENODATA;
+		svsb->opp_count = count;
 
-		for (i = 0, freq = ULONG_MAX; i < bdata->opp_count; i++, freq--) {
+		for (i = 0, freq = ULONG_MAX; i < svsb->opp_count; i++, freq--) {
 			opp = dev_pm_opp_find_freq_floor(svsb->opp_dev, &freq);
 			if (IS_ERR(opp)) {
 				dev_err(svsb->dev, "cannot find freq = %ld\n",
@@ -1957,15 +2433,76 @@ static bool svs_common_parse_efuse(struct svs_platform *svsp,
 	return true;
 }
 
+/**
+ * svs_parse_thermal_efuse - get the temperature line of the thermal sensors
+ * @svsp: svs platform
+ * @slope_base: slope of a sensor without a fused correction
+ * @num_mcu: number of TSMCU sensors
+ * @bts: offset of each TSMCU sensor, and of TSABB in the last entry
+ * @mts: slope, the same for all sensors
+ *
+ * Return: false if the fuses have no usable calibration.
+ */
+static bool svs_parse_thermal_efuse(struct svs_platform *svsp, int slope_base,
+				    int num_mcu, int bts[SVS_NUM_TS], int *mts)
+{
+	int o_vts[SVS_NUM_TS] = {}, adc_ge_t, adc_oe_t, oe, gain, degc_cali;
+	int o_slope = slope_base, x_roomt, temp0, temp1, temp2, i;
+	const u32 *fuse = svsp->tefuse;
+	bool valid;
+
+	adc_ge_t = (fuse[1] >> 22) & GENMASK(9, 0);
+	adc_oe_t = (fuse[1] >> 12) & GENMASK(9, 0);
+
+	o_vts[0] = (fuse[0] >> 17) & GENMASK(8, 0);
+	o_vts[1] = (fuse[0] >> 8) & GENMASK(8, 0);
+	o_vts[2] = fuse[1] & GENMASK(8, 0);
+	o_vts[3] = (fuse[2] >> 23) & GENMASK(8, 0);
+	if (num_mcu > 4)
+		o_vts[4] = (fuse[2] >> 5) & GENMASK(8, 0);
+	o_vts[SVS_NUM_TS - 1] = (fuse[2] >> 14) & GENMASK(8, 0);
+
+	degc_cali = (fuse[0] >> 1) & GENMASK(5, 0);
+
+	/* The slope is only fused if the ID bit is set */
+	if (fuse[1] & BIT(9)) {
+		int slope = ((fuse[0] >> 26) & GENMASK(5, 0)) * 10;
+
+		o_slope += fuse[0] & BIT(7) ? -slope : slope;
+	}
+
+	valid = fuse[0] & BIT(0) && adc_ge_t >= 265 && adc_ge_t <= 758 &&
+		adc_oe_t >= 265 && adc_oe_t <= 758 && degc_cali >= 1;
+	for (i = 0; i < SVS_NUM_TS; i++)
+		valid &= o_vts[i] <= 484;
+	if (!valid) {
+		dev_err(svsp->dev, "bad thermal efuse, no mon mode\n");
+		return false;
+	}
+
+	gain = 10000 + ((adc_ge_t - 512) * 10000) / 4096;
+	oe = adc_oe_t - 512;
+
+	*mts = ((10000 * 100000 / gain) * 15 / 18 * 10) / o_slope;
+
+	for (i = 0; i < SVS_NUM_TS; i++) {
+		x_roomt = ((((o_vts[i] + 3350 - oe) * 10000) / 4096) * 10000) / gain;
+		temp0 = degc_cali * 10 / 2;
+		temp1 = ((10000 * 100000 / 4096 / gain) * oe + x_roomt * 10) * 15 / 18;
+		temp2 = temp1 * 100 / o_slope;
+		bts[i] = (temp0 + temp2 - 250) * 4 / 10;
+	}
+
+	return true;
+}
+
 static bool svs_mt8183_efuse_parsing(struct svs_platform *svsp,
 				     const struct svs_platform_data *pdata)
 {
 	struct svs_bank *svsb;
 	const struct svs_bank_pdata *bdata;
-	int format[6], x_roomt[6], o_vtsmcu[5], o_vtsabb, tb_roomt = 0;
-	int adc_ge_t, adc_oe_t, ge, oe, gain, degc_cali, adc_cali_en_t;
-	int o_slope, o_slope_sign, ts_id;
-	u32 idx, i, ft_pgm, mts, temp0, temp1, temp2;
+	int bts[SVS_NUM_TS], mts;
+	u32 idx, i, ft_pgm;
 
 	for (i = 0; i < svsp->efuse_max; i++)
 		if (svsp->efuse[i])
@@ -2020,62 +2557,8 @@ static bool svs_mt8183_efuse_parsing(struct svs_platform *svsp,
 		}
 	}
 
-	/* Thermal efuse parsing */
-	adc_ge_t = (svsp->tefuse[1] >> 22) & GENMASK(9, 0);
-	adc_oe_t = (svsp->tefuse[1] >> 12) & GENMASK(9, 0);
-
-	o_vtsmcu[0] = (svsp->tefuse[0] >> 17) & GENMASK(8, 0);
-	o_vtsmcu[1] = (svsp->tefuse[0] >> 8) & GENMASK(8, 0);
-	o_vtsmcu[2] = svsp->tefuse[1] & GENMASK(8, 0);
-	o_vtsmcu[3] = (svsp->tefuse[2] >> 23) & GENMASK(8, 0);
-	o_vtsmcu[4] = (svsp->tefuse[2] >> 5) & GENMASK(8, 0);
-	o_vtsabb = (svsp->tefuse[2] >> 14) & GENMASK(8, 0);
-
-	degc_cali = (svsp->tefuse[0] >> 1) & GENMASK(5, 0);
-	adc_cali_en_t = svsp->tefuse[0] & BIT(0);
-	o_slope_sign = (svsp->tefuse[0] >> 7) & BIT(0);
-
-	ts_id = (svsp->tefuse[1] >> 9) & BIT(0);
-	if (!ts_id) {
-		o_slope = 1534;
-	} else {
-		o_slope = (svsp->tefuse[0] >> 26) & GENMASK(5, 0);
-		if (!o_slope_sign)
-			o_slope = 1534 + o_slope * 10;
-		else
-			o_slope = 1534 - o_slope * 10;
-	}
-
-	if (adc_cali_en_t == 0 ||
-	    adc_ge_t < 265 || adc_ge_t > 758 ||
-	    adc_oe_t < 265 || adc_oe_t > 758 ||
-	    o_vtsmcu[0] < -8 || o_vtsmcu[0] > 484 ||
-	    o_vtsmcu[1] < -8 || o_vtsmcu[1] > 484 ||
-	    o_vtsmcu[2] < -8 || o_vtsmcu[2] > 484 ||
-	    o_vtsmcu[3] < -8 || o_vtsmcu[3] > 484 ||
-	    o_vtsmcu[4] < -8 || o_vtsmcu[4] > 484 ||
-	    o_vtsabb < -8 || o_vtsabb > 484 ||
-	    degc_cali < 1 || degc_cali > 63) {
-		dev_err(svsp->dev, "bad thermal efuse, no mon mode\n");
+	if (!svs_parse_thermal_efuse(svsp, 1534, 5, bts, &mts))
 		goto remove_mt8183_svsb_mon_mode;
-	}
-
-	ge = ((adc_ge_t - 512) * 10000) / 4096;
-	oe = (adc_oe_t - 512);
-	gain = (10000 + ge);
-
-	format[0] = (o_vtsmcu[0] + 3350 - oe);
-	format[1] = (o_vtsmcu[1] + 3350 - oe);
-	format[2] = (o_vtsmcu[2] + 3350 - oe);
-	format[3] = (o_vtsmcu[3] + 3350 - oe);
-	format[4] = (o_vtsmcu[4] + 3350 - oe);
-	format[5] = (o_vtsabb + 3350 - oe);
-
-	for (i = 0; i < 6; i++)
-		x_roomt[i] = (((format[i] * 10000) / 4096) * 10000) / gain;
-
-	temp0 = (10000 * 100000 / gain) * 15 / 18;
-	mts = (temp0 * 10) / o_slope;
 
 	for (idx = 0; idx < svsp->bank_max; idx++) {
 		svsb = &svsp->banks[idx];
@@ -2084,28 +2567,21 @@ static bool svs_mt8183_efuse_parsing(struct svs_platform *svsp,
 
 		switch (bdata->sw_id) {
 		case SVSB_SWID_CPU_LITTLE:
-			tb_roomt = x_roomt[3];
+			svsb->bts = bts[3];
 			break;
 		case SVSB_SWID_CPU_BIG:
-			tb_roomt = x_roomt[4];
+			svsb->bts = bts[4];
 			break;
 		case SVSB_SWID_CCI:
-			tb_roomt = x_roomt[3];
+			svsb->bts = bts[3];
 			break;
 		case SVSB_SWID_GPU:
-			tb_roomt = x_roomt[1];
+			svsb->bts = bts[1];
 			break;
 		default:
 			dev_err(svsb->dev, "unknown sw_id: %u\n", bdata->sw_id);
 			goto remove_mt8183_svsb_mon_mode;
 		}
-
-		temp0 = (degc_cali * 10 / 2);
-		temp1 = ((10000 * 100000 / 4096 / gain) *
-			 oe + tb_roomt * 10) * 15 / 18;
-		temp2 = temp1 * 100 / o_slope;
-
-		svsb->bts = (temp0 + temp2 - 250) * 4 / 10;
 	}
 
 	return true;
@@ -2117,6 +2593,60 @@ remove_mt8183_svsb_mon_mode:
 	}
 
 	return true;
+}
+
+static bool svs_mt6797_efuse_parsing(struct svs_platform *svsp,
+				     const struct svs_platform_data *pdata)
+{
+	int bts[SVS_NUM_TS], mts, sensor;
+	bool mon;
+	u32 idx;
+
+	/* MediaTek has other detector settings and fuse fixups below 6 */
+	if (svsp->efuse_max < 17 || ((svsp->efuse[11] >> 4) & 0xf) < 6) {
+		dev_err(svsp->dev, "no support for the fuses of this chip\n");
+		return false;
+	}
+
+	mon = svs_parse_thermal_efuse(svsp, 1663, 4, bts, &mts);
+
+	for (idx = 0; idx < svsp->bank_max; idx++) {
+		struct svs_bank *svsb = &svsp->banks[idx];
+		const struct svs_fusemap *dfmap = svsb->pdata.dev_fuse_map;
+
+		svsb->bdes = svs_get_fuse_val(svsp->efuse, &dfmap[BDEV_BDES], 8);
+		svsb->mdes = svs_get_fuse_val(svsp->efuse, &dfmap[BDEV_MDES], 8);
+		svsb->mtdes = svs_get_fuse_val(svsp->efuse, &dfmap[BDEV_MTDES], 8);
+		svsb->dcbdet = svs_get_fuse_val(svsp->efuse, &dfmap[BDEV_DCBDET], 8);
+		svsb->dcmdet = svs_get_fuse_val(svsp->efuse, &dfmap[BDEV_DCMDET], 8);
+		svsb->agedelta = svs_get_fuse_val(svsp->efuse, &dfmap[BDEV_AGEDELTA], 8);
+
+		if (!svs_get_fuse_val(svsp->efuse, &dfmap[BDEV_INITEN], 1) ||
+		    !svsb->bdes || !svsb->mdes) {
+			dev_notice(svsp->dev, "bank %u is not calibrated\n", idx);
+			svsb->mode_support = SVSB_MODE_ALL_DISABLE;
+			continue;
+		}
+
+		if (!mon) {
+			svsb->mode_support &= ~SVSB_MODE_MON;
+			continue;
+		}
+		if (!svs_get_fuse_val(svsp->efuse, &dfmap[BDEV_MONEN], 1))
+			svsb->mode_support &= ~SVSB_MODE_MON;
+
+		/* The hottest sensor of the bank */
+		if (svsb->pdata.sw_id == SVSB_SWID_CPU_BIG)
+			sensor = 0;
+		else if (svsb->pdata.sw_id == SVSB_SWID_GPU)
+			sensor = 3;
+		else
+			sensor = 1;
+		svsb->bts = bts[sensor];
+		svsb->mts = mts;
+	}
+
+	return svs_mode_available(svsp, SVSB_MODE_INIT01);
 }
 
 static struct device *svs_get_subsys_device(struct svs_platform *svsp,
@@ -2226,17 +2756,10 @@ static int svs_mt8192_platform_probe(struct svs_platform *svsp)
 	return 0;
 }
 
-static int svs_mt8183_platform_probe(struct svs_platform *svsp)
+static int svs_get_opp_devices(struct svs_platform *svsp)
 {
-	struct device *dev;
 	u32 idx;
 	int ret;
-
-	dev = svs_add_device_link(svsp, "thermal-sensor");
-	if (IS_ERR(dev))
-		return dev_err_probe(svsp->dev, PTR_ERR(dev),
-				     "failed to get thermal device\n");
-	put_device(dev);
 
 	for (idx = 0; idx < svsp->bank_max; idx++) {
 		struct svs_bank *svsb = &svsp->banks[idx];
@@ -2245,6 +2768,7 @@ static int svs_mt8183_platform_probe(struct svs_platform *svsp)
 		switch (bdata->sw_id) {
 		case SVSB_SWID_CPU_LITTLE:
 		case SVSB_SWID_CPU_BIG:
+		case SVSB_SWID_CPU_MID:
 			svsb->opp_dev = get_cpu_device(bdata->cpu_id);
 			get_device(svsb->opp_dev);
 			break;
@@ -2272,6 +2796,246 @@ static int svs_mt8183_platform_probe(struct svs_platform *svsp)
 
 	return 0;
 }
+
+static int svs_mt8183_platform_probe(struct svs_platform *svsp)
+{
+	struct device *dev;
+
+	dev = svs_add_device_link(svsp, "thermal-sensor");
+	if (IS_ERR(dev))
+		return dev_err_probe(svsp->dev, PTR_ERR(dev),
+				     "failed to get thermal device\n");
+	put_device(dev);
+
+	return svs_get_opp_devices(svsp);
+}
+
+static int svs_mt6797_platform_probe(struct svs_platform *svsp)
+{
+	struct device *dev;
+	u32 idx;
+	int ret;
+
+	if (svs_mt6797_mode <= 0)
+		return -ENODEV;
+
+	dev = svs_add_device_link(svsp, "thermal");
+	if (IS_ERR(dev))
+		return dev_err_probe(svsp->dev, PTR_ERR(dev),
+				     "failed to get thermal device\n");
+	ret = devm_add_action_or_reset(svsp->dev, svs_put_device, dev);
+	if (ret)
+		return ret;
+	svsp->thermal = dev;
+
+	ret = svs_get_opp_devices(svsp);
+	if (ret)
+		return ret;
+
+	for (idx = 0; idx < svsp->bank_max; idx++) {
+		struct svs_bank *svsb = &svsp->banks[idx];
+		struct cpufreq_policy *policy;
+
+		/*
+		 * The opp core sets the supply of the GPU only when it changes
+		 * the frequency. When the chip gets cold a higher voltage would
+		 * come too late, so leave the GPU alone.
+		 */
+		svsb->measure_only = svs_mt6797_mode < 2 ||
+				     svsb->pdata.sw_id == SVSB_SWID_GPU;
+
+		if (svsb->pdata.sw_id == SVSB_SWID_CCI ||
+		    svsb->pdata.sw_id == SVSB_SWID_GPU)
+			continue;
+
+		/* cpufreq selects the opps of the speed bin, so wait for it */
+		policy = cpufreq_cpu_get(svsb->pdata.cpu_id);
+		if (policy) {
+			if (svsb->pdata.sw_id == SVSB_SWID_CPU_BIG) {
+				cpumask_copy(&svsp->big_cpus, policy->related_cpus);
+				svsp->big_bank = idx;
+			}
+			cpufreq_cpu_put(policy);
+			continue;
+		}
+		if (cpu_online(svsb->pdata.cpu_id))
+			return -EPROBE_DEFER;
+		svsb->mode_support = SVSB_MODE_ALL_DISABLE;
+	}
+
+	return 0;
+}
+
+/*
+ * From mt_eem.c of MediaTek's 3.18 kernel for this SoC, with the values for
+ * date codes from 6 on.
+ */
+static struct svs_bank svs_mt6797_banks[] = {
+	{
+		.pdata = (const struct svs_bank_pdata) {
+			.sw_id			= SVSB_SWID_CPU_BIG,
+			.cpu_id			= 8,
+			.set_freq_pct		= svs_set_bank_freq_pct_v1,
+			.get_volts		= svs_get_bank_volts_v1,
+			.buck_name		= "cpu",
+			.tzone_name		= "cpu-big",
+			.tzone_htemp		= INT_MAX,
+			.tzone_ltemp		= 33000,
+			.tzone_ltemp_voffset	= 7,
+			.vboot			= 0x46,
+			.volt_step		= 10000,
+			.volt_base		= 300000,
+			.age_config		= 0x555555,
+			.dc_config		= 0x555555,
+			.det_window		= 0x514,
+			.vco			= 0x32,
+			.chk_shift		= 0x07,
+			.chk_shift_keep		= 0xf0,
+			.int_st			= BIT(0),
+			.dev_fuse_map		= (const struct svs_fusemap[BDEV_MAX]) {
+				{ 16, 0 }, { 16, 8 }, { 15, 0 }, { 16, 16 }, { 16, 24 },
+				{ 15, 8 }, { 1, 0 }, { 1, 1 }
+			}
+		},
+		.mode_support	= SVSB_MODE_INIT01 | SVSB_MODE_INIT02 | SVSB_MODE_MON,
+		.freq_base	= 2496000000,
+		.core_sel	= 0,
+		.dvt_fixed	= 4,
+		.vmax		= 0x5a,
+		.vmin		= 0x32,
+	},
+	{
+		.pdata = (const struct svs_bank_pdata) {
+			.sw_id			= SVSB_SWID_GPU,
+			.set_freq_pct		= svs_set_bank_freq_pct_v1,
+			.get_volts		= svs_get_bank_volts_v1,
+			.buck_name		= "mali",
+			.tzone_name		= "gpu",
+			.tzone_htemp		= INT_MAX,
+			.tzone_ltemp		= 33000,
+			.tzone_ltemp_voffset	= 10,
+			.vboot			= 0x30,
+			.volt_step		= 6250,
+			.volt_base		= 700000,
+			.age_config		= 0x555555,
+			.dc_config		= 0x555555,
+			.det_window		= 0x514,
+			.vco			= 0x10,
+			.chk_shift		= 0x07,
+			.chk_shift_keep		= 0xf0,
+			.int_st			= BIT(1),
+			.dev_fuse_map		= (const struct svs_fusemap[BDEV_MAX]) {
+				{ 2, 0 }, { 2, 8 }, { 3, 16 }, { 2, 16 }, { 2, 24 },
+				{ 3, 24 }, { 3, 0 }, { 3, 1 }
+			}
+		},
+		.volt_flags	= SVSB_INIT01_PD_REQ,
+		.mode_support	= SVSB_MODE_INIT01 | SVSB_MODE_INIT02 | SVSB_MODE_MON,
+		.freq_base	= 850000000,
+		.core_sel	= 1,
+		.dvt_fixed	= 5,
+		.vmax		= 0x48,
+		.vmin		= 0x10,
+	},
+	{
+		.pdata = (const struct svs_bank_pdata) {
+			.sw_id			= SVSB_SWID_CPU_MID,
+			.cpu_id			= 4,
+			.set_freq_pct		= svs_set_bank_freq_pct_v1,
+			.get_volts		= svs_get_bank_volts_v1,
+			.buck_name		= "cpu",
+			.tzone_name		= "cpu-little",
+			.tzone_htemp		= INT_MAX,
+			.tzone_ltemp		= 33000,
+			.tzone_ltemp_voffset	= 10,
+			.vboot			= 0x30,
+			.volt_step		= 6250,
+			.volt_base		= 700000,
+			.age_config		= 0x555555,
+			.dc_config		= 0x555555,
+			.det_window		= 0x514,
+			.vco			= 0x04,
+			.chk_shift		= 0x07,
+			.chk_shift_keep		= 0xf0,
+			.int_st			= BIT(3),
+			.dev_fuse_map		= (const struct svs_fusemap[BDEV_MAX]) {
+				{ 6, 0 }, { 6, 8 }, { 7, 16 }, { 6, 16 }, { 6, 24 },
+				{ 7, 24 }, { 7, 0 }, { 7, 1 }
+			}
+		},
+		.mode_support	= SVSB_MODE_INIT01 | SVSB_MODE_INIT02 | SVSB_MODE_MON,
+		.freq_base	= 2249000000,
+		.core_sel	= 3,
+		.dvt_fixed	= 7,
+		.vmax		= 0x50,
+		.vmin		= 0x0d,
+	},
+	{
+		.pdata = (const struct svs_bank_pdata) {
+			.sw_id			= SVSB_SWID_CPU_LITTLE,
+			.cpu_id			= 0,
+			.set_freq_pct		= svs_set_bank_freq_pct_v1,
+			.get_volts		= svs_get_bank_volts_v1,
+			.buck_name		= "cpu",
+			.tzone_name		= "cpu-little",
+			.tzone_htemp		= INT_MAX,
+			.tzone_ltemp		= 33000,
+			.tzone_ltemp_voffset	= 10,
+			.vboot			= 0x30,
+			.volt_step		= 6250,
+			.volt_base		= 700000,
+			.age_config		= 0x555555,
+			.dc_config		= 0x555555,
+			.det_window		= 0x514,
+			.vco			= 0x04,
+			.chk_shift		= 0x07,
+			.chk_shift_keep		= 0xf0,
+			.int_st			= BIT(4),
+			.dev_fuse_map		= (const struct svs_fusemap[BDEV_MAX]) {
+				{ 8, 0 }, { 8, 8 }, { 9, 16 }, { 8, 16 }, { 8, 24 },
+				{ 9, 24 }, { 9, 0 }, { 9, 1 }
+			}
+		},
+		.mode_support	= SVSB_MODE_INIT01 | SVSB_MODE_INIT02 | SVSB_MODE_MON,
+		.freq_base	= 1599000000,
+		.core_sel	= 4,
+		.dvt_fixed	= 7,
+		.vmax		= 0x50,
+		.vmin		= 0x0d,
+	},
+	{
+		.pdata = (const struct svs_bank_pdata) {
+			.sw_id			= SVSB_SWID_CCI,
+			.set_freq_pct		= svs_set_bank_freq_pct_v1,
+			.get_volts		= svs_get_bank_volts_v1,
+			.buck_name		= "proc",
+			.tzone_name		= "cpu-little",
+			.tzone_htemp		= INT_MAX,
+			.tzone_ltemp		= 33000,
+			.tzone_ltemp_voffset	= 10,
+			.vboot			= 0x30,
+			.volt_step		= 6250,
+			.volt_base		= 700000,
+			.age_config		= 0x555555,
+			.dc_config		= 0x555555,
+			.det_window		= 0x514,
+			.vco			= 0x04,
+			.chk_shift		= 0x07,
+			.chk_shift_keep		= 0xf0,
+			.int_st			= BIT(5),
+			.dev_fuse_map		= (const struct svs_fusemap[BDEV_MAX]) {
+				{ 10, 0 }, { 10, 8 }, { 11, 16 }, { 10, 16 }, { 10, 24 },
+				{ 11, 24 }, { 9, 8 }, { 9, 9 }
+			}
+		},
+		.mode_support	= SVSB_MODE_INIT01 | SVSB_MODE_INIT02 | SVSB_MODE_MON,
+		.freq_base	= 1118000000,
+		.core_sel	= 5,
+		.dvt_fixed	= 7,
+		.vmax		= 0x50,
+		.vmin		= 0x0d,
+	},
+};
 
 static struct svs_bank svs_mt8195_banks[] = {
 	{
@@ -2826,15 +3590,37 @@ static const struct svs_platform_data svs_mt8183_platform_data = {
 	}
 };
 
+static const struct svs_platform_data svs_mt6797_platform_data = {
+	.name = "mt6797-svs",
+	.banks = svs_mt6797_banks,
+	.efuse_parsing = svs_mt6797_efuse_parsing,
+	.probe = svs_mt6797_platform_probe,
+	.init01 = svs_mt6797_init01,
+	.regs = svs_regs_v1,
+	.bank_max = ARRAY_SIZE(svs_mt6797_banks),
+};
+
 static const struct of_device_id svs_of_match[] = {
 	{ .compatible = "mediatek,mt8195-svs", .data = &svs_mt8195_platform_data },
 	{ .compatible = "mediatek,mt8192-svs", .data = &svs_mt8192_platform_data },
 	{ .compatible = "mediatek,mt8188-svs", .data = &svs_mt8188_platform_data },
 	{ .compatible = "mediatek,mt8186-svs", .data = &svs_mt8186_platform_data },
 	{ .compatible = "mediatek,mt8183-svs", .data = &svs_mt8183_platform_data },
+	{ .compatible = "mediatek,mt6797-svs", .data = &svs_mt6797_platform_data },
 	{ /* sentinel */ }
 };
 MODULE_DEVICE_TABLE(of, svs_of_match);
+
+static void svs_stop(struct svs_platform *svsp)
+{
+	u32 idx;
+
+	for (idx = 0; idx < svsp->bank_max; idx++)
+		svs_bank_disable_and_restore_default_volts(svsp,
+							   &svsp->banks[idx]);
+
+	devm_free_irq(svsp->dev, svsp->irq, svsp);
+}
 
 static int svs_probe(struct platform_device *pdev)
 {
@@ -2853,6 +3639,7 @@ static int svs_probe(struct platform_device *pdev)
 	svsp->regs = svsp_data->regs;
 	svsp->bank_max = svsp_data->bank_max;
 	svsp->ts_coeff = svsp_data->ts_coeff;
+	svsp->init01 = svsp_data->init01 ?: svs_init01;
 
 	ret = svsp_data->probe(svsp);
 	if (ret)
@@ -2913,22 +3700,44 @@ static int svs_probe(struct platform_device *pdev)
 		goto svs_probe_iounmap;
 	}
 
+	svsp->irq = svsp_irq;
+
 	ret = svs_start(svsp);
 	if (ret) {
 		dev_err_probe(svsp->dev, ret, "svs start fail\n");
 		goto svs_probe_iounmap;
 	}
 
+	if (!cpumask_empty(&svsp->big_cpus)) {
+		svs_cpuhp_svsp = svsp;
+		ret = cpuhp_setup_state_nocalls(CPUHP_AP_ONLINE_DYN,
+						"soc/mediatek/svs:online",
+						svs_big_cpu_online,
+						svs_big_cpu_offline);
+		if (ret < 0) {
+			dev_err_probe(svsp->dev, ret, "no cpu hotplug state\n");
+			goto svs_probe_disable_banks;
+		}
+		svsp->cpuhp_state = ret;
+	}
+
 #ifdef CONFIG_DEBUG_FS
 	ret = svs_create_debug_cmds(svsp);
 	if (ret) {
 		dev_err_probe(svsp->dev, ret, "svs create debug cmds fail\n");
-		goto svs_probe_iounmap;
+		goto svs_probe_remove_cpuhp;
 	}
 #endif
 
 	return 0;
 
+#ifdef CONFIG_DEBUG_FS
+svs_probe_remove_cpuhp:
+	if (svsp->cpuhp_state)
+		cpuhp_remove_state_nocalls(svsp->cpuhp_state);
+#endif
+svs_probe_disable_banks:
+	svs_stop(svsp);
 svs_probe_iounmap:
 	iounmap(svsp->base);
 svs_probe_clk_disable:
@@ -2940,10 +3749,25 @@ svs_probe_free_efuse:
 	return ret;
 }
 
+static void svs_remove(struct platform_device *pdev)
+{
+	struct svs_platform *svsp = platform_get_drvdata(pdev);
+
+	debugfs_lookup_and_remove("svs", NULL);
+	if (svsp->cpuhp_state)
+		cpuhp_remove_state_nocalls(svsp->cpuhp_state);
+	svs_stop(svsp);
+	iounmap(svsp->base);
+	clk_disable_unprepare(svsp->main_clk);
+	kfree(svsp->tefuse);
+	kfree(svsp->efuse);
+}
+
 static DEFINE_SIMPLE_DEV_PM_OPS(svs_pm_ops, svs_suspend, svs_resume);
 
 static struct platform_driver svs_driver = {
 	.probe	= svs_probe,
+	.remove	= svs_remove,
 	.driver	= {
 		.name		= "mtk-svs",
 		.pm		= &svs_pm_ops,

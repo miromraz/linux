@@ -25,6 +25,7 @@
 #define RT5735_REG_VSEL0		0x11
 #define RT5735_REG_PGOOD		0x12
 #define RT5735_REG_TIME			0x13
+#define RT5735_REG_COMMAND		0x14
 #define RT5735_REG_LIMCONF		0x16
 
 #define RT5735_PRODUCT_ID		0x10
@@ -34,6 +35,7 @@
 #define RT5735_DVSUP_MASK		GENMASK(4, 2)
 #define RT5735_DVSUP_32MV_US		FIELD_PREP(RT5735_DVSUP_MASK, 6)
 #define RT5735_DVSDOWN_MASK		GENMASK(2, 1)
+#define RT5735_PWMSEL0_MASK		BIT(7)
 #define RT5735_IOC_MASK			GENMASK(7, 6)
 #define RT5735_TPWTH_MASK		GENMASK(5, 4)
 #define RT5735_REARM_MASK		BIT(0)
@@ -50,6 +52,37 @@
 #define RT5735_STEP_UV			6250
 #define RT5735_N_VOLTAGES		128
 
+static int rt5735_set_mode(struct regulator_dev *rdev, unsigned int mode)
+{
+	return regmap_update_bits(rdev->regmap, RT5735_REG_COMMAND,
+				  RT5735_PWMSEL0_MASK,
+				  mode == REGULATOR_MODE_FAST ?
+				  RT5735_PWMSEL0_MASK : 0);
+}
+
+static unsigned int rt5735_get_mode(struct regulator_dev *rdev)
+{
+	unsigned int val;
+
+	if (regmap_read(rdev->regmap, RT5735_REG_COMMAND, &val))
+		return REGULATOR_MODE_INVALID;
+
+	return val & RT5735_PWMSEL0_MASK ? REGULATOR_MODE_FAST :
+					   REGULATOR_MODE_NORMAL;
+}
+
+static unsigned int rt5735_of_map_mode(unsigned int mode)
+{
+	switch (mode) {
+	case 0:
+		return REGULATOR_MODE_NORMAL;
+	case 1:
+		return REGULATOR_MODE_FAST;
+	default:
+		return REGULATOR_MODE_INVALID;
+	}
+}
+
 static const struct regulator_ops rt5735_regulator_ops = {
 	.list_voltage = regulator_list_voltage_linear,
 	.map_voltage = regulator_map_voltage_linear,
@@ -59,6 +92,8 @@ static const struct regulator_ops rt5735_regulator_ops = {
 	.enable = regulator_enable_regmap,
 	.disable = regulator_disable_regmap,
 	.is_enabled = regulator_is_enabled_regmap,
+	.set_mode = rt5735_set_mode,
+	.get_mode = rt5735_get_mode,
 	.set_active_discharge = regulator_set_active_discharge_regmap,
 };
 
@@ -77,6 +112,7 @@ static const struct regulator_desc rt5735_regulator_desc = {
 	.active_discharge_reg = RT5735_REG_PGOOD,
 	.active_discharge_mask = RT5735_ACTIVE_DISCHARGE_MASK,
 	.active_discharge_on = RT5735_ACTIVE_DISCHARGE_MASK,
+	.of_map_mode = rt5735_of_map_mode,
 };
 
 static const struct regmap_config rt5735_regmap_config = {
