@@ -74,6 +74,9 @@
 #define DIP_YUV_NBC2			BIT(6)
 #define DIP_YUV_PCA			BIT(7)
 #define DIP_YUV_SEEE			BIT(8)
+#define DIP_YUV_SL2B			BIT(11)
+#define DIP_YUV_SL2C			BIT(12)
+#define DIP_YUV_SL2D			BIT(13)
 #define DIP_YUV_CRZ			BIT(17)
 #define DIP_YUV2_EN			0x008
 #define DIP_RGB_EN			0x00c
@@ -259,6 +262,23 @@ static const struct dip_block dip_blocks[MT6797_DIP_BLK_NUM] = {
 	DIP_BLOCK(BOK, 0xde0, 143, 1, DIP_YUV_NBC2, BIT_ULL(46)),
 	DIP_BLOCK(PCA, 0x1800, 170, 1, DIP_YUV_PCA, BIT_ULL(43)),
 	DIP_BLOCK(SEEE, 0x990, 98, 1, DIP_YUV_SEEE, BIT_ULL(44)),
+};
+
+/*
+ * NBC, NBC2 and SEEE each take the distance from the lens centre from a copy
+ * of SL2 of their own, and NBC and NBC2 output nothing without it. The copies
+ * run whenever their block does, with the registers of SL2.
+ */
+static const struct dip_sl2_copy {
+	u16 offset;
+	u8 slot;		/* stock CQ slot */
+	u32 user;		/* enable bit of the block in YUV_EN */
+	u32 en;			/* enable bit of the copy in YUV_EN */
+	u64 tdr_en;		/* in DIP_TDR_EN2:DIP_TDR_EN */
+} dip_sl2_copies[] = {
+	{ 0xb30, 104, DIP_YUV_NBC, DIP_YUV_SL2B, BIT_ULL(23) },
+	{ 0xb70, 107, DIP_YUV_NBC2, DIP_YUV_SL2C, BIT_ULL(24) },
+	{ 0xca0, 128, DIP_YUV_SEEE, DIP_YUV_SL2D, BIT_ULL(25) },
 };
 
 /* The blocks that are always on. */
@@ -558,6 +578,10 @@ static void dip_set_default(struct mt6797_dip *dip, unsigned int type)
 
 	memset(regs, 0, b->words * 4);
 	switch (type) {
+	case MT6797_DIP_BLK_SL2:
+		/* No shading; the steps must not be 0, see dip_sl2_copies. */
+		regs[4] = 0x08000800;
+		break;
 	case MT6797_DIP_BLK_UDM:
 		regs[14] = 0xf;
 		break;
@@ -709,6 +733,16 @@ static int dip_setup(struct mt6797_dip *dip, const struct dip_job *job)
 		else
 			rgb |= dip_blocks[n].en;
 	}
+	for (n = 0; n < ARRAY_SIZE(dip_sl2_copies); n++) {
+		const struct dip_sl2_copy *s = &dip_sl2_copies[n];
+
+		if (!(yuv & s->user))
+			continue;
+		yuv |= s->en;
+		memcpy(dip_shadow(dip, s->offset),
+		       dip_shadow(dip, dip_blocks[MT6797_DIP_BLK_SL2].offset),
+		       DIP_SL2_WORDS * 4);
+	}
 
 	fmt = FIELD_PREP(DIP_FMT_CAM_IN, DIP_CAM_IN_BAYER10) |
 	      FIELD_PREP(DIP_FMT_PIX_ID, imgi->fmt->hw);
@@ -778,6 +812,9 @@ static u64 dip_tdr_en(struct mt6797_dip *dip)
 		en |= DIP_TDR_EN_CRZ;
 	for_each_set_bit(n, &dip->blk_en, MT6797_DIP_BLK_NUM)
 		en |= dip_blocks[n].tdr_en;
+	for (n = 0; n < ARRAY_SIZE(dip_sl2_copies); n++)
+		if (*dip_shadow(dip, DIP_YUV_EN) & dip_sl2_copies[n].en)
+			en |= dip_sl2_copies[n].tdr_en;
 	return en;
 }
 
@@ -800,6 +837,10 @@ static void dip_load(struct mt6797_dip *dip)
 
 		dip_load_block(dip, b->slot, b->offset, b->words);
 	}
+	for (i = 0; i < ARRAY_SIZE(dip_sl2_copies); i++)
+		if (yuv & dip_sl2_copies[i].en)
+			dip_load_block(dip, dip_sl2_copies[i].slot,
+				       dip_sl2_copies[i].offset, DIP_SL2_WORDS);
 	if (yuv & DIP_YUV_CRZ)
 		dip_load_block(dip, DIP_CQ_SLOT_CRZ, DIP_CRZ, DIP_CRZ_WORDS);
 
