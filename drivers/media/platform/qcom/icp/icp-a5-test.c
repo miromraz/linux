@@ -295,6 +295,8 @@ static void icp_session_test_exit(void *data)
 		session->frame_submitted = false;
 		icp_ipe_job_release(session->job);
 		session->job = NULL;
+		icp_session_tf_free(session);
+		icp_session_work_free(session);
 		icp_session_test_release(icp, &session->config);
 		icp_session_free(session);
 	}
@@ -619,6 +621,59 @@ static void icp_dispatch_timeout_race(struct kunit *test)
 	icp_expire(icp);
 	KUNIT_EXPECT_EQ(test, icp->result, 0);
 	KUNIT_EXPECT_EQ(test, atomic_read(&icp->fault), 0);
+}
+
+static int icp_dispatch_late_reply(void *data)
+{
+	struct icp_a5 *icp = data;
+	struct icp_hfi_ping ack = {
+		.size = cpu_to_le32(sizeof(ack)),
+		.type = cpu_to_le32(ICP_HFI_MSG_SYS_PING_ACK),
+		.user_data = cpu_to_le64(icp->expected_cookie),
+	};
+
+	while (!kthread_should_stop()) {
+		icp_receive(icp, &ack, sizeof(ack));
+		cpu_relax();
+		cond_resched();
+	}
+	return 0;
+}
+
+/*
+ * Whoever sees under reply_lock that a reply has won must also see its signal:
+ * one that is still to come would wake the next transaction. Needs two CPUs to
+ * hit the interval between the two.
+ */
+static void icp_dispatch_reply_signals_under_lock(struct kunit *test)
+{
+	struct icp_a5 *icp = icp_dispatch_test_init(test);
+	unsigned int run, unsignalled = 0;
+	struct task_struct *task;
+	bool waiting;
+
+	if (num_online_cpus() < 2)
+		kunit_skip(test, "needs two CPUs");
+	task = kthread_run(icp_dispatch_late_reply, icp, "icp-late-reply");
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, task);
+	for (run = 0; run < 100000; run++) {
+		reinit_completion(&icp->reply);
+		spin_lock_irq(&icp->reply_lock);
+		icp->waiting = true;
+		spin_unlock_irq(&icp->reply_lock);
+		do {
+			spin_lock_irq(&icp->reply_lock);
+			waiting = icp->waiting;
+			if (!waiting && !completion_done(&icp->reply))
+				unsignalled++;
+			spin_unlock_irq(&icp->reply_lock);
+			cond_resched();
+		} while (waiting);
+		/* The old order signals only now: do not reuse it before. */
+		wait_for_completion(&icp->reply);
+	}
+	kthread_stop(task);
+	KUNIT_EXPECT_EQ(test, unsignalled, 0);
 }
 
 static const struct icp_ipe_config icp_session_test_config = {
@@ -1125,6 +1180,7 @@ static void icp_session_force_sleep_retires_handles(struct kunit *test)
 	KUNIT_ASSERT_EQ(test, icp_ipe_session_create(ctx->icp.dev, &session), 0);
 	KUNIT_ASSERT_EQ(test,
 		icp_ipe_session_configure(session, &icp_session_test_config, &requirements), 0);
+	KUNIT_EXPECT_FALSE(test, icp_ipe_session_retired(session));
 	/* Run real force-PM callbacks; the fixture's A5 is already stopped. */
 	ctx->icp.dev->driver->pm = &icp_pm_ops;
 	pm_runtime_put_noidle(ctx->icp.dev);
@@ -1139,6 +1195,7 @@ static void icp_session_force_sleep_retires_handles(struct kunit *test)
 	KUNIT_EXPECT_TRUE(test, pm_runtime_enabled(ctx->icp.dev));
 	KUNIT_EXPECT_EQ(test,
 		icp_ipe_session_configure(session, &icp_session_test_config, &requirements), -ENODEV);
+	KUNIT_EXPECT_TRUE(test, icp_ipe_session_retired(session));
 	KUNIT_EXPECT_EQ(test, icp_ipe_session_destroy(session), 0);
 	KUNIT_EXPECT_EQ(test, atomic_read(&ctx->icp.dev->power.usage_count), 0);
 }
@@ -1389,10 +1446,11 @@ static void icp_process_roundtrip_with_stale_frame(struct kunit *test)
 	status = (struct icp_ipe_process_status) { true, true, true };
 	KUNIT_EXPECT_EQ(test, icp_ipe_session_process(session, ctx->image[0].caller,
 		ctx->image[0].caller, ctx->frame_request, &status), -EINVAL);
+	KUNIT_EXPECT_FALSE(test, status.provider_failed);
 	KUNIT_EXPECT_FALSE(test, status.frame_completed);
 	KUNIT_EXPECT_FALSE(test, status.dma_retained);
 	KUNIT_EXPECT_FALSE(test, status.dma_uncertain);
-	KUNIT_EXPECT_EQ(test, ctx->work_allocations, 0);
+	KUNIT_EXPECT_EQ(test, ctx->frames, 0);
 	KUNIT_ASSERT_EQ(test, icp_ipe_session_process(session, ctx->image[0].caller,
 		ctx->image[1].caller, ctx->frame_request, &status), 0);
 	KUNIT_EXPECT_TRUE(test, status.frame_completed);
@@ -1400,34 +1458,40 @@ static void icp_process_roundtrip_with_stale_frame(struct kunit *test)
 	KUNIT_EXPECT_FALSE(test, status.dma_uncertain);
 	KUNIT_EXPECT_PTR_EQ(test, session->job, NULL);
 	KUNIT_EXPECT_FALSE(test, session->frame_submitted);
-	KUNIT_EXPECT_EQ(test, session->job_mapped, 0);
 	KUNIT_EXPECT_EQ(test, ctx->frames, 1);
 	KUNIT_EXPECT_EQ(test, ctx->stale_replies, 1);
-	KUNIT_EXPECT_EQ(test, ctx->maps, 8); /* CONFIG_IO plus seven job extents. */
-	KUNIT_EXPECT_EQ(test, ctx->unmaps, 7);
-	KUNIT_EXPECT_EQ(test, ctx->work_allocations, 5);
-	KUNIT_EXPECT_EQ(test, ctx->work_frees, 5);
-	KUNIT_EXPECT_EQ(test, ctx->commands, 22);
-	KUNIT_EXPECT_EQ(test, ctx->opcodes[14], ICP_HFI_OP_IPE_FRAME_PROCESS);
-	for (i = 0; i < 7; i++) {
-		KUNIT_EXPECT_EQ(test, ctx->opcodes[7 + i], ICP_HFI_OP_MEM_MAP);
-		KUNIT_EXPECT_EQ(test, ctx->opcodes[15 + i], ICP_HFI_OP_MEM_UNMAP);
-		KUNIT_EXPECT_EQ(test, ctx->unmap_iova[i], ctx->map_iova[7 - i]);
-		KUNIT_EXPECT_EQ(test, ctx->unmap_size[i], ctx->map_size[7 - i]);
-	}
+	KUNIT_EXPECT_EQ(test, ctx->maps, 2); /* CONFIG_IO and the work buffer. */
+	KUNIT_EXPECT_EQ(test, ctx->map_iova[1], session->work.iova);
+	KUNIT_EXPECT_EQ(test, ctx->map_size[1], session->work.size);
+	KUNIT_EXPECT_EQ(test, ctx->unmaps, 0);
+	KUNIT_EXPECT_EQ(test, ctx->work_allocations, 1);
+	KUNIT_EXPECT_EQ(test, ctx->commands, 9);
+	KUNIT_EXPECT_EQ(test, ctx->opcodes[7], ICP_HFI_OP_MEM_MAP);
+	KUNIT_EXPECT_EQ(test, ctx->opcodes[8], ICP_HFI_OP_IPE_FRAME_PROCESS);
+	/* The next frame is one command: nothing is allocated or mapped again. */
+	KUNIT_ASSERT_EQ(test, icp_ipe_session_process(session, ctx->image[0].caller,
+		ctx->image[1].caller, ctx->frame_request, &status), 0);
+	KUNIT_EXPECT_EQ(test, ctx->frames, 2);
+	KUNIT_EXPECT_EQ(test, ctx->commands, 10);
+	KUNIT_EXPECT_EQ(test, ctx->work_allocations, 1);
+	KUNIT_EXPECT_EQ(test, ctx->work_frees, 0);
 	for (i = 0; i < 2; i++) {
-		KUNIT_EXPECT_EQ(test, ctx->image[i].mapped, 1);
-		KUNIT_EXPECT_EQ(test, ctx->image[i].unmapped, 1);
-		KUNIT_EXPECT_EQ(test, ctx->image[i].detached, 1);
+		KUNIT_EXPECT_EQ(test, ctx->image[i].mapped, 2);
+		KUNIT_EXPECT_EQ(test, ctx->image[i].unmapped, 2);
+		KUNIT_EXPECT_EQ(test, ctx->image[i].detached, 2);
 	}
 	icp_process_test_close_images(ctx);
 	KUNIT_EXPECT_EQ(test, ctx->image[0].released, 1);
 	KUNIT_EXPECT_EQ(test, ctx->image[1].released, 1);
 	KUNIT_EXPECT_EQ(test, icp_ipe_session_destroy(session), 0);
-	KUNIT_EXPECT_EQ(test, ctx->unmaps, 8);
-	KUNIT_EXPECT_EQ(test, ctx->opcodes[22], ICP_HFI_OP_IPE_ABORT);
-	KUNIT_EXPECT_EQ(test, ctx->opcodes[23], ICP_HFI_OP_MEM_UNMAP);
-	KUNIT_EXPECT_EQ(test, ctx->opcodes[24], ICP_HFI_OP_IPE_DESTROY);
+	KUNIT_EXPECT_EQ(test, ctx->unmaps, 2);
+	KUNIT_EXPECT_EQ(test, ctx->unmap_iova[0], ctx->map_iova[1]);
+	KUNIT_EXPECT_EQ(test, ctx->unmap_size[0], ctx->map_size[1]);
+	KUNIT_EXPECT_EQ(test, ctx->work_frees, 1);
+	KUNIT_EXPECT_EQ(test, ctx->opcodes[10], ICP_HFI_OP_IPE_ABORT);
+	KUNIT_EXPECT_EQ(test, ctx->opcodes[11], ICP_HFI_OP_MEM_UNMAP);
+	KUNIT_EXPECT_EQ(test, ctx->opcodes[12], ICP_HFI_OP_MEM_UNMAP);
+	KUNIT_EXPECT_EQ(test, ctx->opcodes[13], ICP_HFI_OP_IPE_DESTROY);
 	KUNIT_EXPECT_EQ(test, ctx->dma_error, 0);
 	KUNIT_EXPECT_EQ(test, ctx->responder_error, 0);
 }
@@ -1462,9 +1526,8 @@ static void icp_process_tf_first_history_reset(struct kunit *test)
 		KUNIT_EXPECT_FALSE(test, status.dma_retained);
 		KUNIT_EXPECT_FALSE(test, status.dma_uncertain);
 		KUNIT_EXPECT_PTR_EQ(test, session->job, NULL);
-		KUNIT_EXPECT_EQ(test, session->job_mapped, 0);
-		KUNIT_EXPECT_EQ(test, ctx->maps, run ? 20 : 10);
-		KUNIT_EXPECT_EQ(test, ctx->unmaps, run ? 19 : 9);
+		KUNIT_EXPECT_EQ(test, ctx->maps, 2);
+		KUNIT_EXPECT_EQ(test, ctx->unmaps, 0);
 	}
 	KUNIT_EXPECT_EQ(test, session->tf_history.write, 0);
 	KUNIT_EXPECT_TRUE(test, session->tf_history.valid);
@@ -1473,11 +1536,12 @@ static void icp_process_tf_first_history_reset(struct kunit *test)
 	KUNIT_EXPECT_FALSE(test, session->tf_history.valid);
 	KUNIT_ASSERT_EQ(test, icp_ipe_session_process_iq(session, ctx->image[0].caller,
 		ctx->image[1].caller, iq, ctx->frame_request, &status), 0);
-	KUNIT_EXPECT_EQ(test, ctx->maps, 29);
-	KUNIT_EXPECT_EQ(test, ctx->unmaps, 28);
+	KUNIT_EXPECT_EQ(test, ctx->maps, 2);
+	KUNIT_EXPECT_EQ(test, ctx->unmaps, 0);
 	icp_process_test_close_images(ctx);
 	KUNIT_EXPECT_EQ(test, icp_ipe_session_destroy(session), 0);
-	KUNIT_EXPECT_EQ(test, ctx->unmaps, 29);
+	KUNIT_EXPECT_EQ(test, ctx->unmaps, 2);
+	KUNIT_EXPECT_EQ(test, ctx->work_allocations, ctx->work_frees);
 	KUNIT_EXPECT_EQ(test, ctx->responder_error, 0);
 }
 
@@ -1506,7 +1570,7 @@ static void icp_process_failure_retains_images(struct kunit *test,
 	KUNIT_ASSERT_NOT_NULL(test, session->job);
 	KUNIT_EXPECT_TRUE(test, session->frame_submitted);
 	KUNIT_EXPECT_TRUE(test, ctx->icp.wedged);
-	KUNIT_EXPECT_EQ(test, session->job_mapped, 7);
+	KUNIT_EXPECT_TRUE(test, session->work_mapped);
 	KUNIT_EXPECT_EQ(test, ctx->work_frees, 0);
 	icp_process_test_close_images(ctx);
 	KUNIT_EXPECT_EQ(test, ctx->image[0].released, 0);
@@ -1520,7 +1584,7 @@ static void icp_process_failure_retains_images(struct kunit *test,
 	KUNIT_EXPECT_EQ(test, icp_retire_sessions(&ctx->icp), 0);
 	mutex_unlock(&ctx->icp.session_lock);
 	flush_delayed_fput();
-	KUNIT_EXPECT_EQ(test, ctx->work_frees, 5);
+	KUNIT_EXPECT_EQ(test, ctx->work_frees, 1);
 	KUNIT_EXPECT_EQ(test, ctx->image[0].released, 1);
 	KUNIT_EXPECT_EQ(test, ctx->image[1].released, 1);
 	KUNIT_EXPECT_TRUE(test, list_empty(&ctx->icp.sessions));
@@ -1550,7 +1614,7 @@ static void icp_process_full_ring_does_not_publish_frame(struct kunit *test)
 	KUNIT_ASSERT_EQ(test, icp_ipe_session_create(ctx->icp.dev, &session), 0);
 	KUNIT_ASSERT_EQ(test, icp_ipe_session_configure(session, &icp_process_test_config,
 		&requirements), 0);
-	ctx->full_on_map = 8;
+	ctx->full_on_map = 2;
 	KUNIT_EXPECT_EQ(test, icp_ipe_session_process(session, ctx->image[0].caller,
 		ctx->image[1].caller, ctx->frame_request, &status), -ENOSPC);
 	KUNIT_EXPECT_FALSE(test, status.frame_completed);
@@ -1558,7 +1622,7 @@ static void icp_process_full_ring_does_not_publish_frame(struct kunit *test)
 	KUNIT_EXPECT_FALSE(test, status.dma_uncertain);
 	KUNIT_ASSERT_NOT_NULL(test, session->job);
 	KUNIT_EXPECT_FALSE(test, session->frame_submitted);
-	KUNIT_EXPECT_EQ(test, session->job_mapped, 7);
+	KUNIT_EXPECT_TRUE(test, session->work_mapped);
 	KUNIT_EXPECT_EQ(test, ctx->frames, 0);
 	KUNIT_EXPECT_EQ(test, ctx->work_frees, 0);
 	icp_process_test_close_images(ctx);
@@ -1569,51 +1633,89 @@ static void icp_process_full_ring_does_not_publish_frame(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, icp_retire_sessions(&ctx->icp), 0);
 	mutex_unlock(&ctx->icp.session_lock);
 	flush_delayed_fput();
-	KUNIT_EXPECT_EQ(test, ctx->work_frees, 5);
+	KUNIT_EXPECT_EQ(test, ctx->work_frees, 1);
 	KUNIT_EXPECT_EQ(test, ctx->image[0].released, 1);
 	KUNIT_EXPECT_EQ(test, ctx->image[1].released, 1);
 	KUNIT_EXPECT_EQ(test, ctx->responder_error, 0);
 }
 
-static void icp_process_completed_frame_unmap_failure(struct kunit *test)
+/* Settings that need more command memory: the old buffer is unmapped and replaced. */
+static void icp_process_work_growth(struct kunit *test, bool fail)
 {
 	struct icp_session_test_context *ctx = icp_process_test_init(test);
 	struct icp_ipe_process_status status = {};
 	struct icp_ipe_requirements requirements;
 	struct icp_ipe_session *session;
+	struct icp_ipe_iq *iq;
+	size_t size;
 
 	if (!ctx)
 		return;
+	iq = kunit_kzalloc(test, sizeof(*iq), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, iq);
+	iq->ccm_enable = true;
+	iq->ccm.coefficient[0][0] = 128;
+	iq->ccm.coefficient[1][1] = 128;
+	iq->ccm.coefficient[2][2] = 128;
 	KUNIT_ASSERT_EQ(test, icp_initialize(&ctx->icp), 0);
 	KUNIT_ASSERT_EQ(test, icp_ipe_session_create(ctx->icp.dev, &session), 0);
 	KUNIT_ASSERT_EQ(test, icp_ipe_session_configure(session, &icp_process_test_config,
 		&requirements), 0);
-	ctx->fail_opcode = ICP_HFI_OP_MEM_UNMAP;
-	ctx->failure = ICP_TEST_REMOTE_ERROR;
-	KUNIT_EXPECT_EQ(test, icp_ipe_session_process(session, ctx->image[0].caller,
-		ctx->image[1].caller, ctx->frame_request, &status), -EREMOTEIO);
-	KUNIT_EXPECT_TRUE(test, status.frame_completed);
-	KUNIT_EXPECT_TRUE(test, status.dma_retained);
-	KUNIT_EXPECT_FALSE(test, status.dma_uncertain);
-	KUNIT_ASSERT_NOT_NULL(test, session->job);
-	KUNIT_EXPECT_FALSE(test, session->frame_submitted);
-	KUNIT_EXPECT_EQ(test, session->job_mapped, 7);
-	KUNIT_EXPECT_EQ(test, ctx->frames, 1);
-	KUNIT_EXPECT_EQ(test, ctx->work_frees, 0);
+	KUNIT_ASSERT_EQ(test, icp_ipe_session_process(session, ctx->image[0].caller,
+		ctx->image[1].caller, ctx->frame_request, &status), 0);
+	size = session->work.size;
+	if (fail) {
+		ctx->fail_opcode = ICP_HFI_OP_MEM_UNMAP;
+		ctx->failure = ICP_TEST_REMOTE_ERROR;
+		KUNIT_EXPECT_EQ(test, icp_ipe_session_process_iq(session, ctx->image[0].caller,
+			ctx->image[1].caller, iq, ctx->frame_request, &status), -EREMOTEIO);
+		KUNIT_EXPECT_FALSE(test, status.frame_completed);
+		KUNIT_EXPECT_FALSE(test, status.dma_retained);
+		KUNIT_EXPECT_TRUE(test, status.provider_failed);
+		/* The firmware may still use the buffer, and no frame runs any more. */
+		KUNIT_EXPECT_TRUE(test, session->work_mapped);
+		KUNIT_EXPECT_EQ(test, ctx->work_frees, 0);
+		KUNIT_EXPECT_EQ(test, icp_ipe_session_process(session, ctx->image[0].caller,
+			ctx->image[1].caller, ctx->frame_request, &status), -EREMOTEIO);
+		KUNIT_EXPECT_TRUE(test, status.provider_failed);
+		KUNIT_EXPECT_EQ(test, ctx->frames, 1);
+		KUNIT_EXPECT_EQ(test, icp_ipe_session_destroy(session), -EREMOTEIO);
+		KUNIT_EXPECT_EQ(test, ctx->work_frees, 0);
+		/* Model A5 halt before retiring its still-owned mappings. */
+		mutex_lock(&ctx->icp.session_lock);
+		KUNIT_EXPECT_EQ(test, icp_retire_sessions(&ctx->icp), 0);
+		mutex_unlock(&ctx->icp.session_lock);
+		KUNIT_EXPECT_EQ(test, ctx->work_frees, 1);
+	} else {
+		KUNIT_ASSERT_EQ(test, icp_ipe_session_process_iq(session, ctx->image[0].caller,
+			ctx->image[1].caller, iq, ctx->frame_request, &status), 0);
+		KUNIT_EXPECT_GT(test, session->work.size, size);
+		KUNIT_EXPECT_EQ(test, ctx->maps, 3);
+		KUNIT_EXPECT_EQ(test, ctx->unmaps, 1);
+		KUNIT_EXPECT_EQ(test, ctx->unmap_iova[0], ctx->map_iova[1]);
+		KUNIT_EXPECT_EQ(test, ctx->work_frees, 1);
+		/* Less is needed again: the larger buffer stays. */
+		KUNIT_ASSERT_EQ(test, icp_ipe_session_process(session, ctx->image[0].caller,
+			ctx->image[1].caller, ctx->frame_request, &status), 0);
+		KUNIT_EXPECT_EQ(test, ctx->maps, 3);
+		KUNIT_EXPECT_EQ(test, ctx->frames, 3);
+		KUNIT_EXPECT_EQ(test, icp_ipe_session_destroy(session), 0);
+		KUNIT_EXPECT_EQ(test, ctx->work_frees, 2);
+	}
 	icp_process_test_close_images(ctx);
-	KUNIT_EXPECT_EQ(test, ctx->image[0].released, 0);
-	KUNIT_EXPECT_EQ(test, ctx->image[1].released, 0);
-	KUNIT_EXPECT_EQ(test, icp_ipe_session_destroy(session), -EREMOTEIO);
-	/* FRAME completed; model A5 halt before retiring its still-owned mappings. */
-	mutex_lock(&ctx->icp.session_lock);
-	KUNIT_EXPECT_EQ(test, icp_retire_sessions(&ctx->icp), 0);
-	mutex_unlock(&ctx->icp.session_lock);
-	flush_delayed_fput();
-	KUNIT_EXPECT_EQ(test, ctx->work_frees, 5);
 	KUNIT_EXPECT_EQ(test, ctx->image[0].released, 1);
-	KUNIT_EXPECT_EQ(test, ctx->image[1].released, 1);
 	KUNIT_EXPECT_EQ(test, ctx->dma_error, 0);
 	KUNIT_EXPECT_EQ(test, ctx->responder_error, 0);
+}
+
+static void icp_process_work_grows(struct kunit *test)
+{
+	icp_process_work_growth(test, false);
+}
+
+static void icp_process_work_unmap_failure(struct kunit *test)
+{
+	icp_process_work_growth(test, true);
 }
 
 struct icp_cold_test_domain {
@@ -1912,6 +2014,7 @@ static struct kunit_case icp_dispatch_cases[] = {
 	KUNIT_CASE(icp_dispatch_fault_cancels),
 	KUNIT_CASE(icp_dispatch_malformed_reply),
 	KUNIT_CASE(icp_dispatch_timeout_race),
+	KUNIT_CASE(icp_dispatch_reply_signals_under_lock),
 	KUNIT_CASE(icp_session_roundtrip),
 	KUNIT_CASE(icp_session_destroy_suspend_success),
 	KUNIT_CASE(icp_session_destroy_suspend_busy),
@@ -1948,7 +2051,8 @@ static struct kunit_case icp_dispatch_cases[] = {
 	KUNIT_CASE(icp_process_nested_error_quarantines),
 	KUNIT_CASE(icp_process_timeout_quarantines),
 	KUNIT_CASE(icp_process_full_ring_does_not_publish_frame),
-	KUNIT_CASE(icp_process_completed_frame_unmap_failure),
+	KUNIT_CASE(icp_process_work_grows),
+	KUNIT_CASE(icp_process_work_unmap_failure),
 	KUNIT_CASE(icp_cold_domains_follow_genpd_state),
 	{}
 };

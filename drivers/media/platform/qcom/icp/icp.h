@@ -16,6 +16,8 @@ struct icp_ipe_process_status {
 	bool frame_completed;
 	bool dma_retained;
 	bool dma_uncertain;
+	/* The provider is at fault: no frame can succeed until all sessions are closed. */
+	bool provider_failed;
 };
 
 /*
@@ -64,5 +66,7 @@ int icp_ipe_session_process_keep(struct icp_ipe_session *session, struct dma_buf
  */
 int icp_ipe_session_reset_tf(struct icp_ipe_session *session);
 int icp_ipe_session_destroy(struct icp_ipe_session *session);
+/* System suspend has ended the session in the firmware: destroy it and create another. */
+bool icp_ipe_session_retired(struct icp_ipe_session *session);
 
 #endif
