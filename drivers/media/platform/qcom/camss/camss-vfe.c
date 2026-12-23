@@ -1315,7 +1315,13 @@ int vfe_get(struct vfe_device *vfe)
 
 		vfe->res->hw_ops->hw_version(vfe);
 	} else {
+		/*
+		 * The first user may have set the clocks for a slower sensor
+		 * mode. They can be raised while the VFE runs.
+		 */
 		ret = vfe_check_clock_rates(vfe);
+		if (ret == -EBUSY)
+			ret = vfe_set_clock_rates(vfe);
 		if (ret < 0)
 			goto error_pm_domain;
 	}
