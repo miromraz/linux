@@ -5,8 +5,6 @@
  * quarantine handling it shares.
  */
 
-/* Stock vendor atoll-camera.dtsi cam_bps: the lowest level; 200 MHz is idle. */
-#define ICP_BPS_RATE_JOB	360000000UL
 #define ICP_BPS_RATE_IDLE	200000000UL
 /* One frame in and out (46.4 MB) 30 times a second, in kBps. */
 #define ICP_BPS_BW_JOB		1400000
@@ -14,6 +12,7 @@
 #define ICP_BPS_BW_IDLE		40000
 
 struct icp_bps_mem {
+	const struct icp_bps_mode *mode;
 	const struct icp_bps_template *tmpl;
 	/* Coherent firmware/engine work memory, kept for the session. */
 	struct {
@@ -32,13 +31,8 @@ static const size_t icp_bps_work_size[3] = {
 	ICP_BPS_FW_SIZE, ICP_BPS_CDM_SIZE, ICP_BPS_LUT_SIZE,
 };
 
-static const size_t icp_bps_image_size[ICP_BPS_NUM_IMAGES] = {
-	ICP_BPS_RAW_SIZE, ICP_BPS_FULL_SIZE, ICP_BPS_DS4_SIZE,
-	ICP_BPS_DS16_SIZE, ICP_BPS_DS64_SIZE,
-};
-
 /* Core 1 is BPS; its core clock is the last of its four. */
-static void icp_bps_vote(struct icp_a5 *icp, bool job)
+static void icp_bps_vote(struct icp_a5 *icp, const struct icp_bps_mode *mode, bool job)
 {
 	unsigned int first;
 	u32 bw = job ? ICP_BPS_BW_JOB : ICP_BPS_BW_IDLE;
@@ -46,7 +40,7 @@ static void icp_bps_vote(struct icp_a5 *icp, bool job)
 
 	icp_core_clocks(icp->soc, 1, &first);
 	ret = clk_set_rate(icp->clocks[first + ICP_CORE_CLOCKS - 1].clk,
-			   job ? ICP_BPS_RATE_JOB : ICP_BPS_RATE_IDLE);
+			   job ? mode->rate : ICP_BPS_RATE_IDLE);
 	/* A refused vote only slows the frame. */
 	ret = ret ?: icc_set_bw(icp->camnoc, bw, bw);
 	ret = ret ?: icc_set_bw(icp->memory, bw, bw);
@@ -126,6 +120,7 @@ static void icp_bps_release(struct icp_ipe_session *session)
 }
 
 static int icp_bps_alloc(struct icp_ipe_session *session,
+			 const struct icp_bps_mode *mode,
 			 const struct icp_bps_template *tmpl)
 {
 	struct device *dev = &session->icp->context->dev;
@@ -135,6 +130,7 @@ static int icp_bps_alloc(struct icp_ipe_session *session,
 	bps = kzalloc_obj(*bps);
 	if (!bps)
 		return -ENOMEM;
+	bps->mode = mode;
 	bps->tmpl = tmpl;
 	session->bps = bps;
 	for (i = 0; i < ARRAY_SIZE(bps->work); i++) {
@@ -155,6 +151,7 @@ static int icp_bps_alloc(struct icp_ipe_session *session,
 
 /* CONFIG_IO and the work memory maps of a freshly created session. */
 static int icp_bps_configure(struct icp_ipe_session *session,
+			     const struct icp_bps_mode *mode,
 			     const struct icp_bps_template *tmpl)
 {
 	struct icp_a5 *icp = session->icp;
@@ -174,14 +171,14 @@ static int icp_bps_configure(struct icp_ipe_session *session,
 	if (ret)
 		goto unlock;
 	/* What this leaves allocated, destroy() releases. */
-	ret = icp_bps_alloc(session, tmpl);
+	ret = icp_bps_alloc(session, mode, tmpl);
 	if (ret)
 		goto unlock;
 	bps = session->bps;
 	ret = icp->buffer_ops->alloc(icp, &session->config);
 	if (ret)
 		goto unlock;
-	icp_bps_config_io(session->config.cpu);
+	icp_bps_config_io(mode, session->config.cpu);
 	dma_wmb();
 	ret = icp_session_map(session, true);
 	if (ret)
@@ -212,19 +209,20 @@ unlock:
 }
 
 int icp_bps_session_create(struct device *provider,
+			   const struct icp_bps_mode *mode,
 			   const struct icp_bps_template *tmpl,
 			   struct icp_ipe_session **out)
 {
 	struct icp_ipe_session *session;
 	int ret;
 
-	if (!tmpl || !out)
+	if (!mode || !tmpl || !out)
 		return -EINVAL;
 	*out = NULL;
 	ret = icp_session_create(provider, NULL, ICP_HFI_HANDLE_BPS, &session);
 	if (ret)
 		return ret;
-	ret = icp_bps_configure(session, tmpl);
+	ret = icp_bps_configure(session, mode, tmpl);
 	if (ret) {
 		icp_ipe_session_destroy(session);
 		return ret;
@@ -235,8 +233,8 @@ int icp_bps_session_create(struct device *provider,
 
 /*
  * One frame. The caller keeps all five buffers queued until this returns. On a
- * frame without a clean ACK the imports and work memory stay owned by the
- * (now wedged) provider until reboot, as for the IPE.
+ * frame without a clean ACK the engines are reset, or the imports and work
+ * memory stay owned by the provider until reboot, as for the IPE.
  */
 int icp_bps_session_process(struct icp_ipe_session *session,
 			    struct dma_buf * const images[ICP_BPS_NUM_IMAGES],
@@ -292,21 +290,21 @@ int icp_bps_session_process(struct icp_ipe_session *session,
 	for (i = 0; i < ICP_BPS_NUM_IMAGES; i++) {
 		ret = icp_ipe_job_import_map(&icp->context->dev, images[i],
 					     i ? DMA_FROM_DEVICE : DMA_TO_DEVICE,
-					     icp_bps_image_size[i], deadline, &bps->image[i]);
+					     icp_bps_port_size(&bps->mode->port[i]),
+					     deadline, &bps->image[i]);
 		if (ret)
 			goto release;
 	}
 	addrs = (struct icp_bps_addrs){
-		.raw = bps->image[0].iova, .full = bps->image[1].iova,
-		.ds4 = bps->image[2].iova, .ds16 = bps->image[3].iova,
-		.ds64 = bps->image[4].iova,
 		.fw = bps->work[0].dma, .cdm = bps->work[1].dma, .lut = bps->work[2].dma,
 		.work_size = bps->work_size, .request_id = request_id,
 	};
+	for (i = 0; i < ICP_BPS_NUM_IMAGES; i++)
+		addrs.image[i] = bps->image[i].iova;
 	buffers = (struct icp_bps_buffers){
 		.fw = bps->work[0].cpu, .cdm = bps->work[1].cpu, .lut = bps->work[2].cpu,
 	};
-	ret = icp_bps_build(bps->tmpl, params, &addrs, &buffers);
+	ret = icp_bps_build(bps->mode, bps->tmpl, params, &addrs, &buffers);
 	if (ret)
 		goto release;
 	for (i = 0; i < ICP_BPS_NUM_IMAGES; i++) {
@@ -327,21 +325,16 @@ int icp_bps_session_process(struct icp_ipe_session *session,
 		ret = bytes;
 		goto unlock;
 	}
-	icp_bps_vote(icp, true);
+	icp_bps_vote(icp, bps->mode, true);
 	dma_wmb();
 	ret = icp_transaction_reply(icp, packet, bytes, ICP_HFI_MSG_IPEBPS_ASYNC_INDIRECT_ACK,
 				    ICP_HFI_OP_BPS_FRAME_PROCESS, session->cookie, cookie,
 				    NULL, NULL, &session->frame_submitted);
 	if (ret && session->frame_submitted) {
-		icp_fail(icp, ret);
-		/* As for the IPE: no reset under possibly outstanding AXI transactions. */
-		icp_halt(icp);
-		icp->wedged = true;
-		dev_err(icp->dev, "BPS frame %u failed: %d; retaining DMA, clocks and CX vote; system sleep unavailable until reboot\n",
-			request_id, ret);
+		icp_recover(session, request_id, ret);
 		goto unlock;
 	}
-	icp_bps_vote(icp, false);
+	icp_bps_vote(icp, bps->mode, false);
 	if (ret)
 		goto unlock;
 	dma_rmb();
@@ -356,6 +349,7 @@ unlock:
 	status->frame_completed = completed;
 	status->dma_retained = session->bps && session->bps->image[0].dmabuf;
 	status->dma_uncertain = session->frame_submitted;
+	status->provider_failed = ret && atomic_read(&icp->fault);
 	mutex_unlock(&icp->session_lock);
 	device_unlock(icp->dev);
 	return ret;
