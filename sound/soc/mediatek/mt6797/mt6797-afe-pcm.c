@@ -270,6 +270,19 @@ static struct snd_soc_dai_driver mt6797_memif_dai_driver[] = {
 		},
 		.ops = &mtk_afe_fe_ops,
 	},
+	{
+		.name = "HDMI",
+		.id = MT6797_MEMIF_HDMI,
+		.playback = {
+			.stream_name = "HDMI",
+			.channels_min = 2,
+			.channels_max = 2,
+			.rates = MT6797_TDM_RATES,
+			/* the TDM output has 32-bit slots only */
+			.formats = SNDRV_PCM_FMTBIT_S32_LE,
+		},
+		.ops = &mtk_afe_fe_ops,
+	},
 };
 
 /* dma widget & routes*/
@@ -546,6 +559,22 @@ static const struct mtk_base_memif_data memif_data[MT6797_MEMIF_NUM] = {
 		.agent_disable_reg = -1,
 		.msb_reg = -1,
 	},
+	[MT6797_MEMIF_HDMI] = {
+		.name = "HDMI",
+		.id = MT6797_MEMIF_HDMI,
+		.reg_ofs_base = AFE_HDMI_BASE,
+		.reg_ofs_cur = AFE_HDMI_CUR,
+		/* the TDM output sets the rate and the channels and starts it */
+		.fs_reg = -1,
+		.mono_reg = -1,
+		.enable_reg = -1,
+		.hd_reg = AFE_MEMIF_HD_MODE,
+		.hd_shift = HDMI_HD_SFT,
+		.hd_align_reg = AFE_MEMIF_HDALIGN,
+		.hd_align_mshift = HDMI_HD_ALIGN_SFT,
+		.agent_disable_reg = -1,
+		.msb_reg = -1,
+	},
 };
 
 static const struct mtk_base_irq_data irq_data[MT6797_IRQ_NUM] = {
@@ -600,6 +629,18 @@ static const struct mtk_base_irq_data irq_data[MT6797_IRQ_NUM] = {
 		.irq_en_shift = IRQ4_MCU_ON_SFT,
 		.irq_clr_reg = AFE_IRQ_MCU_CLR,
 		.irq_clr_shift = IRQ4_MCU_CLR_SFT,
+	},
+	/* counts periods of 64 BCK of the TDM output, one frame each */
+	[MT6797_IRQ_5] = {
+		.id = MT6797_IRQ_5,
+		.irq_cnt_reg = AFE_IRQ_MCU_CNT5,
+		.irq_cnt_shift = AFE_IRQ_MCU_CNT5_SFT,
+		.irq_cnt_maskbit = AFE_IRQ_MCU_CNT5_MASK,
+		.irq_fs_reg = -1,
+		.irq_en_reg = AFE_IRQ_MCU_CON,
+		.irq_en_shift = IRQ5_MCU_ON_SFT,
+		.irq_clr_reg = AFE_IRQ_MCU_CLR,
+		.irq_clr_shift = IRQ5_MCU_CLR_SFT,
 	},
 	[MT6797_IRQ_7] = {
 		.id = MT6797_IRQ_7,
@@ -693,6 +734,14 @@ static const unsigned int mt6797_afe_backup_list[] = {
 	AFE_ADDA_PREDIS_CON1,
 	PCM_INTF_CON1,
 	PCM2_INTF_CON,
+	AUDIO_TOP_CON3,
+	CLK_AUDDIV_2,
+	CLK_AUDDIV_0,
+	AFE_HDMI_BASE, AFE_HDMI_END,
+	AFE_HDMI_CONN0,
+	AFE_HDMI_OUT_CON0,
+	AFE_TDM_CON2,
+	AFE_TDM_CON1,
 	AFE_DAC_CON0,
 };
 
@@ -848,6 +897,7 @@ static const dai_register_cb dai_register_cbs[] = {
 	mt6797_dai_adda_register,
 	mt6797_dai_pcm_register,
 	mt6797_dai_hostless_register,
+	mt6797_dai_tdm_register,
 	mt6797_dai_memif_register,
 };
 
@@ -916,6 +966,11 @@ static int mt6797_afe_pcm_dev_probe(struct platform_device *pdev)
 
 	for (i = 0; i < afe->irqs_size; i++)
 		afe->irqs[i].irq_data = &irq_data[i];
+
+	/* IRQ5 runs from the TDM bit clock and only fits the HDMI interface */
+	afe->memif[MT6797_MEMIF_HDMI].irq_usage = MT6797_IRQ_5;
+	afe->memif[MT6797_MEMIF_HDMI].const_irq = 1;
+	afe->irqs[MT6797_IRQ_5].irq_occupyed = 1;
 
 	/* request irq */
 	irq_id = platform_get_irq(pdev, 0);

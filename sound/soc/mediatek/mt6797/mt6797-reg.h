@@ -1012,4 +1012,67 @@
 #define PCM2_EN_SFT                                          0
 #define PCM2_EN_MASK                                         0x1
 #define PCM2_EN_MASK_SFT                                     (0x1 << 0)
+/* AUDIO_TOP_CON3 */
+#define BCK_INVERSE_SFT                                     3
+#define BCK_INVERSE_MASK_SFT                                (0x1 << 3)
+
+/* AFE_HDMI_OUT_CON0 */
+#define HDMI_OUT_CH_NUM_SFT                                 4
+#define HDMI_OUT_CH_NUM_MASK_SFT                            (0xf << 4)
+#define HDMI_OUT_BIT_WIDTH_SFT                              1
+#define HDMI_OUT_BIT_WIDTH_MASK_SFT                         (0x1 << 1)
+#define HDMI_OUT_ON_SFT                                     0
+#define HDMI_OUT_ON_MASK_SFT                                (0x1 << 0)
+
+/* AFE_HDMI_CONN0 */
+#define HDMI_O_1_SFT                                        3
+#define HDMI_O_1_MASK_SFT                                   (0x7 << 3)
+#define HDMI_O_0_SFT                                        0
+#define HDMI_O_0_MASK_SFT                                   (0x7 << 0)
+
+/* AFE_TDM_CON1 */
+#define LRCK_TDM_WIDTH_SFT                                  24
+#define LRCK_TDM_WIDTH_MASK_SFT                             (0xff << 24)
+#define CHANNEL_BCK_CYCLES_SFT                              12
+#define CHANNEL_BCK_CYCLES_MASK_SFT                         (0x3 << 12)
+#define CHANNEL_NUM_SFT                                     10
+#define CHANNEL_NUM_MASK_SFT                                (0x3 << 10)
+#define TDM_WLEN_SFT                                        8
+#define TDM_WLEN_MASK_SFT                                   (0x3 << 8)
+#define LEFT_ALIGN_SFT                                      4
+#define LEFT_ALIGN_MASK_SFT                                 (0x1 << 4)
+#define DELAY_DATA_SFT                                      3
+#define DELAY_DATA_MASK_SFT                                 (0x1 << 3)
+#define LRCK_INVERSE_SFT                                    2
+#define LRCK_INVERSE_MASK_SFT                               (0x1 << 2)
+#define TDM_BCK_INVERSE_SFT                                 1
+#define TDM_BCK_INVERSE_MASK_SFT                            (0x1 << 1)
+#define TDM_EN_SFT                                          0
+#define TDM_EN_MASK_SFT                                     (0x1 << 0)
+
+/* AFE_TDM_CON2 */
+#define ST_CH_PAIR_SOUT3_SFT                                12
+#define ST_CH_PAIR_SOUT2_SFT                                8
+#define ST_CH_PAIR_SOUT1_SFT                                4
+#define ST_CH_PAIR_SOUT0_SFT                                0
+#define ST_CH_PAIR_MASK_SFT                                 0xffff
+
+/* CLK_AUDDIV_0 */
+#define APLL2_CK_DIV0_SFT                                   28
+#define APLL2_CK_DIV0_MASK_SFT                              (0xf << 28)
+#define APLL1_CK_DIV0_SFT                                   24
+#define APLL1_CK_DIV0_MASK_SFT                              (0xf << 24)
+#define I2S4_MCK_SEL_SFT                                    12
+#define I2S4_MCK_SEL_MASK_SFT                               (0x1 << 12)
+#define APLL12_DIVB_PDN_SFT                                 7
+#define APLL12_DIV4_PDN_SFT                                 6
+#define APLL2_DIV0_PDN_SFT                                  1
+#define APLL1_DIV0_PDN_SFT                                  0
+
+/* CLK_AUDDIV_2 */
+#define APLL12_CK_DIVB_SFT                                  8
+#define APLL12_CK_DIVB_MASK_SFT                             (0xff << 8)
+#define APLL12_CK_DIV4_SFT                                  0
+#define APLL12_CK_DIV4_MASK_SFT                             (0xff << 0)
+
 #endif
