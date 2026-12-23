@@ -15,12 +15,19 @@
 #include <linux/of.h>
 #include <linux/platform_device.h>
 #include <linux/property.h>
+#include <linux/mfd/mt6351/registers.h>
 #include <linux/mfd/mt6397/core.h>
 #include <linux/mfd/mt6397/rtc.h>
 #include <linux/reboot.h>
 
 #define MT6351_CHR_CON0		0x0f78
 #define MT6351_CHR_CON0_CHRDET	BIT(5)
+/* Cleared while the power key is held, see mtk-pmic-keys.c */
+#define MT6351_TOPSTATUS_PWRKEY	BIT(1)
+
+#define MT6323_PWRC_POLL_MS	100
+/* Polls without a charger or without the key before it counts as gone */
+#define MT6323_PWRC_DEBOUNCE	10
 
 struct mt6323_pwrc_data {
 	/* BBPU value written to power down (BBPU bit clear) */
@@ -32,6 +39,9 @@ struct mt6323_pwrc_data {
 	/* charger detect status, absolute PMIC register (0: not supported) */
 	u32 chrdet_reg;
 	u32 chrdet_mask;
+	/* power key status, absolute PMIC register, cleared while pressed */
+	u32 pwrkey_reg;
+	u32 pwrkey_mask;
 };
 
 struct mt6323_pwrc {
@@ -55,6 +65,8 @@ static const struct mt6323_pwrc_data mt6351_pwrc_data = {
 	.pwron_alarm = true,
 	.chrdet_reg = MT6351_CHR_CON0,
 	.chrdet_mask = MT6351_CHR_CON0_CHRDET,
+	.pwrkey_reg = MT6351_TOPSTATUS,
+	.pwrkey_mask = MT6351_TOPSTATUS_PWRKEY,
 };
 
 static void mt6323_pwrc_trigger(struct mt6323_pwrc *pwrc)
@@ -120,21 +132,58 @@ static void mt6323_pwrc_save_pwron_time(struct mt6323_pwrc *pwrc)
 			   RTC_PDN1_PWRON_TIME);
 }
 
+static bool mt6323_pwrc_charger_present(struct mt6323_pwrc *pwrc)
+{
+	unsigned int val;
+
+	return !regmap_read(pwrc->regmap, pwrc->data->chrdet_reg, &val) &&
+	       (val & pwrc->data->chrdet_mask);
+}
+
+/*
+ * VBUS powers the PMIC straight back on after a BBPU power-down. Wait here
+ * until the charger is gone, on the one CPU that still runs. The battery goes
+ * on charging. The power key and an RTC alarm start the system, as they do
+ * when it is off.
+ */
+static void mt6323_pwrc_wait_for_unplug(struct mt6323_pwrc *pwrc)
+{
+	unsigned int gone = 0, released = 0;
+	unsigned int val;
+
+	if (!mt6323_pwrc_charger_present(pwrc))
+		return;
+
+	dev_info(pwrc->dev, "charger attached, powering off when it is removed\n");
+
+	while (gone < MT6323_PWRC_DEBOUNCE) {
+		mdelay(MT6323_PWRC_POLL_MS);
+
+		gone = mt6323_pwrc_charger_present(pwrc) ? 0 : gone + 1;
+
+		/* Reading the status clears it; the interrupt is masked here */
+		if (!regmap_read(pwrc->regmap, pwrc->base + RTC_IRQ_STA, &val) &&
+		    (val & RTC_IRQ_STA_AL))
+			emergency_restart();
+
+		/* The key may still be held from asking for the power-off */
+		if (regmap_read(pwrc->regmap, pwrc->data->pwrkey_reg, &val))
+			continue;
+		if (val & pwrc->data->pwrkey_mask)
+			released++;
+		else if (released >= MT6323_PWRC_DEBOUNCE)
+			emergency_restart();
+		else
+			released = 0;
+	}
+}
+
 static int mt6323_do_pwroff(struct sys_off_data *data)
 {
 	struct mt6323_pwrc *pwrc = data->cb_data;
-	unsigned int val;
 
-	/*
-	 * VBUS powers the PMIC straight back on after a BBPU power-down, so
-	 * leave a charging system to the next power-off handler (firmware).
-	 */
-	if (pwrc->data->chrdet_reg &&
-	    !regmap_read(pwrc->regmap, pwrc->data->chrdet_reg, &val) &&
-	    (val & pwrc->data->chrdet_mask)) {
-		dev_info(pwrc->dev, "charger attached, deferring power-off\n");
-		return NOTIFY_DONE;
-	}
+	if (pwrc->data->chrdet_reg)
+		mt6323_pwrc_wait_for_unplug(pwrc);
 
 	if (pwrc->data->pwron_alarm) {
 		mt6323_pwrc_save_pwron_time(pwrc);
