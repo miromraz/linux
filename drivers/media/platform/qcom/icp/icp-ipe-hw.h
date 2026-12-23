@@ -7,6 +7,8 @@
 
 /* Most cores of any SoC: SM7150 has two, SM7125 one. */
 #define ICP_IPE_NUM_CORES	2
+/* The IPEs and the BPS, whose command DMA and core reset alike. */
+#define ICP_ENGINE_MAX		(ICP_IPE_NUM_CORES + 1)
 
 struct device;
 struct platform_device;
@@ -18,7 +20,7 @@ struct icp_ipe_reset_result {
 	u32 top_done;
 };
 
-int icp_ipe_hw_get(struct platform_device *pdev,
+int icp_ipe_hw_get(struct platform_device *pdev, const char * const *names,
 		   struct device * const *domains, unsigned int num_cores,
 		   struct icp_ipe_hw **out);
 void icp_ipe_hw_put(struct icp_ipe_hw *hw);
@@ -29,10 +31,11 @@ void icp_ipe_hw_put(struct icp_ipe_hw *hw);
  * software GDSC control through genpd and keeps it until the parent powers off.
  * Start and stop reset every core, even for a single-core image request.
  *
- * A zero return establishes only fresh CDM/TOP reset acknowledgments. It does
- * not establish AXI drain or authorize releasing a failed/outstanding job's DMA
- * mappings. Such jobs and the complete owner must remain retained when no
- * independent DMA-stop proof exists. The result is valid even on partial error.
+ * A zero return establishes fresh CDM/TOP reset acknowledgments of all engines.
+ * The stock driver takes the same acknowledgments as the end of a failed job
+ * (cam_icp_mgr_trigger_recovery()): it then collapses the engine domains and
+ * userspace frees the buffers. Without them a failed job and the complete owner
+ * must remain retained. The result is valid even on partial error.
  */
 int icp_ipe_hw_start(struct icp_ipe_hw *hw, struct icp_ipe_reset_result *result);
 int icp_ipe_hw_reset(struct icp_ipe_hw *hw, u32 cores,
