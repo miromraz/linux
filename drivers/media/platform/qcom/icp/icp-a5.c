@@ -222,7 +222,7 @@ struct icp_a5 {
 	const struct icp_soc *soc;
 	void __iomem *sierra;
 	struct resource *mmio;
-	struct resource *firmware_mmio[3];
+	struct resource *firmware_mmio[2];
 	struct clk_bulk_data clocks[ICP_MAX_CLOCKS];
 	struct dev_pm_domain_list *domains;
 	struct icc_path *ahb, *memory, *camnoc;
@@ -1967,7 +1967,7 @@ static int icp_get_resources(struct icp_a5 *icp, struct platform_device *pdev)
 		const char *name;
 		resource_size_t size;
 	} firmware_regions[] = {
-		{ "qgic", 0x6000 }, { "csr", 0x3000 }, { "bps", 0x3000 },
+		{ "qgic", 0x6000 }, { "csr", 0x3000 },
 	};
 	static_assert(ARRAY_SIZE(firmware_regions) == ARRAY_SIZE(icp->firmware_mmio));
 	const struct icp_soc *soc = icp->soc;
@@ -2002,7 +2002,7 @@ static int icp_get_resources(struct icp_a5 *icp, struct platform_device *pdev)
 	if (!icp->sierra)
 		return -ENOMEM;
 	/* Firmware owns these registers even when the host never maps them.
-	 * In particular, the fresh-boot PC policy initializes BPS as well as IPE.
+	 * The engines, which it initializes as well, are requested below.
 	 */
 	for (i = 0; i < ARRAY_SIZE(firmware_regions); i++) {
 		fw_region = platform_get_resource_byname(pdev, IORESOURCE_MEM,
