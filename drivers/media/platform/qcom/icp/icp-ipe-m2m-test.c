@@ -656,14 +656,16 @@ static void ipe_m2m_video_stock(struct kunit *test)
 		u32 req = get_unaligned_le32(p);
 
 		p = ipe_t_apply(test, ctx, p + 4);
+		ctx->job_iq = ctx->iq;
+		ctx->job_iq.repeat = icp_m2m_iq_repeat(ctx);
 		icp_ipe_tf_history_plan(&history, &read, &write);
 		b->tf_first = read == ICP_IPE_TF_REFERENCE_CURRENT;
 		b->video_ref_output = refs[write];
 		b->video_ref_input = refs[b->tf_first ? write : read];
-		KUNIT_ASSERT_EQ(test, icp_ipe_frame_build(&config, &requirements, b, &ctx->iq,
+		KUNIT_ASSERT_EQ(test, icp_ipe_frame_build(&config, &requirements, b, &ctx->job_iq,
 							  req, 0), 0);
 		KUNIT_ASSERT_EQ(test, icp_ipe_frame_validate(&config, &requirements, b,
-							     &ctx->iq), 0);
+							     &ctx->job_iq), 0);
 		ipe_t_decode(test, b, e);
 		KUNIT_ASSERT_EQ(test, icp_ipe_config_build(io, &config, 0), 0);
 		package = b->package.vaddr;
@@ -713,11 +715,7 @@ static void ipe_m2m_video_stock(struct kunit *test)
 				p += bytes;
 				continue;
 			}
-			/*
-			 * Stripe header word 0 is 1 in every captured frame but
-			 * request 3 (0); why is not known.
-			 */
-			for (j = kind == IPE_T_STRIPE && req == 3 ? 4 : 0; got && j < bytes; j += 4)
+			for (j = 0; got && j < bytes; j += 4)
 				if (memcmp(got + j, p + j, min(4U, bytes - j))) {
 					KUNIT_FAIL(test,
 						   "frame %u kind %u %#x:%u byte %u: %#x, stock %#x",

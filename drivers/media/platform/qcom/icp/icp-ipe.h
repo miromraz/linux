@@ -370,6 +370,8 @@ struct icp_ipe_iq {
 	struct icp_ipe_tf tf;
 	/* Video only: TF over DS4 and DS16 (params and reg), ICA2 perspective LUT. */
 	bool video;
+	/* Video only: no IQ word changed since the previous frame, see the stripes. */
+	bool repeat;
 	struct icp_ipe_tf tf_dc[2];
 	u32 ica2_lut[ICP_IPE_ICA2_LUT_WORDS];
 	/*
