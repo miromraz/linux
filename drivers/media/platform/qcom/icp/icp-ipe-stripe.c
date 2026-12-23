@@ -438,6 +438,21 @@ static u32 ipe_stripe_anr_margin(u32 flags)
 						   IPE_STRIPE_ANR_MARGIN;
 }
 
+/*
+ * The ANR random generator is multiplicative, 30 bits, one step per half size
+ * pixel. Every stripe starts where its neighbour would be at that column
+ * (multiplier solved from the output of the original routine).
+ */
+static u32 ipe_stripe_anr_seed(u32 seed, u32 steps)
+{
+	u32 m;
+
+	for (m = 0x2e523085; steps; steps >>= 1, m *= m)
+		if (steps & 1)
+			seed *= m;
+	return seed & GENMASK(29, 0);
+}
+
 static void ipe_stripe_set(struct ipe_stripe *stripe,
 			   const struct ipe_stripe_profile *profile,
 			   const struct icp_ipe_stripe_params *params, u32 margin,
@@ -510,6 +525,8 @@ static void ipe_stripe_set(struct ipe_stripe *stripe,
 	lnr_x = anr && anr_start ? anr_start + IPE_STRIPE_ANR_BYPASS_MARGIN : 0;
 	stripe->horizontal.anr.log_start = cpu_to_le32(params->anr_lnr_start[0] +
 						       lnr_x / 2 * params->anr_lnr_scale);
+	stripe->anr.cylpf_seed = cpu_to_le32(ipe_stripe_anr_seed(params->anr_seed,
+				anr_start ? (anr_start + IPE_STRIPE_ANR_MARGIN) / 2 : 0));
 	stripe->anr.x = stripe->horizontal.anr;
 	stripe->anr.y.log_start = cpu_to_le32(params->anr_lnr_start[1]);
 	stripe->tf.refinement_start_x = cpu_to_le16(1);

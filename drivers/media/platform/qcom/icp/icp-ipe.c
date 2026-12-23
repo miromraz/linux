@@ -529,6 +529,7 @@ void icp_ipe_iq_stripe_params(const struct icp_ipe_iq *iq,
 		params->anr_lnr_start[0] = (s32)iq->anr.params[5];
 		params->anr_lnr_scale = (s32)iq->anr.params[6];
 		params->anr_lnr_start[1] = (s32)iq->anr.params[7];
+		params->anr_seed = iq->anr.params[13];
 	}
 	if (!iq || !iq->tf_enable)
 		return;

@@ -25,13 +25,17 @@
 #define ICP_IPE_STRIPE_ANR_BYPASS	BIT(8)
 #define ICP_IPE_STRIPE_MASK		GENMASK(8, 0)
 
-/* lnr_*: the TF lens noise reduction geometry; anr_lnr_*: that of the ANR full pass. */
+/*
+ * lnr_*: the TF lens noise reduction geometry; anr_lnr_*: that of the ANR full pass.
+ * anr_seed: the first number of the ANR random generator, in the leftmost stripe.
+ */
 struct icp_ipe_stripe_params {
 	u32 flags;
 	s32 lnr_start[2];
 	u16 lnr_scale[2];
 	s32 anr_lnr_start[2];
 	s32 anr_lnr_scale;
+	u32 anr_seed;
 };
 
 /* First-frame, unscaled, linear NV12 with the optional IQ modules disabled except ASF. */
