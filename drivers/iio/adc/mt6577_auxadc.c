@@ -36,6 +36,7 @@
 struct mtk_auxadc_compatible {
 	bool sample_data_cali;
 	bool check_global_idle;
+	bool always_powered;
 };
 
 struct mt6577_auxadc_device {
@@ -43,6 +44,17 @@ struct mt6577_auxadc_device {
 	struct clk *adc_clk;
 	struct mutex lock;
 	const struct mtk_auxadc_compatible *dev_comp;
+};
+
+/*
+ * The thermal controller samples a channel of this ADC on its own, also while
+ * the ADC driver is suspended or not bound. Like the vendor kernel, never power
+ * the ADC down.
+ */
+static const struct mtk_auxadc_compatible mt6797_compat = {
+	.sample_data_cali = false,
+	.check_global_idle = true,
+	.always_powered = true,
 };
 
 static const struct mtk_auxadc_compatible mt8186_compat = {
@@ -238,8 +250,9 @@ static int mt6577_auxadc_suspend(struct device *dev)
 	struct iio_dev *indio_dev = dev_get_drvdata(dev);
 	struct mt6577_auxadc_device *adc_dev = iio_priv(indio_dev);
 
-	mt6577_auxadc_mod_reg(adc_dev->reg_base + MT6577_AUXADC_MISC,
-			      0, MT6577_AUXADC_PDN_EN);
+	if (!adc_dev->dev_comp->always_powered)
+		mt6577_auxadc_mod_reg(adc_dev->reg_base + MT6577_AUXADC_MISC,
+				      0, MT6577_AUXADC_PDN_EN);
 	clk_disable_unprepare(adc_dev->adc_clk);
 
 	return 0;
@@ -249,8 +262,9 @@ static void mt6577_power_off(void *data)
 {
 	struct mt6577_auxadc_device *adc_dev = data;
 
-	mt6577_auxadc_mod_reg(adc_dev->reg_base + MT6577_AUXADC_MISC,
-			      0, MT6577_AUXADC_PDN_EN);
+	if (!adc_dev->dev_comp->always_powered)
+		mt6577_auxadc_mod_reg(adc_dev->reg_base + MT6577_AUXADC_MISC,
+				      0, MT6577_AUXADC_PDN_EN);
 }
 
 static int mt6577_auxadc_probe(struct platform_device *pdev)
@@ -311,7 +325,7 @@ static DEFINE_SIMPLE_DEV_PM_OPS(mt6577_auxadc_pm_ops,
 
 static const struct of_device_id mt6577_auxadc_of_match[] = {
 	{ .compatible = "mediatek,mt2701-auxadc", .data = &mt8173_compat },
-	{ .compatible = "mediatek,mt6797-auxadc", .data = &mt8173_compat },
+	{ .compatible = "mediatek,mt6797-auxadc", .data = &mt6797_compat },
 	{ .compatible = "mediatek,mt2712-auxadc", .data = &mt8173_compat },
 	{ .compatible = "mediatek,mt7622-auxadc", .data = &mt8173_compat },
 	{ .compatible = "mediatek,mt8173-auxadc", .data = &mt8173_compat },
