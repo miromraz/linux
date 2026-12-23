@@ -1145,7 +1145,7 @@ static int vfe_set_clock_rates(struct vfe_device *vfe)
 				if (vfe_line_is_pix(&vfe->line[j])) {
 					tmp = vfe_pix_clock(&vfe->line[j],
 							    pixel_clock[j]);
-				} else if (j == VFE_LINE_PIX) {
+				} else if (j == VFE_LINE_PIX && !vfe->res->is_lite) {
 					tmp = pixel_clock[j];
 				} else {
 					struct vfe_line *l = &vfe->line[j];
@@ -1234,7 +1234,7 @@ static int vfe_check_clock_rates(struct vfe_device *vfe)
 				if (vfe_line_is_pix(&vfe->line[j])) {
 					tmp = vfe_pix_clock(&vfe->line[j],
 							    pixel_clock[j]);
-				} else if (j == VFE_LINE_PIX) {
+				} else if (j == VFE_LINE_PIX && !vfe->res->is_lite) {
 					tmp = pixel_clock[j];
 				} else {
 					struct vfe_line *l = &vfe->line[j];
