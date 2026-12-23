@@ -12,6 +12,8 @@
 /* Channel numbers, one per direction; the network links have the last ones. */
 #define CCCI_CONTROL_RX		0
 #define CCCI_CONTROL_TX		1
+#define CCCI_SPEECH_RX		4
+#define CCCI_SPEECH_TX		5
 #define CCCI_AT_RX		10
 #define CCCI_AT_TX		12
 #define CCCI_FS_RX		14
@@ -58,6 +60,22 @@ struct md1_sim {
 	s32 value[MD1_SIM_ATTRS];
 };
 
+enum {
+	CCCI_FILES,
+	CCCI_SPEECH,
+	CCCI_SERVICES,
+};
+
+struct ccci;
+
+/* A channel that belongs to a daemon on the host. */
+struct ccci_service {
+	struct ccci *ccci;
+	struct miscdevice misc;
+	struct sk_buff_head rx;
+	unsigned long flags;
+};
+
 struct rproc;
 struct wwan_port;
 
@@ -75,11 +93,9 @@ struct ccci {
 	struct net_device __rcu *link[CCCI_LINKS];
 	bool wwan;
 
-	struct miscdevice fs;
-	struct sk_buff_head fs_rx;
-	unsigned long fs_flags;
-	bool fs_active;
-	bool fs_full;
+	struct ccci_service service[CCCI_SERVICES];
+	bool files_active;
+	unsigned long full;		/* one bit per queue */
 };
 
 int ccci_init(struct ccci *ccci);
