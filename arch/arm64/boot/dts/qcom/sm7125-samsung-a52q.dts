@@ -615,6 +615,43 @@
 	firmware-name = "qcom/sm7125/a52q/cdsp.mbn";
 
 	status = "okay";
+
+	glink-edge {
+		fastrpc {
+			/* as vendor atoll.dtsi: CDSP context banks are I/O coherent */
+			compute-cb@1 {
+				dma-coherent;
+			};
+
+			compute-cb@2 {
+				dma-coherent;
+			};
+
+			compute-cb@3 {
+				dma-coherent;
+			};
+
+			compute-cb@4 {
+				dma-coherent;
+			};
+
+			compute-cb@5 {
+				dma-coherent;
+			};
+
+			compute-cb@6 {
+				dma-coherent;
+			};
+
+			compute-cb@7 {
+				dma-coherent;
+			};
+
+			compute-cb@8 {
+				dma-coherent;
+			};
+		};
+	};
 };
 
 /* SMP2P sleepstate entries on the ADSP edge, consumed by smp2p-sleepstate. */
