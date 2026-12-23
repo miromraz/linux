@@ -121,6 +121,25 @@ config MTK_T7XX
 
 	  If unsure, say N.
 
+config MTK_MT6797_MD1
+	tristate "MediaTek MT6797 built-in modem"
+	depends on ARCH_MEDIATEK || COMPILE_TEST
+	depends on HAVE_ARM_SMCCC && HAS_IOMEM && OF
+	depends on REGULATOR
+	depends on REMOTEPROC
+	select FW_LOADER
+	select MFD_SYSCON
+	help
+	  Driver for MD1, the LTE modem in the MediaTek MT6797 (Helio X20)
+	  SoC.  It boots the modem as a remote processor and provides an AT
+	  command port, network interfaces and the channel on which the modem
+	  asks a user space server for its calibration files.
+
+	  To compile this driver as a module, choose M here: the module will be
+	  called mt6797-md1.
+
+	  If unsure, say N.
+
 endif # WWAN
 
 endmenu
