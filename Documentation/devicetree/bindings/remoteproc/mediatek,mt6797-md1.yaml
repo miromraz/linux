@@ -1,0 +1,224 @@
+# SPDX-License-Identifier: (GPL-2.0-only OR BSD-2-Clause)
+%YAML 1.2
+---
+$id: http://devicetree.org/schemas/remoteproc/mediatek,mt6797-md1.yaml#
+$schema: http://devicetree.org/meta-schemas/core.yaml#
+
+title: MediaTek MT6797 modem (MD1)
+
+maintainers:
+  - Miroslav Mraz <miroslav.mraz@techmania.cz>
+
+description:
+  MD1 is the cellular modem integrated in the MT6797. The application
+  processor controls its supplies and power domain, and exchanges data with
+  it through the CLDMA and CCIF blocks and through shared memory.
+
+properties:
+  compatible:
+    const: mediatek,mt6797-md1
+
+  reg:
+    items:
+      - description: CLDMA, always-on part
+      - description: CLDMA, power-down part
+      - description: CCIF mailbox, application processor side
+      - description: CCIF mailbox, modem side
+      - description: Modem bus, for its clocks and boot control
+      - description: Modem layer 1 subsystem
+
+  reg-names:
+    items:
+      - const: ap-cldma-ao
+      - const: ap-cldma-pdn
+      - const: ap-ccif
+      - const: md-ccif
+      - const: md-bus
+      - const: md-l1
+
+  interrupts:
+    minItems: 3
+    maxItems: 3
+
+  interrupt-names:
+    items:
+      - const: cldma
+      - const: ccif
+      - const: md-wdt
+
+  clocks:
+    minItems: 11
+    maxItems: 11
+
+  clock-names:
+    items:
+      - const: infra-ccif-ap
+      - const: infra-ccif-md
+      - const: infra-ap-c2k-ccif-0
+      - const: infra-ap-c2k-ccif-1
+      - const: infra-md2md-ccif-0
+      - const: infra-md2md-ccif-1
+      - const: infra-md2md-ccif-2
+      - const: infra-md2md-ccif-3
+      - const: infra-md2md-ccif-4
+      - const: infra-md2md-ccif-5
+      - const: infra-cldma
+
+  mediatek,apmixedsys:
+    $ref: /schemas/types.yaml#/definitions/phandle
+    description: Apmixedsys clock controller containing the modem PLL.
+
+  mediatek,infracfg:
+    $ref: /schemas/types.yaml#/definitions/phandle
+    description: Infracfg syscon used for MD1 bus protection.
+
+  mediatek,spm:
+    $ref: /schemas/types.yaml#/definitions/phandle
+    description: SPM syscon containing the MD1 MTCMOS registers.
+
+  memory-region:
+    minItems: 2
+    maxItems: 2
+    description:
+      Modem image memory, followed by the memory shared between the
+      application processor and the modem. Left out when the bootloader adds
+      its own reservations to the device tree.
+
+  firmware-name:
+    maxItems: 1
+    description: Modem firmware image.
+
+  vsram-md-supply:
+    description: MT6351 VSRAM_MD buck supply, enabled first and disabled last.
+
+  vmd1-supply:
+    description: MT6351 VMD1 buck supply.
+
+  vmodem-supply:
+    description: MT6351 VMODEM buck supply, enabled last and disabled first.
+
+  "#address-cells":
+    const: 1
+
+  "#size-cells":
+    const: 0
+
+patternProperties:
+  "^sim@[1-4]$":
+    type: object
+    description:
+      Card-detect wiring of one SIM slot. The modem firmware asks the
+      application processor for these values while it starts.
+
+    properties:
+      reg:
+        minimum: 1
+        maximum: 4
+        description: SIM slot number.
+
+      mediatek,eint:
+        $ref: /schemas/types.yaml#/definitions/uint32-array
+        items:
+          - description: External interrupt line of the card-detect signal.
+          - description: Trigger type, as in the IRQ_TYPE_* flags.
+        description:
+          Not an interrupt of the application processor. The modem drives
+          this external interrupt line itself.
+
+      debounce-delay-ms: true
+
+      mediatek,socket-type:
+        $ref: /schemas/types.yaml#/definitions/uint32
+        description: Socket type as the modem firmware defines it.
+
+      mediatek,dedicated-eint:
+        $ref: /schemas/types.yaml#/definitions/uint32
+        enum: [0, 1]
+        description: Whether the slot has a dedicated external interrupt.
+
+      mediatek,source-pin:
+        $ref: /schemas/types.yaml#/definitions/uint32
+        description: Source pin number as the modem firmware defines it.
+
+    required:
+      - reg
+
+    additionalProperties: false
+
+additionalProperties: false
+
+required:
+  - compatible
+  - reg
+  - reg-names
+  - interrupts
+  - interrupt-names
+  - clocks
+  - clock-names
+  - mediatek,apmixedsys
+  - mediatek,infracfg
+  - mediatek,spm
+  - vsram-md-supply
+  - vmd1-supply
+  - vmodem-supply
+
+examples:
+  - |
+    #include <dt-bindings/clock/mt6797-clk.h>
+    #include <dt-bindings/interrupt-controller/arm-gic.h>
+    #include <dt-bindings/interrupt-controller/irq.h>
+
+    soc {
+        #address-cells = <2>;
+        #size-cells = <2>;
+
+        md1: modem@10014000 {
+            compatible = "mediatek,mt6797-md1";
+            reg = <0 0x10014000 0 0x1000>,
+                  <0 0x10219000 0 0x1000>,
+                  <0 0x10209000 0 0x1000>,
+                  <0 0x1020a000 0 0x1000>,
+                  <0 0x20000000 0 0x200000>,
+                  <0 0x26000000 0 0x100000>;
+            reg-names = "ap-cldma-ao", "ap-cldma-pdn", "ap-ccif", "md-ccif",
+                        "md-bus", "md-l1";
+            interrupts = <GIC_SPI 265 IRQ_TYPE_LEVEL_HIGH>,
+                         <GIC_SPI 147 IRQ_TYPE_LEVEL_LOW>,
+                         <GIC_SPI 266 IRQ_TYPE_EDGE_FALLING>;
+            interrupt-names = "cldma", "ccif", "md-wdt";
+            clocks = <&infrasys CLK_INFRA_CCIF_AP>,
+                     <&infrasys CLK_INFRA_CCIF_MD>,
+                     <&infrasys CLK_INFRA_AP_C2K_CCIF_0>,
+                     <&infrasys CLK_INFRA_AP_C2K_CCIF_1>,
+                     <&infrasys CLK_INFRA_MD2MD_CCIF_0>,
+                     <&infrasys CLK_INFRA_MD2MD_CCIF_1>,
+                     <&infrasys CLK_INFRA_MD2MD_CCIF_2>,
+                     <&infrasys CLK_INFRA_MD2MD_CCIF_3>,
+                     <&infrasys CLK_INFRA_MD2MD_CCIF_4>,
+                     <&infrasys CLK_INFRA_MD2MD_CCIF_5>,
+                     <&infrasys CLK_INFRA_CLDMA>;
+            clock-names = "infra-ccif-ap", "infra-ccif-md",
+                          "infra-ap-c2k-ccif-0", "infra-ap-c2k-ccif-1",
+                          "infra-md2md-ccif-0", "infra-md2md-ccif-1",
+                          "infra-md2md-ccif-2", "infra-md2md-ccif-3",
+                          "infra-md2md-ccif-4", "infra-md2md-ccif-5",
+                          "infra-cldma";
+            mediatek,apmixedsys = <&apmixedsys>;
+            mediatek,infracfg = <&infrasys>;
+            mediatek,spm = <&scpsys>;
+            vsram-md-supply = <&mt6351_vsram_md_reg>;
+            vmd1-supply = <&mt6351_vmd1_reg>;
+            vmodem-supply = <&mt6351_vmodem_reg>;
+            #address-cells = <1>;
+            #size-cells = <0>;
+
+            sim@1 {
+                reg = <1>;
+                mediatek,eint = <0 IRQ_TYPE_LEVEL_HIGH>;
+                debounce-delay-ms = <100>;
+                mediatek,socket-type = <0>;
+                mediatek,dedicated-eint = <0>;
+                mediatek,source-pin = <1>;
+            };
+        };
+    };
