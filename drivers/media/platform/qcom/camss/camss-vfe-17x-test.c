@@ -2223,6 +2223,29 @@ static void pix_test_bg_registers_and_lifetime(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, t->vfe.quarantined, (size_t)4 * (PIX_TEST_SIZE + 77824));
 }
 
+/* The default with the BG statistics: 32x24 cells from the corner, as stock. */
+static void pix_test_bg_tintless(struct kunit *test)
+{
+	struct pix_test *t = test->priv;
+
+	t->ack_reset = true;
+	vfe170_awbbg = true;
+	vfe170_bhist = true;
+	vfe170_tlbg = true;
+	KUNIT_ASSERT_EQ(test, pix_start(t, pix_line(t)), 0);
+	KUNIT_EXPECT_EQ(test, pix_ring2(t)->size, (size_t)77824 + 18432);
+	KUNIT_EXPECT_EQ(test, pix_reg(t, VFE_BUS_COMP_MASK(1)), BIT(13) | BIT(15) | BIT(16));
+	KUNIT_EXPECT_EQ(test, pix_reg(t, VFE_MODULE_STATS_EN), BIT(3) | BIT(4) | BIT(8));
+	KUNIT_EXPECT_EQ(test, pix_reg(t, VFE_BUS_WM_IMAGE_ADDR(13)), PIX_TEST_DMA(5) + 77824);
+	KUNIT_EXPECT_EQ(test, pix_reg(t, 0xbac), 0);
+	KUNIT_EXPECT_EQ(test, pix_reg(t, 0xbb0), 31u | 23u << 16);
+	KUNIT_EXPECT_EQ(test, pix_reg(t, 0xbb4), (round_down(PIX_TEST_W / 32, 2) - 1) |
+						 (round_down(PIX_TEST_H / 24, 2) - 1) << 16);
+	/* The AWB grid stays centred. */
+	KUNIT_EXPECT_EQ(test, pix_reg(t, 0xbc8), 40u | 36u << 16);
+	KUNIT_EXPECT_EQ(test, pix_stop(t, pix_line(t)), 0);
+}
+
 static void pix_test_bg_mode_gate(struct kunit *test)
 {
 	struct pix_test *t = test->priv;
@@ -2488,7 +2511,7 @@ static void pix_test_stock_stats_gate(struct kunit *test)
 	vfe170_tlbg = true;
 	KUNIT_EXPECT_EQ(test, vfe_stats_payload_size(), sizeof(struct vfe_bhist_buffer));
 	KUNIT_EXPECT_EQ(test, vfe_stats_dma_size(), VFE_STATS_DMA_SIZE);
-	KUNIT_EXPECT_EQ(test, pix_start(t, pix_line(t)), -EINVAL);
+	KUNIT_EXPECT_FALSE(test, vfe_stats_has_tl());
 	vfe170_tlbg = false;
 	vfe170_3a = true;
 	KUNIT_EXPECT_EQ(test, pix_start(t, pix_line(t)), -EINVAL);
@@ -3842,6 +3865,7 @@ static struct kunit_case pix_test_cases[] = {
 	KUNIT_CASE(pix_test_ds_stock_registers),
 	KUNIT_CASE(pix_test_bg_registers_and_lifetime),
 	KUNIT_CASE(pix_test_bg_mode_gate),
+	KUNIT_CASE(pix_test_bg_tintless),
 	KUNIT_CASE(pix_test_bg_pixel_geometry),
 	KUNIT_CASE(pix_test_bg_source_qualification),
 	KUNIT_CASE(pix_test_bg_order),
