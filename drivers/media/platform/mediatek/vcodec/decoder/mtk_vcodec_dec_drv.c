@@ -496,6 +496,10 @@ static int mtk_vcodec_probe(struct platform_device *pdev)
 		goto err_reg_cont;
 	}
 
+	/* The firmware of the stateful decoders keeps using dequeued buffers. */
+	if (!dev->vdec_pdata->uses_stateless_api)
+		v4l2_disable_ioctl(vfd_dec, VIDIOC_REMOVE_BUFS);
+
 	if (dev->vdec_pdata->uses_stateless_api) {
 		v4l2_disable_ioctl(vfd_dec, VIDIOC_DECODER_CMD);
 		v4l2_disable_ioctl(vfd_dec, VIDIOC_TRY_DECODER_CMD);
