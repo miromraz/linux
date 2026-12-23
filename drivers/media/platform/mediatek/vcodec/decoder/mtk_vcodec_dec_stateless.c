@@ -486,6 +486,11 @@ static int mtk_vdec_s_ctrl(struct v4l2_ctrl *ctrl)
 	case V4L2_CID_STATELESS_H264_SPS:
 		h264 = (struct v4l2_ctrl_h264_sps *)hdr_ctrl->p_new.p;
 
+		if (ctx->dev->chip_name == MTK_VDEC_MT6797 &&
+		    (h264->bit_depth_chroma_minus8 || h264->bit_depth_luma_minus8)) {
+			mtk_v4l2_vdec_dbg(1, ctx, "H264: only 8-bit is supported");
+			return -EINVAL;
+		}
 		if (h264->bit_depth_chroma_minus8 == 2 && h264->bit_depth_luma_minus8 == 2) {
 			ctx->is_10bit_bitstream = true;
 		} else if (h264->bit_depth_chroma_minus8 != 0 &&
@@ -499,6 +504,11 @@ static int mtk_vdec_s_ctrl(struct v4l2_ctrl *ctrl)
 	case V4L2_CID_STATELESS_HEVC_SPS:
 		h265 = (struct v4l2_ctrl_hevc_sps *)hdr_ctrl->p_new.p;
 
+		if (ctx->dev->chip_name == MTK_VDEC_MT6797 &&
+		    (h265->bit_depth_chroma_minus8 || h265->bit_depth_luma_minus8)) {
+			mtk_v4l2_vdec_dbg(1, ctx, "HEVC: only 8-bit is supported");
+			return -EINVAL;
+		}
 		if (h265->bit_depth_chroma_minus8 == 2 && h265->bit_depth_luma_minus8 == 2) {
 			ctx->is_10bit_bitstream = true;
 		} else if (h265->bit_depth_chroma_minus8 != 0 &&
