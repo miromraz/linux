@@ -7,7 +7,7 @@ venus-core-objs += core.o helpers.o firmware.o \
 		   hfi_platform.o hfi_platform_v4.o \
 		   hfi_platform_v6.o hfi_plat_bufs_v6.o \
 
-venus-dec-objs += vdec.o vdec_ctrls.o
+venus-dec-objs += vdec.o vdec_ctrls.o vdec_vp9.o
 venus-enc-objs += venc.o venc_ctrls.o
 
 obj-$(CONFIG_VIDEO_QCOM_VENUS) += venus-core.o
