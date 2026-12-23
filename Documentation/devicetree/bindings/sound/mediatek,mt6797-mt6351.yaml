@@ -34,6 +34,11 @@ properties:
       carries the coded SCO packets between userspace and the Bluetooth
       firmware.
 
+  mediatek,hdmi-codec:
+    $ref: /schemas/types.yaml#/definitions/phandle
+    description:
+      The phandle of the HDMI transmitter wired to the TDM pins of the AFE.
+
   aux-devs:
     $ref: /schemas/types.yaml#/definitions/phandle-array
     description:
