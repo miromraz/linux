@@ -101,12 +101,14 @@
 #define SPM_IRQ_STA			0x158
 #define  ISRS_PCM_RETURN		BIT(3)
 #define  ISRC_ALL			(BIT(2) | ISRS_PCM_RETURN)
+#define SPM_WAKEUP_STA			0x15c
 #define SPM_LITTLE_CLK_CON		0x2c4
 #define SPM_DVFS_CON			0x400
 #define  DVFS_CON_ACK			BIT(31)
 #define SPM_MAS_PAUSE_MASK_B		0x408
 #define SPM_MAS_PAUSE2_MASK_B		0x40c
 #define SPM_EMI_BW_MODE			0x450
+#define SPM_NUM_CPUS			10
 #define SPM_WFI_EN_FIRST		0x540
 #define SPM_WFI_EN_LAST			0x56c
 #define SPM_SW_FLAG			0x600
@@ -131,6 +133,25 @@
 /* PCM_REG1_DATA value while the VCORE DVFS program runs, mt_spm_internal.c:312 */
 #define PCM_REG1_VCOREFS		1
 
+/* SPM_SW_FLAG bits, include/spm_v2/sleep_def_mt6797.h:22-44 */
+#define SPM_FLAG_DIS_CPU_PDN		BIT(0)
+#define SPM_FLAG_DIS_INFRA_PDN		BIT(1)
+#define SPM_FLAG_DIS_VCORE_DVS		BIT(3)
+#define SPM_FLAG_DIS_VCORE_DFS		BIT(4)
+#define SPM_FLAG_DIS_DPD		BIT(5)
+#define SPM_FLAG_DIS_MD_INFRA_PDN	BIT(7)
+#define SPM_FLAG_DIS_VPROC_VSRAM_DVS	BIT(9)
+#define SPM_FLAG_DIS_SYSRAM_SLEEP	BIT(16)
+#define SPM_FLAG_EN_SEGMENT2		BIT(18)
+
+/*
+ * mt_cpu_dormant(CPU_SHUTDOWN_MODE) (mt_spm_sleep.c:642) is cpu_suspend(2) on
+ * arm64 (cpuidle_v1/mt_cpuidle.c:885), i.e. PSCI CPU_SUSPEND with the second
+ * idle state of the vendor DT: cluster_sleep_0, power-down at affinity level 1
+ * (vendor arch/arm64/boot/dts/mt6797.dtsi:260-262).
+ */
+#define MT6797_PSCI_CLUSTER_PDN		0x1010000
+
 /* POWERON_CONFIG_EN and PCM_CON0/1 writes need the project code in [31:16]. */
 #define SPM_REGWR_CFG_KEY		(0xb16 << 16)
 
@@ -153,6 +174,30 @@ struct mt6797_spm {
 	struct dentry *debugfs;
 	u32 sleep_status[SPM_STATUS_REGS];
 	bool slept;
+
+	/* For the programs which run while the CPUs sleep */
+	void __iomem *gicd, *mcucfg;
+	unsigned int gic_regs, spm_intid;
+	u32 gic_enable[32];
+	u32 chip_flags;
+};
+
+/* A program in its place in memory, and what it needs set up */
+struct mt6797_spm_prog {
+	u32 im_addr, vectors[MT6797_PCM_VECTOR_COUNT];
+	u32 standby_con, src_req, src2_mask, wake_src;
+	unsigned int num_wfi;
+	u16 code_words;
+	u8 replace;
+	bool wdt;
+};
+
+struct mt6797_spm_wake {
+	u32 assert_pc, r12, r12_ext, raw_sta, raw_ext_sta, wake_misc;
+	u32 timer_out, r13, idle_sta, debug_flag, event_reg, isr, r0, r7;
+	u32 flags, md_settle;
+	int pdn_ret;
+	u64 ticks;
 };
 
 /* The one PCM is shared by every program loaded by this module. */
@@ -171,6 +216,13 @@ void mt6797_spm_read_status(struct mt6797_spm *spm, u32 *val);
 extern const char * const mt6797_spm_r13_names[32];
 
 #ifdef CONFIG_MTK_MT6797_SPM_SUSPEND
+int mt6797_spm_prog_load(struct mt6797_spm *spm, const struct mt6797_pcm_image *img,
+			 struct mt6797_spm_prog *prog);
+int mt6797_spm_kick(struct mt6797_spm *spm, const struct mt6797_spm_prog *prog,
+		    u32 flags, u32 timer, struct mt6797_spm_wake *w);
+int mt6797_spm_collect(struct mt6797_spm *spm, struct mt6797_spm_wake *w);
+void mt6797_spm_gic_mask(struct mt6797_spm *spm);
+void mt6797_spm_gic_restore(struct mt6797_spm *spm);
 int mt6797_spm_suspend_init(struct platform_device *pdev,
 			    struct mt6797_spm *spm,
 			    const struct mt6797_pcm_image *img);
