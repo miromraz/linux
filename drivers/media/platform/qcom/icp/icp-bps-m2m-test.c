@@ -28,13 +28,14 @@ static void bps_m2m_formats(struct kunit *test)
 	struct v4l2_format *f = kunit_kzalloc(test, sizeof(*f), GFP_KERNEL);
 	struct icp_bps_color color = { .colorspace = V4L2_COLORSPACE_RAW };
 	static const u32 sizes[] = { 24054048, 2092800, 150528, 10752 };
+	const struct icp_bps_mode *mode = &icp_bps_mode_sm7125;
 	unsigned int i;
 
 	KUNIT_ASSERT_NOT_NULL(test, f);
 	f->type = V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE;
 	f->fmt.pix_mp.width = 640;
 	f->fmt.pix_mp.plane_fmt[0].bytesperline = 9999;
-	icp_bps_fill_format(&color, f);
+	icp_bps_fill_format(mode, &color, f);
 	KUNIT_EXPECT_EQ(test, f->fmt.pix_mp.width, 4624);
 	KUNIT_EXPECT_EQ(test, f->fmt.pix_mp.height, 3468);
 	KUNIT_EXPECT_EQ(test, f->fmt.pix_mp.pixelformat, V4L2_PIX_FMT_SGRBG10P);
@@ -42,7 +43,7 @@ static void bps_m2m_formats(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, f->fmt.pix_mp.plane_fmt[0].bytesperline, 5792);
 	KUNIT_EXPECT_EQ(test, f->fmt.pix_mp.plane_fmt[0].sizeimage, 5792 * 3468);
 	f->type = V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE;
-	icp_bps_fill_format(&color, f);
+	icp_bps_fill_format(mode, &color, f);
 	KUNIT_EXPECT_EQ(test, f->fmt.pix_mp.pixelformat, V4L2_PIX_FMT_QCOM_BPS_PYR);
 	KUNIT_ASSERT_EQ(test, f->fmt.pix_mp.num_planes, 4);
 	for (i = 0; i < 4; i++)
@@ -51,7 +52,8 @@ static void bps_m2m_formats(struct kunit *test)
 	f->type = V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE;
 	f->fmt.pix_mp.colorspace = 0xffffffff;
 	f->fmt.pix_mp.xfer_func = 0xff;
-	KUNIT_EXPECT_EQ(test, icp_bps_try_fmt_out(NULL, NULL, f), 0);
+	icp_bps_color_from_format(&color, &f->fmt.pix_mp);
+	icp_bps_fill_format(mode, &color, f);
 	KUNIT_EXPECT_EQ(test, f->fmt.pix_mp.colorspace, V4L2_COLORSPACE_RAW);
 	KUNIT_EXPECT_EQ(test, f->fmt.pix_mp.xfer_func, V4L2_XFER_FUNC_DEFAULT);
 }
