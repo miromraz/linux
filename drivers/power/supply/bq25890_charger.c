@@ -135,6 +135,7 @@ struct bq25890_device {
 	bool skip_reset;
 	bool read_back_init_data;
 	bool force_hiz;
+	bool ship_mode;	/* disconnect the battery at the next power-off */
 	u32 pump_express_vbus_max;
 	u32 iinlim_percentage;
 	u8 iinlim;	/* BQ25896: IINLIM register value last written */
@@ -612,6 +613,13 @@ static int bq25890_power_supply_get_property(struct power_supply *psy,
 			val->intval = POWER_SUPPLY_HEALTH_UNSPEC_FAILURE;
 		break;
 
+	case POWER_SUPPLY_PROP_LOAD_SWITCH:
+		if (bq->chip_version != BQ25896)
+			return -ENODATA;
+		val->intval = bq->ship_mode ? POWER_SUPPLY_LOAD_SWITCH_SHIP :
+					      POWER_SUPPLY_LOAD_SWITCH_ON;
+		break;
+
 	case POWER_SUPPLY_PROP_PRECHARGE_CURRENT:
 		val->intval = bq25890_find_val(bq->init_data.iprechg, TBL_ITERM);
 		break;
@@ -777,6 +785,19 @@ static int bq25890_power_supply_set_property(struct power_supply *psy,
 			bq->force_hiz = !val->intval;
 		bq25890_update_state(bq, psp, &state);
 		return ret;
+	case POWER_SUPPLY_PROP_LOAD_SWITCH:
+		if (bq->chip_version != BQ25896)
+			return -EINVAL;
+		switch (val->intval) {
+		case POWER_SUPPLY_LOAD_SWITCH_ON:
+			bq->ship_mode = false;
+			return 0;
+		case POWER_SUPPLY_LOAD_SWITCH_SHIP:
+			bq->ship_mode = true;
+			return 0;
+		default:
+			return -EINVAL;
+		}
 	default:
 		return -EINVAL;
 	}
@@ -790,6 +811,7 @@ static int bq25890_power_supply_property_is_writeable(struct power_supply *psy,
 	case POWER_SUPPLY_PROP_CONSTANT_CHARGE_VOLTAGE:
 	case POWER_SUPPLY_PROP_INPUT_CURRENT_LIMIT:
 	case POWER_SUPPLY_PROP_ONLINE:
+	case POWER_SUPPLY_PROP_LOAD_SWITCH:
 		return true;
 	default:
 		return false;
@@ -1163,6 +1185,13 @@ static int bq25890_hw_init(struct bq25890_device *bq)
 			dev_dbg(bq->dev, "Enabling charging failed %d\n", ret);
 			return ret;
 		}
+
+		/* Leave ship mode, otherwise unplugging the charger cuts power. */
+		ret = bq25890_field_write(bq, F_BATFET_DIS, 0);
+		if (ret < 0) {
+			dev_dbg(bq->dev, "Connecting the battery failed %d\n", ret);
+			return ret;
+		}
 	}
 
 	/* disable watchdog */
@@ -1211,6 +1240,7 @@ static const enum power_supply_property bq25890_power_supply_props[] = {
 	POWER_SUPPLY_PROP_VOLTAGE_NOW,
 	POWER_SUPPLY_PROP_CURRENT_NOW,
 	POWER_SUPPLY_PROP_TEMP,
+	POWER_SUPPLY_PROP_LOAD_SWITCH,
 };
 
 static char *bq25890_charger_supplied_to[] = {
@@ -1222,6 +1252,8 @@ static const struct power_supply_desc bq25890_power_supply_desc = {
 	.usb_types = BIT(POWER_SUPPLY_USB_TYPE_SDP) |
 		     BIT(POWER_SUPPLY_USB_TYPE_DCP) |
 		     BIT(POWER_SUPPLY_USB_TYPE_UNKNOWN),
+	.load_switches = BIT(POWER_SUPPLY_LOAD_SWITCH_ON) |
+			 BIT(POWER_SUPPLY_LOAD_SWITCH_SHIP),
 	.properties = bq25890_power_supply_props,
 	.num_properties = ARRAY_SIZE(bq25890_power_supply_props),
 	.get_property = bq25890_power_supply_get_property,
@@ -1801,6 +1833,32 @@ static void bq25890_remove(struct i2c_client *client)
 	}
 }
 
+/*
+ * Ship mode: the BATFET disconnects the battery from the system, so that a
+ * device in storage draws next to nothing. Only a charger ends it (or the QON
+ * pin, where a board uses it). With BATFET_DLY the chip waits for 10 to 15
+ * seconds, in which the system powers off in the regular way.
+ */
+static void bq25890_enter_ship_mode(struct bq25890_device *bq)
+{
+	int ret;
+
+	ret = bq25890_field_read(bq, F_PG_STAT);
+	if (ret > 0) {
+		dev_warn(bq->dev, "Charger connected, not entering ship mode\n");
+		return;
+	}
+
+	if (!ret)
+		ret = bq25890_field_write(bq, F_BATFET_DLY, 1);
+	if (!ret)
+		ret = bq25890_field_write(bq, F_BATFET_DIS, 1);
+	if (ret)
+		dev_err(bq->dev, "Cannot enter ship mode: %d\n", ret);
+	else
+		dev_info(bq->dev, "Disconnecting the battery, connect a charger to start\n");
+}
+
 static void bq25890_shutdown(struct i2c_client *client)
 {
 	struct bq25890_device *bq = i2c_get_clientdata(client);
@@ -1821,6 +1879,9 @@ static void bq25890_shutdown(struct i2c_client *client)
 	 * power-up again.
 	 */
 	bq25890_set_otg_cfg(bq, 0);
+
+	if (bq->ship_mode && system_state == SYSTEM_POWER_OFF)
+		bq25890_enter_ship_mode(bq);
 }
 
 #ifdef CONFIG_PM_SLEEP
