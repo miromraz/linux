@@ -362,7 +362,7 @@ int dpu_encoder_get_crc(const struct drm_encoder *drm_enc, u32 *crcs, int pos)
 
 	int i, rc = 0, entries_added = 0;
 
-	if (!drm_enc->crtc) {
+	if (!dpu_encoder_get_crtc(drm_enc)) {
 		DRM_ERROR("no crtc found for encoder %d\n", drm_enc->index);
 		return -EINVAL;
 	}
@@ -898,9 +898,11 @@ static int dpu_encoder_resource_control(struct drm_encoder *drm_enc,
 {
 	struct dpu_encoder_virt *dpu_enc;
 	struct msm_drm_private *priv;
+	struct drm_crtc *crtc;
 	bool is_vid_mode = false;
 
-	if (!drm_enc || !drm_enc->dev || !drm_enc->crtc) {
+	crtc = drm_enc ? dpu_encoder_get_crtc(drm_enc) : NULL;
+	if (!crtc || !drm_enc->dev) {
 		DPU_ERROR("invalid parameters\n");
 		return -EINVAL;
 	}
@@ -977,7 +979,7 @@ static int dpu_encoder_resource_control(struct drm_encoder *drm_enc,
 		 * schedule off work item only when there are no
 		 * frames pending
 		 */
-		if (dpu_crtc_frame_pending(drm_enc->crtc) > 1) {
+		if (dpu_crtc_frame_pending(crtc) > 1) {
 			DRM_DEBUG_KMS("id:%d skip schedule work\n",
 				      DRMID(drm_enc));
 			return 0;
@@ -1517,8 +1519,21 @@ void dpu_encoder_assign_crtc(struct drm_encoder *drm_enc, struct drm_crtc *crtc)
 	spin_lock_irqsave(&dpu_enc->enc_spinlock, lock_flags);
 	/* crtc should always be cleared before re-assigning */
 	WARN_ON(crtc && dpu_enc->crtc);
-	dpu_enc->crtc = crtc;
+	WRITE_ONCE(dpu_enc->crtc, crtc);
 	spin_unlock_irqrestore(&dpu_enc->enc_spinlock, lock_flags);
+}
+
+/**
+ * dpu_encoder_get_crtc - Get the crtc the encoder is assigned to
+ * @drm_enc:	encoder pointer
+ *
+ * Doesn't take the spinlock, the vblank callback already holds it.
+ *
+ * Returns: crtc pointer, or NULL while no crtc is using the encoder
+ */
+struct drm_crtc *dpu_encoder_get_crtc(const struct drm_encoder *drm_enc)
+{
+	return READ_ONCE(to_dpu_encoder_virt(drm_enc)->crtc);
 }
 
 /**

@@ -56,8 +56,12 @@ static struct drm_encoder *get_encoder_from_crtc(struct drm_crtc *crtc)
 	struct drm_device *dev = crtc->dev;
 	struct drm_encoder *encoder;
 
+	/*
+	 * This is called from the vblank interrupt. The legacy encoder->crtc
+	 * can't be used in there, as each commit clears and sets it again.
+	 */
 	drm_for_each_encoder(encoder, dev)
-		if (encoder->crtc == crtc)
+		if (dpu_encoder_get_crtc(encoder) == crtc)
 			return encoder;
 
 	return NULL;
