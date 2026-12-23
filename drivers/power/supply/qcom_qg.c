@@ -3,10 +3,12 @@
  * Copyright (c) 2024, Danila Tikhonov <danila@jiaxyga.com>
  */
 
+#include <linux/cleanup.h>
 #include <linux/iio/consumer.h>
 #include <linux/init.h>
 #include <linux/kernel.h>
 #include <linux/module.h>
+#include <linux/mutex.h>
 #include <linux/nvmem-consumer.h>
 #include <linux/of.h>
 #include <linux/of_address.h>
@@ -15,10 +17,17 @@
 #include <linux/regmap.h>
 
 /* BATT offsets */
+#define QG_PERPH_SUBTYPE_REG		0x05
+#define  QG_SUBTYPE_10A			0x04
+#define QG_DATA_CTL2_REG		0x42
+#define  QG_BURST_AVG_HOLD_FOR_READ	BIT(0)
 #define QG_S2_NORMAL_AVG_V_DATA0_REG	0x80 /* 2-byte 0x80-0x81 */
 #define QG_S2_NORMAL_AVG_I_DATA0_REG	0x82 /* 2-byte 0x82-0x83 */
 #define QG_LAST_ADC_V_DATA0_REG		0xc0 /* 2-byte 0xc0-0xc1 */
-#define QG_LAST_ADC_I_DATA0_REG		0xc2 /* 2-byte 0xc2-0xc3 */
+#define QG_LAST_BURST_AVG_I_DATA0_REG	0xc6 /* 2-byte 0xc6-0xc7 */
+
+#define QG_I_LSB_5A_NA			152588
+#define QG_I_LSB_10A_NA			305176
 
 /* SRAM offsets */
 #define QG_SDAM_OCV_OFFSET		0x4c /* 4-byte 0x4c-0x4f */
@@ -28,6 +37,10 @@ struct qcom_qg_chip {
 	struct device *dev;
 	struct regmap *regmap;
 	unsigned int base;
+	unsigned int current_lsb_na;
+
+	/* Protects the burst average hold */
+	struct mutex hold_lock;
 
 	struct iio_channel *batt_therm_chan;
 
@@ -50,7 +63,7 @@ static int qcom_qg_get_current(struct qcom_qg_chip *chip, u8 offset, int *val)
 	}
 
 	temp = (s16)(readval[1] << 8 | readval[0]);
-	*val = div_s64((s64)temp * 152588, 1000);
+	*val = div_s64((s64)temp * chip->current_lsb_na, 1000);
 
 	/*
 	 * PSY API expects charging batteries to report a positive current, which is inverted
@@ -59,6 +72,24 @@ static int qcom_qg_get_current(struct qcom_qg_chip *chip, u8 offset, int *val)
 	*val = -*val;
 
 	return 0;
+}
+
+static int qcom_qg_get_current_now(struct qcom_qg_chip *chip, int *val)
+{
+	unsigned int reg = chip->base + QG_DATA_CTL2_REG;
+	int ret, ret2;
+
+	guard(mutex)(&chip->hold_lock);
+
+	/* The burst average must not change between the two bytes */
+	ret = regmap_set_bits(chip->regmap, reg, QG_BURST_AVG_HOLD_FOR_READ);
+	if (ret)
+		return ret;
+
+	ret = qcom_qg_get_current(chip, QG_LAST_BURST_AVG_I_DATA0_REG, val);
+	ret2 = regmap_clear_bits(chip->regmap, reg, QG_BURST_AVG_HOLD_FOR_READ);
+
+	return ret ?: ret2;
 }
 
 static int qcom_qg_get_voltage(struct qcom_qg_chip *chip, u8 offset, int *val)
@@ -177,8 +208,7 @@ static int qcom_qg_get_property(struct power_supply *psy,
 			return ret;
 		break;
 	case POWER_SUPPLY_PROP_CURRENT_NOW:
-		ret = qcom_qg_get_current(chip,
-				QG_LAST_ADC_I_DATA0_REG, &val->intval);
+		ret = qcom_qg_get_current_now(chip, &val->intval);
 		if (ret)
 			return ret;
 		break;
@@ -229,6 +259,7 @@ static int qcom_qg_probe(struct platform_device *pdev)
 {
 	struct qcom_qg_chip *chip;
 	struct power_supply_config psy_cfg = {};
+	unsigned int subtype;
 	int ret;
 
 	chip = devm_kzalloc(&pdev->dev, sizeof(*chip), GFP_KERNEL);
@@ -248,6 +279,20 @@ static int qcom_qg_probe(struct platform_device *pdev)
 	if (ret < 0)
 		return dev_err_probe(chip->dev, ret,
 				     "Couldn't read base address\n");
+
+	ret = regmap_read(chip->regmap, chip->base + QG_PERPH_SUBTYPE_REG,
+			  &subtype);
+	if (ret)
+		return dev_err_probe(chip->dev, ret,
+				     "Failed to read the subtype\n");
+
+	/* The subtype tells the range of the current ADC */
+	chip->current_lsb_na = subtype == QG_SUBTYPE_10A ? QG_I_LSB_10A_NA :
+							   QG_I_LSB_5A_NA;
+
+	ret = devm_mutex_init(chip->dev, &chip->hold_lock);
+	if (ret)
+		return ret;
 
 	/* ADC for thermal channel */
 	chip->batt_therm_chan = devm_iio_channel_get(chip->dev, "batt-therm");
