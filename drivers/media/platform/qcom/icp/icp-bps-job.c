@@ -49,6 +49,7 @@ static_assert(offsetof(struct icp_bps_params, gic_scale) == 3980);
 #define BPS_IQ_LIN		44
 #define BPS_IQ_PDPC_CROSS	68
 #define BPS_IQ_SIZE		108
+#define BPS_IQ_PNR		164
 #define BPS_IQ_DEMOSAIC		264
 #define BPS_IQ_GTM		420
 #define BPS_IQ_HNR		440
@@ -286,12 +287,14 @@ const struct icp_still_mode icp_still_modes[ICP_STILL_NUM_MODES] = {
 			{ 1156, 868, 4800, 436 }, { 290, 218, 1344, 112 }, { 74, 56, 384, 28 },
 		},
 		.bps_fw = ICP_STILL_FW("bps", ""), .ipe_fw = ICP_STILL_FW("ipe", ""),
+		.bps_fw_no_pnr = ICP_STILL_FW("bps", "-nopnr"),
 	}, {	/* ultra-wide */
 		.image = {
 			{ 4000, 3000, 5008, 3000 }, { 4000, 3000, 4000, 3000 },
 			{ 1000, 750, 4032, 376 }, { 250, 188, 1152, 96 }, { 64, 48, 384, 24 },
 		},
 		.bps_fw = ICP_STILL_FW("bps", "-4000x3000"),
+		.bps_fw_no_pnr = ICP_STILL_FW("bps", "-4000x3000-nopnr"),
 		.ipe_fw = ICP_STILL_FW("ipe", "-4000x3000"),
 	}, {	/* front */
 		.image = {
@@ -319,6 +322,7 @@ const struct icp_still_mode icp_bps_mode_frame = {
 		{ 1600, 1216, 1600, 1216 },
 	},
 	.bps_fw = "qcom/sm7125/a52q-bps-mfnr.bin",
+	.bps_fw_no_pnr = "qcom/sm7125/a52q-bps-mfnr-nopnr.bin",
 };
 
 const struct icp_still_mode icp_bps_mode_merged = {
@@ -383,6 +387,14 @@ int icp_bps_template_check(const struct icp_still_mode *mode, const void *data, 
 	if (!!get_unaligned_le32(t->iq + BPS_IQ_HNR) != bps_hnr(mode))
 		return -EINVAL;
 	return 0;
+}
+
+bool icp_bps_template_fits(const struct icp_still_mode *mode, const struct icp_bps_template *t,
+			   u32 off)
+{
+	/* A merged picture has no green balance. */
+	return mode->merged ||
+	       !!get_unaligned_le32(t->iq + BPS_IQ_PNR) != !!(off & ICP_BPS_SET_GIC_SCALE);
 }
 
 void icp_bps_config_io(const struct icp_still_mode *mode, __le32 cfg[ICP_BPS_CONFIG_IO_WORDS])
@@ -997,7 +1009,8 @@ int icp_bps_build(const struct icp_still_mode *mode,
 	ret = bps_addrs_check(mode, addrs);
 	if (ret)
 		return ret;
-	if (params->off & ICP_BPS_SET_HNR && bps_hnr(mode))
+	if ((params->off & ICP_BPS_SET_HNR && bps_hnr(mode)) ||
+	    !icp_bps_template_fits(mode, tmpl, params->off))
 		return -EINVAL;
 	/* The IQ words of modules that a merged picture does not see stay the template's. */
 	off = mode->merged ? 0 : params->off;

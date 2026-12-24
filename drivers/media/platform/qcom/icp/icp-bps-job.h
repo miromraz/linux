@@ -37,6 +37,7 @@ struct icp_still_mode {
 	bool rggb;			/* else GRBG */
 	bool merged;			/* the input is a merged picture, PD10 */
 	const char *bps_fw, *ipe_fw;
+	const char *bps_fw_no_pnr;	/* bps_fw for ICP_BPS_SET_GIC_SCALE off; NULL: never off */
 };
 
 #define ICP_STILL_NUM_MODES	4
@@ -108,7 +109,9 @@ struct icp_bps_template {
 /*
  * Per-block field values in hardware fixed point. A block whose bit is clear
  * in @valid keeps the template value. The LSC grid registers and the geometry
- * and policy words of GIC and HNR always come from the template.
+ * and policy words of GIC and HNR always come from the template. So does the
+ * switch of the noise filter in the GIC block (PNR), because the tiles depend on it:
+ * @off has to say what the template has.
  * Out-of-range fields are rejected.
  * The layout has no implicit padding, so it can back compound controls.
  */
@@ -129,7 +132,8 @@ struct icp_bps_template {
 #define ICP_BPS_SET_GIC_SCALE	BIT(14)
 #define ICP_BPS_SET_GIC_RADIUS	BIT(15)
 #define ICP_BPS_SET_ALL		GENMASK(15, 0)
-#define ICP_BPS_OFF_ALL		(ICP_BPS_SET_LIN | ICP_BPS_SET_GTM | ICP_BPS_SET_HNR)
+#define ICP_BPS_OFF_ALL		(ICP_BPS_SET_LIN | ICP_BPS_SET_GTM | ICP_BPS_SET_HNR | \
+				 ICP_BPS_SET_GIC_SCALE)
 
 struct icp_bps_wb {
 	u16 r, g, b;		/* Q10, 1..32767 */
@@ -339,6 +343,9 @@ struct icp_bps_buffers {
 };
 
 int icp_bps_template_check(const struct icp_still_mode *mode, const void *data, size_t size);
+/* Does the template fit a job with these modules off? */
+bool icp_bps_template_fits(const struct icp_still_mode *mode, const struct icp_bps_template *tmpl,
+			   u32 off);
 int icp_bps_params_check(const struct icp_bps_params *params);
 void icp_bps_config_io(const struct icp_still_mode *mode, __le32 cfg[ICP_BPS_CONFIG_IO_WORDS]);
 int icp_bps_build(const struct icp_still_mode *mode,

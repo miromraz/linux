@@ -3,6 +3,7 @@
  * Formats and controls of the BPS node on a bare handler, without a video
  * device, and the firmware replies of a BPS session.
  */
+#include <kunit/device.h>
 #include <kunit/test.h>
 #include <linux/unaligned.h>
 
@@ -287,6 +288,58 @@ static void bps_m2m_ctrl_wide(struct kunit *test)
 	v4l2_ctrl_handler_free(&ctx->ctrls);
 }
 
+/*
+ * The node changes to the template that a job's switches need, in place: a session
+ * keeps the pointer. Needs the installed (private) files.
+ */
+static void bps_m2m_template(struct kunit *test)
+{
+	const struct icp_still_mode *mode[] = {
+		&icp_still_modes[0], &icp_still_modes[1], &icp_still_modes[2],
+		&icp_still_modes[3], &icp_bps_mode_frame, &icp_bps_mode_merged,
+	};
+	struct icp_bps_m2m *m2m = kunit_kzalloc(test, sizeof(*m2m), GFP_KERNEL);
+	struct icp_bps_ctx *ctx = kunit_kzalloc(test, sizeof(*ctx), GFP_KERNEL);
+	u8 *tiles = kunit_kmalloc(test, ICP_BPS_STRIPE_BYTES, GFP_KERNEL);
+	unsigned int i;
+
+	KUNIT_ASSERT_NOT_NULL(test, m2m);
+	KUNIT_ASSERT_NOT_NULL(test, ctx);
+	KUNIT_ASSERT_NOT_NULL(test, tiles);
+	m2m->provider = kunit_device_register(test, "icp-bps-test");
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, m2m->provider);
+	ctx->m2m = m2m;
+	for (i = 0; i < ARRAY_SIZE(mode); i++) {
+		const struct icp_bps_template *first;
+		bool both = mode[i]->bps_fw_no_pnr;
+		int ret;
+
+		icp_bps_set_mode(ctx, mode[i]);
+		KUNIT_EXPECT_NULL(test, ctx->tmpl);
+		ctx->job_params.off = 0;
+		ret = icp_bps_load_template(ctx);
+		if (ret == -ENOENT)
+			kunit_skip(test, "no private template");
+		KUNIT_ASSERT_EQ(test, ret, 0);
+		KUNIT_EXPECT_TRUE(test, icp_bps_template_fits(mode[i], ctx->tmpl, 0));
+		first = ctx->tmpl;
+		memcpy(tiles, first->striping, ICP_BPS_STRIPE_BYTES);
+
+		ctx->job_params.off = ICP_BPS_SET_GIC_SCALE;
+		KUNIT_EXPECT_EQ(test, icp_bps_load_template(ctx),
+				both || mode[i]->merged ? 0 : -EINVAL);
+		KUNIT_EXPECT_PTR_EQ(test, ctx->tmpl, first);
+		KUNIT_EXPECT_EQ(test, icp_bps_template_fits(mode[i], first, 0), !both);
+		KUNIT_EXPECT_EQ(test, !!memcmp(tiles, first->striping, ICP_BPS_STRIPE_BYTES), both);
+
+		ctx->job_params.off = 0;
+		KUNIT_EXPECT_EQ(test, icp_bps_load_template(ctx), 0);
+		KUNIT_EXPECT_PTR_EQ(test, ctx->tmpl, first);
+		KUNIT_EXPECT_MEMEQ(test, tiles, first->striping, ICP_BPS_STRIPE_BYTES);
+	}
+	kfree(ctx->tmpl);
+}
+
 static void bps_m2m_ctrl_values(struct kunit *test)
 {
 	struct icp_bps_ctx *ctx = bps_m2m_ctx(test);
@@ -315,8 +368,9 @@ static void bps_m2m_ctrl_values(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, ctx->params.off, 0);
 	KUNIT_EXPECT_EQ(test, v4l2_ctrl_s_ctrl(v4l2_ctrl_find(&ctx->ctrls,
 						V4L2_CID_QCOM_ICP_BPS_MODULES_OFF),
-					       QCOM_ICP_BPS_BLOCK_HNR | QCOM_ICP_BPS_BLOCK_WB), 0);
-	KUNIT_EXPECT_EQ(test, ctx->params.off, ICP_BPS_SET_HNR);
+					       QCOM_ICP_BPS_BLOCK_HNR | QCOM_ICP_BPS_BLOCK_GIC_SCALE |
+					       QCOM_ICP_BPS_BLOCK_WB), 0);
+	KUNIT_EXPECT_EQ(test, ctx->params.off, ICP_BPS_SET_HNR | ICP_BPS_SET_GIC_SCALE);
 	KUNIT_EXPECT_EQ(test, ctx->params.valid, ICP_BPS_SET_WB);
 	/* Bit 16 is not a block. */
 	KUNIT_EXPECT_EQ(test, v4l2_ctrl_s_ctrl(blocks, BIT(16)), 0);
@@ -378,6 +432,7 @@ static struct kunit_case bps_m2m_cases[] = {
 	KUNIT_CASE(bps_m2m_ctrl_defaults),
 	KUNIT_CASE(bps_m2m_ctrls_are_the_job),
 	KUNIT_CASE(bps_m2m_ctrl_old_abi),
+	KUNIT_CASE(bps_m2m_template),
 	KUNIT_CASE(bps_m2m_ctrl_values),
 	KUNIT_CASE(bps_m2m_ctrl_wide),
 	KUNIT_CASE(bps_m2m_replies),

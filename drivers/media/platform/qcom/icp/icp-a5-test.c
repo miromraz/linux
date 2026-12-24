@@ -2036,6 +2036,8 @@ static struct icp_bps_test *icp_bps_test_init(struct kunit *test,
 		t->buf[i] = dma_buf_export(&export);
 		KUNIT_ASSERT_FALSE(test, IS_ERR(t->buf[i]));
 	}
+	/* The green balance has its noise filter on, as in a job with nothing off. */
+	put_unaligned_le32(1, tmpl->iq + 164);
 	KUNIT_ASSERT_EQ(test, icp_initialize(&t->ctx->icp), 0);
 	KUNIT_ASSERT_EQ(test, icp_bps_session_create(t->ctx->icp.dev, mode, tmpl, &t->session), 0);
 	return t;
