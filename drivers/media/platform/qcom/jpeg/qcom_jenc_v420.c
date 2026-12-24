@@ -1402,8 +1402,8 @@ int qcom_jenc_v420_process_exec(struct qcom_jenc_dev *jenc, struct jenc_context 
 			goto err_clear_ctx;
 	}
 
-	/* Both src and dst buffers queued for this frame - trigger encode. */
-	if (sq->sequence == dq->sequence) {
+	/* The dst buffer comes second: both are set up, trigger encode. */
+	if (!V4L2_TYPE_IS_OUTPUT(vb->type)) {
 		rc = jpeg_setup_scale(ectx);
 		if (rc)
 			goto err_clear_ctx;
