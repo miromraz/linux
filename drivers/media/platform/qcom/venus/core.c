@@ -33,6 +33,25 @@
 /* Give up sys_error recovery after this many consecutive failed attempts. */
 #define VENUS_MAX_SYS_ERR_RETRIES	4
 
+/* Trial only: faults for a test on the hardware, each counts down to 0 */
+static unsigned int test_hang;
+module_param(test_hang, uint, 0600);
+MODULE_PARM_DESC(test_hang, "runtime suspends that find a firmware which does not get idle");
+static unsigned int test_resume;
+module_param(test_resume, uint, 0600);
+MODULE_PARM_DESC(test_resume, "runtime resumes at which the firmware does not start");
+static unsigned int test_crash;
+module_param(test_crash, uint, 0600);
+MODULE_PARM_DESC(test_crash, "real firmware crashes, each at the next interrupt");
+
+static bool venus_test_fault(struct venus_core *core, unsigned int *count)
+{
+	if (!*count || core->state != CORE_INIT)
+		return false;
+	--*count;
+	return true;
+}
+
 static void venus_coredump(struct venus_core *core)
 {
 	struct device *dev;
@@ -360,6 +379,13 @@ static irqreturn_t venus_isr_thread(int irq, void *dev_id)
 
 	if (ret == IRQ_HANDLED && venus_fault_inject_ssr())
 		hfi_core_trigger_ssr(core, HFI_TEST_SSR_SW_ERR_FATAL);
+
+	/* Fails and does not count until the firmware runs again */
+	if (ret == IRQ_HANDLED && test_crash &&
+	    !hfi_core_trigger_ssr(core, HFI_TEST_SSR_SW_ERR_FATAL)) {
+		test_crash--;
+		dev_info(core->dev, "test: crash, %u left\n", test_crash);
+	}
 
 	return ret;
 }
@@ -714,7 +740,7 @@ static __maybe_unused int venus_runtime_suspend(struct device *dev)
 	const struct venus_pm_ops *pm_ops = core->pm_ops;
 	int ret;
 
-	ret = hfi_core_suspend(core);
+	ret = venus_test_fault(core, &test_hang) ? -ETIMEDOUT : hfi_core_suspend(core);
 	if (ret) {
 		/*
 		 * Runtime PM only comes here when no session has used the core
@@ -795,7 +821,7 @@ static __maybe_unused int venus_runtime_resume(struct device *dev)
 			goto err_cpucfg_path;
 	}
 
-	ret = hfi_core_resume(core, false);
+	ret = venus_test_fault(core, &test_resume) ? -ETIMEDOUT : hfi_core_resume(core, false);
 	if (ret)
 		goto err_core_power;
 
