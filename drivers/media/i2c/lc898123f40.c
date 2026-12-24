@@ -118,16 +118,18 @@ static int lc898123f40_set_ois(struct lc898123f40 *lc898123f40, bool enable)
 
 	ret = lc898123f40_command(lc898123f40, LC898123F40_REG_OIS_ENABLE,
 				  enable);
-	if (ret)
-		return ret;
+	if (!ret)
+		ret = lc898123f40_command(lc898123f40,
+					  LC898123F40_REG_SSC_ENABLE, enable);
+	if (!ret && enable)
+		ret = lc898123f40_command(lc898123f40, LC898123F40_REG_SHIFT,
+					  LC898123F40_REST_SHIFT);
 
-	ret = lc898123f40_command(lc898123f40, LC898123F40_REG_SSC_ENABLE,
-				  enable);
-	if (ret || !enable)
-		return ret;
+	/* The control keeps its old value: do not leave the part half on */
+	if (ret && enable)
+		lc898123f40_set_ois(lc898123f40, false);
 
-	return lc898123f40_command(lc898123f40, LC898123F40_REG_SHIFT,
-				   LC898123F40_REST_SHIFT);
+	return ret;
 }
 
 static int lc898123f40_power_on(struct lc898123f40 *lc898123f40)
