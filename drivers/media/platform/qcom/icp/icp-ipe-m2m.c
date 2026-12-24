@@ -41,7 +41,7 @@
 #define ICP_M2M_STILL_NAME	"qcom-icp-ipe-still"
 #define ICP_M2M_STILL_FW	"qcom/sm7125/a52q-ipe-still.bin"
 #define ICP_M2M_VIDEO_NAME	"qcom-icp-ipe-video"
-#define ICP_M2M_VIDEO_FW	"qcom/sm7150/google/sunfish/ipe-video-%ux%u.bin"
+#define ICP_M2M_VIDEO_FW	"qcom/sm7150/google/sunfish/ipe-video3-%ux%u.bin"
 #define ICP_M2M_PLANES		(1 + ICP_IPE_NUM_DS)
 
 /* The planes of the BPS capture format after its NV12 one. */
@@ -1290,7 +1290,7 @@ void icp_ipe_m2m_unregister(struct icp_ipe_m2m *m2m)
 }
 
 MODULE_FIRMWARE(ICP_M2M_STILL_FW);
-MODULE_FIRMWARE("qcom/sm7150/google/sunfish/ipe-video-*.bin");
+MODULE_FIRMWARE("qcom/sm7150/google/sunfish/ipe-video3-*.bin");
 
 #if IS_ENABLED(CONFIG_VIDEO_QCOM_ICP_KUNIT_TEST)
 #include "icp-ipe-m2m-test.c"

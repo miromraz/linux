@@ -129,8 +129,8 @@ static inline size_t icp_ipe_video_packed(const struct icp_ipe_video_layout *lay
  * in: noise is the column where a stripe starts it, plus its pass (0 full, 1 DS4,
  * 2 DS16) in the high half.
  */
-#define ICP_IPE_VIDEO_MAGIC		0x32565049	/* "IPV2" */
-#define ICP_IPE_VIDEO_STRIPES		11
+#define ICP_IPE_VIDEO_MAGIC		0x33565049	/* "IPV3" */
+#define ICP_IPE_VIDEO_STRIPES		23	/* 4032x2272 */
 #define ICP_IPE_VIDEO_WORDS		96
 #define ICP_IPE_VIDEO_STRIPE_BYTES	(ICP_IPE_STILL_STRIPE_HEADER + \
 	ICP_IPE_VIDEO_STRIPES * ICP_IPE_STILL_STRIPE_SIZE)
