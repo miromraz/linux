@@ -169,6 +169,8 @@ struct qcom_slim_ngd_ctrl {
 	struct completion qmi_up;
 	spinlock_t tx_buf_lock;
 	struct mutex tx_lock;
+	struct completion tx_done;
+	int tx_err;
 	struct mutex ssr_lock;
 	struct notifier_block nb;
 	void *notifier;
@@ -785,9 +787,13 @@ static irqreturn_t qcom_slim_ngd_interrupt(int irq, void *d)
 		(stat & NGD_INT_MSG_TX_INVAL) || (stat & NGD_INT_DEV_ERR) ||
 		(stat & NGD_INT_TX_NACKED_2)) {
 		dev_err(ctrl->dev, "Error Interrupt received 0x%x\n", stat);
+		ctrl->tx_err = stat & NGD_INT_MSG_TX_INVAL ? -EINVAL : -EIO;
 	}
 
 	writel(stat, base + NGD_INT_CLR);
+
+	if (stat & NGD_INT_TX_MSG_SENT || ctrl->tx_err)
+		complete(&ctrl->tx_done);
 
 	return IRQ_HANDLED;
 }
@@ -899,18 +905,29 @@ static int qcom_slim_ngd_xfer_msg(struct slim_controller *sctrl,
 		memcpy(puc, txn->msg->wbuf, txn->msg->num_bytes);
 
 	mutex_lock(&ctrl->tx_lock);
+	ctrl->tx_err = 0;
+	reinit_completion(&ctrl->tx_done);
 	ret = qcom_slim_ngd_tx_msg_post(ctrl, pbuf, txn->rl);
 	if (ret) {
 		mutex_unlock(&ctrl->tx_lock);
 		return ret;
 	}
 
+	/* The DMA only fills the FIFO, whether the message got through comes later */
 	time_left = wait_for_completion_timeout(&tx_sent, HZ);
+	if (time_left)
+		time_left = wait_for_completion_timeout(&ctrl->tx_done, HZ);
 	if (!time_left) {
 		dev_err(sctrl->dev, "TX timed out:MC:0x%x,mt:0x%x", txn->mc,
 					txn->mt);
 		mutex_unlock(&ctrl->tx_lock);
 		return -ETIMEDOUT;
+	}
+
+	if (ctrl->tx_err) {
+		ret = ctrl->tx_err;
+		mutex_unlock(&ctrl->tx_lock);
+		return ret;
 	}
 
 	if (usr_msg) {
@@ -1288,6 +1305,9 @@ static int qcom_slim_ngd_power_up(struct qcom_slim_ngd_ctrl *ctrl)
 	/* Version info in 16 MSbits */
 	ctrl->ver >>= 16;
 
+	/* Every transfer waits for an interrupt, with the address retained too */
+	writel_relaxed(DEF_NGD_INT_MASK, ngd->base + NGD_INT_EN);
+
 	laddr = readl_relaxed(ngd->base + NGD_STATUS);
 	if (laddr & NGD_LADDR) {
 		/*
@@ -1308,7 +1328,6 @@ static int qcom_slim_ngd_power_up(struct qcom_slim_ngd_ctrl *ctrl)
 	 */
 	reinit_completion(&ctrl->reconf);
 
-	writel_relaxed(DEF_NGD_INT_MASK, ngd->base + NGD_INT_EN);
 	rx_msgq = readl_relaxed(ngd->base + NGD_RX_MSGQ_CFG);
 
 	writel_relaxed(rx_msgq|SLIM_RX_MSGQ_TIMEOUT_VAL,
@@ -1731,6 +1750,7 @@ static int qcom_slim_ngd_ctrl_probe(struct platform_device *pdev)
 	mutex_init(&ctrl->ssr_lock);
 	spin_lock_init(&ctrl->tx_buf_lock);
 	init_completion(&ctrl->reconf);
+	init_completion(&ctrl->tx_done);
 	init_completion(&ctrl->qmi.qmi_comp);
 	init_completion(&ctrl->qmi_up);
 
