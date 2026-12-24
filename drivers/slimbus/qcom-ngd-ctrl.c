@@ -1637,8 +1637,10 @@ static int of_qcom_slim_ngd_register(struct device *parent,
 			kfree(ngd);
 			return ret;
 		}
-		ngd->base = ctrl->base + ngd->id * data->offset +
-					(ngd->id - 1) * data->size;
+		/* two instances per controller, numbered on from one to the next */
+		ngd->base = ctrl->base + data->offset;
+		if (!(ngd->id % 2))
+			ngd->base += data->size;
 
 		return 0;
 	}
