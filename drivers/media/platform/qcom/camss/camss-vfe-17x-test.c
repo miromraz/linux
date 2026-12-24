@@ -3028,7 +3028,7 @@ static void pix_test_iq_replay_dmi64_halves(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, readl(vfe->base + VFE_DMI_DATA_HI), 0x03ffa700u);
 }
 
-/* Single-IFE DS4/DS16 at 1440x1080 reproduce the stock pyramid words. */
+/* DS4/DS16 at 1440x1080 reproduce the words of a stock stream on one IFE. */
 static void pix_test_ds_stock_registers(struct kunit *test)
 {
 	struct pix_test *t = test->priv;
@@ -3040,22 +3040,29 @@ static void pix_test_ds_stock_registers(struct kunit *test)
 		{ 0xd60, 0x04380300 }, { 0xd64, 0x09016c7d }, { 0xd68, 0x021c0300 },
 		{ 0xd6c, 0x300 }, { 0xd70, 0x010e0f00 }, { 0xd74, 0x09016c7d },
 		{ 0xd78, 0x00870f00 }, { 0xd7c, 0xf00 },
-		{ 0xd84, 0x437 }, { 0xd8c, 0xe00 }, { 0xd90, 0x10d }, { 0xd98, 0x3ff00000 },
-		{ 0xd9c, 6 }, { 0xda4, 0x21b }, { 0xdb0, 0x86 }, { 0xdbc, 7 },
-		{ 0xdc4, 0x10d }, { 0xdd0, 0x43 }, { 0xdd8, 0x3ff00000 }, { 0xddc, 6 },
-		{ 0xde4, 0x86 }, { 0xdf0, 0x21 }, { 0xdfc, 7 },
+		{ 0xd84, 0x437 }, { 0xd88, 0x59f }, { 0xd8c, 0xe00 }, { 0xd90, 0x10d },
+		{ 0xd94, 0x167 }, { 0xd98, 0x3ff00000 }, { 0xd9c, 6 }, { 0xda4, 0x21b },
+		{ 0xda8, 0x59f }, { 0xdac, 0xe00 }, { 0xdb0, 0x86 }, { 0xdb4, 0x167 },
+		{ 0xdb8, 0x3ff00000 }, { 0xdbc, 7 }, { 0xdcc, 0xe00 }, { 0xdd0, 0x43 },
+		{ 0xdd4, 0x59 }, { 0xdd8, 0x3ff00000 }, { 0xddc, 6 }, { 0xdec, 0xe00 },
+		{ 0xdf0, 0x21 }, { 0xdf4, 0x59 }, { 0xdf8, 0x3ff00000 }, { 0xdfc, 7 },
+		/* no crop before DS16 */
+		{ 0xdc4, 0xdead }, { 0xdc8, 0xdead }, { 0xde4, 0xdead }, { 0xde8, 0xdead },
 		/* stock WM5/WM6 stride and frame increment (IPE_RT slices) */
 		{ 0x2728, 0x600 }, { 0x2758, 0x33000 }, { 0x2828, 0x180 }, { 0x2858, 0x3600 },
 	};
 	unsigned int i;
 
-	/* Stock at 2400x1352, a DS16 of 84.5 rows: the words that depend on the rows. */
+	/* Stock at 4032x3024, a DS16 of 189 rows: the words that depend on the size. */
 	static const u32 odd[][2] = {
-		{ 0xd60, 0x05480300 }, { 0xd68, 0x02a40300 }, { 0xd70, 0x01520f00 },
-		{ 0xd78, 0x00a90f00 }, { 0xd84, 0x547 }, { 0xd90, 0x151 }, { 0xda4, 0x2a3 },
-		{ 0xdb0, 0xa8 }, { 0xdc4, 0x151 }, { 0xdd0, 0x55 }, { 0xde4, 0xa8 }, { 0xdf0, 0x2a },
+		{ 0xd60, 0x0bd00300 }, { 0xd68, 0x05e80300 }, { 0xd70, 0x02f40f00 },
+		{ 0xd78, 0x017a0f00 }, { 0xd84, 0xbcf }, { 0xd88, 0xfbf }, { 0xd90, 0x2f3 },
+		{ 0xd94, 0x3ef }, { 0xda4, 0x5e7 }, { 0xda8, 0xfbf }, { 0xdb0, 0x179 },
+		{ 0xdb4, 0x3ef }, { 0xdd0, 0xbd }, { 0xdd4, 0xfb }, { 0xdf0, 0x5e }, { 0xdf4, 0xfb },
 	};
 
+	for (i = 0; i < 4; i++)
+		writel(0xdead, vfe->base + 0xdc4 + (i & 1) * 4 + (i & 2) * 0x10);
 	KUNIT_ASSERT_EQ(test, vfe_pix_ds_geometry(2400, 1352, ds), 0);
 	KUNIT_EXPECT_EQ(test, ds[0].stride, 2496u);
 	KUNIT_EXPECT_EQ(test, ds[0].lines, 172u);
@@ -3063,11 +3070,13 @@ static void pix_test_ds_stock_registers(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, ds[1].h, 86u);
 	KUNIT_EXPECT_EQ(test, ds[1].stride, 768u);
 	KUNIT_EXPECT_EQ(test, ds[1].lines, 44u);
-	vfe_pix_ds_config(vfe, 2400, 1352, ds);
+	KUNIT_ASSERT_EQ(test, vfe_pix_ds_geometry(4032, 3024, ds), 0);
+	KUNIT_EXPECT_EQ(test, ds[1].h, 190u);
+	vfe_pix_ds_config(vfe, 4032, 3024, ds);
 	for (i = 0; i < ARRAY_SIZE(odd); i++)
 		KUNIT_EXPECT_EQ_MSG(test, readl(vfe->base + odd[i][0]), odd[i][1],
 				    "offset 0x%x", odd[i][0]);
-	KUNIT_EXPECT_EQ(test, readl(vfe->base + VFE_BUS_WM_BUFFER_HEIGHT_CFG(6)), 43u);
+	KUNIT_EXPECT_EQ(test, readl(vfe->base + VFE_BUS_WM_BUFFER_HEIGHT_CFG(6)), 95u);
 	KUNIT_ASSERT_EQ(test, vfe_pix_ds_geometry(2016, 1136, ds), 0);
 	KUNIT_EXPECT_EQ(test, ds[1].h, 72u);
 
@@ -3096,18 +3105,13 @@ static void pix_test_ds_stock_registers(struct kunit *test)
 	for (i = 0; i < ARRAY_SIZE(stock); i++)
 		KUNIT_EXPECT_EQ_MSG(test, readl(vfe->base + stock[i][0]), stock[i][1],
 				    "offset 0x%x", stock[i][0]);
-	/* Whole-line crops: the stock stripes' crops summed (184+176, 48+42). */
-	KUNIT_EXPECT_EQ(test, readl(vfe->base + 0xd88), 0x59fu);
-	KUNIT_EXPECT_EQ(test, readl(vfe->base + 0xd94), 0x167u);
-	KUNIT_EXPECT_EQ(test, readl(vfe->base + 0xdc8), 0x167u);
-	KUNIT_EXPECT_EQ(test, readl(vfe->base + 0xdd4), 0x59u);
 	/* WM width/height: 4 bytes per pixel, two rows per line, 16-byte width */
 	KUNIT_EXPECT_EQ(test, readl(vfe->base + VFE_BUS_WM_BUFFER_WIDTH_CFG(5)), 1440u);
 	KUNIT_EXPECT_EQ(test, readl(vfe->base + VFE_BUS_WM_BUFFER_HEIGHT_CFG(5)), 135u);
 	KUNIT_EXPECT_EQ(test, readl(vfe->base + VFE_BUS_WM_BUFFER_WIDTH_CFG(6)), 368u);
 	KUNIT_EXPECT_EQ(test, readl(vfe->base + VFE_BUS_WM_BUFFER_HEIGHT_CFG(6)), 34u);
 	KUNIT_EXPECT_EQ(test, readl(vfe->base + VFE_BUS_WM_PACKER_CFG(5)), 0u);
-	KUNIT_EXPECT_EQ(test, readl(vfe->base + VFE_MODULE_ZOOM_EN), 0xfde1u);
+	KUNIT_EXPECT_EQ(test, readl(vfe->base + VFE_MODULE_ZOOM_EN), 0xfd01u);
 }
 
 static void pix_test_lsc_registers(struct kunit *test)
