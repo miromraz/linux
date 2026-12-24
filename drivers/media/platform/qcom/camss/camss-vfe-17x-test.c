@@ -3049,6 +3049,28 @@ static void pix_test_ds_stock_registers(struct kunit *test)
 	};
 	unsigned int i;
 
+	/* Stock at 2400x1352, a DS16 of 84.5 rows: the words that depend on the rows. */
+	static const u32 odd[][2] = {
+		{ 0xd60, 0x05480300 }, { 0xd68, 0x02a40300 }, { 0xd70, 0x01520f00 },
+		{ 0xd78, 0x00a90f00 }, { 0xd84, 0x547 }, { 0xd90, 0x151 }, { 0xda4, 0x2a3 },
+		{ 0xdb0, 0xa8 }, { 0xdc4, 0x151 }, { 0xdd0, 0x55 }, { 0xde4, 0xa8 }, { 0xdf0, 0x2a },
+	};
+
+	KUNIT_ASSERT_EQ(test, vfe_pix_ds_geometry(2400, 1352, ds), 0);
+	KUNIT_EXPECT_EQ(test, ds[0].stride, 2496u);
+	KUNIT_EXPECT_EQ(test, ds[0].lines, 172u);
+	KUNIT_EXPECT_EQ(test, ds[1].w, 150u);
+	KUNIT_EXPECT_EQ(test, ds[1].h, 86u);
+	KUNIT_EXPECT_EQ(test, ds[1].stride, 768u);
+	KUNIT_EXPECT_EQ(test, ds[1].lines, 44u);
+	vfe_pix_ds_config(vfe, 2400, 1352, ds);
+	for (i = 0; i < ARRAY_SIZE(odd); i++)
+		KUNIT_EXPECT_EQ_MSG(test, readl(vfe->base + odd[i][0]), odd[i][1],
+				    "offset 0x%x", odd[i][0]);
+	KUNIT_EXPECT_EQ(test, readl(vfe->base + VFE_BUS_WM_BUFFER_HEIGHT_CFG(6)), 43u);
+	KUNIT_ASSERT_EQ(test, vfe_pix_ds_geometry(2016, 1136, ds), 0);
+	KUNIT_EXPECT_EQ(test, ds[1].h, 72u);
+
 	KUNIT_EXPECT_EQ(test, vfe_pix_ds_geometry(2000, 1128, ds), -EINVAL);
 	/* Stock IPE_RT at 1920x1440: DS4 1920x180, DS16 576x48 (192-byte strides). */
 	KUNIT_ASSERT_EQ(test, vfe_pix_ds_geometry(1920, 1440, ds), 0);
@@ -3062,9 +3084,9 @@ static void pix_test_ds_stock_registers(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, ds[0].h, 270u);
 	KUNIT_EXPECT_EQ(test, ds[1].w, 90u);
 	KUNIT_EXPECT_EQ(test, ds[1].h, 68u);
-	/* No room, or no even DS16: the NV12 planes alone. */
+	/* No room, or a DS16 of odd width: the NV12 planes alone. */
 	KUNIT_EXPECT_EQ(test, vfe_pix_ds_layout(1440, 1080, nv12, full - 1, ds, offset), nv12);
-	KUNIT_EXPECT_EQ(test, vfe_pix_ds_layout(2016, 1512, nv12, SZ_16M, ds, offset), nv12);
+	KUNIT_EXPECT_EQ(test, vfe_pix_ds_layout(2000, 1128, nv12, SZ_16M, ds, offset), nv12);
 	KUNIT_EXPECT_EQ(test, offset[0], 0u);
 	KUNIT_EXPECT_EQ(test, vfe_pix_ds_layout(1440, 1080, nv12, full, ds, offset), full);
 	KUNIT_EXPECT_EQ(test, offset[0], 0x23a000u);
