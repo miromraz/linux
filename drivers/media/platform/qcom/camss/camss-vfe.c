@@ -1247,6 +1247,8 @@ int vfe_get(struct vfe_device *vfe)
 		if (ret < 0)
 			goto error_domain_off;
 
+		enable_irq(vfe->irq);
+
 		ret = vfe_reset(vfe);
 		if (ret < 0)
 			goto error_reset;
@@ -1280,6 +1282,7 @@ int vfe_get(struct vfe_device *vfe)
 	return 0;
 
 error_reset:
+	disable_irq(vfe->irq);
 	camss_disable_clocks(vfe->nclocks, vfe->clock);
 
 error_domain_off:
@@ -1309,6 +1312,12 @@ void vfe_put(struct vfe_device *vfe)
 			vfe->was_streaming = 0;
 			vfe->res->hw_ops->vfe_halt(vfe);
 		}
+		/*
+		 * The last reset's interrupt can still be pending: a CPU in deep
+		 * idle takes it hundreds of microseconds later, and the handler
+		 * must not touch an unclocked VFE.
+		 */
+		disable_irq(vfe->irq);
 		camss_disable_clocks(vfe->nclocks, vfe->clock);
 		vfe->res->hw_ops->pm_domain_off(vfe);
 		pm_runtime_put_sync(vfe->camss->dev);
@@ -2135,7 +2144,8 @@ int msm_vfe_subdev_init(struct camss *camss, struct vfe_device *vfe,
 	snprintf(vfe->irq_name, sizeof(vfe->irq_name), "%s_%s%d",
 		 dev_name(dev), MSM_VFE_NAME, id);
 	ret = devm_request_irq(dev, vfe->irq, vfe->res->hw_ops->isr,
-			       IRQF_TRIGGER_RISING, vfe->irq_name, vfe);
+			       IRQF_TRIGGER_RISING | IRQF_NO_AUTOEN,
+			       vfe->irq_name, vfe);
 	if (ret < 0) {
 		dev_err(dev, "request_irq failed: %d\n", ret);
 		return ret;
