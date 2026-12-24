@@ -2431,15 +2431,15 @@ static int svs_bank_resource_setup(struct svs_platform *svsp)
 		}
 
 		count = dev_pm_opp_get_opp_count(svsb->opp_dev);
+		if (count <= 0)
+			return count ?: -ENODATA;
 		if (count > MAX_OPP_ENTRIES ||
 		    (bdata->opp_count && bdata->opp_count != count)) {
 			dev_err(svsb->dev,
 				"opp_count not \"%u\" but get \"%d\"?\n",
 				bdata->opp_count, count);
-			return count;
+			return -EINVAL;
 		}
-		if (count <= 0)
-			return count ?: -ENODATA;
 		svsb->opp_count = count;
 
 		for (i = 0, freq = ULONG_MAX; i < svsb->opp_count; i++, freq--) {
