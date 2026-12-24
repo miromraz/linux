@@ -488,7 +488,7 @@ static const struct cci_reg_sequence mode_2016x1136_regs[] = {
  * phase-detect stream.
  */
 static const struct cci_reg_sequence mode_2016x1136_240fps_regs[] = {
-	{CCI_REG8(0x0112), 0x01},
+	{CCI_REG8(0x0112), 0x0A},
 	{CCI_REG8(0x0113), 0x0A},
 	{CCI_REG8(0x0114), 0x03},
 	{CCI_REG8(0x0220), 0x00},
