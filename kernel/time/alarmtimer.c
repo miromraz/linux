@@ -187,9 +187,18 @@ static enum hrtimer_restart alarmtimer_fired(struct hrtimer *timer)
 {
 	struct alarm *alarm = container_of(timer, struct alarm, timer);
 	struct alarm_base *base = &alarm_bases[alarm->type];
+	struct rtc_device *rtc = alarmtimer_get_rtcdev();
 
 	scoped_guard(spinlock_irqsave, &base->lock)
 		alarmtimer_dequeue(base, alarm);
+
+	/*
+	 * alarmtimer_suspend() only looks at the alarms that are still queued.
+	 * Abort a suspend that is on its way there, or the user of this one
+	 * is frozen and nothing wakes the system for it.
+	 */
+	if (rtc)
+		pm_wakeup_hard_event(rtc->dev.parent);
 
 	if (alarm->function)
 		alarm->function(alarm, base->get_ktime());
