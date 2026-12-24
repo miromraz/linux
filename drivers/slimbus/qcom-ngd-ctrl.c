@@ -940,6 +940,9 @@ static int qcom_slim_ngd_xfer_msg(struct slim_controller *sctrl,
 	}
 
 unlock:
+	/* A late response must not find the buffers on this stack */
+	if (ret && usr_msg)
+		slim_free_txn_tid(sctrl, txn);
 	mutex_unlock(&ctrl->tx_lock);
 	return ret;
 }
@@ -953,25 +956,28 @@ static int qcom_slim_ngd_xfer_msg_sync(struct slim_controller *ctrl,
 
 	ret = pm_runtime_get_sync(ctrl->dev);
 	if (ret < 0)
-		goto pm_put;
+		goto err;
 
 	txn->comp = &done;
 
 	ret = qcom_slim_ngd_xfer_msg(ctrl, txn);
 	if (ret)
-		goto pm_put;
+		goto err;
 
 	time_left = wait_for_completion_timeout(&done, HZ);
 	if (!time_left) {
 		dev_err(ctrl->dev, "TX timed out:MC:0x%x,mt:0x%x", txn->mc,
 				txn->mt);
 		ret = -ETIMEDOUT;
-		goto pm_put;
+		goto err;
 	}
 	return 0;
 
-pm_put:
-	pm_runtime_put(ctrl->dev);
+err:
+	slim_free_txn_tid(ctrl, txn);
+	/* If the response has come after all, it gives the vote back */
+	if (!txn->tid)
+		pm_runtime_put(ctrl->dev);
 
 	return ret;
 }
@@ -1090,7 +1096,6 @@ static int qcom_slim_ngd_enable_stream(struct slim_stream_runtime *rt)
 	txn.rl = txn.msg->num_bytes + 4;
 	ret = qcom_slim_ngd_xfer_msg_sync(ctrl, &txn);
 	if (ret) {
-		slim_free_txn_tid(ctrl, &txn);
 		dev_err(&sdev->dev, "TX timed out:MC:0x%x,mt:0x%x", txn.mc,
 				txn.mt);
 		return ret;
@@ -1110,7 +1115,6 @@ static int qcom_slim_ngd_enable_stream(struct slim_stream_runtime *rt)
 	wbuf[0] = txn.tid;
 	ret = qcom_slim_ngd_xfer_msg_sync(ctrl, &txn);
 	if (ret) {
-		slim_free_txn_tid(ctrl, &txn);
 		dev_err(&sdev->dev, "TX timed out:MC:0x%x,mt:0x%x", txn.mc,
 				txn.mt);
 	}
@@ -1159,7 +1163,6 @@ static int qcom_slim_ngd_disable_stream(struct slim_stream_runtime *rt)
 	txn.rl = txn.msg->num_bytes + SLIM_MSG_HDR_LEN;
 	ret = qcom_slim_ngd_xfer_msg_sync(ctrl, &txn);
 	if (ret) {
-		slim_free_txn_tid(ctrl, &txn);
 		/* Controller restarting, the channels are gone anyway */
 		if (ret == -EREMOTEIO)
 			return 0;
@@ -1182,7 +1185,6 @@ static int qcom_slim_ngd_disable_stream(struct slim_stream_runtime *rt)
 	wbuf[0] = txn.tid;
 	ret = qcom_slim_ngd_xfer_msg_sync(ctrl, &txn);
 	if (ret) {
-		slim_free_txn_tid(ctrl, &txn);
 		dev_err(&sdev->dev, "TX timed out: MC: 0x%x, mt: 0x%x, laddr: 0x%x, ret: %d\n",
 			txn.mc, txn.mt, sdev->laddr, ret);
 	}
@@ -1220,10 +1222,8 @@ static int qcom_slim_ngd_get_laddr(struct slim_controller *ctrl,
 	memcpy(&wbuf[1], ea, sizeof(*ea));
 
 	ret = qcom_slim_ngd_xfer_msg_sync(ctrl, &txn);
-	if (ret) {
-		slim_free_txn_tid(ctrl, &txn);
+	if (ret)
 		return ret;
-	}
 
 	if (!memcmp(rbuf, failed_ea, 6))
 		return -ENXIO;
