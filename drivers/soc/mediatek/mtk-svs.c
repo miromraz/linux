@@ -1108,6 +1108,7 @@ static int svs_create_debug_cmds(struct svs_platform *svsp)
 		if (IS_ERR(file_entry)) {
 			dev_err(svsp->dev, "cannot create %s/%s: %ld\n",
 				d, svs_entries[i].name, PTR_ERR(file_entry));
+			debugfs_remove(svs_dir);
 			return PTR_ERR(file_entry);
 		}
 	}
@@ -1122,6 +1123,7 @@ static int svs_create_debug_cmds(struct svs_platform *svsp)
 		if (IS_ERR(svsb_dir)) {
 			dev_err(svsp->dev, "cannot create %s/%s: %ld\n",
 				d, svsb->name, PTR_ERR(svsb_dir));
+			debugfs_remove(svs_dir);
 			return PTR_ERR(svsb_dir);
 		}
 
@@ -1133,6 +1135,7 @@ static int svs_create_debug_cmds(struct svs_platform *svsp)
 				dev_err(svsp->dev, "no %s/%s/%s?: %ld\n",
 					d, svsb->name, svsb_entries[i].name,
 					PTR_ERR(file_entry));
+				debugfs_remove(svs_dir);
 				return PTR_ERR(file_entry);
 			}
 		}
