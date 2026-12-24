@@ -624,6 +624,8 @@ const struct icp_ipe_video_size *icp_ipe_video_size(u32 width, u32 height)
 		    icp_ipe_video_sizes[i].height == height)
 			return &icp_ipe_video_sizes[i];
 	return NULL;
+}
+
 static const struct icp_ipe_anr *icp_ipe_anr_pass(const struct icp_ipe_iq *iq, unsigned int pass)
 {
 	return pass ? &iq->anr_dc[pass - 1] : &iq->anr;
