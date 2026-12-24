@@ -1020,6 +1020,9 @@ static ssize_t svs_enable_debug_write(struct file *filp,
 	if (ret)
 		return ret;
 
+	if (svsp->suspended)
+		return -EBUSY;
+
 	if (!enabled) {
 		svs_bank_disable_and_restore_default_volts(svsp, svsb);
 		svsb->mode_support = SVSB_MODE_ALL_DISABLE;
@@ -2272,7 +2275,12 @@ static int svs_suspend(struct device *dev)
 	int ret;
 	u32 idx;
 
+	/* A failed resume already left the clock and interrupt disabled. */
+	if (svsp->suspended)
+		return 0;
+
 	svsp->suspended = true;
+	disable_irq(svsp->irq);
 
 	for (idx = 0; idx < svsp->bank_max; idx++) {
 		struct svs_bank *svsb = &svsp->banks[idx];
@@ -2283,6 +2291,8 @@ static int svs_suspend(struct device *dev)
 	ret = reset_control_assert(svsp->rst);
 	if (ret) {
 		dev_err(svsp->dev, "cannot assert reset %d\n", ret);
+		enable_irq(svsp->irq);
+		svsp->suspended = false;
 		return ret;
 	}
 
@@ -2296,8 +2306,8 @@ static int svs_resume(struct device *dev)
 	struct svs_platform *svsp = dev_get_drvdata(dev);
 	int ret;
 
-	/* All CPUs that suspend took offline are back by now */
-	svsp->suspended = false;
+	if (!svsp->suspended)
+		return 0;
 
 	ret = clk_prepare_enable(svsp->main_clk);
 	if (ret) {
@@ -2311,15 +2321,18 @@ static int svs_resume(struct device *dev)
 		goto out_of_resume;
 	}
 
+	enable_irq(svsp->irq);
 	ret = svs_init02(svsp);
 	if (ret)
 		goto svs_resume_reset_assert;
 
 	svs_mon_mode(svsp);
+	svsp->suspended = false;
 
 	return 0;
 
 svs_resume_reset_assert:
+	disable_irq(svsp->irq);
 	dev_err(svsp->dev, "assert reset: %d\n",
 		reset_control_assert(svsp->rst));
 
@@ -3730,11 +3743,13 @@ static void svs_stop(struct svs_platform *svsp)
 {
 	u32 idx;
 
+	devm_free_irq(svsp->dev, svsp->irq, svsp);
+	if (svsp->suspended)
+		return;
+
 	for (idx = 0; idx < svsp->bank_max; idx++)
 		svs_bank_disable_and_restore_default_volts(svsp,
 							   &svsp->banks[idx]);
-
-	devm_free_irq(svsp->dev, svsp->irq, svsp);
 }
 
 static int svs_probe(struct platform_device *pdev)
@@ -3877,7 +3892,8 @@ static void svs_remove(struct platform_device *pdev)
 		cpuhp_remove_state_nocalls(svsp->cpuhp_state);
 	svs_stop(svsp);
 	iounmap(svsp->base);
-	clk_disable_unprepare(svsp->main_clk);
+	if (!svsp->suspended)
+		clk_disable_unprepare(svsp->main_clk);
 	kfree(svsp->tefuse);
 	kfree(svsp->efuse);
 }
