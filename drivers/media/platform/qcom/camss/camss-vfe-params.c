@@ -716,6 +716,7 @@ static void params_upload_work(struct work_struct *work)
 	const struct vfe_iq_replay *iq;
 	unsigned long flags;
 	u8 banks;
+	int ret;
 
 	spin_lock_irqsave(&vfe->output_lock, flags);
 	if (!p->streaming || p->phase != VFE_PARAMS_IDLE ||
@@ -725,12 +726,16 @@ static void params_upload_work(struct work_struct *work)
 		return;
 	}
 	buf = list_first_entry(&p->pending, struct vfe_params_buffer, list);
+	/* The format may have changed since the buffer was checked and queued. */
+	ret = params_check_size(&buf->config, line);
 	/* A replay names its banks: each must be the one hardware is not using. */
 	iq = &buf->config.iq;
-	if ((buf->config.mask & VFE_PARAMS_IQ) &&
-	    ((p->active_bank ^ iq->banks) & iq->classes) != iq->classes) {
+	if (!ret && (buf->config.mask & VFE_PARAMS_IQ) &&
+	    ((p->active_bank ^ iq->banks) & iq->classes) != iq->classes)
+		ret = -EBUSY;
+	if (ret) {
 		list_del_init(&buf->list);
-		params_trace(line, 5, -EBUSY);
+		params_trace(line, 5, ret);
 		spin_unlock_irqrestore(&vfe->output_lock, flags);
 		params_finish_one(buf, VB2_BUF_STATE_ERROR);
 		spin_lock_irqsave(&vfe->output_lock, flags);
