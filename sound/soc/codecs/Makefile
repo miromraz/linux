@@ -373,6 +373,7 @@ snd-soc-wcd939x-sdw-y := wcd939x-sdw.o
 snd-soc-wcd9378-y := wcd9378-sdw.o wcd9378-sdca.o
 snd-soc-wm-adsp-y := wm_adsp.o
 snd-soc-wm-adsp-test-y := wm_adsp_fw_find_test.o
+snd-soc-wcn3990-y := wcn3990.o
 snd-soc-wm0010-y := wm0010.o
 snd-soc-wm1250-ev1-y := wm1250-ev1.o
 snd-soc-wm2000-y := wm2000.o
@@ -829,6 +830,7 @@ ifdef CONFIG_SND_SOC_WCD939X_SDW
 obj-$(CONFIG_SND_SOC_WCD939X) += snd-soc-wcd939x-sdw.o
 endif
 obj-$(CONFIG_SND_SOC_WCD9378_SDCA) += snd-soc-wcd9378.o
+obj-$(CONFIG_SND_SOC_WCN3990)	+= snd-soc-wcn3990.o
 obj-$(CONFIG_SND_SOC_WM0010)	+= snd-soc-wm0010.o
 obj-$(CONFIG_SND_SOC_WM1250_EV1) += snd-soc-wm1250-ev1.o
 obj-$(CONFIG_SND_SOC_WM2000)	+= snd-soc-wm2000.o
