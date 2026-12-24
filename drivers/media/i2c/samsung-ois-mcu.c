@@ -88,10 +88,10 @@ struct ois_mcu {
 	struct nvmem_cell *cal_mark_cell;
 	struct nvmem_cell *xygg_cell;
 	struct device_link *sensor_link;
-	struct mutex lock;	/* mode and AF position vs. runtime resume */
+	struct mutex lock;	/* mode, AF position and servo_on vs. runtime PM */
 	u8 mode;		/* OIS_REG_MODE value applied after init */
 	u8 af_position;		/* OIS_REG_AF_INIT_X value after the next servo start */
-	bool servo_on;		/* ois_set_mode() enabled the servo successfully */
+	bool servo_on;		/* set by ois_set_mode(): the MCU runs and takes writes */
 	struct dentry *debugfs_mode;
 };
 
@@ -348,10 +348,8 @@ int samsung_ois_mcu_set_af_position(struct i2c_client *client, u16 position)
 
 	mutex_lock(&ois->lock);
 	ois->af_position = af_position;
-	if (ois->servo_on && pm_runtime_get_if_active(dev) > 0) {
+	if (ois->servo_on)
 		ret = ois_write8(ois, OIS_REG_AF_INIT_X, af_position);
-		pm_runtime_put(dev);
-	}
 	mutex_unlock(&ois->lock);
 	device_unlock(dev);
 
@@ -361,18 +359,19 @@ int samsung_ois_mcu_set_af_position(struct i2c_client *client, u16 position)
 }
 EXPORT_SYMBOL_GPL(samsung_ois_mcu_set_af_position);
 
-/* The mode while the sensor streams: at once if the MCU is powered. */
+/*
+ * The mode while the sensor streams: at once if the servo runs, else at the
+ * next resume. A mode that could not be written is not kept.
+ */
 static int ois_change_mode(struct ois_mcu *ois, u8 mode)
 {
-	struct device *dev = &ois->client->dev;
 	int ret = 0;
 
 	mutex_lock(&ois->lock);
-	WRITE_ONCE(ois->mode, mode);
-	if (pm_runtime_get_if_active(dev) > 0) {
+	if (ois->servo_on)
 		ret = ois_set_mode(ois, mode);
-		pm_runtime_put(dev);
-	}
+	if (!ret)
+		WRITE_ONCE(ois->mode, mode);
 	mutex_unlock(&ois->lock);
 	return ret;
 }
@@ -411,7 +410,11 @@ static int ois_runtime_resume(struct device *dev)
 	if (ret)
 		goto err;
 
-	/* Serialize centering, final mode and the stored AF position. */
+	/*
+	 * Serialize centering, final mode and the stored AF position. From here
+	 * to the suspend a new mode or position goes to the MCU by servo_on,
+	 * not by the runtime PM status, which still says "resuming".
+	 */
 	mutex_lock(&ois->lock);
 	ret = ois_set_mode(ois, OIS_MODE_CENTERING);
 	if (ret)
@@ -421,19 +424,20 @@ static int ois_runtime_resume(struct device *dev)
 	ret = ois_set_mode(ois, ois->mode);
 	if (!ret && ois->af_position != 0x80)
 		ret = ois_write8(ois, OIS_REG_AF_INIT_X, ois->af_position);
-	mutex_unlock(&ois->lock);
 	if (ret)
-		goto err;
+		goto err_locked;
+	mutex_unlock(&ois->lock);
 	return 0;
 
-err_locked:
-	mutex_unlock(&ois->lock);
 err:
+	mutex_lock(&ois->lock);
+err_locked:
 	/*
 	 * Reset also stops a servo enabled before a later init failure.
 	 * Do not issue more I2C transfers on a possibly broken bus.
 	 */
 	ois_power_off(ois);
+	mutex_unlock(&ois->lock);
 	dev_err(dev, "initialising OIS failed: %d\n", ret);
 	return ret;
 }
@@ -443,6 +447,7 @@ static int ois_runtime_suspend(struct device *dev)
 	struct ois_mcu *ois = dev_get_drvdata(dev);
 	int ret;
 
+	mutex_lock(&ois->lock);
 	ois->servo_on = false;
 	ret = ois_write8(ois, OIS_REG_CTRL, 0x00); /* servo off */
 	if (ret)
@@ -454,6 +459,7 @@ static int ois_runtime_suspend(struct device *dev)
 	 * powered off, report success so runtime PM records it as suspended.
 	 */
 	ois_power_off(ois);
+	mutex_unlock(&ois->lock);
 	return 0;
 }
 
