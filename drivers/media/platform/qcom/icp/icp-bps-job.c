@@ -987,7 +987,8 @@ int icp_bps_build(const struct icp_still_mode *mode,
 	bps_pack_regs(regs, params);
 	bps_pack_regs_more(regs, params);
 	memset(cdm, 0, ICP_BPS_CDM_SIZE);
-	bps_program(fw + ICP_BPS_FRAME_AT, cdm, regs, bps_modules_on(fw + ICP_BPS_IQ_AT), addrs);
+	bps_program((__le32 *)(fw + ICP_BPS_FRAME_AT), cdm, regs,
+		    bps_modules_on(fw + ICP_BPS_IQ_AT), addrs);
 
 	memset(lut, 0, ICP_BPS_LUT_SIZE);
 	for (i = 0, at = 0; i < ICP_BPS_NUM_DMI; i++) {

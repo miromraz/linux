@@ -617,13 +617,14 @@ int icp_ipe_stripe_build(const struct icp_ipe_config *config, const struct icp_i
 		u8 *stripe = (u8 *)data + ICP_IPE_STILL_STRIPE_HEADER +
 			     i * ICP_IPE_STILL_STRIPE_SIZE;
 
-		/* ANR CYLPF seed at 400, grain seed at 564. */
+		/* ANR CYLPF seed at 400, grain seed at 564 (stock: 0 without grain). */
 		put_unaligned_le32(icp_ipe_reseed(get_unaligned_le32(stripe + 400),
 						  le32_to_cpu(still->cylpf_base),
 						  iq->anr.params[13], 30), stripe + 400);
 		put_unaligned_le32(icp_ipe_reseed(get_unaligned_le32(stripe + 564),
 						  le32_to_cpu(still->grain_base),
-						  iq->gra.frame_seed, 28), stripe + 564);
+						  iq->gra_enable ? iq->gra.frame_seed : 0, 28),
+				   stripe + 564);
 	}
 	return 0;
 }

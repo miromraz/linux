@@ -6,6 +6,7 @@
 #include <linux/file.h>
 #include <linux/dma-map-ops.h>
 #include <linux/sizes.h>
+#include <linux/unaligned.h>
 
 struct icp_ipe_job_test_export {
 	struct dma_buf *caller;

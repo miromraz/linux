@@ -10,6 +10,7 @@
 #include <linux/firmware.h>
 
 #define BPS_T_GOLDEN	"qcom-icp-test/bps-golden.bin"
+#define BPS_T_NATIVE	"qcom-icp-test/bps-native-golden.bin"
 #define BPS_T_MAGIC	0x47535042	/* "BPSG" */
 
 /* One captured stock job: what went in and every byte that must come out. */
@@ -448,7 +449,7 @@ static void icp_bps_modules_off_test(struct kunit *test)
 	}
 }
 
-static void icp_bps_stock_test(struct kunit *test)
+static void icp_bps_t_stock(struct kunit *test, const char *name)
 {
 	const struct icp_bps_golden *g;
 	const struct firmware *fw;
@@ -465,7 +466,7 @@ static void icp_bps_stock_test(struct kunit *test)
 	KUNIT_ASSERT_NOT_NULL(test, cfg);
 	dev = kunit_device_register(test, "icp-bps-test");
 	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, dev);
-	if (firmware_request_nowarn(&fw, BPS_T_GOLDEN, dev))
+	if (firmware_request_nowarn(&fw, name, dev))
 		kunit_skip(test, "no private golden blob");
 
 	/* no assertions past this point: they would leak fw */
@@ -516,6 +517,18 @@ static void icp_bps_stock_test(struct kunit *test)
 	release_firmware(fw);
 }
 
+/* Main camera. */
+static void icp_bps_stock_test(struct kunit *test)
+{
+	icp_bps_t_stock(test, BPS_T_GOLDEN);
+}
+
+/* One photo each of the ultra-wide, the front and the macro camera. */
+static void icp_bps_stock_native_test(struct kunit *test)
+{
+	icp_bps_t_stock(test, BPS_T_NATIVE);
+}
+
 static struct kunit_case icp_bps_job_cases[] = {
 	KUNIT_CASE(icp_bps_structure_test),
 	KUNIT_CASE(icp_bps_modes_test),
@@ -525,6 +538,7 @@ static struct kunit_case icp_bps_job_cases[] = {
 	KUNIT_CASE(icp_bps_gic_scale_test),
 	KUNIT_CASE(icp_bps_gic_radius_test),
 	KUNIT_CASE(icp_bps_stock_test),
+	KUNIT_CASE(icp_bps_stock_native_test),
 	{}
 };
 

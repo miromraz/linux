@@ -254,6 +254,8 @@ static void ipe_m2m_tf_payloads(struct kunit *test)
  */
 #define IPE_T_GOLDEN	"qcom-icp-test/ipe-golden.bin"
 #define IPE_T_MAGIC	0x32455049
+#define IPE_T_NATIVE	"qcom-icp-test/ipe-native-golden.bin"
+#define IPE_T_NATIVE_MAGIC	0x33455049
 #define IPE_T_WIDTH	4624
 #define IPE_T_HEIGHT	3468
 #define IPE_T_STRIPES	SZ_1M
@@ -392,8 +394,10 @@ static int ipe_t_frame(struct kunit *test, struct icp_m2m_ctx *ctx,
 		       const struct icp_ipe_frame_buffers *b,
 		       const struct icp_ipe_still *still)
 {
+	const u32 width = still ? le32_to_cpu(still->iq[0]) : IPE_T_WIDTH;
 	const struct icp_ipe_config config = {
-		.width = IPE_T_WIDTH, .height = IPE_T_HEIGHT, .stride = IPE_T_WIDTH,
+		.width = width, .stride = width,
+		.height = still ? le32_to_cpu(still->iq[1]) : IPE_T_HEIGHT,
 		.tf_enable = ctx->iq.tf_enable && !still, .still = still,
 	};
 	const struct icp_ipe_requirements requirements = {
@@ -448,9 +452,75 @@ static const u8 *ipe_t_apply(struct kunit *test, struct icp_m2m_ctx *ctx, const 
 }
 
 /*
+ * Compare the built frame with the stock records at @p: every program register
+ * and table of every pass, nothing more, the whole IpeIQSettings, the striping
+ * and the CONFIG_IO images. Returns the end of the records.
+ */
+static const u8 *ipe_t_compare(struct kunit *test, const struct icp_ipe_frame_buffers *b,
+			       const struct ipe_t_emitted *e, const struct icp_ipe_config_io *io,
+			       unsigned int still, const u8 *p, const u8 *end)
+{
+	unsigned int i, records, regs = 0, dmis = 0, other = 0;
+
+	records = get_unaligned_le32(p);
+	p += 4;
+	for (i = 0; i < records; i++) {
+		u32 kind = get_unaligned_le32(p), key = get_unaligned_le32(p + 4);
+		u32 sel = get_unaligned_le32(p + 8), bytes = get_unaligned_le32(p + 12);
+		unsigned int j;
+
+		p += 16;
+		KUNIT_ASSERT_LE(test, bytes, end - p);
+		if (kind == IPE_T_IQ) {
+			KUNIT_EXPECT_EQ(test, bytes, sizeof(struct icp_ipe_iq_settings));
+			for (j = 0; j < bytes; j += 4)
+				if (memcmp((u8 *)b->iq.vaddr + j, p + j, 4))
+					KUNIT_FAIL(test, "still %u IQ %u is %#x, stock %#x",
+						   still, j,
+						   get_unaligned_le32((u8 *)b->iq.vaddr + j),
+						   get_unaligned_le32(p + j));
+			other++;
+		} else if (kind == IPE_T_STRIPE) {
+			KUNIT_EXPECT_EQ(test, bytes, ICP_IPE_STILL_STRIPE_BYTES);
+			for (j = 0; j < bytes; j += 4)
+				if (memcmp((u8 *)b->stripes.vaddr + j, p + j,
+					   min(4U, bytes - j))) {
+					KUNIT_FAIL(test, "still %u stripes differ at %u",
+						   still, j);
+					break;
+				}
+			other++;
+		} else if (kind == IPE_T_CONFIG) {
+			KUNIT_EXPECT_MEMEQ(test, (u8 *)&io->data, p, bytes);
+			other++;
+		} else if (kind == IPE_T_DMI) {
+			dmis++;
+			for (j = 0; j < e->dmis; j++)
+				if (e->dmi[j].cfg == key && e->dmi[j].sel == sel)
+					break;
+			if (j == e->dmis || e->dmi[j].bytes != bytes)
+				KUNIT_FAIL(test, "still %u: DMI %#x:%u missing or short",
+					   still, key, sel);
+			else
+				KUNIT_EXPECT_MEMEQ_MSG(test, e->dmi[j].data, p, bytes,
+						       "still %u DMI %#x:%u",
+						       still, key, sel);
+		} else {
+			regs += ipe_t_regs(test, e, sel, sel, key, p, bytes);
+		}
+		p += bytes;
+	}
+	/* Nothing beyond the stock frame is written. */
+	KUNIT_EXPECT_EQ(test, e->regs, regs);
+	KUNIT_EXPECT_EQ(test, e->dmis, dmis);
+	KUNIT_EXPECT_EQ(test, other, 3);
+	kunit_info(test, "stock still %u: %u registers, %u tables\n", still, regs, dmis);
+	return p;
+}
+
+/*
  * The still frames built from the controls of each stock shot equal the stock
- * frame: every program register and table of every pass, nothing more, the
- * whole IpeIQSettings, the striping and the CONFIG_IO images.
+ * frame.
  */
 static void ipe_m2m_stock(struct kunit *test)
 {
@@ -491,65 +561,12 @@ static void ipe_m2m_stock(struct kunit *test)
 			.width = IPE_T_WIDTH, .height = IPE_T_HEIGHT,
 			.stride = IPE_T_WIDTH, .still = tmpl,
 		};
-		unsigned int i, records, regs = 0, dmis = 0, other = 0;
 
 		p = ipe_t_apply(test, ctx, p);
 		ipe_t_build(test, ctx, b, tmpl, e);
 		KUNIT_ASSERT_EQ(test, icp_ipe_config_build(io, &config, 0), 0);
 
-		records = get_unaligned_le32(p);
-		p += 4;
-		for (i = 0; i < records; i++) {
-			u32 kind = get_unaligned_le32(p), key = get_unaligned_le32(p + 4);
-			u32 sel = get_unaligned_le32(p + 8), bytes = get_unaligned_le32(p + 12);
-			unsigned int j;
-
-			p += 16;
-			KUNIT_ASSERT_LE(test, bytes, end - p);
-			if (kind == IPE_T_IQ) {
-				KUNIT_EXPECT_EQ(test, bytes, sizeof(struct icp_ipe_iq_settings));
-				for (j = 0; j < bytes; j += 4)
-					if (memcmp((u8 *)b->iq.vaddr + j, p + j, 4))
-						KUNIT_FAIL(test, "still %u IQ %u is %#x, stock %#x",
-							   still, j,
-							   get_unaligned_le32((u8 *)b->iq.vaddr + j),
-							   get_unaligned_le32(p + j));
-				other++;
-			} else if (kind == IPE_T_STRIPE) {
-				KUNIT_EXPECT_EQ(test, bytes, ICP_IPE_STILL_STRIPE_BYTES);
-				for (j = 0; j < bytes; j += 4)
-					if (memcmp((u8 *)b->stripes.vaddr + j, p + j,
-						   min(4U, bytes - j))) {
-						KUNIT_FAIL(test, "still %u stripes differ at %u",
-							   still, j);
-						break;
-					}
-				other++;
-			} else if (kind == IPE_T_CONFIG) {
-				KUNIT_EXPECT_MEMEQ(test, (u8 *)&io->data, p, bytes);
-				other++;
-			} else if (kind == IPE_T_DMI) {
-				dmis++;
-				for (j = 0; j < e->dmis; j++)
-					if (e->dmi[j].cfg == key && e->dmi[j].sel == sel)
-						break;
-				if (j == e->dmis || e->dmi[j].bytes != bytes)
-					KUNIT_FAIL(test, "still %u: DMI %#x:%u missing or short",
-						   still, key, sel);
-				else
-					KUNIT_EXPECT_MEMEQ_MSG(test, e->dmi[j].data, p, bytes,
-							       "still %u DMI %#x:%u",
-							       still, key, sel);
-			} else {
-				regs += ipe_t_regs(test, e, sel, sel, key, p, bytes);
-			}
-			p += bytes;
-		}
-		/* Nothing beyond the stock frame is written. */
-		KUNIT_EXPECT_EQ(test, e->regs, regs);
-		KUNIT_EXPECT_EQ(test, e->dmis, dmis);
-		KUNIT_EXPECT_EQ(test, other, 3);
-		kunit_info(test, "stock still %u: %u registers, %u tables\n", still, regs, dmis);
+		p = ipe_t_compare(test, b, e, io, still, p, end);
 
 		/* The one-pass node takes neither TF words 33/34, nor the still TF. */
 		KUNIT_EXPECT_EQ(test, ipe_t_frame(test, ctx, b, NULL), -EINVAL);
@@ -575,6 +592,110 @@ static void ipe_m2m_stock(struct kunit *test)
 		v4l2_ctrl_handler_free(&multi->ctrls);
 	}
 	KUNIT_EXPECT_PTR_EQ(test, p, end);
+}
+
+/* As above, one photo each of the ultra-wide, the front and the macro camera. */
+static void ipe_m2m_stock_native(struct kunit *test)
+{
+	struct icp_ipe_frame_buffers *b = ipe_t_buffers(test);
+	struct ipe_t_emitted *e = kunit_kzalloc(test, sizeof(*e), GFP_KERNEL);
+	struct icp_ipe_config_io *io = kunit_kzalloc(test, sizeof(*io), GFP_KERNEL);
+	struct icp_ipe_still *tmpl = kunit_kzalloc(test, sizeof(*tmpl), GFP_KERNEL);
+	const struct firmware *fw;
+	unsigned int still, n;
+	const u8 *p, *end;
+	struct device *dev;
+	u8 *copy;
+
+	KUNIT_ASSERT_NOT_NULL(test, e);
+	KUNIT_ASSERT_NOT_NULL(test, io);
+	KUNIT_ASSERT_NOT_NULL(test, tmpl);
+	dev = kunit_device_register(test, "icp-ipe-test");
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, dev);
+	if (firmware_request_nowarn(&fw, IPE_T_NATIVE, dev))
+		kunit_skip(test, "no private golden blob");
+	copy = kunit_kmalloc(test, fw->size, GFP_KERNEL);
+	if (copy)
+		memcpy(copy, fw->data, fw->size);
+	p = copy;
+	end = copy + fw->size;
+	release_firmware(fw);
+	KUNIT_ASSERT_NOT_NULL(test, copy);
+	KUNIT_ASSERT_EQ(test, get_unaligned_le32(p), IPE_T_NATIVE_MAGIC);
+	n = get_unaligned_le32(p + 4);
+	KUNIT_ASSERT_EQ(test, n, ICP_STILL_NUM_MODES - 1);
+	p += 8;
+	for (still = 0; still < n; still++) {
+		struct icp_m2m_ctx *ctx = ipe_m2m_ctx(test);
+		struct icp_ipe_config config = {
+			.width = get_unaligned_le32(p), .height = get_unaligned_le32(p + 4),
+			.stride = get_unaligned_le32(p), .still = tmpl,
+		};
+
+		KUNIT_EXPECT_NOT_NULL(test, icp_still_mode_find(config.width, config.height));
+		memcpy(tmpl, p + 8, sizeof(*tmpl));
+		p = ipe_t_apply(test, ctx, p + 8 + sizeof(*tmpl));
+		ipe_t_build(test, ctx, b, tmpl, e);
+		KUNIT_ASSERT_EQ(test, icp_ipe_config_build(io, &config, 0), 0);
+		p = ipe_t_compare(test, b, e, io, still, p, end);
+		v4l2_ctrl_handler_free(&ctx->ctrls);
+	}
+	KUNIT_EXPECT_PTR_EQ(test, p, end);
+}
+
+/*
+ * Still node: the buffers of both queues in each size, against the strides and
+ * rows of the stock photos.
+ */
+static void ipe_m2m_still_sizes(struct kunit *test)
+{
+	static const struct {
+		u32 width, height, planes[ICP_M2M_PLANES];
+	} want[] = {
+		{ 4624, 3468, { 24054048, 2092800, 150528, 10752 } },
+		{ 4000, 3000, { 18000000, 1516032, 110592, 9216 } },
+		{ 3264, 2448, { 11985408, 1005312, 76800, 7680 } },
+		{ 2576, 1932, { 7465248, 655872, 49152, 3072 } },
+	};
+	struct v4l2_format *f = kunit_kzalloc(test, sizeof(*f), GFP_KERNEL);
+	struct icp_m2m_ctx *ctx = kunit_kzalloc(test, sizeof(*ctx), GFP_KERNEL);
+	struct vb2_queue *vq = kunit_kzalloc(test, sizeof(*vq), GFP_KERNEL);
+	unsigned int i, j;
+
+	KUNIT_ASSERT_NOT_NULL(test, f);
+	KUNIT_ASSERT_NOT_NULL(test, ctx);
+	KUNIT_ASSERT_NOT_NULL(test, vq);
+	ctx->m2m = kunit_kzalloc(test, sizeof(*ctx->m2m), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, ctx->m2m);
+	ctx->m2m->still = true;
+	vq->drv_priv = ctx;
+	for (i = 0; i < ARRAY_SIZE(want); i++) {
+		unsigned int buffers = 1, planes = 0, sizes[VIDEO_MAX_PLANES] = {};
+
+		icp_m2m_set_still_mode(ctx, icp_still_mode_nearest(want[i].width + 1,
+								   want[i].height, true, true));
+		vq->type = V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE;
+		f->type = vq->type;
+		icp_m2m_fill_still_fmt(ctx, ctx->mode, f);
+		KUNIT_EXPECT_EQ(test, f->fmt.pix_mp.width, want[i].width);
+		KUNIT_EXPECT_EQ(test, f->fmt.pix_mp.height, want[i].height);
+		KUNIT_EXPECT_EQ(test, f->fmt.pix_mp.plane_fmt[0].bytesperline, want[i].width);
+		KUNIT_EXPECT_EQ(test, f->fmt.pix_mp.num_planes, ICP_M2M_PLANES);
+		KUNIT_EXPECT_EQ(test, icp_m2m_queue_setup(vq, &buffers, &planes, sizes, NULL), 0);
+		KUNIT_ASSERT_EQ(test, planes, ICP_M2M_PLANES);
+		for (j = 0; j < ICP_M2M_PLANES; j++) {
+			KUNIT_EXPECT_EQ(test, sizes[j], want[i].planes[j]);
+			KUNIT_EXPECT_EQ(test, f->fmt.pix_mp.plane_fmt[j].sizeimage, sizes[j]);
+		}
+		vq->type = V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE;
+		f->type = vq->type;
+		icp_m2m_fill_still_fmt(ctx, ctx->mode, f);
+		planes = 0;
+		KUNIT_EXPECT_EQ(test, icp_m2m_queue_setup(vq, &buffers, &planes, sizes, NULL), 0);
+		KUNIT_EXPECT_EQ(test, planes, 1);
+		KUNIT_EXPECT_EQ(test, sizes[0], want[i].planes[0]);
+		KUNIT_EXPECT_EQ(test, f->fmt.pix_mp.plane_fmt[0].sizeimage, sizes[0]);
+	}
 }
 
 #define IPE_T_VIDEO_GOLDEN	"qcom-icp-test/ipe-video-golden.bin"
@@ -739,6 +860,8 @@ static void ipe_m2m_video_stock(struct kunit *test)
 static struct kunit_case ipe_m2m_test_cases[] = {
 	KUNIT_CASE(ipe_m2m_video_stock),
 	KUNIT_CASE(ipe_m2m_stock),
+	KUNIT_CASE(ipe_m2m_stock_native),
+	KUNIT_CASE(ipe_m2m_still_sizes),
 	KUNIT_CASE(ipe_m2m_format_sizes),
 	KUNIT_CASE(ipe_m2m_asf_defaults),
 	KUNIT_CASE(ipe_m2m_asf_payloads),
