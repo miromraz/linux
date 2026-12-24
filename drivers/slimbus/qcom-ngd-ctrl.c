@@ -90,6 +90,7 @@
 
 #define SLIM_CHAN_CTRL_CMD		GENMASK(7, 6)
 #define SLIM_CHAN_CTRL_LADDR		GENMASK(4, 0)
+#define SLIM_CHAN_DEF_LADDR		GENMASK(4, 0)
 #define SLIM_MSG_HDR_LEN		4
 
 /* Per spec.max 40 bytes per received message */
@@ -1031,7 +1032,8 @@ static int qcom_slim_ngd_enable_stream(struct slim_stream_runtime *rt)
 		if (txn.msg->num_bytes == 0) {
 			int exp = 0, coef = 0;
 
-			wbuf[txn.msg->num_bytes++] = sdev->laddr;
+			wbuf[txn.msg->num_bytes++] =
+				FIELD_PREP(SLIM_CHAN_DEF_LADDR, sdev->laddr);
 			wbuf[txn.msg->num_bytes] = rt->bps >> 2 |
 						   (port->ch.aux_fmt << 6);
 
