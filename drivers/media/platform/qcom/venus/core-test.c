@@ -19,6 +19,7 @@ struct venus_test {
 	unsigned int suspend_fails;	/* this many times from now on */
 	unsigned int resume_fails;
 	unsigned int init_crashes;
+	unsigned int report_ms;		/* from a crash to its message */
 	unsigned int inits;
 };
 
@@ -44,6 +45,7 @@ static unsigned int venus_test_irq_depth(struct venus_test *t)
 /* The only message of this firmware is that it has crashed */
 static irqreturn_t venus_test_isr_thread(int irq, void *core)
 {
+	msleep(to_venus_test(core)->report_ms);
 	venus_event_notify(core, EVT_SYS_ERROR);
 
 	return IRQ_HANDLED;
@@ -305,20 +307,32 @@ static void venus_test_crash_in_recovery(struct kunit *test)
 }
 
 /* The firmware crashes at every start: give up, do not loop */
-static void venus_test_crash_always(struct kunit *test)
+static void venus_test_give_up(struct kunit *test, unsigned int report_ms)
 {
 	struct venus_test *t = test->priv;
 
+	t->report_ms = report_ms;
 	t->init_crashes = VENUS_TEST_ALWAYS;
 	venus_event_notify(&t->core, EVT_SYS_ERROR);
 	pm_runtime_put_sync(t->core.dev);
 	venus_test_wait(t);
-	msleep(3000);
+	msleep(1500);
 	KUNIT_EXPECT_EQ(test, t->inits, VENUS_MAX_SYS_ERR_RETRIES + 1);
 	KUNIT_EXPECT_FALSE(test, delayed_work_pending(&t->core.work));
 	KUNIT_EXPECT_FALSE(test, test_bit(0, &t->core.sys_error));
 	KUNIT_EXPECT_EQ(test, venus_test_irq_depth(t), 0);
 	KUNIT_EXPECT_EQ(test, t->power, 0);
+}
+
+static void venus_test_crash_always(struct kunit *test)
+{
+	venus_test_give_up(test, 0);
+}
+
+/* The message comes just after hfi_core_init() has given up waiting */
+static void venus_test_crash_always_late(struct kunit *test)
+{
+	venus_test_give_up(test, 1100);
 }
 
 /* The firmware does not start at a resume */
@@ -343,6 +357,7 @@ static struct kunit_case venus_test_cases[] = {
 	KUNIT_CASE_SLOW(venus_test_hang_always),
 	KUNIT_CASE_SLOW(venus_test_crash_in_recovery),
 	KUNIT_CASE_SLOW(venus_test_crash_always),
+	KUNIT_CASE_SLOW(venus_test_crash_always_late),
 	KUNIT_CASE(venus_test_resume_fails),
 	{}
 };
