@@ -823,6 +823,9 @@ static void pix_test_rdi_then_pix(struct kunit *test)
 	KUNIT_ASSERT_EQ(test, pix_start(t, pix_line(t)), 0);
 	KUNIT_EXPECT_EQ(test, t->vfe.stream_count, 2);
 	KUNIT_EXPECT_TRUE(test, t->vfe.pix_active);
+	/* cleared by the reset of an earlier PIX stop beside this RDI */
+	KUNIT_EXPECT_EQ(test, pix_reg(t, VFE_IRQ_MASK_0), ~0u);
+	KUNIT_EXPECT_EQ(test, pix_reg(t, VFE_BUS_IRQ_MASK(0)), ~0u);
 	KUNIT_EXPECT_EQ(test, pix_stop(t, pix_line(t)), 0);
 	KUNIT_EXPECT_EQ(test, t->vfe.stream_count, 1);
 	t->vfe.stream_count = 0;
@@ -1189,6 +1192,30 @@ static void pix_test_bus_fault_fails_closed(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, t->frees, t->allocs);
 }
 
+/* A fault masks everything against a storm: an RDI that starts then leaves it so */
+static void pix_test_rdi_start_after_fault(struct kunit *test)
+{
+	struct pix_test *t = test->priv;
+
+	t->ack_reset = true;
+	KUNIT_ASSERT_EQ(test, pix_start(t, pix_line(t)), 0);
+	pix_sof(t);
+	writel_relaxed(0, t->vfe.base + VFE_IRQ_STATUS_0);
+	writel_relaxed(STATUS0_OVERFLOW, t->vfe.base + VFE_BUS_IRQ_STATUS(0));
+	vfe_isr(0, &t->vfe);
+	writel_relaxed(0, t->vfe.base + VFE_BUS_IRQ_STATUS(0));
+	KUNIT_ASSERT_TRUE(test, pix_st(t)->faulted);
+
+	KUNIT_ASSERT_EQ(test, pix_rdi_start(t, 1), 0);
+	KUNIT_EXPECT_EQ(test, pix_reg(t, VFE_IRQ_MASK_0), MASK_0_RESET_ACK);
+	KUNIT_EXPECT_EQ(test, pix_reg(t, VFE_IRQ_MASK_1), 0u);
+	KUNIT_EXPECT_EQ(test, pix_reg(t, VFE_BUS_IRQ_MASK(0)), 0u);
+
+	KUNIT_EXPECT_EQ(test, pix_stop(t, &t->vfe.line[VFE_LINE_RDI1]), 0);
+	KUNIT_EXPECT_EQ(test, pix_stop(t, pix_line(t)), 0);
+	pix_assert_released(test, t);
+}
+
 /*
  * A write-master overflow in IRQ_STATUS_1 alone fails closed and is masked.
  * BIT(15) is a WM overflow outside the stock Titan170 top-error mask (bits
@@ -1270,9 +1297,17 @@ static void pix_test_reset_unconfirmed(struct kunit *test)
 	KUNIT_EXPECT_PTR_EQ(test, vfe_buf_get_pending(&pix_line(t)->output), &t->buf[1]);
 
 	t->ack_reset = true;
+	writel_relaxed(0, t->vfe.base + VFE_IRQ_MASK_0);
+	writel_relaxed(0, t->vfe.base + VFE_IRQ_MASK_1);
+	writel_relaxed(0, t->vfe.base + VFE_BUS_IRQ_MASK(0));
 	KUNIT_EXPECT_EQ(test, pix_start(t, pix_line(t)), -EIO);
+	KUNIT_EXPECT_EQ(test, pix_rdi_start(t, 1), -EIO);
 	KUNIT_EXPECT_EQ(test, t->allocs, VFE_PIX_STAGING_NUM + 1);
 	KUNIT_EXPECT_EQ(test, t->vfe.stream_count, 0);
+	/* no interrupt from hardware that nobody can stop */
+	KUNIT_EXPECT_EQ(test, pix_reg(t, VFE_IRQ_MASK_0), 0u);
+	KUNIT_EXPECT_EQ(test, pix_reg(t, VFE_IRQ_MASK_1), 0u);
+	KUNIT_EXPECT_EQ(test, pix_reg(t, VFE_BUS_IRQ_MASK(0)), 0u);
 }
 
 /*
@@ -4087,6 +4122,7 @@ static struct kunit_case pix_test_cases[] = {
 	KUNIT_CASE(pix_test_reset_stale_ack),
 	KUNIT_CASE(pix_test_reset_stuck_ack),
 	KUNIT_CASE(pix_test_bus_fault_fails_closed),
+	KUNIT_CASE(pix_test_rdi_start_after_fault),
 	KUNIT_CASE(pix_test_wm_overflow_masked),
 	KUNIT_CASE(pix_test_reset_unconfirmed),
 	KUNIT_CASE(pix_test_token_and_generation),
