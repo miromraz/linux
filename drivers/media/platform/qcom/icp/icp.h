@@ -66,6 +66,14 @@ int icp_ipe_session_process_keep(struct icp_ipe_session *session, struct dma_buf
 				 const struct icp_ipe_iq *iq, unsigned int keep, u32 request_id,
 				 struct icp_ipe_process_status *status);
 /*
+ * A job of a photo merged from several frames (icp_ipe_config.mf) in a session of
+ * icp_ipe_still_session_create(): images as icp_ipe_mf_ports, all mapped for this
+ * job only. iq is NULL for the scaler.
+ */
+int icp_ipe_session_process_mf(struct icp_ipe_session *session, struct dma_buf *const *images,
+			       const struct icp_ipe_iq *iq, u32 request_id,
+			       struct icp_ipe_process_status *status);
+/*
  * Consumes session even on error. Return the first cleanup error, otherwise a
  * negative runtime-suspend result; nonnegative PM results count as success.
  * A suspend error does not undo completed unmaps or restore the consumed session;

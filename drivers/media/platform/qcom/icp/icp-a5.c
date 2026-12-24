@@ -1255,11 +1255,12 @@ static int icp_session_job_map(struct icp_ipe_session *session, bool map)
 	return ret;
 }
 
-int icp_ipe_session_process_keep(struct icp_ipe_session *session, struct dma_buf *input,
-				 struct dma_buf *output, struct dma_buf *const *ds,
-				 const struct icp_ipe_iq *iq, unsigned int keep,
-				 u32 request_id,
-				 struct icp_ipe_process_status *status)
+/* images: those of a multi-frame job, instead of input, output, ds and keep. */
+static int icp_session_process(struct icp_ipe_session *session, struct dma_buf *const *images,
+			       struct dma_buf *input, struct dma_buf *output,
+			       struct dma_buf *const *ds, const struct icp_ipe_iq *iq,
+			       unsigned int keep, u32 request_id,
+			       struct icp_ipe_process_status *status)
 {
 	const struct icp_ipe_buffer *reference_input = NULL, *reference_output = NULL;
 	unsigned int reference_read, reference_write;
@@ -1292,7 +1293,9 @@ int icp_ipe_session_process_keep(struct icp_ipe_session *session, struct dma_buf
 	if (ret)
 		goto unlock;
 	/* Active optional IQ still needs a qualified hardware client. */
-	if (session->format.tf_enable != (iq && iq->tf_enable && !session->format.still)) {
+	if (!!images != !!session->format.mf ||
+	    (!images && session->format.tf_enable !=
+			(iq && iq->tf_enable && !session->format.still))) {
 		ret = -EINVAL;
 		goto unlock;
 	}
@@ -1318,10 +1321,16 @@ int icp_ipe_session_process_keep(struct icp_ipe_session *session, struct dma_buf
 		if (reference_read != ICP_IPE_TF_REFERENCE_CURRENT)
 			reference_input = &session->tf_reference[reference_read];
 	}
-	ret = icp_ipe_job_prepare_cached(&icp->context->dev, &session->format,
-					 &session->requirements, iq, input, output,
-					 reference_input, reference_output, ds, &session->imports,
-					 keep, request_id, 0, &session->job);
+	if (images)
+		ret = icp_ipe_job_prepare_mf(&icp->context->dev, &session->format,
+					     &session->requirements, iq, images, request_id, 0,
+					     &session->job);
+	else
+		ret = icp_ipe_job_prepare_cached(&icp->context->dev, &session->format,
+						 &session->requirements, iq, input, output,
+						 reference_input, reference_output, ds,
+						 &session->imports, keep, request_id, 0,
+						 &session->job);
 	if (ret)
 		goto unlock;
 	ret = icp_session_job_map(session, true);
@@ -1370,6 +1379,25 @@ unlock:
 	mutex_unlock(&icp->session_lock);
 	device_unlock(icp->dev);
 	return ret;
+}
+
+int icp_ipe_session_process_keep(struct icp_ipe_session *session, struct dma_buf *input,
+				 struct dma_buf *output, struct dma_buf *const *ds,
+				 const struct icp_ipe_iq *iq, unsigned int keep,
+				 u32 request_id,
+				 struct icp_ipe_process_status *status)
+{
+	return icp_session_process(session, NULL, input, output, ds, iq, keep, request_id,
+				   status);
+}
+
+int icp_ipe_session_process_mf(struct icp_ipe_session *session, struct dma_buf *const *images,
+			       const struct icp_ipe_iq *iq, u32 request_id,
+			       struct icp_ipe_process_status *status)
+{
+	if (!images)
+		return -EINVAL;
+	return icp_session_process(session, images, NULL, NULL, NULL, iq, 0, request_id, status);
 }
 
 int icp_ipe_session_process_iq(struct icp_ipe_session *session, struct dma_buf *input,
