@@ -199,8 +199,8 @@ static irqreturn_t mtk_musb_interrupt(int irq, void *dev_id)
 		retval = generic_interrupt(irq, musb);
 
 #if defined(CONFIG_USB_INVENTRA_DMA)
-	if (l1_ints & DMA_INT_STATUS)
-		retval = dma_controller_irq(irq, musb->dma_controller);
+	if ((l1_ints & DMA_INT_STATUS) && musb->dma_controller)
+		retval |= dma_controller_irq(irq, musb->dma_controller);
 #endif
 	return retval;
 }
@@ -299,12 +299,8 @@ static int mtk_musb_init(struct musb *musb)
 
 	phy_set_mode(glue->phy, glue->phy_mode);
 
-#if defined(CONFIG_USB_INVENTRA_DMA)
-	musb_writel(musb->mregs, MUSB_HSDMA_INTR,
-		    DMA_INTR_STATUS_MSK | DMA_INTR_UNMASK_SET_MSK);
-#endif
 	musb_writel(musb->mregs, USB_L1INTM, TX_INT_STATUS | RX_INT_STATUS |
-		    USBCOM_INT_STATUS | DMA_INT_STATUS);
+		    USBCOM_INT_STATUS);
 	return 0;
 
 err_phy_power_on:
@@ -367,11 +363,20 @@ static struct dma_controller *mtk_musb_dma_init(struct musb *musb,
 						void __iomem *base)
 {
 	struct mtk_glue *glue = dev_get_drvdata(musb->controller->parent);
+	struct dma_controller *dma;
 
 	if (glue->data->dma_opt_in && !usb11_dma)
 		return NULL;
 
-	return musbhs_dma_controller_create_noirq(musb, base);
+	dma = musbhs_dma_controller_create_noirq(musb, base);
+	if (dma) {
+		musb_writel(base, MUSB_HSDMA_INTR,
+			    DMA_INTR_STATUS_MSK | DMA_INTR_UNMASK_SET_MSK);
+		musb_writel(base, USB_L1INTM,
+			    musb_readl(base, USB_L1INTM) | DMA_INT_STATUS);
+	}
+
+	return dma;
 }
 #endif
 
