@@ -261,7 +261,7 @@ struct icp_a5 {
 	int result;
 	atomic_t fault;
 	struct list_head quarantine;
-	struct icp_ipe_m2m *m2m, *still_m2m, *video_m2m;
+	struct icp_ipe_m2m *m2m, *still_m2m, *video_m2m, *mfnr_m2m;
 	struct icp_bps_m2m *bps_m2m;
 #ifdef CONFIG_VIDEO_QCOM_ICP_REPLAY
 	struct dentry *replay_dir;
@@ -2203,6 +2203,9 @@ static int icp_probe(struct platform_device *pdev)
 		icp->video_m2m = icp_ipe_m2m_register(icp->dev, ICP_IPE_M2M_VIDEO);
 		if (IS_ERR(icp->video_m2m))
 			dev_warn(icp->dev, "no IPE video device: %pe\n", icp->video_m2m);
+		icp->mfnr_m2m = icp_ipe_m2m_register(icp->dev, ICP_IPE_M2M_MFNR);
+		if (IS_ERR(icp->mfnr_m2m))
+			dev_warn(icp->dev, "no IPE MFNR device: %pe\n", icp->mfnr_m2m);
 	}
 	icp_replay_register(icp);
 	return 0;
@@ -2222,6 +2225,7 @@ static void icp_remove(struct platform_device *pdev)
 	icp_ipe_m2m_unregister(icp->m2m);
 	icp_ipe_m2m_unregister(icp->still_m2m);
 	icp_ipe_m2m_unregister(icp->video_m2m);
+	icp_ipe_m2m_unregister(icp->mfnr_m2m);
 	icp_bps_m2m_unregister(icp->bps_m2m);
 	icp_hw_test_cancel(&pdev->dev);
 	mutex_lock(&icp->session_lock);

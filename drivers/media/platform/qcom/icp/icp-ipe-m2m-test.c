@@ -926,6 +926,113 @@ static void ipe_m2m_still_sizes(struct kunit *test)
 	}
 }
 
+/*
+ * The jobs of the MFNR node through its format calls: the output format sets the
+ * job, the capture format makes a merge the last one, and nothing else is taken.
+ */
+static void ipe_m2m_mf_formats(struct kunit *test)
+{
+	static const struct {
+		u32 out, cap;
+		enum icp_ipe_mf_job job;
+		u32 want_out, want_cap;
+		unsigned int planes[2];
+		u32 size[ICP_IPE_MF_MAX_IMAGES], stride[ICP_IPE_MF_MAX_IMAGES];
+	} t[] = {
+		{ V4L2_PIX_FMT_QCOM_BPS_PYR, V4L2_PIX_FMT_QCOM_MF_MERGED, ICP_IPE_MF_PREFILTER,
+		  V4L2_PIX_FMT_QCOM_BPS_PYR, V4L2_PIX_FMT_QCOM_MF_AVG, { 4, 2 },
+		  { 24054048, 2092800, 150528, 10752, 33554432, 2092800 },
+		  { 4624, 4800, 1344, 384, 6400, 4800 } },
+		{ V4L2_PIX_FMT_QCOM_MF_DS4, V4L2_PIX_FMT_QCOM_MF_AVG, ICP_IPE_MF_SCALE,
+		  V4L2_PIX_FMT_QCOM_MF_DS4, V4L2_PIX_FMT_QCOM_MF_DS, { 1, 2 },
+		  { 2092800, 150528, 10752 }, { 4800, 1344, 384 } },
+		{ V4L2_PIX_FMT_QCOM_MF_PAIR, V4L2_PIX_FMT_QCOM_MF_MERGED, ICP_IPE_MF_LAST,
+		  V4L2_PIX_FMT_QCOM_MF_PAIR, V4L2_PIX_FMT_QCOM_MF_MERGED, { 8, 1 },
+		  { 33554432, 2092800, 150528, 10752, 24054048, 2092800, 150528, 10752, 32331264 },
+		  { 6400, 4800, 1344, 384, 4624, 4800, 1344, 384, 18624 } },
+		{ V4L2_PIX_FMT_QCOM_MF_PAIR, V4L2_PIX_FMT_QCOM_MF_AVG, ICP_IPE_MF_MERGE,
+		  V4L2_PIX_FMT_QCOM_MF_PAIR, V4L2_PIX_FMT_QCOM_MF_AVG, { 8, 2 },
+		  { 33554432, 2092800, 150528, 10752, 24054048, 2092800, 150528, 10752,
+		    33554432, 2092800 },
+		  { 6400, 4800, 1344, 384, 4624, 4800, 1344, 384, 6400, 4800 } },
+		/* No format of the output queue: the first frame's job. */
+		{ V4L2_PIX_FMT_NV12, V4L2_PIX_FMT_NV12, ICP_IPE_MF_PREFILTER,
+		  V4L2_PIX_FMT_QCOM_BPS_PYR, V4L2_PIX_FMT_QCOM_MF_AVG, { 4, 2 },
+		  { 24054048, 2092800, 150528, 10752, 33554432, 2092800 },
+		  { 4624, 4800, 1344, 384, 6400, 4800 } },
+	};
+	struct v4l2_format *f = kunit_kzalloc(test, sizeof(*f), GFP_KERNEL);
+	struct icp_m2m_ctx *ctx = kunit_kzalloc(test, sizeof(*ctx), GFP_KERNEL);
+	struct vb2_queue *vq = kunit_kzalloc(test, sizeof(*vq), GFP_KERNEL);
+	unsigned int i, j, q;
+
+	KUNIT_ASSERT_NOT_NULL(test, f);
+	KUNIT_ASSERT_NOT_NULL(test, ctx);
+	KUNIT_ASSERT_NOT_NULL(test, vq);
+	ctx->m2m = kunit_kzalloc(test, sizeof(*ctx->m2m), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, ctx->m2m);
+	ctx->m2m->mfnr = true;
+	vq->drv_priv = ctx;
+	for (i = 0; i < ARRAY_SIZE(t); i++) {
+		for (q = 0, j = 0; q < 2; q++) {
+			unsigned int buffers = 1, planes = 0, k, sizes[VIDEO_MAX_PLANES] = {};
+			const struct v4l2_pix_format_mplane *pix = &f->fmt.pix_mp;
+
+			vq->type = q ? V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE :
+				       V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE;
+			f->type = vq->type;
+			f->fmt.pix_mp.pixelformat = q ? t[i].cap : t[i].out;
+			ctx->mf_job = icp_m2m_mf_find(ctx, f);
+			icp_m2m_mf_fill_fmt(ctx->mf_job, f);
+			KUNIT_EXPECT_EQ(test, pix->pixelformat, q ? t[i].want_cap : t[i].want_out);
+			KUNIT_EXPECT_EQ(test, pix->width, 4624);
+			KUNIT_EXPECT_EQ(test, pix->height, 3468);
+			KUNIT_EXPECT_EQ(test, pix->num_planes, t[i].planes[q]);
+			KUNIT_EXPECT_EQ(test, icp_m2m_queue_setup(vq, &buffers, &planes, sizes,
+								  NULL), 0);
+			KUNIT_ASSERT_EQ(test, planes, t[i].planes[q]);
+			for (k = 0; k < planes; k++, j++) {
+				KUNIT_EXPECT_EQ(test, sizes[k], t[i].size[j]);
+				KUNIT_EXPECT_EQ(test, pix->plane_fmt[k].sizeimage, sizes[k]);
+				KUNIT_EXPECT_EQ(test, pix->plane_fmt[k].bytesperline,
+						t[i].stride[j]);
+			}
+			/* REQBUFS with one byte less in the last plane. */
+			sizes[planes - 1]--;
+			KUNIT_EXPECT_EQ(test, icp_m2m_queue_setup(vq, &buffers, &planes, sizes,
+								  NULL), -EINVAL);
+		}
+		KUNIT_EXPECT_EQ(test, ctx->mf_job, t[i].job);
+	}
+}
+
+/* A job gets the template of its node, its size and, in a merged photo, its passes. */
+static void ipe_m2m_templates(struct kunit *test)
+{
+	struct icp_m2m_ctx *ctx = kunit_kzalloc(test, sizeof(*ctx), GFP_KERNEL);
+	struct icp_ipe_m2m *m2m = kunit_kzalloc(test, sizeof(*m2m), GFP_KERNEL);
+	unsigned int i;
+
+	KUNIT_ASSERT_NOT_NULL(test, ctx);
+	KUNIT_ASSERT_NOT_NULL(test, m2m);
+	ctx->m2m = m2m;
+	for (i = 0; i < ARRAY_SIZE(m2m->tmpl); i++)
+		m2m->tmpl[i] = &m2m->tmpl[i];
+	KUNIT_EXPECT_NULL(test, icp_m2m_template(ctx));
+	m2m->mfnr = true;
+	KUNIT_EXPECT_PTR_EQ(test, icp_m2m_template(ctx), m2m->tmpl[0]);
+	m2m->mfnr = false;
+	m2m->still = true;
+	for (i = 0; i < ICP_STILL_NUM_MODES; i++) {
+		ctx->mode = &icp_still_modes[i];
+		ctx->job_iq.anr_dc[2].params[0] = 1;
+		KUNIT_EXPECT_PTR_EQ(test, icp_m2m_template(ctx), m2m->tmpl[i]);
+		ctx->job_iq.anr_dc[2].params[0] = 0;
+		KUNIT_EXPECT_PTR_EQ(test, icp_m2m_template(ctx),
+				    m2m->tmpl[i ? i : ICP_STILL_NUM_MODES]);
+	}
+}
+
 #define IPE_T_VIDEO_GOLDEN	"qcom-icp-test/ipe-video-golden.bin"
 #define IPE_T_VIDEO_MAGIC	0x32565049
 
@@ -1092,6 +1199,8 @@ static struct kunit_case ipe_m2m_test_cases[] = {
 	KUNIT_CASE(ipe_m2m_stock_mf_final),
 	KUNIT_CASE(ipe_m2m_stock_mf),
 	KUNIT_CASE(ipe_m2m_still_sizes),
+	KUNIT_CASE(ipe_m2m_mf_formats),
+	KUNIT_CASE(ipe_m2m_templates),
 	KUNIT_CASE(ipe_m2m_format_sizes),
 	KUNIT_CASE(ipe_m2m_ctrls_are_the_job),
 	KUNIT_CASE(ipe_m2m_asf_defaults),
