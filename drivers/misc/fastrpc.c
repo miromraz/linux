@@ -17,6 +17,7 @@
 #include <linux/platform_device.h>
 #include <linux/ratelimit.h>
 #include <linux/remoteproc.h>
+#include <linux/rwsem.h>
 #include <linux/sort.h>
 #include <linux/of_platform.h>
 #include <linux/rpmsg.h>
@@ -287,7 +288,10 @@ struct fastrpc_invoke_ctx {
 	bool is_work_done;
 	/* process updates poll memory instead of glink response */
 	bool is_polled;
-	/* set once put_work is queued; atomic as it's set from IRQ context */
+	/*
+	 * Clear while the DSP owes an answer, whose reference put_work drops.
+	 * Atomic as it's set from IRQ context.
+	 */
 	atomic_t put_work_scheduled;
 	struct kref refcount;
 	struct list_head node; /* list of ctxs */
@@ -323,6 +327,8 @@ struct fastrpc_channel_ctx {
 	int vmcount;
 	struct qcom_scm_vmperm vmperms[FASTRPC_MAX_VMIDS];
 	struct rpmsg_device *rpdev;
+	/* Held for reading while a message is sent, for writing to clear rpdev */
+	struct rw_semaphore rpdev_sem;
 	struct fastrpc_session_ctx session[FASTRPC_MAX_SESSIONS];
 	spinlock_t lock;
 	struct idr ctx_idr;
@@ -809,6 +815,7 @@ static struct fastrpc_invoke_ctx *fastrpc_context_alloc(
 	ctx->client_id = user->client_id;
 	ctx->cctx = cctx;
 	init_completion(&ctx->work);
+	atomic_set(&ctx->put_work_scheduled, 1);
 	INIT_WORK(&ctx->put_work, fastrpc_context_put_wq);
 
 	spin_lock(&user->lock);
@@ -1381,11 +1388,18 @@ static int fastrpc_invoke_send(struct fastrpc_session_ctx *sctx,
 	msg->sc = ctx->sc;
 	msg->addr = ctx->buf ? ctx->buf->dma_addr : 0;
 	msg->size = roundup(ctx->msg_sz, PAGE_SIZE);
+
+	guard(rwsem_read)(&cctx->rpdev_sem);
+	if (!cctx->rpdev)
+		return -EPIPE;
+
+	/* For the answer; dropped by put_work */
 	fastrpc_context_get(ctx);
+	atomic_set(&ctx->put_work_scheduled, 0);
 
 	ret = rpmsg_send(cctx->rpdev->ept, (void *)msg, sizeof(*msg));
 
-	if (ret)
+	if (ret && !atomic_xchg(&ctx->put_work_scheduled, 1))
 		fastrpc_context_put(ctx);
 
 	return ret;
@@ -2831,6 +2845,22 @@ static void fastrpc_notify_users(struct fastrpc_user *user)
 	spin_unlock(&user->lock);
 }
 
+/*
+ * End all calls that wait for the DSP and let no new one reach it. A call that
+ * is still being set up fails when it tries to send its message.
+ */
+static void fastrpc_channel_stop(struct fastrpc_channel_ctx *cctx)
+{
+	struct fastrpc_user *user;
+
+	guard(rwsem_write)(&cctx->rpdev_sem);
+	guard(spinlock_irqsave)(&cctx->lock);
+
+	cctx->rpdev = NULL;
+	list_for_each_entry(user, &cctx->users, user)
+		fastrpc_notify_users(user);
+}
+
 static int fastrpc_rpmsg_probe(struct rpmsg_device *rpdev)
 {
 	struct device *rdev = &rpdev->dev;
@@ -2840,8 +2870,6 @@ static int fastrpc_rpmsg_probe(struct rpmsg_device *rpdev)
 	bool secure_dsp;
 	unsigned int vmids[FASTRPC_MAX_VMIDS];
 	const struct fastrpc_soc_data *soc_data;
-	struct fastrpc_user *user;
-	unsigned long flags;
 
 	soc_data = device_get_match_data(rdev);
 
@@ -2897,6 +2925,7 @@ static int fastrpc_rpmsg_probe(struct rpmsg_device *rpdev)
 	dma_set_mask_and_coherent(rdev, DMA_BIT_MASK(32));
 	INIT_LIST_HEAD(&data->users);
 	spin_lock_init(&data->lock);
+	init_rwsem(&data->rpdev_sem);
 	idr_init(&data->ctx_idr);
 	data->domain_id = domain_id;
 	data->rpdev = rpdev;
@@ -2947,12 +2976,7 @@ err_notify:
 	 * can hold a cctx reference. Drop only our reference instead of
 	 * freeing the context directly.
 	 */
-	spin_lock_irqsave(&data->lock, flags);
-	data->rpdev = NULL;
-	list_for_each_entry(user, &data->users, user)
-		fastrpc_notify_users(user);
-	spin_unlock_irqrestore(&data->lock, flags);
-
+	fastrpc_channel_stop(data);
 	fastrpc_cb_sessions_invalidate(data);
 	fastrpc_channel_ctx_put(data);
 	return err;
@@ -2965,8 +2989,6 @@ err_free_data:
 static void fastrpc_rpmsg_remove(struct rpmsg_device *rpdev)
 {
 	struct fastrpc_channel_ctx *cctx = dev_get_drvdata(&rpdev->dev);
-	struct fastrpc_user *user;
-	unsigned long flags;
 
 	if (cctx->fdevice)
 		misc_deregister(&cctx->fdevice->miscdev);
@@ -2975,11 +2997,7 @@ static void fastrpc_rpmsg_remove(struct rpmsg_device *rpdev)
 		misc_deregister(&cctx->secure_fdevice->miscdev);
 
 	/* No invocations past this point */
-	spin_lock_irqsave(&cctx->lock, flags);
-	cctx->rpdev = NULL;
-	list_for_each_entry(user, &cctx->users, user)
-		fastrpc_notify_users(user);
-	spin_unlock_irqrestore(&cctx->lock, flags);
+	fastrpc_channel_stop(cctx);
 
 	if (cctx->remote_heap_size && cctx->vmcount) {
 		u64 src_perms = 0;
