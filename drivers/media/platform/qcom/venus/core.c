@@ -225,6 +225,9 @@ static void venus_sys_error_handler(struct work_struct *work)
 			 * forever. Recovering the core needs a rebind or reboot.
 			 */
 			cancel_delayed_work(&core->work);
+			core->ops->core_deinit(core);
+			core->state = CORE_UNINIT;
+			pm_request_idle(core->dev);
 			venus_irq_on(core);
 			clear_bit(0, &core->sys_error);
 			wake_up_all(&core->sys_err_done);
