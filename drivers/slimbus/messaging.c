@@ -85,13 +85,20 @@ EXPORT_SYMBOL_GPL(slim_alloc_txn_tid);
  *
  * @ctrl: Controller handle
  * @txn: transaction whose tid should be freed
+ *
+ * Sets txn->tid to 0, unless the response was faster and has freed the tid.
+ * slim_msg_response() then also gives the runtime-pm vote of the transaction
+ * back, the caller must not do it once more.
  */
 void slim_free_txn_tid(struct slim_controller *ctrl, struct slim_msg_txn *txn)
 {
 	unsigned long flags;
 
 	spin_lock_irqsave(&ctrl->txn_lock, flags);
-	idr_remove(&ctrl->tid_idr, txn->tid);
+	if (idr_find(&ctrl->tid_idr, txn->tid) == txn) {
+		idr_remove(&ctrl->tid_idr, txn->tid);
+		txn->tid = 0;
+	}
 	spin_unlock_irqrestore(&ctrl->txn_lock, flags);
 }
 EXPORT_SYMBOL_GPL(slim_free_txn_tid);
@@ -116,6 +123,9 @@ int slim_do_transfer(struct slim_controller *ctrl, struct slim_msg_txn *txn)
 	int ret;
 	unsigned long time_left;
 
+	/* Initialize tid to invalid value */
+	txn->tid = 0;
+
 	/*
 	 * do not vote for runtime-PM if the transactions are part of clock
 	 * pause sequence
@@ -134,8 +144,7 @@ int slim_do_transfer(struct slim_controller *ctrl, struct slim_msg_txn *txn)
 			goto slim_xfer_err;
 		}
 	}
-	/* Initialize tid to invalid value */
-	txn->tid = 0;
+
 	need_tid = slim_tid_txn(txn->mt, txn->mc);
 
 	if (need_tid) {
@@ -166,10 +175,10 @@ int slim_do_transfer(struct slim_controller *ctrl, struct slim_msg_txn *txn)
 			txn->mt, txn->mc, txn->la, ret);
 
 slim_xfer_err:
-	if (!clk_pause_msg && (txn->tid == 0 || ret)) {
+	if (!clk_pause_msg && txn->tid == 0) {
 		/*
-		 * remove runtime-pm vote if this was TX only, or
-		 * if there was error during this transaction
+		 * remove runtime-pm vote if this was TX only, or if there was
+		 * an error and slim_msg_response() has not removed it already
 		 */
 		pm_runtime_mark_last_busy(ctrl->dev);
 		pm_runtime_put_autosuspend(ctrl->dev);
