@@ -3,9 +3,11 @@
 #ifndef CAMSS_VFE_STATS_PACK_H
 #define CAMSS_VFE_STATS_PACK_H
 
+#include <linux/array_size.h>
 #include <linux/bitops.h>
 #include <linux/compiler_attributes.h>
 #include <linux/math.h>
+#include <linux/media-bus-format.h>
 #include <linux/types.h>
 
 /* Register order: RGN_OFFSET, RGN_NUM, RGN_SIZE; counts and sizes minus one. */
@@ -18,14 +20,51 @@ static inline void vfe_stats_pack_grid(u32 left, u32 top, u32 cols, u32 rows,
 }
 
 /*
- * The stock 3A profile follows the main sensor's picture, 4624x3468 or its
- * 16:9 mode 4624x2604. Recorded with one IFE in both modes. Every BG grid
- * starts at 0,0 and its cell is the picture divided by the grid, rounded down
- * to even.
+ * The stock 3A profile follows the sensor's picture. Recorded in all modes
+ * below, the main sensor's with one IFE. Every BG grid starts at 0,0 and its
+ * cell is the picture divided by the grid, rounded down to even.
  */
 static inline u32 vfe_stats_cell(u32 size, u32 cells)
 {
 	return size / cells & ~1U;
+}
+
+/* What does not follow from the size of the picture, as recorded */
+struct vfe_stock_stats {
+	u16 width, height;
+	u32 mbus_code;
+	u16 hdr_be_high;	/* saturation limit of HDR-BE */
+	/*
+	 * BF and RS. Stock also measures RS with the smaller sensors, but
+	 * nothing uses it, and they have no lens to focus with BF.
+	 */
+	bool af;
+};
+
+static const struct vfe_stock_stats vfe_stock_stats[] __maybe_unused = {
+	/* main, S5KGW1P */
+	{ 4624, 3468, MEDIA_BUS_FMT_SGRBG10_1X10, 0x3f9d, true },
+	{ 4624, 2604, MEDIA_BUS_FMT_SGRBG10_1X10, 0x3f9d, true },
+	/* ultra-wide, S5K3L6 */
+	{ 4000, 3000, MEDIA_BUS_FMT_SGRBG10_1X10, 0x3fff },
+	/* front, IMX616 */
+	{ 3264, 2448, MEDIA_BUS_FMT_SRGGB10_1X10, 0x3fff },
+	/* macro and depth, GC5035 */
+	{ 2576, 1932, MEDIA_BUS_FMT_SGRBG10_1X10, 0x3fff },
+};
+
+static inline const struct vfe_stock_stats *
+vfe_stock_stats_find(u32 width, u32 height, u32 mbus_code)
+{
+	unsigned int i;
+
+	for (i = 0; i < ARRAY_SIZE(vfe_stock_stats); i++)
+		if (vfe_stock_stats[i].width == width &&
+		    vfe_stock_stats[i].height == height &&
+		    vfe_stock_stats[i].mbus_code == mbus_code)
+			return &vfe_stock_stats[i];
+
+	return NULL;
 }
 
 /*
@@ -152,9 +191,9 @@ static inline u32 vfe_stats_rs_rows(u32 pic_height)
  * STATS_CFG of the stock profile: nonuniform BHIST and the shared colour path,
  * and from bit 9 the right shift of a row sum, by the pixels of its region.
  */
-static inline u32 vfe_stats_3a_cfg(u32 pic_height)
+static inline u32 vfe_stats_3a_cfg(u32 pic_width, u32 pic_height)
 {
-	u32 pixels = VFE_RS_REGION_WIDTH * vfe_stats_rs_region_height(pic_height);
+	u32 pixels = pic_width / VFE_RS_COLS * vfe_stats_rs_region_height(pic_height);
 
 	return 0x148 | (fls(pixels) - 4) << 9;
 }

@@ -25,6 +25,46 @@ static void stats_grid_stock(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, val[2], 0x0015001d);
 }
 
+/*
+ * STATS_CFG, the HDR-BE limit and the size words of the 64x48 and 32x24 grids
+ * of the recorded modes. The main and the macro sensor ran on one IFE, the
+ * other two have the same words in both of stock's halves.
+ */
+static void stats_stock_profiles(struct kunit *test)
+{
+	static const struct {
+		u16 width, height;
+		u32 code, cfg, high, size, tl_size;
+	} rec[] = {
+		{ 4624, 3468, MEDIA_BUS_FMT_SGRBG10_1X10, 0xf48, 0x3f9d, 0x00470047, 0x008f008f },
+		{ 4624, 2604, MEDIA_BUS_FMT_SGRBG10_1X10, 0xd48, 0x3f9d, 0x00350047, 0x006b008f },
+		{ 4000, 3000, MEDIA_BUS_FMT_SGRBG10_1X10, 0xd48, 0x3fff, 0x003d003d, 0x007b007b },
+		{ 3264, 2448, MEDIA_BUS_FMT_SRGGB10_1X10, 0xd48, 0x3fff, 0x00310031, 0x00650065 },
+		{ 2576, 1932, MEDIA_BUS_FMT_SGRBG10_1X10, 0xb48, 0x3fff, 0x00270027, 0x004f004f },
+	};
+	const struct vfe_stock_stats *p;
+	unsigned int i;
+	u32 val[3];
+
+	for (i = 0; i < ARRAY_SIZE(rec); i++) {
+		u32 w = rec[i].width, h = rec[i].height;
+
+		p = vfe_stock_stats_find(w, h, rec[i].code);
+		KUNIT_ASSERT_NOT_NULL(test, p);
+		KUNIT_EXPECT_EQ(test, p->hdr_be_high, rec[i].high);
+		KUNIT_EXPECT_EQ(test, p->af, w == 4624);
+		KUNIT_EXPECT_EQ(test, vfe_stats_3a_cfg(w, h), rec[i].cfg);
+		vfe_stats_pack_grid(0, 0, 64, 48, vfe_stats_cell(w, 64),
+				    vfe_stats_cell(h, 48), val);
+		KUNIT_EXPECT_EQ(test, val[2], rec[i].size);
+		vfe_stats_pack_grid(0, 0, 32, 24, vfe_stats_cell(w, 32),
+				    vfe_stats_cell(h, 24), val);
+		KUNIT_EXPECT_EQ(test, val[2], rec[i].tl_size);
+	}
+	KUNIT_EXPECT_NULL(test, vfe_stock_stats_find(4624, 3468, MEDIA_BUS_FMT_SRGGB10_1X10));
+	KUNIT_EXPECT_NULL(test, vfe_stock_stats_find(2000, 1128, MEDIA_BUS_FMT_SGRBG10_1X10));
+}
+
 /* The stock ROI LUT entries of all 25 regions, recorded with one IFE in both modes. */
 static void stats_bf_roi_stock(struct kunit *test)
 {
@@ -91,6 +131,7 @@ static void stats_bf_window(struct kunit *test)
 
 static struct kunit_case stats_pack_cases[] = {
 	KUNIT_CASE(stats_grid_stock),
+	KUNIT_CASE(stats_stock_profiles),
 	KUNIT_CASE(stats_bf_roi_stock),
 	KUNIT_CASE(stats_bf_window),
 	KUNIT_CASE(stats_bf_window_inside),
