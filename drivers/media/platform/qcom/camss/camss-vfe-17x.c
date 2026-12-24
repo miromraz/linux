@@ -61,6 +61,11 @@ static bool vfe170_ds_sizeimage = true;
 module_param_named(titan170_ds_sizeimage, vfe170_ds_sizeimage, bool, 0444);
 MODULE_PARM_DESC(titan170_ds_sizeimage, "DS4/DS16 follow NV12 when sizeimage has room for them (read only)");
 
+/* Tells userspace titan170_3a works with every sensor of the statistics table */
+static bool vfe170_sensors = true;
+module_param_named(titan170_sensors, vfe170_sensors, bool, 0444);
+MODULE_PARM_DESC(titan170_sensors, "titan170_3a has a profile for each A52q sensor (read only)");
+
 static bool vfe170_iq_readback;
 module_param_named(titan170_iq_readback, vfe170_iq_readback, bool, 0444);
 MODULE_PARM_DESC(titan170_iq_readback, "TEMPORARY debug: Trace IQ registers and replay LUTs once before the first PIX frame");
