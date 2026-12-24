@@ -746,6 +746,56 @@ static void pix_params_bf_size(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, config->bf_roi[24], buf->config.bf_roi[24]);
 }
 
+/*
+ * Zoom of the front, ultra-wide and macro cameras: the window of 1.24x (the
+ * narrow angle of the front camera), 2x and the last one before upscaling. No
+ * window, or the whole image, leaves the same registers as before a zoom.
+ */
+static void pix_zoom_cameras(struct kunit *test)
+{
+	static const struct {
+		u32 iw, ih;
+		u16 crop[4];
+		u32 sw, sh, x, y;
+	} t[] = {
+		{ 3264, 2448, { 312, 234, 2640, 1980 }, 1780, 1336, 170, 128 },
+		{ 3264, 2448, { 912, 684, 1440, 1080 }, 3264, 2448, 912, 684 },
+		{ 4000, 3000, { 1000, 750, 2000, 1500 }, 2880, 2160, 720, 540 },
+		{ 4000, 3000, { 1280, 960, 1440, 1080 }, 4000, 3000, 1280, 960 },
+		{ 2576, 1932, { 568, 426, 1440, 1080 }, 2576, 1932, 568, 426 },
+	};
+	static const u16 none[4];
+	struct vfe_device *vfe = pix_test_vfe(test);
+	void *before = kunit_kmalloc(test, SZ_64K, GFP_KERNEL);
+	unsigned int i;
+
+	KUNIT_ASSERT_NOT_NULL(test, before);
+	for (i = 0; i < ARRAY_SIZE(t); i++) {
+		const u16 whole[4] = { 0, 0, t[i].iw, t[i].ih };
+		void *regs = (void __force *)vfe->base;
+		u32 sw, sh, x, y;
+
+		memset(regs, 0, SZ_64K);
+		vfe_pix_window(vfe, t[i].iw, t[i].ih, 1440, 1080, none, true);
+		memcpy(before, regs, SZ_64K);
+		vfe_pix_window(vfe, t[i].iw, t[i].ih, 1440, 1080, whole, true);
+		KUNIT_EXPECT_MEMEQ_MSG(test, regs, before, SZ_64K, "case %u", i);
+
+		KUNIT_EXPECT_TRUE_MSG(test, vfe_pix_place(t[i].iw, t[i].ih, 1440, 1080,
+							  t[i].crop, &sw, &sh, &x, &y),
+				      "case %u", i);
+		KUNIT_EXPECT_EQ_MSG(test, sw, t[i].sw, "case %u", i);
+		KUNIT_EXPECT_EQ_MSG(test, sh, t[i].sh, "case %u", i);
+		KUNIT_EXPECT_EQ_MSG(test, x, t[i].x, "case %u", i);
+		KUNIT_EXPECT_EQ_MSG(test, y, t[i].y, "case %u", i);
+
+		vfe_pix_window(vfe, t[i].iw, t[i].ih, 1440, 1080, t[i].crop, true);
+		KUNIT_EXPECT_MEMNEQ_MSG(test, regs, before, SZ_64K, "case %u", i);
+		vfe_pix_window(vfe, t[i].iw, t[i].ih, 1440, 1080, none, true);
+		KUNIT_EXPECT_MEMEQ_MSG(test, regs, before, SZ_64K, "case %u", i);
+	}
+}
+
 static bool pix_stub_companion(struct vfe_line *line)
 {
 	return line->id == VFE_LINE_RDI1;
@@ -875,6 +925,7 @@ static struct kunit_case pix_direct_cases[] = {
 	KUNIT_CASE(pix_stats_modes),
 	KUNIT_CASE(pix_dma_bounds),
 	KUNIT_CASE(pix_params_bf_size),
+	KUNIT_CASE(pix_zoom_cameras),
 	KUNIT_CASE(pix_late_irq),
 	KUNIT_CASE(pix_companion),
 	KUNIT_CASE(pix_finds_sensor),

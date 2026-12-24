@@ -1242,3 +1242,7 @@ void vfe_params_unregister(struct vfe_line *line)
 	p->registered = false;
 	mutex_destroy(&p->lock);
 }
+
+#if IS_ENABLED(CONFIG_VIDEO_QCOM_CAMSS_IFE_KUNIT_TEST)
+#include "camss-vfe-params-test.c"
+#endif
