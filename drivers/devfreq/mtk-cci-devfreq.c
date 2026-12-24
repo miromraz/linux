@@ -268,10 +268,9 @@ static int mtk_ccifreq_target(struct device *dev, unsigned long *freq,
 	 */
 	if (voltage < inter_voltage || voltage < pre_voltage) {
 		ret = mtk_ccifreq_set_voltage(drv, voltage);
-		if (ret) {
+		/* The rate has changed and the voltage still covers it */
+		if (ret)
 			dev_err(dev, "failed to scale down voltage\n");
-			goto out_unlock;
-		}
 	}
 
 	drv->pre_freq = *freq;
