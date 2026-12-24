@@ -1591,8 +1591,9 @@ bool qcom_jenc_v420_abort(struct jenc_context *ectx)
 		jenc->actx = NULL;
 	spin_unlock_irqrestore(&jenc->hw_lock, flags);
 
-	if (running)
-		jpeg_abort(jenc);
+	/* A core that does not even stop keeps its addresses: reset it */
+	if (running && jpeg_abort(jenc))
+		jpeg_init(jenc);
 
 	return running;
 }
