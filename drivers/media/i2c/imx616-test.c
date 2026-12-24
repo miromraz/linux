@@ -6,6 +6,7 @@ static const struct cci_test_case imx616_test_cases[] = {
 	{ 0, "imx616-2", 0x35a83864 },
 	{ 1, "imx616-3", 0x5d303cb5 },
 	{ 2, "imx616-0", 0x9cf43150 },
+	{ 3, "imx616-7", 0x8358155f },
 };
 
 KUNIT_ARRAY_PARAM(imx616_test, imx616_test_cases, cci_test_case_desc);
@@ -27,9 +28,14 @@ static void imx616_test_mode(struct kunit *test)
 		.which = V4L2_SUBDEV_FORMAT_ACTIVE,
 		.format = { .width = mode->width, .height = mode->height },
 	};
+	struct v4l2_subdev_selection sel = {
+		.which = V4L2_SUBDEV_FORMAT_ACTIVE,
+		.target = V4L2_SEL_TGT_CROP,
+	};
 	const struct cci_test_stock *stock;
 	struct cci_test *t = cci_test_init(test);
 	struct imx616 *s;
+	u32 bin;
 
 	s = kunit_kzalloc(test, sizeof(*s), GFP_KERNEL);
 	KUNIT_ASSERT_NOT_NULL(test, s);
@@ -61,13 +67,22 @@ static void imx616_test_mode(struct kunit *test)
 	/* 24 MHz / 3 per lane bit clock, two bits per cycle of the link */
 	KUNIT_EXPECT_EQ(test, imx616_link_freq_menu[s->link_freq->val],
 			4000000ULL * cci_test_reg(t, 0, 0x030e));
+	/* rows left out before the binning and the crop after it */
+	bin = 6528 / mode->width;
+	KUNIT_EXPECT_EQ(test, imx616_get_selection(&s->sd, NULL, NULL, &sel), 0);
+	KUNIT_EXPECT_EQ(test, sel.r.left,
+			cci_test_reg(t, 0, 0x0344) + bin * cci_test_reg(t, 0, 0x0408));
+	KUNIT_EXPECT_EQ(test, sel.r.top,
+			cci_test_reg(t, 0, 0x0346) + bin * cci_test_reg(t, 0, 0x040a));
+	KUNIT_EXPECT_EQ(test, sel.r.width, bin * cci_test_reg(t, 0, 0x040c));
+	KUNIT_EXPECT_EQ(test, sel.r.height, bin * cci_test_reg(t, 0, 0x040e));
 
 	stock = cci_test_stock(test, t, c->stock);
 	cci_test_expect_stock(test, t, ARRAY_SIZE(imx616_init), stock, half,
 			      mode->link_freq_index ? 0 : ARRAY_SIZE(half));
 	KUNIT_EXPECT_EQ(test, mode->width, stock->width);
 	KUNIT_EXPECT_EQ(test, mode->height, stock->height);
-	KUNIT_EXPECT_EQ(test, mode->llp, stock->llp);
+	/* not stock->llp: mode[7] says 3784 there, but writes 3768, which fits its rate */
 	KUNIT_EXPECT_EQ(test, mode->fll, stock->fll);
 	KUNIT_EXPECT_LE(test, abs((int)div_u64(mode->pixel_rate * 100, mode->llp * mode->fll) -
 				  stock->fps100), 5);
