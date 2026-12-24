@@ -28,6 +28,8 @@
 #define LC898123F40_REG_CAL_ID		CCI_REG32(0x8004)
 #define LC898123F40_REG_OIS_ENABLE	CCI_REG32(0xf012)
 #define LC898123F40_REG_SSC_ENABLE	CCI_REG32(0xf01c)
+/* Shift of the lens while stabilising: X in bits 31-16, Y in 15-0, signed */
+#define LC898123F40_REG_SHIFT		CCI_REG32(0xe00c)
 #define LC898123F40_REG_STATUS		0xf100
 
 /* Zero once the firmware has booted and after each command completes. */
@@ -103,6 +105,13 @@ static int lc898123f40_command(struct lc898123f40 *lc898123f40, u32 reg,
 	return cci_write(lc898123f40->regmap, reg, val, NULL);
 }
 
+/*
+ * At its zero point the lens needs no force, and one push then starts a 57 Hz
+ * swing of about a pixel in the centring servo that does not end. Held 118
+ * counts (0.8 pixel) beside it, the lens stays quiet.
+ */
+#define LC898123F40_REST_SHIFT		118
+
 static int lc898123f40_set_ois(struct lc898123f40 *lc898123f40, bool enable)
 {
 	int ret;
@@ -112,8 +121,13 @@ static int lc898123f40_set_ois(struct lc898123f40 *lc898123f40, bool enable)
 	if (ret)
 		return ret;
 
-	return lc898123f40_command(lc898123f40, LC898123F40_REG_SSC_ENABLE,
-				   enable);
+	ret = lc898123f40_command(lc898123f40, LC898123F40_REG_SSC_ENABLE,
+				  enable);
+	if (ret || !enable)
+		return ret;
+
+	return lc898123f40_command(lc898123f40, LC898123F40_REG_SHIFT,
+				   LC898123F40_REST_SHIFT);
 }
 
 static int lc898123f40_power_on(struct lc898123f40 *lc898123f40)
