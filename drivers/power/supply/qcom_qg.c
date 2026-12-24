@@ -4,9 +4,11 @@
  */
 
 #include <linux/cleanup.h>
+#include <linux/devm-helpers.h>
 #include <linux/iio/consumer.h>
 #include <linux/init.h>
 #include <linux/kernel.h>
+#include <linux/ktime.h>
 #include <linux/module.h>
 #include <linux/mutex.h>
 #include <linux/nvmem-consumer.h>
@@ -15,22 +17,45 @@
 #include <linux/platform_device.h>
 #include <linux/power_supply.h>
 #include <linux/regmap.h>
+#include <linux/workqueue.h>
 
 /* BATT offsets */
 #define QG_PERPH_SUBTYPE_REG		0x05
 #define  QG_SUBTYPE_10A			0x04
 #define QG_DATA_CTL2_REG		0x42
 #define  QG_BURST_AVG_HOLD_FOR_READ	BIT(0)
+#define QG_S7_PON_OCV_V_DATA0_REG	0x70 /* 2-byte 0x70-0x71 */
+#define QG_S7_PON_OCV_I_DATA0_REG	0x72 /* 2-byte 0x72-0x73 */
 #define QG_S2_NORMAL_AVG_V_DATA0_REG	0x80 /* 2-byte 0x80-0x81 */
 #define QG_S2_NORMAL_AVG_I_DATA0_REG	0x82 /* 2-byte 0x82-0x83 */
+#define QG_V_FIFO0_DATA0_REG		0x90 /* 8 times 2 bytes */
+#define QG_I_FIFO0_DATA0_REG		0xa0 /* 8 times 2 bytes */
+#define  QG_FIFO_LENGTH			8
 #define QG_LAST_ADC_V_DATA0_REG		0xc0 /* 2-byte 0xc0-0xc1 */
 #define QG_LAST_BURST_AVG_I_DATA0_REG	0xc6 /* 2-byte 0xc6-0xc7 */
+
+/* A result that has not been measured yet */
+#define QG_NO_DATA			0x8000
 
 #define QG_I_LSB_5A_NA			152588
 #define QG_I_LSB_10A_NA			305176
 
+/* The S2 averages cover 256 samples, 300 ms apart */
+#define QG_S2_WINDOW_MS			(256 * 300)
+#define QG_UPDATE_MS			30000
+
+/*
+ * The average of the open circuit voltage over QG_OCV_AVG_MS corrects the
+ * counted charge. The larger the current, the less that voltage is known: at
+ * QG_OCV_HALF_MA a reading counts half.
+ */
+#define QG_OCV_HALF_MA			150
+#define QG_OCV_AVG_MS			(20 * 60 * 1000)
+
+/* Charge in parts per million of the cell's capacity */
+#define QG_PPM_PER_PERCENT		10000
+
 /* SRAM offsets */
-#define QG_SDAM_OCV_OFFSET		0x4c /* 4-byte 0x4c-0x4f */
 #define QG_SDAM_LEARNED_CAPACITY_OFFSET	0x68 /* 2-byte 0x68-0x69 */
 
 struct qcom_qg_chip {
@@ -48,6 +73,16 @@ struct qcom_qg_chip {
 
 	struct power_supply *batt_psy;
 	struct power_supply_battery_info *batt_info;
+
+	/* Protects the state of the charge */
+	struct mutex charge_lock;
+	struct delayed_work charge_work;
+	int charge_ppm;
+	unsigned int ocv_ms;
+	int ocv_uv;
+	ktime_t updated;
+	bool valid;
+	int capacity;
 };
 
 static int qcom_qg_get_current(struct qcom_qg_chip *chip, u8 offset, int *val)
@@ -63,6 +98,9 @@ static int qcom_qg_get_current(struct qcom_qg_chip *chip, u8 offset, int *val)
 	}
 
 	temp = (s16)(readval[1] << 8 | readval[0]);
+	if ((u16)temp == QG_NO_DATA)
+		return -ENODATA;
+
 	*val = div_s64((s64)temp * chip->current_lsb_na, 1000);
 
 	/*
@@ -104,60 +142,234 @@ static int qcom_qg_get_voltage(struct qcom_qg_chip *chip, u8 offset, int *val)
 	}
 
 	temp = readval[1] << 8 | readval[0];
+	if (!temp || temp == QG_NO_DATA)
+		return -ENODATA;
+
 	*val = div_u64((u64)temp * 194637, 1000);
 
 	return 0;
 }
 
-/*
- * Look the open circuit voltage up in the battery's table and scale the result
- * so that 0 is the minimum design voltage and 100 the voltage the charger stops
- * at. Without a table assume that the capacity is linear in the voltage.
- */
-static int qcom_qg_get_capacity(struct qcom_qg_chip *chip, int *val)
+/* Without a table assume that the capacity is linear in the voltage */
+static int qcom_qg_ocv_to_ppm(struct qcom_qg_chip *chip, int ocv, int temp)
 {
 	struct power_supply_battery_info *info = chip->batt_info;
-	int ret, ocv, current_ua, temp, soc, empty, full;
-	int voltage_min = info->voltage_min_design_uv;
-	int voltage_max = info->constant_charge_voltage_max_uv > 0 ?
-			  info->constant_charge_voltage_max_uv :
-			  info->voltage_max_design_uv;
+	int min = info->voltage_min_design_uv;
+	int max = info->voltage_max_design_uv;
 
-	ret = qcom_qg_get_voltage(chip, QG_S2_NORMAL_AVG_V_DATA0_REG, &ocv);
+	if (info->ocv_table[0])
+		return power_supply_batinfo_ocv2cap(info, ocv, temp) *
+		       QG_PPM_PER_PERCENT;
+
+	if (max <= min)
+		return -EINVAL;
+
+	return clamp(div_s64((s64)(ocv - min) * 100 * QG_PPM_PER_PERCENT,
+			     max - min), 0, 100 * QG_PPM_PER_PERCENT);
+}
+
+/* An averaged voltage without the drop over the internal resistance */
+static int qcom_qg_get_ocv(struct qcom_qg_chip *chip, u8 v_reg, u8 i_reg,
+			   int *ocv, int *current_ua)
+{
+	struct power_supply_battery_info *info = chip->batt_info;
+	int ret;
+
+	ret = qcom_qg_get_voltage(chip, v_reg, ocv);
 	if (ret)
 		return ret;
 
-	if (info->factory_internal_resistance_uohm > 0) {
-		ret = qcom_qg_get_current(chip, QG_S2_NORMAL_AVG_I_DATA0_REG,
-					  &current_ua);
-		if (ret)
-			return ret;
+	ret = qcom_qg_get_current(chip, i_reg, current_ua);
+	if (ret)
+		return ret;
 
-		ocv -= div_s64((s64)current_ua *
-			       info->factory_internal_resistance_uohm, 1000000);
+	if (info->factory_internal_resistance_uohm > 0)
+		*ocv -= div_s64((s64)*current_ua *
+				info->factory_internal_resistance_uohm, 1000000);
+
+	return 0;
+}
+
+/* Move the charge towards what an open circuit voltage seen for ms tells */
+static void qcom_qg_correct_charge(struct qcom_qg_chip *chip, int ocv, int temp,
+				   int current_ua, unsigned int ms)
+{
+	unsigned int ma = abs(current_ua) / 1000;
+
+	chip->ocv_uv = ocv;
+
+	ms = div_u64((u64)ms * QG_OCV_HALF_MA * QG_OCV_HALF_MA,
+		     QG_OCV_HALF_MA * QG_OCV_HALF_MA + ma * ma);
+	if (!ms)
+		return;
+
+	chip->ocv_ms = min(chip->ocv_ms + ms, QG_OCV_AVG_MS);
+	chip->charge_ppm +=
+		div_s64((s64)(qcom_qg_ocv_to_ppm(chip, ocv, temp) -
+			      chip->charge_ppm) * ms, chip->ocv_ms);
+}
+
+/*
+ * The averages start again with every reboot. Until the first one is there
+ * only two values exist: what the PMIC measured when it started, and the last
+ * average before, which can be old or of a heavy load. A voltage that is too
+ * low would make user space switch the phone off, so take the higher one.
+ */
+static int qcom_qg_start_charge(struct qcom_qg_chip *chip, int temp)
+{
+	int i, ocv, current_ua, best_ua = 0, best = 0;
+
+	for (i = 0; i < QG_FIFO_LENGTH; i++)
+		if (!qcom_qg_get_ocv(chip, QG_V_FIFO0_DATA0_REG + 2 * i,
+				     QG_I_FIFO0_DATA0_REG + 2 * i,
+				     &ocv, &current_ua))
+			qcom_qg_correct_charge(chip, ocv, temp, current_ua,
+					       QG_S2_WINDOW_MS);
+	if (chip->ocv_ms)
+		return 0;
+
+	if (!qcom_qg_get_ocv(chip, QG_S7_PON_OCV_V_DATA0_REG,
+			     QG_S7_PON_OCV_I_DATA0_REG, &ocv, &current_ua)) {
+		best = ocv;
+		best_ua = current_ua;
 	}
 
-	soc = ocv;
-	empty = voltage_min;
-	full = voltage_max;
-
-	if (info->ocv_table[0]) {
-		ret = iio_read_channel_processed(chip->batt_therm_chan, &temp);
-		if (ret < 0)
-			return ret;
-		temp /= 1000;
-
-		soc = power_supply_batinfo_ocv2cap(info, ocv, temp);
-		empty = power_supply_batinfo_ocv2cap(info, voltage_min, temp);
-		full = power_supply_batinfo_ocv2cap(info, voltage_max, temp);
+	if (!qcom_qg_get_ocv(chip, QG_S2_NORMAL_AVG_V_DATA0_REG,
+			     QG_S2_NORMAL_AVG_I_DATA0_REG, &ocv, &current_ua) &&
+	    ocv > best) {
+		best = ocv;
+		best_ua = current_ua;
 	}
 
+	if (!best)
+		return -ENODATA;
+
+	qcom_qg_correct_charge(chip, best, temp, best_ua, QG_S2_WINDOW_MS);
+
+	return 0;
+}
+
+/*
+ * Count the charge that flows and correct it slowly with the open circuit
+ * voltage. The voltage alone is not enough: a load lowers it for minutes, and
+ * the curve is so flat that 10 mV are a few percent.
+ */
+static int qcom_qg_update_charge(struct qcom_qg_chip *chip)
+{
+	struct power_supply_battery_info *info = chip->batt_info;
+	int voltage_max = info->constant_charge_voltage_max_uv > 0 ?
+			  info->constant_charge_voltage_max_uv :
+			  info->voltage_max_design_uv;
+	int ret, voltage, ocv, current_ua, temp, empty, full;
+	ktime_t now = ktime_get_boottime();
+	unsigned int ms;
+
+	lockdep_assert_held(&chip->charge_lock);
+
+	ret = iio_read_channel_processed(chip->batt_therm_chan, &temp);
+	if (ret < 0)
+		return ret;
+	temp /= 1000;
+
+	empty = qcom_qg_ocv_to_ppm(chip, info->voltage_min_design_uv, temp);
+	full = qcom_qg_ocv_to_ppm(chip, voltage_max, temp);
 	if (full <= empty)
 		return -EINVAL;
 
-	*val = clamp(div_s64((s64)(soc - empty) * 100, full - empty), 0, 100);
+	if (!chip->ocv_ms) {
+		ret = qcom_qg_start_charge(chip, temp);
+		if (ret)
+			return ret;
+		chip->updated = now;
+	}
+
+	/* Without a first entry the average is still from before the reboot */
+	ret = qcom_qg_get_ocv(chip, QG_V_FIFO0_DATA0_REG, QG_I_FIFO0_DATA0_REG,
+			      &ocv, &current_ua);
+	if (!ret)
+		ret = qcom_qg_get_ocv(chip, QG_S2_NORMAL_AVG_V_DATA0_REG,
+				      QG_S2_NORMAL_AVG_I_DATA0_REG,
+				      &ocv, &current_ua);
+	if (!ret)
+		ret = qcom_qg_get_voltage(chip, QG_S2_NORMAL_AVG_V_DATA0_REG,
+					  &voltage);
+	if (ret && ret != -ENODATA)
+		return ret;
+
+	if (!ret) {
+		ms = clamp(ktime_ms_delta(now, chip->updated), 0, QG_OCV_AVG_MS);
+		chip->updated = now;
+
+		/*
+		 * After a system sleep the last average says nothing about it.
+		 * After a long one start again, the battery may have charged.
+		 */
+		if (ms >= QG_OCV_AVG_MS / 2)
+			chip->ocv_ms = 0;
+		else if (ms <= 2 * QG_S2_WINDOW_MS && info->charge_full_design_uah > 0)
+			chip->charge_ppm +=
+				div64_s64((s64)current_ua * ms * 10,
+					  36LL * info->charge_full_design_uah);
+
+		qcom_qg_correct_charge(chip, ocv, temp, current_ua, ms);
+
+		/* Whatever was counted, at its minimum voltage it is empty */
+		if (voltage <= info->voltage_min_design_uv)
+			chip->charge_ppm = empty;
+	}
+
+	chip->charge_ppm = clamp(chip->charge_ppm, 0, 100 * QG_PPM_PER_PERCENT);
+
+	/*
+	 * 0 is the minimum design voltage and 100 the voltage the charger
+	 * stops at.
+	 */
+	chip->capacity = clamp(div_s64((s64)(chip->charge_ppm - empty) * 100,
+				       full - empty), 0, 100);
+	chip->valid = true;
 
 	return 0;
+}
+
+/* The worker alone moves the charge, a reader only starts it */
+static int qcom_qg_get_charge(struct qcom_qg_chip *chip, int *capacity, int *ocv)
+{
+	int ret;
+
+	guard(mutex)(&chip->charge_lock);
+
+	if (!chip->valid) {
+		ret = qcom_qg_update_charge(chip);
+		if (ret)
+			return ret;
+	}
+
+	*capacity = chip->capacity;
+	*ocv = chip->ocv_uv;
+
+	return 0;
+}
+
+static void qcom_qg_charge_work(struct work_struct *work)
+{
+	struct qcom_qg_chip *chip = container_of(work, struct qcom_qg_chip,
+						 charge_work.work);
+	int ret, old, new;
+
+	scoped_guard(mutex, &chip->charge_lock) {
+		old = chip->capacity;
+		ret = qcom_qg_update_charge(chip);
+		new = chip->capacity;
+	}
+
+	if (ret)
+		dev_err_ratelimited(chip->dev, "Failed to update the charge: %d\n",
+				    ret);
+	else if (new != old)
+		power_supply_changed(chip->batt_psy);
+
+	queue_delayed_work(system_freezable_power_efficient_wq,
+			   &chip->charge_work, msecs_to_jiffies(QG_UPDATE_MS));
 }
 
 static enum power_supply_property qcom_qg_props[] = {
@@ -181,12 +393,10 @@ static int qcom_qg_get_property(struct power_supply *psy,
 				union power_supply_propval *val)
 {
 	struct qcom_qg_chip *chip = power_supply_get_drvdata(psy);
-	int ret;
+	int ret, capacity, ocv;
 
 	switch (psp) {
-	case POWER_SUPPLY_PROP_STATUS: {
-		int capacity;
-
+	case POWER_SUPPLY_PROP_STATUS:
 		/* The charger knows best, it also sees the end of the charge */
 		if (!power_supply_get_property_from_supplier(psy, psp, val))
 			break;
@@ -199,7 +409,7 @@ static int qcom_qg_get_property(struct power_supply *psy,
 		 * and does not defer its low-battery shutdown.
 		 */
 		if (power_supply_am_i_supplied(psy) > 0) {
-			ret = qcom_qg_get_capacity(chip, &capacity);
+			ret = qcom_qg_get_charge(chip, &capacity, &ocv);
 			val->intval = (!ret && capacity == 100) ?
 				POWER_SUPPLY_STATUS_FULL :
 				POWER_SUPPLY_STATUS_CHARGING;
@@ -207,7 +417,6 @@ static int qcom_qg_get_property(struct power_supply *psy,
 			val->intval = POWER_SUPPLY_STATUS_DISCHARGING;
 		}
 		break;
-	}
 	case POWER_SUPPLY_PROP_TECHNOLOGY:
 		val->intval = POWER_SUPPLY_TECHNOLOGY_LION;
 		break;
@@ -230,8 +439,8 @@ static int qcom_qg_get_property(struct power_supply *psy,
 			return ret;
 		break;
 	case POWER_SUPPLY_PROP_VOLTAGE_OCV:
-		ret = nvmem_device_read(chip->sdam, QG_SDAM_OCV_OFFSET, 4, &val->intval);
-		if (ret < 0)
+		ret = qcom_qg_get_charge(chip, &capacity, &val->intval);
+		if (ret)
 			return ret;
 		break;
 	case POWER_SUPPLY_PROP_CURRENT_NOW:
@@ -249,14 +458,18 @@ static int qcom_qg_get_property(struct power_supply *psy,
 		val->intval = chip->batt_info->charge_full_design_uah;
 		break;
 	case POWER_SUPPLY_PROP_CHARGE_FULL:
+		val->intval = 0;
 		ret = nvmem_device_read(chip->sdam,
 				QG_SDAM_LEARNED_CAPACITY_OFFSET, 2, &val->intval);
 		if (ret < 0)
 			return ret;
 		val->intval *= 1000; /* mAh to uAh */
+		/* Nothing learned, or the memory lost its supply */
+		if (!val->intval || val->intval == U16_MAX * 1000)
+			val->intval = chip->batt_info->charge_full_design_uah;
 		break;
 	case POWER_SUPPLY_PROP_CAPACITY:
-		ret = qcom_qg_get_capacity(chip, &val->intval);
+		ret = qcom_qg_get_charge(chip, &val->intval, &ocv);
 		if (ret)
 			return ret;
 		break;
@@ -336,6 +549,10 @@ static int qcom_qg_probe(struct platform_device *pdev)
 	if (ret)
 		return ret;
 
+	ret = devm_mutex_init(chip->dev, &chip->charge_lock);
+	if (ret)
+		return ret;
+
 	/* ADC for thermal channel */
 	chip->batt_therm_chan = devm_iio_channel_get(chip->dev, "batt-therm");
 	if (IS_ERR(chip->batt_therm_chan))
@@ -357,6 +574,14 @@ static int qcom_qg_probe(struct platform_device *pdev)
 	if (IS_ERR(chip->batt_psy))
 		return dev_err_probe(chip->dev, PTR_ERR(chip->batt_psy),
 				     "Failed to register power supply\n");
+
+	ret = devm_delayed_work_autocancel(chip->dev, &chip->charge_work,
+					   qcom_qg_charge_work);
+	if (ret)
+		return ret;
+
+	queue_delayed_work(system_freezable_power_efficient_wq,
+			   &chip->charge_work, 0);
 
 	platform_set_drvdata(pdev, chip);
 
