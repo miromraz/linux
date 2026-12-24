@@ -3,6 +3,7 @@
  * Copyright (c) 2012-2016, The Linux Foundation. All rights reserved.
  * Copyright (C) 2017 Linaro Ltd.
  */
+#include <kunit/static_stub.h>
 #include <linux/init.h>
 #include <linux/interconnect.h>
 #include <linux/io.h>
@@ -39,6 +40,8 @@ static void venus_coredump(struct venus_core *core)
 	size_t mem_size;
 	void *mem_va;
 	void *data;
+
+	KUNIT_STATIC_STUB_REDIRECT(venus_coredump, core);
 
 	dev = core->dev;
 	mem_phys = core->fw.mem_phys;
@@ -1436,3 +1439,7 @@ module_platform_driver(qcom_venus_driver);
 
 MODULE_DESCRIPTION("Qualcomm Venus video encoder and decoder driver");
 MODULE_LICENSE("GPL v2");
+
+#if IS_ENABLED(CONFIG_VIDEO_QCOM_VENUS_KUNIT_TEST)
+#include "core-test.c"
+#endif
