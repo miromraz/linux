@@ -3,6 +3,7 @@
  * Copyright (c) 2018-2021, The Linux Foundation. All rights reserved.
  */
 
+#include <linux/clk.h>
 #include <linux/clk-provider.h>
 #include <linux/err.h>
 #include <linux/kernel.h>
@@ -1119,6 +1120,13 @@ static int clk_rpmh_probe(struct platform_device *pdev)
 			dev_err(&pdev->dev, "failed to register %s\n", name);
 			return ret;
 		}
+	}
+
+	/* Hold the crystal in the sleep set too, see rpmh_deep_sleep */
+	if (!rpmh_deep_sleep) {
+		ret = clk_prepare_enable(hw_clks[RPMH_CXO_CLK]->clk);
+		if (ret)
+			return ret;
 	}
 
 	/* typecast to silence compiler warning */

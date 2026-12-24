@@ -1005,6 +1005,7 @@ static int rpmhpd_aggregate_corner(struct rpmhpd *pd, unsigned int corner)
 	unsigned int this_active_corner = 0, this_sleep_corner = 0;
 	unsigned int peer_active_corner = 0, peer_sleep_corner = 0;
 	unsigned int peer_enabled_corner;
+	unsigned int min_corner = 0;
 
 	if (pd->state_synced || pd == &gfx || pd == &gmxc) {
 		to_active_sleep(pd, corner, &this_active_corner, &this_sleep_corner);
@@ -1020,7 +1021,11 @@ static int rpmhpd_aggregate_corner(struct rpmhpd *pd, unsigned int corner)
 				&peer_sleep_corner);
 	}
 
-	active_corner = max(this_active_corner, peer_active_corner);
+	/* CX and MX, the only domains with a peer here, see rpmh_deep_sleep */
+	if (peer && !rpmh_deep_sleep)
+		min_corner = pd->enable_corner;
+
+	active_corner = max3(this_active_corner, peer_active_corner, min_corner);
 
 	ret = rpmhpd_send_corner(pd, RPMH_ACTIVE_ONLY_STATE, active_corner,
 				 active_corner > pd->active_corner);
@@ -1037,7 +1042,7 @@ static int rpmhpd_aggregate_corner(struct rpmhpd *pd, unsigned int corner)
 		if (ret)
 			return ret;
 
-		sleep_corner = max(this_sleep_corner, peer_sleep_corner);
+		sleep_corner = max3(this_sleep_corner, peer_sleep_corner, min_corner);
 
 		return rpmhpd_send_corner(pd, RPMH_SLEEP_STATE, sleep_corner,
 					  false);
