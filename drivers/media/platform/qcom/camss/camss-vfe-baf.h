@@ -27,6 +27,7 @@ struct vfe_device;
 
 extern bool vfe170_baf;
 extern bool vfe170_baf_live;
+extern bool vfe170_baf_window;
 int vfe_baf_parse(struct vfe_baf_config *config,
 		  const struct camss_params_baf *input);
 int vfe_baf_check(const struct vfe_baf_config *config, u32 width, u32 height);
