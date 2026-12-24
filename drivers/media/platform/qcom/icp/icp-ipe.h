@@ -60,9 +60,11 @@ struct icp_ipe_config {
 	/*
 	 * Non-NULL: the stock preview/video topology, in the size of the template:
 	 * DS4 and DS16 inputs, ANR and TF over three levels, ICA2, UBWC TP10
-	 * reference pyramid. tf_enable is true.
+	 * reference pyramid. tf_enable is true. The variants of the template
+	 * differ only in the settings their stripes were made for.
 	 */
 	const struct icp_ipe_video *video;
+	unsigned int num_video;
 };
 
 /*
@@ -126,11 +128,13 @@ static inline size_t icp_ipe_video_packed(const struct icp_ipe_video_layout *lay
  * certain settings, and the firmware hangs if a frame has others: word lists
  * them, as words of the IQ settings. Unused entries repeat word 0, the width.
  * The radial geometry of the noise and temporal filters follows the gain, so the
- * driver puts it in: column is where a stripe starts them.
+ * driver puts it in: column is where a stripe starts them. Stock changes some of
+ * the listed words with the gain: the file then has one template for each set.
  */
 #define ICP_IPE_VIDEO_MAGIC		0x33565049	/* "IPV3" */
 #define ICP_IPE_VIDEO_STRIPES		23	/* 4032x2272 */
 #define ICP_IPE_VIDEO_WORDS		96
+#define ICP_IPE_VIDEO_VARIANTS		8
 #define ICP_IPE_VIDEO_STRIPE_BYTES	(ICP_IPE_STILL_STRIPE_HEADER + \
 	ICP_IPE_VIDEO_STRIPES * ICP_IPE_STILL_STRIPE_SIZE)
 struct icp_ipe_video {
