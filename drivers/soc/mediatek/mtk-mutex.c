@@ -3,6 +3,7 @@
  * Copyright (c) 2015 MediaTek Inc.
  */
 
+#include <linux/atomic.h>
 #include <linux/clk.h>
 #include <linux/iopoll.h>
 #include <linux/module.h>
@@ -366,7 +367,7 @@
 
 struct mtk_mutex {
 	u8 id;
-	bool claimed;
+	atomic_t claimed;
 	bool initialized;
 };
 
@@ -939,8 +940,7 @@ struct mtk_mutex *mtk_mutex_get(struct device *dev)
 	int i;
 
 	for (i = 0; i < MTK_MUTEX_MAX_HANDLES; i++)
-		if (!mtx->mutex[i].claimed) {
-			mtx->mutex[i].claimed = true;
+		if (!atomic_cmpxchg_acquire(&mtx->mutex[i].claimed, 0, 1)) {
 			mtx->mutex[i].initialized = false;
 			return &mtx->mutex[i];
 		}
@@ -968,7 +968,7 @@ void mtk_mutex_put(struct mtk_mutex *mutex)
 
 	WARN_ON(&mtx->mutex[mutex->id] != mutex);
 
-	mutex->claimed = false;
+	atomic_set_release(&mutex->claimed, 0);
 }
 EXPORT_SYMBOL_GPL(mtk_mutex_put);
 
