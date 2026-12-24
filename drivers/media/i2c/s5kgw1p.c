@@ -111,7 +111,7 @@ static const struct s5kgw1p_mode s5kgw1p_modes[] = {
 		.num_regs = ARRAY_SIZE(s5kgw1p_mode_fast_regs),
 		.fast_1g = true,
 		/* x 0x0280..0x21bf, y 0x04c0..0x165f, relative to mode[1] */
-		.crop = { 312, 608, 4000, 2256 },
+		.crop = { 312, 606, 4000, 2256 },
 	},
 	{	/* vendor mode[5]: 2x2 binned 16:9 crop, 30.01 fps */
 		.width = 4624, .height = 2604, .llp = 13696, .fll = 3504,
