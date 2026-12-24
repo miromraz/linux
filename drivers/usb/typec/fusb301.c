@@ -465,6 +465,9 @@ static int fusb301_update_status(struct fusb301 *fusb)
 	if (state == fusb->last_state)
 		return 0;
 
+	/* A partial update can change the partner even if VBUS fails. */
+	fusb->last_state = UINT_MAX;
+
 	if (!(status & FUSB301_STATUS_ATTACH)) {
 		vbus_ret = fusb301_vbus_set(fusb, false);
 		fusb301_unregister_partner(fusb);
@@ -477,7 +480,7 @@ static int fusb301_update_status(struct fusb301 *fusb)
 		typec_set_pwr_role(fusb->port, pwr_role);
 		typec_set_vconn_role(fusb->port, pwr_role);
 		typec_set_pwr_opmode(fusb->port, fusb->pwr_opmode);
-		typec_set_orientation(fusb->port, TYPEC_ORIENTATION_NONE);
+		ret = typec_set_orientation(fusb->port, TYPEC_ORIENTATION_NONE);
 		goto out;
 	}
 
@@ -500,7 +503,7 @@ static int fusb301_update_status(struct fusb301 *fusb)
 		vbus_on = false;
 	vbus_ret = vbus_on ? 0 : fusb301_vbus_set(fusb, false);
 
-	if (partner_type != fusb->partner_type) {
+	if (!fusb->partner || partner_type != fusb->partner_type) {
 		fusb301_unregister_partner(fusb);
 		fusb->partner = typec_register_partner(fusb->port, &desc);
 		if (IS_ERR(fusb->partner)) {
@@ -533,11 +536,11 @@ static int fusb301_update_status(struct fusb301 *fusb)
 	/* Set the USB role first. The orientation switch can sample VBUS. */
 	if (vbus_on)
 		vbus_ret = fusb301_vbus_set(fusb, true);
-	typec_set_orientation(fusb->port, fusb301_orientation(status));
+	ret = typec_set_orientation(fusb->port, fusb301_orientation(status));
 
 out:
-	/* a VBUS supply that failed to switch gets another try */
-	if (!vbus_ret)
+	/* Retry failed VBUS and mux changes on the next update. */
+	if (!vbus_ret && !ret)
 		fusb->last_state = state;
 
 	return 0;
