@@ -314,6 +314,7 @@ config SND_SOC_ALL_CODECS
 	imply SND_SOC_LPASS_MACRO_COMMON
 	imply SND_SOC_LPASS_RX_MACRO
 	imply SND_SOC_LPASS_TX_MACRO
+	imply SND_SOC_WCN3990
 	imply SND_SOC_WM0010
 	imply SND_SOC_WM1250_EV1
 	imply SND_SOC_WM2000
@@ -2572,6 +2573,17 @@ config SND_SOC_WCD9378_SDCA
 	  without ACPI/DisCo tables. It provides the static SDCA topology
 	  and SoundWire data port properties transcribed from the factory
 	  ACPI tables.
+
+config SND_SOC_WCN3990
+	tristate "Qualcomm WCN3990 Bluetooth voice"
+	depends on SLIMBUS
+	help
+	  The WCN3990 Bluetooth controller carries the audio of voice links
+	  over SLIMbus. Say Y or M here for hands-free audio on boards that
+	  wire it to the audio DSP, for example with SM7150.
+
+	  To compile this driver as a module, choose M here: the module will
+	  be called snd-soc-wcn3990.
 
 config SND_SOC_WM0010
 	tristate
