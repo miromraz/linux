@@ -162,6 +162,7 @@ static void icp_ipe_job_test_layout(struct kunit *test)
 		{ 128, 96, 128 }, { 1920, 1080, 1920 }, { 2016, 1136, 2016 },
 		{ 2016, 1512, 2048 }, { 3264, 2448, 3264 }, { 4032, 3024, 4032 },
 		{ 1280, 960, 1280 }, { 1440, 1080, 1440 }, { 4624, 3468, 4640 },
+		{ 3840, 2160, 3840 }, { 4032, 2272, 4032 },
 	};
 	struct icp_ipe_requirements requirements = {};
 	struct icp_ipe_job_sizes sizes;
