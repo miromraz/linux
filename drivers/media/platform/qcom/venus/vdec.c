@@ -1476,9 +1476,21 @@ static void vdec_flush_requeue(struct vb2_queue *q)
 	}
 }
 
+/* Trial only: CAPTURE stops in a drain without the flush, as before; counts down to 0 */
+static unsigned int test_no_flush;
+module_param(test_no_flush, uint, 0600);
+
 static int vdec_stop_capture(struct venus_inst *inst)
 {
 	int ret = 0;
+
+	if (inst->codec_state == VENUS_DEC_STATE_DRAIN && test_no_flush) {
+		test_no_flush--;
+		inst->codec_state = VENUS_DEC_STATE_STOPPED;
+		inst->drain_active = false;
+		vdec_cancel_dst_buffers(inst);
+		return 0;
+	}
 
 	switch (inst->codec_state) {
 	case VENUS_DEC_STATE_DECODING:
