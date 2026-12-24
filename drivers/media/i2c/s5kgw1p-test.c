@@ -8,6 +8,7 @@ static const struct cci_test_case s5kgw1p_test_cases[] = {
 	{ 2, "s5kgw1p-5", 0xb1a45c18 },
 	{ 3, "s5kgw1p-4", 0x68e8b757 },
 	{ 4, "s5kgw1p-0", 0xf116c1ed },
+	{ 5, "s5kgw1p-6", 0x2df4166c },
 };
 
 KUNIT_ARRAY_PARAM(s5kgw1p_test, s5kgw1p_test_cases, cci_test_case_desc);

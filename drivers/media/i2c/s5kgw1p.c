@@ -54,6 +54,7 @@
 #include "s5kgw1p_mode_4624x2604.h"
 #include "s5kgw1p_mode_4000x3000.h"
 #include "s5kgw1p_mode_9248x6936.h"
+#include "s5kgw1p_mode_3328x1872.h"
 
 struct s5kgw1p_mode {
 	u32 width;
@@ -74,7 +75,7 @@ struct s5kgw1p_mode {
 /*
  * C-PHY symbol rate: 19.2 MHz / 3 * op_pll_mult (0x0310) / 0x0312:
  * 1001.6 MHz for mode[1]/[5] and fast_1g, 960 MHz for mode[4], 1664 MHz
- * for the full-resolution mode[0]. Report
+ * for the full-resolution mode[0] and for mode[6]. Report
  * the exact rates instead of rounding the existing modes to 1 GHz.
  * The vendor 4x4 mode runs its link at 1708.8 MHz, which
  * camss rejects ("Pixel clock is too high for CSIPHY"), so it is moved onto
@@ -142,6 +143,15 @@ static const struct s5kgw1p_mode s5kgw1p_modes[] = {
 		.num_regs = ARRAY_SIZE(s5kgw1p_mode_9248x6936_regs),
 		.link_freq_index = 2,
 		.crop = { 0, 0, 4624, 3468 },
+	},
+	{	/* vendor mode[6]: 2x2 binned 16:9 crop, 60.03 fps, for video */
+		.width = 3328, .height = 1872, .llp = 10933, .fll = 2194,
+		.fll_def = 2194, .pixel_rate = 1440000000,
+		.pd_width = 416, .pd_height = 1872,
+		.regs = s5kgw1p_mode_3328x1872_regs,
+		.num_regs = ARRAY_SIZE(s5kgw1p_mode_3328x1872_regs),
+		.link_freq_index = 2,
+		.crop = { 648, 798, 3328, 1872 },
 	},
 };
 
