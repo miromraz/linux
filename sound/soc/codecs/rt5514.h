@@ -312,6 +312,7 @@ struct rt5514_priv {
 	int pll_src;
 	int pll_in;
 	int pll_out;
+	struct mutex dsp_lock;	/* RT5514P: dsp_enabled against hw_params */
 	int dsp_enabled;
 	unsigned int pll3_cal_value;
 	bool v_p;

@@ -11,6 +11,7 @@
 #include <linux/fs.h>
 #include <linux/module.h>
 #include <linux/moduleparam.h>
+#include <linux/mutex.h>
 #include <linux/init.h>
 #include <linux/delay.h>
 #include <linux/pm.h>
@@ -531,6 +532,40 @@ static void rt5514p_dsp_disable(struct rt5514_priv *rt5514)
 			       ARRAY_SIZE(rt5514p_i2c_patch));
 	regcache_mark_dirty(rt5514->regmap);
 	regcache_sync(rt5514->regmap);
+
+	rt5514->dsp_enabled = 0;
+}
+
+static int rt5514p_dsp_voice_wake_up_put(struct snd_soc_component *component,
+					 bool enable)
+{
+	struct snd_soc_dapm_context *dapm = snd_soc_component_to_dapm(component);
+	struct rt5514_priv *rt5514 = snd_soc_component_get_drvdata(component);
+	int ret;
+
+	guard(mutex)(&rt5514->dsp_lock);
+
+	if (enable == rt5514->dsp_enabled)
+		return 0;
+
+	if (!enable) {
+		rt5514p_dsp_disable(rt5514);
+		return 1;
+	}
+
+	/* A recording needs the filters for itself */
+	if (snd_soc_component_active(component) ||
+	    snd_soc_dapm_get_bias_level(dapm) != SND_SOC_BIAS_OFF)
+		return -EBUSY;
+
+	ret = rt5514p_dsp_enable(rt5514);
+	if (ret) {
+		rt5514p_dsp_disable(rt5514);
+		return ret;
+	}
+
+	rt5514->dsp_enabled = 1;
+	return 1;
 }
 
 static int rt5514_dsp_voice_wake_up_put(struct snd_kcontrol *kcontrol,
@@ -542,26 +577,12 @@ static int rt5514_dsp_voice_wake_up_put(struct snd_kcontrol *kcontrol,
 	const struct firmware *fw = NULL;
 	u8 buf[8];
 
+	if (rt5514->v_p)
+		return rt5514p_dsp_voice_wake_up_put(component,
+						     ucontrol->value.integer.value[0]);
+
 	if (ucontrol->value.integer.value[0] == rt5514->dsp_enabled)
 		return 0;
-
-	if (rt5514->v_p) {
-		int ret = 0;
-
-		/* A recording needs the filters for itself */
-		if (snd_soc_dapm_get_bias_level(dapm) != SND_SOC_BIAS_OFF)
-			return -EBUSY;
-
-		if (ucontrol->value.integer.value[0])
-			ret = rt5514p_dsp_enable(rt5514);
-		if (ret || !ucontrol->value.integer.value[0])
-			rt5514p_dsp_disable(rt5514);
-		if (ret)
-			return ret;
-
-		rt5514->dsp_enabled = ucontrol->value.integer.value[0];
-		return 1;
-	}
 
 	if (snd_soc_dapm_get_bias_level(dapm) == SND_SOC_BIAS_OFF) {
 		rt5514->dsp_enabled = ucontrol->value.integer.value[0];
@@ -1009,6 +1030,17 @@ static int rt5514_hw_params(struct snd_pcm_substream *substream,
 	int pre_div, bclk_ms, frame_size;
 	unsigned int val_len = 0;
 
+	/*
+	 * Stop the DSP before anything here is written: the registers lose
+	 * their values with it.
+	 */
+	if (rt5514->v_p) {
+		guard(mutex)(&rt5514->dsp_lock);
+
+		if (rt5514->dsp_enabled)
+			rt5514p_dsp_disable(rt5514);
+	}
+
 	rt5514->lrck = params_rate(params);
 	pre_div = rl6231_get_clk_info(rt5514->sysclk, rt5514->lrck);
 	if (pre_div < 0) {
@@ -1347,12 +1379,6 @@ static int rt5514_set_bias_level(struct snd_soc_component *component,
 			 * settings to make sure recording properly.
 			 */
 			if (rt5514->dsp_enabled) {
-				if (rt5514->v_p) {
-					rt5514p_dsp_disable(rt5514);
-					rt5514->dsp_enabled = 0;
-					break;
-				}
-
 				ret = regmap_multi_reg_write(rt5514->i2c_regmap,
 							     rt5514_i2c_patch,
 							     ARRAY_SIZE(rt5514_i2c_patch));
@@ -1555,6 +1581,10 @@ static int rt5514_i2c_probe(struct i2c_client *i2c)
 	rt5514->mclk = devm_clk_get_optional(&i2c->dev, "mclk");
 	if (IS_ERR(rt5514->mclk))
 		return PTR_ERR(rt5514->mclk);
+
+	ret = devm_mutex_init(&i2c->dev, &rt5514->dsp_lock);
+	if (ret)
+		return ret;
 
 	rt5514->reset = devm_gpiod_get_optional(&i2c->dev, "reset",
 						GPIOD_OUT_LOW);
