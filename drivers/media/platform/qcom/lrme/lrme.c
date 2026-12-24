@@ -106,6 +106,7 @@ struct lrme {
 struct lrme_ctx {
 	struct v4l2_fh fh;
 	struct lrme *lrme;
+	struct lrme_size size;
 	u32 sequence;
 	/* Set on the OUTPUT queue, mirrored on CAPTURE. */
 	u8 colorspace, ycbcr_enc, quantization, xfer_func;
@@ -210,13 +211,14 @@ bw_off:
 }
 
 /* One frame pair: program, GO, wait for IDLE. A failure resets the block. */
-static int lrme_run(struct lrme *l, u32 tar, u32 ref, u32 vectors)
+static int lrme_run(struct lrme *l, const struct lrme_size *size, u32 tar,
+		    u32 ref, u32 vectors)
 {
 	struct lrme_reg prog[LRME_PROG_LEN];
 	unsigned int i;
 	int ret = 0;
 
-	lrme_prog_build(prog, tar, ref, vectors);
+	lrme_prog_build(prog, size, tar, ref, vectors);
 	reinit_completion(&l->done);
 	for (i = 0; i < LRME_PROG_LEN; i++)
 		writel_relaxed(prog[i].val, l->base + prog[i].off);
@@ -246,14 +248,15 @@ static void lrme_work(struct work_struct *work)
 
 	src = v4l2_m2m_next_src_buf(ctx->fh.m2m_ctx);
 	dst = v4l2_m2m_next_dst_buf(ctx->fh.m2m_ctx);
-	ret = lrme_run(l, vb2_dma_contig_plane_dma_addr(&src->vb2_buf, 0),
+	ret = lrme_run(l, &ctx->size,
+		       vb2_dma_contig_plane_dma_addr(&src->vb2_buf, 0),
 		       vb2_dma_contig_plane_dma_addr(&src->vb2_buf, 1),
 		       vb2_dma_contig_plane_dma_addr(&dst->vb2_buf, 0));
 
 	v4l2_m2m_buf_copy_metadata(src, dst);
 	src->sequence = ctx->sequence;
 	dst->sequence = ctx->sequence++;
-	vb2_set_plane_payload(&dst->vb2_buf, 0, LRME_MV_SIZE);
+	vb2_set_plane_payload(&dst->vb2_buf, 0, lrme_mv_size(&ctx->size));
 	v4l2_m2m_buf_done_and_job_finish(l->m2m_dev, ctx->fh.m2m_ctx,
 					 ret ? VB2_BUF_STATE_ERROR :
 					       VB2_BUF_STATE_DONE);
@@ -275,9 +278,12 @@ static unsigned int lrme_num_planes(unsigned int type)
 	return V4L2_TYPE_IS_OUTPUT(type) ? 2 : 1;
 }
 
-static u32 lrme_plane_size(unsigned int type)
+static u32 lrme_plane_size(const struct lrme_ctx *ctx, unsigned int type)
 {
-	return V4L2_TYPE_IS_OUTPUT(type) ? LRME_IN_SIZE : LRME_MV_SIZE;
+	const struct lrme_size *size = &ctx->size;
+
+	return V4L2_TYPE_IS_OUTPUT(type) ?
+	       lrme_in_stride(size) * lrme_in_rows(size) : lrme_mv_size(size);
 }
 
 static int lrme_queue_setup(struct vb2_queue *vq, unsigned int *nbuffers,
@@ -285,17 +291,18 @@ static int lrme_queue_setup(struct vb2_queue *vq, unsigned int *nbuffers,
 			    struct device *alloc_devs[])
 {
 	unsigned int num = lrme_num_planes(vq->type), i;
+	u32 size = lrme_plane_size(vb2_get_drv_priv(vq), vq->type);
 
 	if (*nplanes) {
 		if (*nplanes != num)
 			return -EINVAL;
 		for (i = 0; i < num; i++)
-			if (sizes[i] < lrme_plane_size(vq->type))
+			if (sizes[i] < size)
 				return -EINVAL;
 		return 0;
 	}
 	for (i = 0; i < num; i++)
-		sizes[i] = lrme_plane_size(vq->type);
+		sizes[i] = size;
 	*nplanes = num;
 	return 0;
 }
@@ -311,10 +318,11 @@ static int lrme_buf_out_validate(struct vb2_buffer *vb)
 
 static int lrme_buf_prepare(struct vb2_buffer *vb)
 {
+	u32 size = lrme_plane_size(vb2_get_drv_priv(vb->vb2_queue), vb->type);
 	unsigned int i;
 
 	for (i = 0; i < vb->num_planes; i++)
-		if (vb2_plane_size(vb, i) < lrme_plane_size(vb->type) ||
+		if (vb2_plane_size(vb, i) < size ||
 		    vb->planes[i].data_offset)
 			return -EINVAL;
 	return 0;
@@ -431,7 +439,7 @@ static int lrme_enum_fmt_cap(struct file *file, void *priv, struct v4l2_fmtdesc 
 	return 0;
 }
 
-/* Both formats are fixed, so get, try and set differ only in the colorimetry. */
+/* The size of the picture gives the rest of both formats. */
 static int lrme_fill_fmt(struct lrme_ctx *ctx, struct v4l2_format *f)
 {
 	struct v4l2_pix_format_mplane *pix = &f->fmt.pix_mp;
@@ -441,8 +449,8 @@ static int lrme_fill_fmt(struct lrme_ctx *ctx, struct v4l2_format *f)
 	memset(pix, 0, sizeof(*pix));
 	pix->pixelformat = out ? V4L2_PIX_FMT_QCOM_LRME_PD10 :
 				 V4L2_PIX_FMT_QCOM_LRME_MV;
-	pix->width = out ? LRME_WIDTH : LRME_MV_COLS;
-	pix->height = out ? LRME_HEIGHT : LRME_MV_ROWS;
+	pix->width = out ? ctx->size.width : lrme_mv_cols(&ctx->size);
+	pix->height = out ? ctx->size.height : lrme_mv_rows(&ctx->size);
 	pix->field = V4L2_FIELD_NONE;
 	pix->colorspace = ctx->colorspace;
 	pix->ycbcr_enc = ctx->ycbcr_enc;
@@ -450,8 +458,10 @@ static int lrme_fill_fmt(struct lrme_ctx *ctx, struct v4l2_format *f)
 	pix->xfer_func = ctx->xfer_func;
 	pix->num_planes = lrme_num_planes(f->type);
 	for (i = 0; i < pix->num_planes; i++) {
-		pix->plane_fmt[i].bytesperline = out ? LRME_IN_STRIDE : LRME_MV_STRIDE;
-		pix->plane_fmt[i].sizeimage = lrme_plane_size(f->type);
+		pix->plane_fmt[i].sizeimage = lrme_plane_size(ctx, f->type);
+		pix->plane_fmt[i].bytesperline =
+			out ? lrme_in_stride(&ctx->size) :
+			      pix->width * sizeof(struct qcom_lrme_vector);
 	}
 	return 0;
 }
@@ -466,6 +476,10 @@ static int lrme_try_fmt_out(struct file *file, void *priv, struct v4l2_format *f
 	struct lrme_ctx tmp = *lrme_file2ctx(file);
 	const struct v4l2_pix_format_mplane *pix = &f->fmt.pix_mp;
 
+	tmp.size.width = round_up(clamp(pix->width, LRME_MIN_WIDTH,
+					LRME_MAX_WIDTH), 2);
+	tmp.size.height = round_up(clamp(pix->height, LRME_MIN_HEIGHT,
+					 LRME_MAX_HEIGHT), 2);
 	if (pix->colorspace) {
 		tmp.colorspace = pix->colorspace;
 		tmp.ycbcr_enc = pix->ycbcr_enc;
@@ -480,9 +494,13 @@ static int lrme_s_fmt_out(struct file *file, void *priv, struct v4l2_format *f)
 	struct lrme_ctx *ctx = lrme_file2ctx(file);
 	const struct v4l2_pix_format_mplane *pix = &f->fmt.pix_mp;
 
-	if (vb2_is_busy(v4l2_m2m_get_src_vq(ctx->fh.m2m_ctx)))
+	/* The size also gives the format of the vectors. */
+	if (vb2_is_busy(v4l2_m2m_get_src_vq(ctx->fh.m2m_ctx)) ||
+	    vb2_is_busy(v4l2_m2m_get_dst_vq(ctx->fh.m2m_ctx)))
 		return -EBUSY;
 	lrme_try_fmt_out(file, priv, f);
+	ctx->size.width = pix->width;
+	ctx->size.height = pix->height;
 	ctx->colorspace = pix->colorspace;
 	ctx->ycbcr_enc = pix->ycbcr_enc;
 	ctx->quantization = pix->quantization;
@@ -530,6 +548,8 @@ static int lrme_open(struct file *file)
 	if (!ctx)
 		return -ENOMEM;
 	ctx->lrme = l;
+	ctx->size.width = LRME_MAX_WIDTH;
+	ctx->size.height = LRME_MAX_HEIGHT;
 	ctx->colorspace = V4L2_COLORSPACE_RAW;
 	v4l2_fh_init(&ctx->fh, &l->vfd);
 	ctx->fh.m2m_ctx = v4l2_m2m_ctx_init(l->m2m_dev, ctx, lrme_queue_init);
