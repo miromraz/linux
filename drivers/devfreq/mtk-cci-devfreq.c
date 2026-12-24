@@ -227,14 +227,16 @@ static int mtk_ccifreq_target(struct device *dev, unsigned long *freq,
 		goto out_unlock;
 	}
 
-	/* scale up: set voltage first then freq. */
-	target_voltage = max(inter_voltage, voltage);
-	if (pre_voltage <= target_voltage) {
-		ret = mtk_ccifreq_set_voltage(drv, target_voltage);
-		if (ret) {
-			dev_err(dev, "failed to scale up voltage\n");
-			goto out_restore_voltage;
-		}
+	/*
+	 * scale up: set voltage first then freq. pre_voltage may come from a
+	 * CPU cluster on the same rail, which can lower it at any time. So
+	 * always make a request that covers the old and the new rate.
+	 */
+	target_voltage = max3(inter_voltage, voltage, pre_voltage);
+	ret = mtk_ccifreq_set_voltage(drv, target_voltage);
+	if (ret) {
+		dev_err(dev, "failed to scale up voltage\n");
+		goto out_restore_voltage;
 	}
 
 	/* switch the cci clock to intermediate clock source. */
