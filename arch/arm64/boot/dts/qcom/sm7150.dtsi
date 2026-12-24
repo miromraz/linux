@@ -5310,6 +5310,33 @@
 			};
 		};
 
+		slimbam_bt: dma-controller@62e04000 {
+			compatible = "qcom,bam-v1.7.4", "qcom,bam-v1.7.0";
+			reg = <0 0x62e04000 0 0x20000>;
+			interrupts = <GIC_SPI 292 IRQ_TYPE_LEVEL_HIGH>;
+			#dma-cells = <1>;
+			num-channels = <13>;
+			qcom,controlled-remotely;
+			qcom,ee = <1>;
+			qcom,num-ees = <3>;
+			iommus = <&apps_smmu 0x1bf3 0x0>;
+
+			status = "disabled";
+		};
+
+		slim_bt: slim-ngd@62e40000 {
+			compatible = "qcom,slim-ngd-v2.1.0";
+			reg = <0 0x62e40000 0 0x2c000>;
+			interrupts = <GIC_SPI 291 IRQ_TYPE_LEVEL_HIGH>;
+			dmas = <&slimbam_bt 3>, <&slimbam_bt 4>;
+			dma-names = "rx", "tx";
+			iommus = <&apps_smmu 0x1bf3 0x0>;
+			#address-cells = <1>;
+			#size-cells = <0>;
+
+			status = "disabled";
+		};
+
 		txmacro: codec@62ec0000 {
 			compatible = "qcom,sm7150-lpass-tx-macro",
 				     "qcom,sm8250-lpass-tx-macro";
