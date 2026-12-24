@@ -2469,6 +2469,7 @@ wmi_process_mgmt_tx_comp(struct ath10k *ar, struct mgmt_tx_compl_params *param)
 out:
 	idr_remove(&wmi->mgmt_pending_tx, param->desc_id);
 	spin_unlock_bh(&ar->data_lock);
+	wake_up(&ar->htt.empty_tx_wq);
 	return ret;
 }
 
