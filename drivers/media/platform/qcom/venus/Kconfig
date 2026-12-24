@@ -17,7 +17,7 @@ config VIDEO_QCOM_VENUS
 
 config VIDEO_QCOM_VENUS_KUNIT_TEST
 	bool "KUnit tests for the Qualcomm Venus driver" if !KUNIT_ALL_TESTS
-	depends on VIDEO_QCOM_VENUS=y && KUNIT=y
+	depends on VIDEO_QCOM_VENUS=y && KUNIT=y && FREEZER
 	default KUNIT_ALL_TESTS
 	help
 	  Tests for the error recovery and runtime PM of the core and for the
