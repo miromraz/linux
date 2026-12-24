@@ -122,8 +122,9 @@ static int sm5714_fg_get_property(struct power_supply *psy,
 		raw = sm5714_fg_read_sram(drv, SM5714_FG_ADDR_SRAM_SOC);
 		if (raw < 0)
 			return raw;
-		val->intval = drv->charge_full_design_uah / 100 *
-			      (min((raw * 10) >> 8, 1000) / 10);
+		/* 8.8 fixed-point percent: 0.18 mAh steps for 4500 mAh */
+		val->intval = mult_frac(drv->charge_full_design_uah,
+					min(raw, 100 << 8), 100 << 8);
 		break;
 	default:
 		return -EINVAL;
