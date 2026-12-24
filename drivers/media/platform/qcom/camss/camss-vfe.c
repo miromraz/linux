@@ -1010,6 +1010,23 @@ static int vfe_camnoc_vote(struct vfe_device *vfe, struct camss_clock *clock,
 	return ret;
 }
 
+/*
+ * vfe_add_clock_margin - Add the margin to the rate that a clock needs
+ * @clock: clock data
+ * @rate: rate worked out from the pixel rate, updated here
+ *
+ * The VFE takes one pixel per clock, but CAMNOC moves 32 bytes per clock: on
+ * SM7150 its highest rate, 480 MHz, carries 15 GB/s. More pixels per second
+ * than that rate has clocks are no reason to refuse the stream.
+ */
+static void vfe_add_clock_margin(struct camss_clock *clock, u64 *rate)
+{
+	camss_add_clock_margin(rate);
+
+	if (vfe_is_camnoc(clock))
+		*rate = min_t(u64, *rate, clock->freq[clock->nfreqs - 1] - 1);
+}
+
 static void vfe_camnoc_drop(struct vfe_device *vfe)
 {
 	int i;
@@ -1144,7 +1161,7 @@ static int vfe_set_clock_rates(struct vfe_device *vfe)
 					min_rate = tmp;
 			}
 
-			camss_add_clock_margin(&min_rate);
+			vfe_add_clock_margin(clock, &min_rate);
 
 			for (j = 0; j < clock->nfreqs; j++)
 				if (min_rate < clock->freq[j])
@@ -1233,7 +1250,7 @@ static int vfe_check_clock_rates(struct vfe_device *vfe)
 					min_rate = tmp;
 			}
 
-			camss_add_clock_margin(&min_rate);
+			vfe_add_clock_margin(clock, &min_rate);
 
 			rate = clk_get_rate(clock->clk);
 			if (rate < min_rate)
