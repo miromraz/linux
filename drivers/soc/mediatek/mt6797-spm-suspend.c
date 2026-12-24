@@ -993,11 +993,12 @@ static int spm_sleep_once(struct spm_sleep *sl, u32 flags, u32 timer,
 
 	/*
 	 * With a wake-up already pending the program neither powers the CPU off
-	 * nor on again, and the CPU would stay in the firmware for good.
+	 * nor on again, and the CPU would stay in the firmware for good. A CPU
+	 * that stays on needs its supply, too.
 	 */
 	sl->prog.wake_src = wake_src | (pcm_wdt == 2 ? WAKE_SRC_PCM_WDT : 0);
 	if (mt6797_spm_read(spm, SPM_WAKEUP_STA) & wake_src)
-		flags |= SPM_FLAG_DIS_CPU_PDN;
+		flags |= SPM_FLAG_DIS_CPU_PDN | SPM_FLAG_DIS_VPROC_VSRAM_DVS;
 
 	ret = mt6797_spm_kick(spm, &sl->prog, flags, timer, w);
 	if (ret)
