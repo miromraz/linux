@@ -5,6 +5,7 @@
 static const struct cci_test_case s5k3l6xx_test_cases[] = {
 	{ 0, "s5k3l6xx-0", 0x780b60f8 },
 	{ 1, NULL, 0xd9a9b1ea },		/* our 2x2 binning */
+	{ 2, "s5k3l6xx-1", 0xf70f3a22 },
 };
 
 KUNIT_ARRAY_PARAM(s5k3l6xx_test, s5k3l6xx_test_cases, cci_test_case_desc);
