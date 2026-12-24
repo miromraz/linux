@@ -338,7 +338,7 @@ void icp_ipe_job_release(struct icp_ipe_job *job)
 	for (i = ARRAY_SIZE(job->image); i; i--)
 		icp_ipe_job_import_put(&job->image[i - 1]);
 	put_device(job->dma_dev);
-	kfree(job);
+	kvfree(job);
 }
 
 int icp_ipe_job_prepare_cached(struct device *dma_dev,
@@ -390,7 +390,7 @@ int icp_ipe_job_prepare_cached(struct device *dma_dev,
 	    (config->tf_enable && !reference_output) ||
 	    (!config->tf_enable && (reference_input || reference_output)))
 		return -EINVAL;
-	job = kzalloc(sizeof(*job), GFP_KERNEL);
+	job = kvzalloc_obj(*job);
 	if (!job)
 		return -ENOMEM;
 	/* Snapshot the caller's IQ before any import or wait. */
@@ -401,7 +401,7 @@ int icp_ipe_job_prepare_cached(struct device *dma_dev,
 	ret = icp_ipe_job_layout(config, requirements, job->iq_enabled ? &job->iq : NULL,
 				 &sizes);
 	if (ret) {
-		kfree(job);
+		kvfree(job);
 		return ret;
 	}
 	job->dma_dev = get_device(dma_dev);
