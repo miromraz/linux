@@ -277,7 +277,10 @@ static void venus_test_sleep_busy(struct kunit *test)
 	venus_test_expect_usable(t);
 }
 
-/* The core never suspends, not even after a restart: give up, do not loop */
+/*
+ * The core never suspends, not even after a restart: give up, do not loop, and
+ * switch it off, or no system sleep would be possible any more.
+ */
 static void venus_test_hang_always(struct kunit *test)
 {
 	struct venus_test *t = test->priv;
@@ -287,10 +290,12 @@ static void venus_test_hang_always(struct kunit *test)
 	venus_test_wait(t);
 	msleep(1000);
 	KUNIT_EXPECT_EQ(test, t->inits, VENUS_MAX_SYS_ERR_RETRIES + 1);
-
-	t->suspend_fails = 0;
-	KUNIT_EXPECT_EQ(test, pm_runtime_suspend(t->core.dev), 0);
-	venus_test_expect_usable(t);
+	KUNIT_EXPECT_EQ(test, t->core.state, CORE_UNINIT);
+	KUNIT_EXPECT_EQ(test, venus_test_irq_depth(t), 0);
+	KUNIT_EXPECT_TRUE(test, pm_runtime_suspended(t->core.dev));
+	KUNIT_EXPECT_EQ(test, t->power, 0);
+	KUNIT_EXPECT_EQ(test, pm_runtime_force_suspend(t->core.dev), 0);
+	KUNIT_EXPECT_EQ(test, pm_runtime_force_resume(t->core.dev), 0);
 }
 
 /* The firmware crashes again while the recovery starts it */
