@@ -65,12 +65,6 @@
  * MD1 WDT and CLDMA are how the modem calls, for example for a phone call.
  */
 #define WAKE_SRC_PCM_TIMER		BIT(0)
-/* TWAM and CPU wake events share the timer's R12 bit (mt_spm_internal.h). */
-#define WAKE_MISC_TWAM			BIT(18)
-#define WAKE_MISC_PCM_TIMER		BIT(19)
-#define WAKE_MISC_CPU_WAKE		BIT(20)
-#define WAKE_MISC_REASON_MASK		(WAKE_MISC_TWAM | WAKE_MISC_PCM_TIMER | \
-					 WAKE_MISC_CPU_WAKE)
 #define WAKE_SRC_DEFAULT		(WAKE_SRC_PCM_TIMER | BIT(2) | BIT(6) | \
 					 BIT(7) | BIT(8) | BIT(14) | BIT(15) | \
 					 BIT(17) | BIT(24) | BIT(25) | BIT(26))
@@ -392,11 +386,6 @@ MODULE_PARM_DESC(suspend_mem,
 static unsigned int suspend_timer = 20;
 module_param(suspend_timer, uint, 0644);
 MODULE_PARM_DESC(suspend_timer, "PCM timer wake-up in seconds, 1-25 (default 20)");
-
-static unsigned int suspend_cycles;
-module_param(suspend_cycles, uint, 0644);
-MODULE_PARM_DESC(suspend_cycles,
-		 "PCM sleeps per suspend; after a PCM timer-only wake-up the next one starts at once (default 0 = until another wake-up)");
 
 static bool cpu_pdn;
 module_param(cpu_pdn, bool, 0644);
@@ -957,9 +946,9 @@ int mt6797_spm_collect(struct mt6797_spm *spm, struct mt6797_spm_wake *w)
  *   and no thermal ADC flag: nothing here uses them. The VCORE DVFS program is
  *   stopped and started again by its own driver.
  * - A TOPRGU guard from .prepare to .finish, so the PCM timer is capped
- *   below it. A PCM timer wake-up only kicks the guard and starts the next
- *   sleep from here, without the CPU hotplug and noirq device phases a
- *   .suspend_again round trip would add (up to suspend_cycles sleeps).
+ *   below it. There is one sleep per suspend, and the guard starts anew only
+ *   right before and right after it: whatever the program does, the board
+ *   resets when Linux does not come back.
  */
 static int spm_sleep_once(struct spm_sleep *sl, u32 flags, u32 timer,
 			  struct mt6797_spm_wake *w)
@@ -968,8 +957,6 @@ static int spm_sleep_once(struct spm_sleep *sl, u32 flags, u32 timer,
 	u64 t0;
 	u32 val;
 	int ret;
-
-	spm_guard_kick(sl);
 
 	/* __spm_check_md_pdn_power_control(), mt_spm_internal.c:1044-1050 */
 	if (spm_md_conn_off(spm->regmap))
@@ -1038,9 +1025,7 @@ static int spm_suspend_enter(suspend_state_t state)
 	struct spm_sleep *sl = spm_sleep;
 	u32 timer = clamp_val(suspend_timer, 1, MT6797_SPM_GUARD_SEC - 6) * 32768;
 	struct mt6797_spm_wake w;
-	unsigned int sleeps = 0;
 	char names[192];
-	u64 ticks = 0, pcm_ticks = 0;
 	int ret;
 
 	/* pcm_suspend.bin is the program for a CPU in cluster 0, mt_spm_sleep.c:843 */
@@ -1052,42 +1037,31 @@ static int spm_suspend_enter(suspend_state_t state)
 	sl->spm->slept = true;
 
 	mt6797_spm_gic_mask(sl->spm);
-	do {
-		ret = spm_sleep_once(sl, sl->suspend_flags, timer, &w);
-		if (ret)
-			break;
-		if (w.assert_pc) {
-			dev_err(sl->spm->dev, "PCM assert at %u\n", w.assert_pc);
-			ret = -EIO;
-			break;
-		}
-		if (w.pdn_ret) {
-			dev_err(sl->spm->dev, "CPU_SUSPEND %#x refused (%d)\n",
-				MT6797_PSCI_CLUSTER_PDN, w.pdn_ret);
-			ret = w.pdn_ret;
-			break;
-		}
-		sleeps++;
-		ticks += w.ticks;
-		pcm_ticks += w.timer_out;
-	} while (w.r12 == WAKE_SRC_PCM_TIMER && !w.r12_ext &&
-		 (w.wake_misc & WAKE_MISC_REASON_MASK) == WAKE_MISC_PCM_TIMER &&
-		 (!suspend_cycles || sleeps < suspend_cycles) &&
-		 !pm_wakeup_pending());
+	/* A full guard period for the sleep, and nothing feeds it meanwhile */
+	spm_guard_kick(sl);
+	ret = spm_sleep_once(sl, sl->suspend_flags, timer, &w);
 	mt6797_spm_gic_restore(sl->spm);
 	/* A full guard period for the CPU hotplug and noirq resume phases. */
 	spm_guard_kick(sl);
 	if (ret)
 		return ret;
+	if (w.assert_pc) {
+		dev_err(sl->spm->dev, "PCM assert at %u\n", w.assert_pc);
+		return -EIO;
+	}
+	if (w.pdn_ret) {
+		dev_err(sl->spm->dev, "CPU_SUSPEND %#x refused (%d)\n",
+			MT6797_PSCI_CLUSTER_PDN, w.pdn_ret);
+		return w.pdn_ret;
+	}
 
 	dev_info(sl->spm->dev, "wake-up by%s: r12 %#x r12_ext %#x raw %#x/%#x misc %#x isr %#x\n",
 		 spm_names(names, sizeof(names), w.r12, spm_wake_names),
 		 w.r12, w.r12_ext, w.raw_sta, w.raw_ext_sta,
 		 w.wake_misc, w.isr);
-	dev_info(sl->spm->dev, "%u sleeps, %llu ms (arch counter), %llu ms total (PCM timer), %u ms last; r13 %#x idle %#x debug %#x event %#x r0 %#x r7 %#x flags %#x md_settle %u\n",
-		 sleeps, div_u64(ticks * 1000, arch_timer_get_cntfrq()),
-		 div_u64(pcm_ticks * 1000, 32768),
-		 (u32)(mul_u32_u32(w.timer_out, 1000) >> 15),
+	dev_info(sl->spm->dev, "slept %llu ms (arch counter), %llu ms (PCM timer); r13 %#x idle %#x debug %#x event %#x r0 %#x r7 %#x flags %#x md_settle %u\n",
+		 div_u64(w.ticks * 1000, arch_timer_get_cntfrq()),
+		 mul_u32_u32(w.timer_out, 1000) >> 15,
 		 w.r13, w.idle_sta, w.debug_flag, w.event_reg, w.r0, w.r7,
 		 w.flags, w.md_settle);
 	dev_info(sl->spm->dev, "requests at wake-up:%s\n",
