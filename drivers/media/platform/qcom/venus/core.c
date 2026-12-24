@@ -106,7 +106,9 @@ static void venus_event_notify(struct venus_core *core, u32 event)
 		inst->ops->event_notify(inst, EVT_SESSION_ERROR, NULL);
 
 	venus_irq_off(core);
-	schedule_delayed_work(&core->work, msecs_to_jiffies(10));
+	/* The recovery needs the power domains, so not during a system sleep */
+	queue_delayed_work(system_freezable_wq, &core->work,
+			   msecs_to_jiffies(10));
 	mutex_unlock(&core->lock);
 }
 
@@ -124,15 +126,18 @@ static void venus_sys_error_handler(struct work_struct *work)
 	const char *err_msg = "";
 	bool failed = false;
 
-	ret = pm_runtime_get_sync(core->dev);
-	if (ret < 0) {
-		err_msg = "resume runtime PM";
-		max_attempts = 0;
-		failed = true;
-	}
+	ret = pm_runtime_resume_and_get(core->dev);
 
+	/* From now on a resume only powers the core up and starts no firmware */
 	core->ops->core_deinit(core);
 	core->state = CORE_UNINIT;
+
+	if (ret) {
+		err_msg = "resume runtime PM";
+		failed = true;
+		mutex_lock(&core->lock);
+		goto check;
+	}
 
 	for (i = 0; i < max_attempts; i++) {
 		if (!pm_runtime_active(core->dev_dec) && !pm_runtime_active(core->dev_enc))
@@ -160,10 +165,11 @@ static void venus_sys_error_handler(struct work_struct *work)
 
 	hfi_reinit(core);
 
-	ret = pm_runtime_get_sync(core->dev);
-	if (ret < 0) {
+	ret = pm_runtime_resume_and_get(core->dev);
+	if (ret) {
 		err_msg = "resume runtime PM";
 		failed = true;
+		goto check;
 	}
 
 	ret = venus_boot(core);
@@ -201,6 +207,7 @@ static void venus_sys_error_handler(struct work_struct *work)
 		failed = true;
 	}
 
+check:
 	if (failed) {
 		venus_irq_off(core);
 		dev_warn_ratelimited(core->dev,
@@ -235,7 +242,8 @@ static void venus_sys_error_handler(struct work_struct *work)
 			return;
 		}
 
-		schedule_delayed_work(&core->work, msecs_to_jiffies(500));
+		queue_delayed_work(system_freezable_wq, &core->work,
+				   msecs_to_jiffies(500));
 		mutex_unlock(&core->lock);
 		return;
 	}
