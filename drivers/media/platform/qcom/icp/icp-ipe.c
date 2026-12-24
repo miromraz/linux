@@ -1325,11 +1325,10 @@ static int icp_ipe_video_preflight(const struct icp_ipe_config *config,
 	unsigned int i, j;
 	int ret;
 
-	/* The template's modules; grain is off in the stock preview, the stripes are without CAC. */
+	/* The template's modules; grain is off in the stock preview. */
 	if (!iq->cst_enable || !iq->ccm_enable || !iq->anr_enable || !iq->ltm_enable ||
 	    !iq->tf_enable || !iq->tf_dc[0].params[0] || !iq->tf_dc[1].params[0] ||
-	    !iq->anr_dc[0].params[0] || !iq->anr_dc[1].params[0] || iq->gra_enable ||
-	    iq->cac_enable)
+	    !iq->anr_dc[0].params[0] || !iq->anr_dc[1].params[0] || iq->gra_enable)
 		return -EINVAL;
 	for (i = 0; i < ARRAY_SIZE(all); i++) {
 		ret = icp_ipe_buffer_validate(all[i].buffer, all[i].minimum, all[i].alignment,
