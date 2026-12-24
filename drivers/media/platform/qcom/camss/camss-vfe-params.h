@@ -15,7 +15,7 @@
 	sizeof(struct camss_params_linearization) + sizeof(struct camss_params_lsc) + \
 	VFE_IQ_BLOCK_MAX + sizeof(struct camss_params_demux) + sizeof(struct camss_params_bpc) + \
 	sizeof(struct camss_params_abf) + sizeof(struct camss_params_gtm) + \
-	sizeof(struct camss_params_bf))
+	sizeof(struct camss_params_bf) + sizeof(struct camss_params_crop))
 #define VFE_IQ_BLOCK_MAX (sizeof(struct camss_params_iq_replay) + \
 	CAMSS_IQ_REPLAY_MAX_REGS * sizeof(struct camss_iq_reg) + \
 	CAMSS_IQ_REPLAY_MAX_LUTS * sizeof(struct camss_iq_lut) + \
@@ -31,6 +31,7 @@
 #define VFE_PARAMS_ABF BIT(16)
 #define VFE_PARAMS_GTM BIT(17)
 #define VFE_PARAMS_BF BIT(18)
+#define VFE_PARAMS_CROP BIT(19)
 #define VFE_PARAMS_DMI (BIT(CAMSS_IFE_PARAMS_GAMMA_64) | VFE_PARAMS_LINEARIZATION | \
 	VFE_PARAMS_LSC | VFE_PARAMS_ABF | VFE_PARAMS_GTM | VFE_PARAMS_BF)
 
@@ -69,6 +70,7 @@ struct vfe_pix_params {
 	u32 mask;
 	u64 bf_roi[CAMSS_BF_REGIONS];
 	u32 bf_reg[12]; /* vfe_bf_param_regs */
+	u16 crop[4]; /* left, top, width, height; width 0: centre of the whole image */
 	u16 wb[3]; /* G B R, Q7 */
 	u16 ccm[9]; /* row-major G B R, signed 12-bit */
 	u16 qfactor;

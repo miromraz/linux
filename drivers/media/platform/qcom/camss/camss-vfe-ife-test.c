@@ -124,7 +124,81 @@ static void ife_scale_crop(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, vfe_pix_crop(180, 1080), 0x00b404eb);
 }
 
+static void ife_zoom_window(struct kunit *test)
+{
+	static const struct {
+		u32 ow, oh;
+		u16 crop[4];
+		bool ok;
+		u32 sw, sh, x, y;
+	} t[] = {
+		/* the whole image: what no window gives, 4:3 and video */
+		{ 1440, 1080, { 0, 0, 4624, 3468 }, true, 1440, 1080, 0, 0 },
+		{ 1440, 1080, { 0, 0, 0, 0 }, true, 1440, 1080, 0, 0 },
+		{ 1920, 1088, { 0, 424, 4624, 2620 }, true, 1920, 1440, 0, 176 },
+		{ 1920, 1088, { 0, 0, 0, 0 }, true, 1920, 1440, 0, 176 },
+		/* 2x: centre, then the last window at the right bottom corner */
+		{ 1440, 1080, { 1156, 867, 2312, 1734 }, true, 2880, 2160, 720, 540 },
+		{ 1440, 1080, { 2312, 1734, 2312, 1734 }, true, 2880, 2160, 1440, 1080 },
+		/* the largest scaled image, and the first past it */
+		{ 1440, 1080, { 1499, 1124, 1626, 1220 }, true, 4096, 3072, 1328, 996 },
+		{ 1440, 1080, { 1500, 1125, 1624, 1218 }, false },
+		/* upscaling, outside, another shape */
+		{ 1440, 1080, { 1600, 1200, 1438, 1078 }, false },
+		{ 1440, 1080, { 2314, 1734, 2312, 1734 }, false },
+		{ 1440, 1080, { 0, 0, 4624, 2604 }, false },
+	};
+	u32 sw, sh, x, y;
+	unsigned int i;
+	bool ok;
+
+	for (i = 0; i < ARRAY_SIZE(t); i++) {
+		ok = vfe_pix_place(4624, 3468, t[i].ow, t[i].oh, t[i].crop, &sw, &sh, &x, &y);
+		KUNIT_EXPECT_EQ_MSG(test, ok, t[i].ok, "case %u", i);
+		if (!ok || !t[i].ok)
+			continue;
+		KUNIT_EXPECT_EQ_MSG(test, sw, t[i].sw, "case %u", i);
+		KUNIT_EXPECT_EQ_MSG(test, sh, t[i].sh, "case %u", i);
+		KUNIT_EXPECT_EQ_MSG(test, x, t[i].x, "case %u", i);
+		KUNIT_EXPECT_EQ_MSG(test, y, t[i].y, "case %u", i);
+	}
+}
+
+static void ife_zoom_block(struct kunit *test)
+{
+	struct {
+		struct v4l2_isp_buffer h;
+		struct camss_params_crop crop;
+	} __aligned(8) buf = {
+		.h.version = V4L2_ISP_VERSION_V1,
+		.h.data_size = sizeof(buf.crop),
+		.crop.header = {
+			.type = CAMSS_PARAMS_CROP_EXPERIMENTAL,
+			.flags = V4L2_ISP_PARAMS_FL_BLOCK_ENABLE,
+			.size = sizeof(buf.crop),
+		},
+		.crop.window = { 1156, 867, 2312, 1734 },
+	};
+	struct vfe_pix_params *config = kunit_kzalloc(test, sizeof(*config), GFP_KERNEL);
+
+	KUNIT_ASSERT_NOT_NULL(test, config);
+	KUNIT_ASSERT_EQ(test, vfe_params_parse(config, &buf, sizeof(buf)), 0);
+	KUNIT_EXPECT_EQ(test, config->mask, VFE_PARAMS_CROP);
+	KUNIT_EXPECT_MEMEQ(test, config->crop, buf.crop.window, sizeof(config->crop));
+
+	buf.crop.header.flags = V4L2_ISP_PARAMS_FL_BLOCK_DISABLE;
+	KUNIT_ASSERT_EQ(test, vfe_params_parse(config, &buf, sizeof(buf)), 0);
+	KUNIT_EXPECT_EQ(test, config->mask, VFE_PARAMS_CROP);
+	KUNIT_EXPECT_EQ(test, config->crop[2], 0);
+
+	buf.crop.header.flags = V4L2_ISP_PARAMS_FL_BLOCK_ENABLE;
+	buf.crop.window[3] = 0;
+	KUNIT_EXPECT_EQ(test, vfe_params_parse(config, &buf, sizeof(buf)), -EINVAL);
+}
+
 static struct kunit_case ife_cases[] = {
+	KUNIT_CASE(ife_zoom_window),
+	KUNIT_CASE(ife_zoom_block),
 	KUNIT_CASE(ife_typed_blocks_stock),
 	KUNIT_CASE(ife_cst_stock),
 	KUNIT_CASE(ife_scale_crop),
