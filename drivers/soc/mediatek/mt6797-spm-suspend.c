@@ -596,10 +596,6 @@ static int spm_suspend_prepare(void)
 
 	sl->suspend_flags = pcm_flags ?: sl->base_flags &
 			    ~(cpu_pdn ? SPM_FLAG_DIS_CPU_PDN : 0);
-	/* mt_sleep.c:352 */
-	if (!(sl->suspend_flags & SPM_FLAG_DIS_INFRA_PDN) &&
-	    sl->suspend_flags & SPM_FLAG_DIS_CPU_PDN)
-		return -EINVAL;
 
 	spm_guard_arm(sl);
 	sl->guard_armed = true;
