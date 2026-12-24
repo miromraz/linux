@@ -526,6 +526,43 @@ static void pix_test_copy_work(struct work_struct *work)
 	current->kunit_test = prev;
 }
 
+static void *pix_test_mem_vaddr(struct vb2_buffer *vb, void *buf_priv)
+{
+	return buf_priv;
+}
+
+/* A buffer that was queued for a smaller format gets nothing. */
+static void pix_test_copy_size(struct kunit *test)
+{
+	static const struct vb2_mem_ops ops = { .vaddr = pix_test_mem_vaddr };
+	struct pix_test *t = test->priv;
+	struct vb2_queue q = { .mem_ops = &ops };
+	struct vfe_pix_ring ring = { .size = 2 * PAGE_SIZE };
+	struct vfe_pix_frame f = {};
+	struct vb2_buffer *vb = &t->buf[0].vb.vb2_buf;
+	const struct vb2_buffer old = *vb;
+	u8 *dst;
+
+	kunit_deactivate_static_stub(test, vfe_pix_copy);
+	f.cpu = kunit_kzalloc(test, ring.size, GFP_KERNEL);
+	dst = kunit_kzalloc(test, ring.size, GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, f.cpu);
+	KUNIT_ASSERT_NOT_NULL(test, dst);
+	memset(f.cpu, 0xa5, ring.size);
+	vb->vb2_queue = &q;
+	vb->num_planes = 1;
+	vb->planes[0].mem_priv = dst;
+
+	vb->planes[0].length = PAGE_SIZE;
+	KUNIT_EXPECT_EQ(test, vfe_pix_copy(&t->vfe, &ring, &f, &t->buf[0]), -EINVAL);
+	KUNIT_EXPECT_NULL(test, memchr_inv(dst, 0, ring.size));
+
+	vb->planes[0].length = ring.size;
+	KUNIT_EXPECT_EQ(test, vfe_pix_copy(&t->vfe, &ring, &f, &t->buf[0]), 0);
+	KUNIT_EXPECT_MEMEQ(test, dst, f.cpu, ring.size);
+	*vb = old;
+}
+
 /* What vfe_set_stream() does before calling the backend */
 static int pix_start(struct pix_test *t, struct vfe_line *line)
 {
@@ -4009,6 +4046,7 @@ static struct kunit_case pix_test_cases[] = {
 	KUNIT_CASE(pix_test_rdi_stop_unacknowledged),
 	KUNIT_CASE(pix_test_arm_driver_frames),
 	KUNIT_CASE(pix_test_copy_order_and_starvation),
+	KUNIT_CASE(pix_test_copy_size),
 	KUNIT_CASE(pix_test_frame_error),
 	KUNIT_CASE(pix_test_no_reuse_during_copy),
 	KUNIT_CASE(pix_test_stop_during_copy),
