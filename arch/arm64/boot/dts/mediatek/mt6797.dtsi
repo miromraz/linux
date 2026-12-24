@@ -3132,7 +3132,8 @@
 		interrupts = <GIC_SPI 202 IRQ_TYPE_LEVEL_LOW>;
 		power-domains = <&scpsys MT6797_POWER_DOMAIN_MM>;
 		mediatek,gce-events = <CMDQ_EVENT_MUTEX0_STREAM_EOF>,
-				      <CMDQ_EVENT_MUTEX1_STREAM_EOF>;
+				      <CMDQ_EVENT_MUTEX1_STREAM_EOF>,
+				      <CMDQ_EVENT_MUTEX2_STREAM_EOF>;
 		mediatek,gce-client-reg = <&gce SUBSYS_1401XXXX 0xf000 0x1000>;
 	};
 
