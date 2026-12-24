@@ -80,6 +80,8 @@
  */
 #define SUSPEND_AP_STANDBY_CON		(BIT(26) | BIT(21) | BIT(19) | BIT(4) | BIT(0))
 #define SUSPEND_SRC_REQ			BIT(6)
+/* For suspend_test: 26 MHz, infra and VRF18, as stock when the SCP wants them */
+#define SUSPEND_SRC_REQ_KEEP_ON		(BIT(1) | BIT(3) | BIT(4))
 #define SUSPEND_SRC_MASK		0x10aa007e
 #define SUSPEND_SRC2_MASK		0x00f1001f
 
@@ -414,6 +416,11 @@ static unsigned int pcm_wdt;
 module_param(pcm_wdt, uint, 0644);
 MODULE_PARM_DESC(pcm_wdt,
 		 "When the program has not returned 2 s after its timer: 1 = reset by the PCM watchdog, which latches the program state in PCM_WDT_LATCH_*, 2 = wake up; 3 = reset 5 s into any sleep, to test the reset (for debugging, default 0 = the guard resets)");
+
+static unsigned int suspend_test;
+module_param(suspend_test, uint, 0644);
+MODULE_PARM_DESC(suspend_test,
+		 "Run the program without a real sleep: 1 = the CPU stays awake, so the program waits at its start until its timer or watchdog ends it, 2 = sleep, but keep the 26 MHz clock and the infra power on (default 0 = off)");
 
 static unsigned int wake_src = WAKE_SRC_DEFAULT;
 module_param(wake_src, hexint, 0644);
@@ -999,6 +1006,10 @@ static int spm_sleep_once(struct spm_sleep *sl, u32 flags, u32 timer,
 	sl->prog.wake_src = wake_src | (pcm_wdt == 2 ? WAKE_SRC_PCM_WDT : 0);
 	if (mt6797_spm_read(spm, SPM_WAKEUP_STA) & wake_src)
 		flags |= SPM_FLAG_DIS_CPU_PDN | SPM_FLAG_DIS_VPROC_VSRAM_DVS;
+	if (suspend_test == 1)
+		flags |= SPM_FLAG_DIS_CPU_PDN | SPM_FLAG_DIS_VPROC_VSRAM_DVS;
+	sl->prog.src_req = SUSPEND_SRC_REQ |
+			   (suspend_test == 2 ? SUSPEND_SRC_REQ_KEEP_ON : 0);
 
 	ret = mt6797_spm_kick(spm, &sl->prog, flags, timer, w);
 	if (ret)
@@ -1014,6 +1025,15 @@ static int spm_sleep_once(struct spm_sleep *sl, u32 flags, u32 timer,
 	 */
 	t0 = __arch_counter_get_cntvct();
 	w->pdn_ret = 0;
+	if (suspend_test == 1) {
+		/* The program cannot go past its wait for the WFI of this CPU. */
+		if (read_poll_timeout_atomic(mt6797_spm_read, val,
+					     val & ISRS_PCM_RETURN, 1000,
+					     (timer / 32768 + 3) * USEC_PER_SEC,
+					     false, spm, SPM_IRQ_STA))
+			dev_err(spm->dev, "test: neither the PCM timer nor its watchdog fired\n");
+		goto woken;
+	}
 	if (!(flags & SPM_FLAG_DIS_CPU_PDN)) {
 		w->pdn_ret = psci_cpu_suspend_enter(MT6797_PSCI_CLUSTER_PDN);
 		if (w->pdn_ret)
@@ -1045,7 +1065,10 @@ static int spm_sleep_once(struct spm_sleep *sl, u32 flags, u32 timer,
 woken:
 	w->ticks = __arch_counter_get_cntvct() - t0;
 
-	return mt6797_spm_collect(spm, w);
+	ret = mt6797_spm_collect(spm, w);
+	regmap_write(spm->regmap, SPM_SRC_REQ, SUSPEND_SRC_REQ);
+
+	return ret;
 }
 
 static int spm_suspend_enter(suspend_state_t state)
@@ -1210,7 +1233,6 @@ int mt6797_spm_suspend_init(struct platform_device *pdev, struct mt6797_spm *spm
 	if (ret)
 		return ret;
 	sl->prog.standby_con = SUSPEND_AP_STANDBY_CON;
-	sl->prog.src_req = SUSPEND_SRC_REQ;
 	sl->prog.src2_mask = SUSPEND_SRC2_MASK;
 	sl->prog.num_wfi = SPM_NUM_CPUS;
 	sl->prog.wdt = true;
