@@ -219,6 +219,8 @@ static void ipe_m2m_format_sizes(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, pix.bytesperline, 4624);
 	KUNIT_EXPECT_EQ(test, pix.sizeimage, 4624 * 3468 * 3 / 2);
 
+	pix.width = 2048;
+	pix.height = 1536;
 	icp_m2m_prepare_format(&video, &pix);
 	KUNIT_EXPECT_EQ(test, pix.width, 2016);
 	KUNIT_EXPECT_EQ(test, pix.height, 1512);
