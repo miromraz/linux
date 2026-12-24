@@ -174,14 +174,20 @@ static void __dwc3_set_mode(struct work_struct *work)
 	int i;
 
 	mutex_lock(&dwc->mutex);
+
+	ret = pm_runtime_resume_and_get(dwc->dev);
+	if (ret < 0) {
+		/* No registers without power, the next request tries again */
+		dev_err(dwc->dev, "no role switch, failed to resume: %d\n", ret);
+		goto unlock;
+	}
+
 	spin_lock_irqsave(&dwc->lock, flags);
 	desired_dr_role = dwc->desired_dr_role;
 	requested_role = dwc->requested_role;
 	notify_glue = dwc->requested_role_pending;
 	dwc->requested_role_pending = false;
 	spin_unlock_irqrestore(&dwc->lock, flags);
-
-	pm_runtime_get_sync(dwc->dev);
 
 	if (notify_glue)
 		dwc3_pre_set_role(dwc, requested_role);
@@ -292,6 +298,7 @@ static void __dwc3_set_mode(struct work_struct *work)
 
 out:
 	pm_runtime_put_autosuspend(dwc->dev);
+unlock:
 	mutex_unlock(&dwc->mutex);
 }
 
