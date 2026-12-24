@@ -2328,6 +2328,16 @@ out_of_resume:
 	return ret;
 }
 
+static void svs_remove_opp_table(void *data)
+{
+	dev_pm_opp_of_remove_table(data);
+}
+
+static void svs_put_regulator(void *data)
+{
+	regulator_put(data);
+}
+
 static int svs_bank_resource_setup(struct svs_platform *svsp)
 {
 	const struct svs_bank_pdata *bdata;
@@ -2365,24 +2375,32 @@ static int svs_bank_resource_setup(struct svs_platform *svsp)
 
 		dev_set_drvdata(svsb->dev, svsp);
 
-		ret = devm_pm_opp_of_add_table(svsb->opp_dev);
+		ret = dev_pm_opp_of_add_table(svsb->opp_dev);
 		if (ret) {
 			dev_err(svsb->dev, "add opp table fail: %d\n", ret);
 			return ret;
 		}
+
+		ret = devm_add_action_or_reset(svsp->dev, svs_remove_opp_table,
+					       svsb->opp_dev);
+		if (ret)
+			return ret;
 
 		mutex_init(&svsb->lock);
 		init_completion(&svsb->init_completion);
 		INIT_DELAYED_WORK(&svsb->poll_work, svs_poll_work);
 
 		if (svsb->mode_support & SVSB_MODE_INIT01) {
-			svsb->buck = devm_regulator_get_optional(svsb->opp_dev,
-								 bdata->buck_name);
+			svsb->buck = regulator_get_optional(svsb->opp_dev, bdata->buck_name);
 			if (IS_ERR(svsb->buck)) {
 				dev_err(svsb->dev, "cannot get \"%s-supply\"\n",
 					bdata->buck_name);
 				return PTR_ERR(svsb->buck);
 			}
+			ret = devm_add_action_or_reset(svsp->dev, svs_put_regulator,
+						       svsb->buck);
+			if (ret)
+				return ret;
 		}
 
 		if (!IS_ERR_OR_NULL(bdata->tzone_name)) {
