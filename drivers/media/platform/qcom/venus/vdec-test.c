@@ -3,6 +3,7 @@
  * KUnit tests for the end of a drain in the Venus decoder with a faked
  * firmware and buffer queues. Included by vdec.c.
  */
+#include <kunit/device.h>
 #include <kunit/test.h>
 
 struct vdec_test {
@@ -167,10 +168,36 @@ static void vdec_test_held_eos(struct kunit *test)
 	KUNIT_EXPECT_TRUE(test, t->m2m.cap_q_ctx.q.error);
 }
 
+/* The core cannot be resumed when a session ends: another one keeps its vote */
+static void vdec_test_release_no_power(struct kunit *test)
+{
+	struct vdec_test *t = test->priv;
+	struct venus_inst *inst = &t->inst;
+	struct device *dev = kunit_device_register(test, "venus-dec-test");
+
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, dev);
+	t->core.dev_dec = dev;
+	mutex_init(&t->core.pm_lock);
+	mutex_init(&inst->lock);
+	INIT_LIST_HEAD(&inst->registeredbufs);
+	INIT_LIST_HEAD(&inst->internalbufs);
+	INIT_LIST_HEAD(&inst->dpbbufs);
+	ida_init(&inst->dpb_ids);
+
+	/* Runtime PM is not enabled here, so each resume fails */
+	pm_runtime_get_noresume(dev);
+	KUNIT_ASSERT_LT(test, vdec_pm_get(inst), 0);
+	KUNIT_ASSERT_EQ(test, atomic_read(&dev->power.usage_count), 1);
+	vdec_session_release(inst);
+	KUNIT_EXPECT_EQ(test, atomic_read(&dev->power.usage_count), 1);
+	pm_runtime_put_noidle(dev);
+}
+
 static struct kunit_case vdec_test_cases[] = {
 	KUNIT_CASE(vdec_test_stop_capture_in_drain),
 	KUNIT_CASE(vdec_test_stop_capture_after_drain),
 	KUNIT_CASE(vdec_test_held_eos),
+	KUNIT_CASE(vdec_test_release_no_power),
 	{}
 };
 
