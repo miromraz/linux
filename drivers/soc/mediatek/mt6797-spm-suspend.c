@@ -377,6 +377,7 @@ struct spm_sleep {
 	struct regmap *pmic;
 	void __iomem *wdt, *pwrap;
 	u32 wdt_mode, wdt_length;
+	u32 wdt_req, wdt_irq;
 	u32 pwrap_saved[PWRAP_DVFS_SLOTS][2];
 	u32 pmic_strup4, pmic_strup6, pmic_vgpu7;
 	struct spm_pmic_bits pmic_sleep_saved[SPM_PMIC_SLEEP_MAX];
@@ -496,9 +497,11 @@ static int spm_guard_arm(struct spm_sleep *sl)
 	       WDT_MODE_EN | WDT_MODE_KEY, sl->wdt + WDT_MODE);
 
 	/* The PCM watchdog resets through the TOPRGU, mt_spm_sleep.c:868 */
-	writel(readl(sl->wdt + WDT_REQ_MODE) | WDT_REQ_SPM | WDT_REQ_MODE_KEY,
+	sl->wdt_req = readl(sl->wdt + WDT_REQ_MODE);
+	sl->wdt_irq = readl(sl->wdt + WDT_REQ_IRQ_EN);
+	writel(sl->wdt_req | WDT_REQ_SPM | WDT_REQ_MODE_KEY,
 	       sl->wdt + WDT_REQ_MODE);
-	writel((readl(sl->wdt + WDT_REQ_IRQ_EN) & ~WDT_REQ_SPM) | WDT_REQ_IRQ_EN_KEY,
+	writel((sl->wdt_irq & ~WDT_REQ_SPM) | WDT_REQ_IRQ_EN_KEY,
 	       sl->wdt + WDT_REQ_IRQ_EN);
 
 	mode = readl(sl->wdt + WDT_MODE);
@@ -522,6 +525,15 @@ static void spm_guard_kick(struct spm_sleep *sl)
 
 static void spm_guard_disarm(struct spm_sleep *sl)
 {
+	u32 val;
+
+	/* Release just the SPM request, leaving other requesters alone. */
+	val = readl(sl->wdt + WDT_REQ_MODE) & ~WDT_REQ_SPM;
+	writel(val | (sl->wdt_req & WDT_REQ_SPM) | WDT_REQ_MODE_KEY,
+	       sl->wdt + WDT_REQ_MODE);
+	val = readl(sl->wdt + WDT_REQ_IRQ_EN) & ~WDT_REQ_SPM;
+	writel(val | (sl->wdt_irq & WDT_REQ_SPM) | WDT_REQ_IRQ_EN_KEY,
+	       sl->wdt + WDT_REQ_IRQ_EN);
 	writel(sl->wdt_mode | WDT_MODE_KEY, sl->wdt + WDT_MODE);
 	writel((sl->wdt_length & GENMASK(15, 5)) | WDT_LENGTH_KEY,
 	       sl->wdt + WDT_LENGTH);
