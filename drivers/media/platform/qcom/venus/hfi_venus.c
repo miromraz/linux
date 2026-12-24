@@ -400,7 +400,8 @@ static int venus_iface_cmdq_write_nolock(struct venus_hfi_device *hdev,
 	u32 rx_req;
 	int ret;
 
-	if (!venus_is_valid_state(hdev))
+	/* After a failed resume the core has no clocks for the doorbell */
+	if (!venus_is_valid_state(hdev) || !hdev->power_enabled)
 		return -EINVAL;
 
 	cmd_packet = (struct hfi_pkt_hdr *)pkt;
@@ -1790,3 +1791,7 @@ void venus_hfi_queues_reinit(struct venus_core *core)
 
 	mutex_unlock(&hdev->lock);
 }
+
+#if IS_ENABLED(CONFIG_VIDEO_QCOM_VENUS_KUNIT_TEST)
+#include "hfi_venus-test.c"
+#endif
