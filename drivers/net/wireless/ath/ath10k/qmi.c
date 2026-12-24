@@ -24,6 +24,7 @@
 
 #define ATH10K_QMI_CLIENT_ID		0x4b4e454c
 #define ATH10K_QMI_TIMEOUT		30
+#define ATH10K_QMI_WLAN_TIMEOUT		3
 #define SMEM_IMAGE_VERSION_TABLE       469
 #define SMEM_IMAGE_TABLE_CNSS_INDEX     13
 #define SMEM_IMAGE_VERSION_ENTRY_SIZE	128
@@ -407,7 +408,7 @@ ath10k_qmi_mode_send_sync_msg(struct ath10k *ar, enum wlfw_driver_mode_enum_v01 
 		goto out;
 	}
 
-	ret = qmi_txn_wait(&txn, ATH10K_QMI_TIMEOUT * HZ);
+	ret = qmi_txn_wait(&txn, ATH10K_QMI_WLAN_TIMEOUT * HZ);
 	if (ret < 0)
 		goto out;
 
@@ -493,7 +494,7 @@ ath10k_qmi_cfg_send_sync_msg(struct ath10k *ar,
 		goto out;
 	}
 
-	ret = qmi_txn_wait(&txn, ATH10K_QMI_TIMEOUT * HZ);
+	ret = qmi_txn_wait(&txn, ATH10K_QMI_WLAN_TIMEOUT * HZ);
 	if (ret < 0)
 		goto out;
 
