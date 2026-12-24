@@ -95,6 +95,7 @@
 #define PCM_WDT_TIMEOUT			(30 * 32768)
 /* With the pcm_wdt parameter: before the TOPRGU guard fires */
 #define PCM_WDT_TIMEOUT_DEBUG		(2 * 32768)
+#define PCM_WDT_SELFTEST		(5 * 32768)
 #define WAKE_SRC_PCM_WDT		BIT(13)
 
 /*
@@ -414,7 +415,7 @@ MODULE_PARM_DESC(pcm_flags, "SPM_SW_FLAG override, 0 = default (plain WFI, no VC
 static unsigned int pcm_wdt;
 module_param(pcm_wdt, uint, 0644);
 MODULE_PARM_DESC(pcm_wdt,
-		 "When the program has not returned 2 s after its timer: 1 = reset by the PCM watchdog, which latches the program state in PCM_WDT_LATCH_*, 2 = wake up (for debugging, default 0 = the guard resets)");
+		 "When the program has not returned 2 s after its timer: 1 = reset by the PCM watchdog, which latches the program state in PCM_WDT_LATCH_*, 2 = wake up; 3 = reset 5 s into any sleep, to test the reset (for debugging, default 0 = the guard resets)");
 
 static unsigned int wake_src = WAKE_SRC_DEFAULT;
 module_param(wake_src, hexint, 0644);
@@ -851,7 +852,8 @@ int mt6797_spm_kick(struct mt6797_spm *spm, const struct mt6797_spm_prog *prog,
 	val &= 0xffff & ~(PCM_WDT_WAKE_MODE | PCM_WDT_EN);
 	regmap_write(map, SPM_PCM_CON1, SPM_REGWR_CFG_KEY | val);
 	if (prog->wdt) {
-		regmap_write(map, SPM_PCM_WDT_VAL, timer +
+		regmap_write(map, SPM_PCM_WDT_VAL,
+			     pcm_wdt == 3 ? PCM_WDT_SELFTEST : timer +
 			     (pcm_wdt ? PCM_WDT_TIMEOUT_DEBUG : PCM_WDT_TIMEOUT));
 		regmap_write(map, SPM_PCM_CON1, SPM_REGWR_CFG_KEY | val | PCM_WDT_EN |
 			     (pcm_wdt == 2 ? PCM_WDT_WAKE_MODE : 0));
