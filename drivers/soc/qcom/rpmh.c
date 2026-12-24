@@ -25,8 +25,8 @@
 #define RPMH_TIMEOUT_MS			msecs_to_jiffies(10000)
 
 /*
- * The Pixel 4a loses its battery supply at random during SoC deep sleep, for a
- * reason that is not known yet. Until it is, clk-rpmh keeps the crystal on and
+ * The PMIC of the Pixel 4a loses its always-on supply during SoC deep sleep, for
+ * a reason that is not known yet. Until it is, clk-rpmh keeps the crystal on and
  * rpmhpd keeps CX and MX at their lowest working level, also in the sleep set,
  * so the SoC never gets there. Boot with qcom_rpmh.deep_sleep=1 to allow it.
  * Read-only, as votes that were already sent would not change.
