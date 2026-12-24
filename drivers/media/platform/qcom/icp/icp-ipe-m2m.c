@@ -41,7 +41,7 @@
 #define ICP_M2M_STILL_NAME	"qcom-icp-ipe-still"
 #define ICP_M2M_STILL_FW	"qcom/sm7125/a52q-ipe-still.bin"
 #define ICP_M2M_VIDEO_NAME	"qcom-icp-ipe-video"
-#define ICP_M2M_VIDEO_FW	"qcom/sm7150/google/sunfish/ipe-video-%ux%u.bin"
+#define ICP_M2M_VIDEO_FW	"qcom/sm7150/google/sunfish/ipe-video3-%ux%u.bin"
 #define ICP_M2M_PLANES		(1 + ICP_IPE_NUM_DS)
 
 /* The planes of the BPS capture format after its NV12 one. */
@@ -56,13 +56,14 @@ static const struct {
 /* The stripe generator has profiles for these geometries only. */
 static const struct v4l2_frmsize_discrete icp_m2m_sizes[] = {
 	{ 128, 96 }, { 1280, 960 }, { 1440, 1080 }, { 1920, 1080 }, { 2016, 1136 },
-	{ 2016, 1512 }, { 3264, 2448 }, { 4032, 3024 }, { 4624, 3468 },
+	{ 2016, 1512 }, { 3264, 2448 }, { 3840, 2160 }, { 4032, 2272 }, { 4032, 3024 },
+	{ 4624, 3468 },
 };
 
 /* The VFE halves only even DS4 and DS16 images. */
 static const struct v4l2_frmsize_discrete icp_m2m_video_sizes[] = {
 	{ 1280, 960 }, { 1440, 1080 }, { 1920, 1080 }, { 1920, 1440 },
-	{ 2016, 1136 }, { 2016, 1512 },
+	{ 2016, 1136 }, { 2016, 1512 }, { 3840, 2160 }, { 4032, 2272 },
 };
 
 struct icp_ipe_m2m {
@@ -86,8 +87,9 @@ struct icp_m2m_ctx {
 	struct v4l2_pix_format fmt;
 	/* Video: all input images are in one plane. */
 	bool packed;
-	/* Video: the template of the size in use; the session refers to it. */
+	/* Video: the templates of the size in use; the session refers to them. */
 	struct icp_ipe_video *video;
+	unsigned int num_video;
 	struct icp_ipe_session *session;
 	u32 sequence;
 	bool session_tf;
@@ -341,16 +343,77 @@ static int icp_m2m_still_try_fmt_out(struct file *file, void *priv, struct v4l2_
 	return icp_m2m_still_get(ctx, &pix, packed, f);
 }
 
+/* The template is stock-derived and so is loaded at run time. */
+static void *icp_m2m_load(struct device *dev, const char *name, size_t size,
+			  unsigned int max, unsigned int *num)
+{
+	const struct firmware *fw;
+	void *data;
+	int ret;
+
+	ret = request_firmware(&fw, name, dev);
+	if (ret)
+		return ERR_PTR(ret);
+	*num = fw->size / size;
+	if (!*num || *num > max || fw->size % size)
+		data = ERR_PTR(-EINVAL);
+	else
+		data = kvmemdup(fw->data, fw->size, GFP_KERNEL) ?: ERR_PTR(-ENOMEM);
+	release_firmware(fw);
+	return data;
+}
+
+static int icp_m2m_load_template(struct icp_m2m_ctx *ctx)
+{
+	struct icp_ipe_m2m *m2m = ctx->m2m;
+	unsigned int num;
+	char name[64];
+	void *data;
+
+	/* A size cannot change under a session, so the old template is free. */
+	if (m2m->video && ctx->video && le32_to_cpu(ctx->video->width) == ctx->fmt.width &&
+	    le32_to_cpu(ctx->video->height) == ctx->fmt.height)
+		return 0;
+	if (m2m->tmpl)
+		return 0;
+	if (m2m->video) {
+		snprintf(name, sizeof(name), ICP_M2M_VIDEO_FW, ctx->fmt.width, ctx->fmt.height);
+		data = icp_m2m_load(m2m->provider, name, sizeof(*ctx->video),
+				    ICP_IPE_VIDEO_VARIANTS, &num);
+	} else {
+		data = icp_m2m_load(m2m->provider, ICP_M2M_STILL_FW, sizeof(*m2m->tmpl), 1, &num);
+	}
+	if (IS_ERR(data))
+		return PTR_ERR(data);
+	if (m2m->video) {
+		kvfree(ctx->video);
+		ctx->video = data;
+		ctx->num_video = num;
+	} else {
+		m2m->tmpl = data;
+	}
+	return 0;
+}
+
 static int icp_m2m_still_s_fmt_out(struct file *file, void *priv, struct v4l2_format *f)
 {
 	struct icp_m2m_ctx *ctx = icp_m2m_file2ctx(file);
-	const struct v4l2_pix_format pix = icp_m2m_still_want(ctx, f);
+	const struct v4l2_pix_format pix = icp_m2m_still_want(ctx, f), old = ctx->fmt;
 	const bool packed = ctx->m2m->video && f->fmt.pix_mp.pixelformat == V4L2_PIX_FMT_NV12;
 
 	if (vb2_is_busy(v4l2_m2m_get_vq(ctx->fh.m2m_ctx, f->type)) ||
 	    vb2_is_busy(v4l2_m2m_get_vq(ctx->fh.m2m_ctx, V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE)))
 		return -EBUSY;
 	ctx->fmt = pix;
+	if (ctx->m2m->video) {
+		/* Without a template of this size no frame would work. */
+		int ret = icp_m2m_load_template(ctx);
+
+		if (ret) {
+			ctx->fmt = old;
+			return ret;
+		}
+	}
 	ctx->packed = packed;
 	return icp_m2m_still_get(ctx, &pix, packed, f);
 }
@@ -405,53 +468,6 @@ static const struct v4l2_ioctl_ops icp_m2m_ioctl_ops = {
 	.vidioc_unsubscribe_event	= v4l2_event_unsubscribe,
 };
 
-/* The template is stock-derived and so is loaded at run time. */
-static void *icp_m2m_load(struct device *dev, const char *name, size_t size)
-{
-	const struct firmware *fw;
-	void *data;
-	int ret;
-
-	ret = request_firmware(&fw, name, dev);
-	if (ret)
-		return ERR_PTR(ret);
-	if (fw->size != size)
-		data = ERR_PTR(-EINVAL);
-	else
-		data = kmemdup(fw->data, size, GFP_KERNEL) ?: ERR_PTR(-ENOMEM);
-	release_firmware(fw);
-	return data;
-}
-
-static int icp_m2m_load_template(struct icp_m2m_ctx *ctx)
-{
-	struct icp_ipe_m2m *m2m = ctx->m2m;
-	char name[64];
-	void *data;
-
-	/* A size cannot change under a session, so the old template is free. */
-	if (m2m->video && ctx->video && le32_to_cpu(ctx->video->width) == ctx->fmt.width &&
-	    le32_to_cpu(ctx->video->height) == ctx->fmt.height)
-		return 0;
-	if (m2m->tmpl)
-		return 0;
-	if (m2m->video) {
-		snprintf(name, sizeof(name), ICP_M2M_VIDEO_FW, ctx->fmt.width, ctx->fmt.height);
-		data = icp_m2m_load(m2m->provider, name, sizeof(*ctx->video));
-	} else {
-		data = icp_m2m_load(m2m->provider, ICP_M2M_STILL_FW, sizeof(*m2m->tmpl));
-	}
-	if (IS_ERR(data))
-		return PTR_ERR(data);
-	if (m2m->video) {
-		kfree(ctx->video);
-		ctx->video = data;
-	} else {
-		m2m->tmpl = data;
-	}
-	return 0;
-}
-
 static struct dma_buf *icp_m2m_dmabuf(struct vb2_v4l2_buffer *vbuf, unsigned int plane)
 {
 	struct icp_m2m_buffer *buf = container_of(vbuf, struct icp_m2m_buffer, m2m.vb);
@@ -502,6 +518,7 @@ static void icp_m2m_work(struct work_struct *work)
 				.width = ctx->fmt.width, .height = ctx->fmt.height,
 				.stride = ctx->fmt.bytesperline, .tf_enable = tf,
 				.still = m2m->tmpl, .video = ctx->video,
+				.num_video = ctx->num_video,
 			};
 
 			ret = icp_ipe_session_create(m2m->provider, &ctx->session);
@@ -862,7 +879,7 @@ static int icp_m2m_try_ctrl(struct v4l2_ctrl *ctrl)
 
 	if (ctrl->id == V4L2_CID_QCOM_ICP_IPE_STAGES)
 		return 0;
-	iq = kzalloc_obj(*iq);
+	iq = kvzalloc_obj(*iq);
 	if (!iq)
 		return -ENOMEM;
 	icp_m2m_ctrl_to_iq(iq, ctrl, ctrl->p_new);
@@ -918,7 +935,7 @@ static int icp_m2m_try_ctrl(struct v4l2_ctrl *ctrl)
 			iq->tf.refinement[27] = 1;
 	}
 	ret = icp_ipe_iq_validate(iq);
-	kfree(iq);
+	kvfree(iq);
 	return ret;
 }
 
@@ -1150,7 +1167,7 @@ static int icp_m2m_open(struct file *file)
 	struct icp_m2m_ctx *ctx;
 	int ret;
 
-	ctx = kzalloc_obj(*ctx);
+	ctx = kvzalloc_obj(*ctx);
 	if (!ctx)
 		return -ENOMEM;
 	ctx->m2m = m2m;
@@ -1185,7 +1202,7 @@ free_ctrls:
 	v4l2_ctrl_handler_free(&ctx->ctrls);
 free:
 	v4l2_fh_exit(&ctx->fh);
-	kfree(ctx);
+	kvfree(ctx);
 	return ret;
 }
 
@@ -1200,8 +1217,8 @@ static int icp_m2m_release(struct file *file)
 	v4l2_fh_del(&ctx->fh, file);
 	v4l2_fh_exit(&ctx->fh);
 	v4l2_ctrl_handler_free(&ctx->ctrls);
-	kfree(ctx->video);
-	kfree(ctx);
+	kvfree(ctx->video);
+	kvfree(ctx);
 	return 0;
 }
 
@@ -1223,7 +1240,7 @@ static void icp_m2m_vfd_release(struct video_device *vfd)
 	v4l2_device_unregister(&m2m->v4l2_dev);
 	put_device(m2m->provider);
 	mutex_destroy(&m2m->lock);
-	kfree(m2m->tmpl);
+	kvfree(m2m->tmpl);
 	kfree(m2m);
 }
 
@@ -1290,7 +1307,7 @@ void icp_ipe_m2m_unregister(struct icp_ipe_m2m *m2m)
 }
 
 MODULE_FIRMWARE(ICP_M2M_STILL_FW);
-MODULE_FIRMWARE("qcom/sm7150/google/sunfish/ipe-video-*.bin");
+MODULE_FIRMWARE("qcom/sm7150/google/sunfish/ipe-video3-*.bin");
 
 #if IS_ENABLED(CONFIG_VIDEO_QCOM_ICP_KUNIT_TEST)
 #include "icp-ipe-m2m-test.c"

@@ -4,6 +4,7 @@
 #include <linux/unaligned.h>
 #include <linux/align.h>
 #include <linux/array_size.h>
+#include <linux/bitfield.h>
 #include <linux/errno.h>
 #include <linux/limits.h>
 #include <linux/minmax.h>
@@ -577,6 +578,9 @@ static u32 icp_ipe_reseed(u32 seed, u32 from, u32 to, unsigned int bits)
 #define ICP_IPE_STRIPE_NOISE_X		380
 #define ICP_IPE_STRIPE_NOISE_Y		396
 #define ICP_IPE_STRIPE_HEADER_NOISE_Y(pass)	(964 - 416 * (pass))
+/* The same of the temporal filter, only in a stripe. */
+#define ICP_IPE_STRIPE_TF_X		444
+#define ICP_IPE_STRIPE_TF_Y		448
 
 int icp_ipe_stripe_build(const struct icp_ipe_config *config, const struct icp_ipe_iq *iq,
 			 void *data, size_t capacity, bool tf_first,
@@ -595,10 +599,16 @@ int icp_ipe_stripe_build(const struct icp_ipe_config *config, const struct icp_i
 		const u32 *geometry[] = {
 			&iq->anr.params[5], &iq->anr_dc[0].params[5], &iq->anr_dc[1].params[5],
 		};
-		u32 count = le32_to_cpu(stripes->count), pass, x;
+		/* the first radius at the left, at the top, the step */
+		const u32 *tf[] = {
+			&iq->tf.params[38], &iq->tf_dc[0].params[38], &iq->tf_dc[1].params[38],
+		};
+		u32 count = le32_to_cpu(stripes->count), column, pass, x;
 
 		memset(info, 0, sizeof(*info));
 		if (le32_to_cpu(video->magic) != ICP_IPE_VIDEO_MAGIC ||
+		    le32_to_cpu(video->width) != config->width ||
+		    le32_to_cpu(video->height) != config->height ||
 		    !(le32_to_cpu(video->cylpf_base) & 1) || !iq || !iq->anr_enable ||
 		    !count || count > ICP_IPE_VIDEO_STRIPES)
 			return -EINVAL;
@@ -620,16 +630,21 @@ int icp_ipe_stripe_build(const struct icp_ipe_config *config, const struct icp_i
 			put_unaligned_le32(icp_ipe_reseed(get_unaligned_le32(stripe + 400),
 							  le32_to_cpu(video->cylpf_base),
 							  iq->anr.params[13], 30), stripe + 400);
-			x = le32_to_cpu(stripes->noise[i]);
-			pass = x >> 16;
+			column = le32_to_cpu(stripes->column[i]);
+			pass = FIELD_GET(ICP_IPE_VIDEO_COLUMN_PASS, column);
 			if (pass >= ARRAY_SIZE(geometry))
 				return -EINVAL;
-			x = geometry[pass][0] + (x & U16_MAX) * geometry[pass][1];
+			x = geometry[pass][0] +
+			    FIELD_GET(ICP_IPE_VIDEO_COLUMN_NOISE, column) * geometry[pass][1];
 			put_unaligned_le32(x, stripe + ICP_IPE_STRIPE_NOISE_AXIS);
 			put_unaligned_le32(x, stripe + ICP_IPE_STRIPE_NOISE_X);
 			put_unaligned_le32(geometry[pass][2], stripe + ICP_IPE_STRIPE_NOISE_Y);
 			put_unaligned_le32(geometry[pass][2],
 					   (u8 *)data + ICP_IPE_STRIPE_HEADER_NOISE_Y(pass));
+			x = tf[pass][0] +
+			    FIELD_GET(ICP_IPE_VIDEO_COLUMN_TF, column) * tf[pass][2];
+			put_unaligned_le32(x, stripe + ICP_IPE_STRIPE_TF_X);
+			put_unaligned_le32(tf[pass][1], stripe + ICP_IPE_STRIPE_TF_Y);
 		}
 		return 0;
 	}
@@ -1312,11 +1327,10 @@ static int icp_ipe_video_preflight(const struct icp_ipe_config *config,
 	unsigned int i, j;
 	int ret;
 
-	/* The template's modules; grain is off in the stock preview, the stripes are without CAC. */
+	/* The template's modules; grain is off in the stock preview. */
 	if (!iq->cst_enable || !iq->ccm_enable || !iq->anr_enable || !iq->ltm_enable ||
 	    !iq->tf_enable || !iq->tf_dc[0].params[0] || !iq->tf_dc[1].params[0] ||
-	    !iq->anr_dc[0].params[0] || !iq->anr_dc[1].params[0] || iq->gra_enable ||
-	    iq->cac_enable)
+	    !iq->anr_dc[0].params[0] || !iq->anr_dc[1].params[0] || iq->gra_enable)
 		return -EINVAL;
 	for (i = 0; i < ARRAY_SIZE(all); i++) {
 		ret = icp_ipe_buffer_validate(all[i].buffer, all[i].minimum, all[i].alignment,
@@ -1586,12 +1600,12 @@ static bool icp_ipe_iq_valid(const struct icp_ipe_iq_settings *iq,
 	struct icp_ipe_iq_settings *expected;
 	bool valid;
 
-	expected = kmalloc_obj(*expected);
+	expected = kvmalloc_obj(*expected);
 	if (!expected)
 		return false;
 	icp_ipe_iq_init(expected, config, stages, tf_first);
 	valid = !memcmp(iq, expected, sizeof(*iq));
-	kfree(expected);
+	kvfree(expected);
 	return valid;
 }
 
@@ -1746,11 +1760,11 @@ static int icp_ipe_arrays_validate(const struct icp_ipe_program_array *arrays,
 	struct icp_ipe_iq_program *program = NULL;
 	int ret = -ENOMEM;
 
-	expected = kcalloc(ICP_IPE_NUM_PROGRAM_ARRAYS, sizeof(*expected), GFP_KERNEL);
+	expected = kvzalloc_objs(*expected, ICP_IPE_NUM_PROGRAM_ARRAYS);
 	if (!expected)
 		return -ENOMEM;
 	if (icp_ipe_iq_active(iq)) {
-		program = kmalloc_obj(*program);
+		program = kvmalloc_obj(*program);
 		if (!program)
 			goto free;
 		expected_buffers.iq_program.vaddr = program;
@@ -1760,9 +1774,9 @@ static int icp_ipe_arrays_validate(const struct icp_ipe_program_array *arrays,
 	if (memcmp(arrays, expected, ICP_IPE_NUM_PROGRAM_ARRAYS * sizeof(*expected)) ||
 	    (program && memcmp(buffers->iq_program.vaddr, program, sizeof(*program))))
 		ret = -EINVAL;
-	kfree(program);
+	kvfree(program);
 free:
-	kfree(expected);
+	kvfree(expected);
 	return ret;
 }
 
@@ -1791,6 +1805,28 @@ static void icp_ipe_video_addresses(struct icp_ipe_image_address *image,
 	}
 }
 
+/* The stripes of a frame whose settings are in buffers->iq. */
+static int icp_ipe_frame_stripes(const struct icp_ipe_config *config,
+				 const struct icp_ipe_frame_buffers *buffers,
+				 const struct icp_ipe_iq *iq, void *data, size_t size,
+				 struct icp_ipe_stripe_info *info)
+{
+	struct icp_ipe_config fit = *config;
+
+	if (config->video) {
+		const struct icp_ipe_video *end = config->video + config->num_video;
+
+		while (fit.video < end &&
+		       !icp_ipe_video_fits(buffers->tf_first ? &fit.video->first :
+							       &fit.video->later,
+					   buffers->iq.vaddr))
+			fit.video++;
+		if (fit.video == end)
+			return -EINVAL;
+	}
+	return icp_ipe_stripe_build(&fit, iq, data, size, buffers->tf_first, info);
+}
+
 int icp_ipe_frame_build(const struct icp_ipe_config *config,
 			const struct icp_ipe_requirements *requirements,
 			const struct icp_ipe_frame_buffers *buffers,
@@ -1808,16 +1844,12 @@ int icp_ipe_frame_build(const struct icp_ipe_config *config,
 	if (ret)
 		return ret;
 
-	ret = icp_ipe_stripe_build(config, iq, buffers->stripes.vaddr, buffers->stripes.size,
-				   buffers->tf_first, &info);
+	icp_ipe_iq_init(buffers->iq.vaddr, config, iq, buffers->tf_first);
+	ret = icp_ipe_frame_stripes(config, buffers, iq, buffers->stripes.vaddr,
+				    buffers->stripes.size, &info);
 	if (ret)
 		return ret;
 
-	icp_ipe_iq_init(buffers->iq.vaddr, config, iq, buffers->tf_first);
-	if (config->video && !icp_ipe_video_fits(buffers->tf_first ? &config->video->first :
-								     &config->video->later,
-						 buffers->iq.vaddr))
-		return -EINVAL;
 	package = buffers->package.vaddr;
 	memset(package, 0, sizeof(*package));
 	frame = &package->frame.data;
@@ -1882,21 +1914,20 @@ int icp_ipe_frame_validate(const struct icp_ipe_config *config,
 	ret = icp_ipe_frame_preflight(config, requirements, buffers, iq, &info);
 	if (ret)
 		return ret;
+	if (!icp_ipe_iq_valid(buffers->iq.vaddr, config, iq, buffers->tf_first))
+		return -EINVAL;
 	{
 		u8 *canonical = kvzalloc(info.bytes, GFP_KERNEL);
 
 		if (!canonical)
 			return -ENOMEM;
-		ret = icp_ipe_stripe_build(config, iq, canonical, info.bytes,
-					   buffers->tf_first, &info);
+		ret = icp_ipe_frame_stripes(config, buffers, iq, canonical, info.bytes, &info);
 		if (!ret && memcmp(buffers->stripes.vaddr, canonical, info.bytes))
 			ret = -EINVAL;
 		kvfree(canonical);
 	}
 	if (ret)
 		return ret;
-	if (!icp_ipe_iq_valid(buffers->iq.vaddr, config, iq, buffers->tf_first))
-		return -EINVAL;
 
 	package = buffers->package.vaddr;
 	ret = icp_ipe_arrays_validate(package->array, buffers, iq, config);

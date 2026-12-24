@@ -219,6 +219,8 @@ static void ipe_m2m_format_sizes(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, pix.bytesperline, 4624);
 	KUNIT_EXPECT_EQ(test, pix.sizeimage, 4624 * 3468 * 3 / 2);
 
+	pix.width = 2048;
+	pix.height = 1536;
 	icp_m2m_prepare_format(&video, &pix);
 	KUNIT_EXPECT_EQ(test, pix.width, 2016);
 	KUNIT_EXPECT_EQ(test, pix.height, 1512);
@@ -623,6 +625,7 @@ static void ipe_m2m_video_stock(struct kunit *test)
 	};
 	const struct icp_ipe_config config = {
 		.width = 1440, .height = 1080, .stride = 1440, .tf_enable = true, .video = tmpl,
+		.num_video = 1,
 	};
 	struct icp_ipe_buffer refs[2] = {};
 	struct icp_ipe_tf_history history;

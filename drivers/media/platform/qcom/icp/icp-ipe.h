@@ -60,9 +60,11 @@ struct icp_ipe_config {
 	/*
 	 * Non-NULL: the stock preview/video topology, in the size of the template:
 	 * DS4 and DS16 inputs, ANR and TF over three levels, ICA2, UBWC TP10
-	 * reference pyramid. tf_enable is true.
+	 * reference pyramid. tf_enable is true. The variants of the template
+	 * differ only in the settings their stripes were made for.
 	 */
 	const struct icp_ipe_video *video;
+	unsigned int num_video;
 };
 
 /*
@@ -125,13 +127,14 @@ static inline size_t icp_ipe_video_packed(const struct icp_ipe_video_layout *lay
  * the stripes of a frame with history and of the first one. Stripes are made for
  * certain settings, and the firmware hangs if a frame has others: word lists
  * them, as words of the IQ settings. Unused entries repeat word 0, the width.
- * The radial geometry of the noise filter follows the gain, so the driver puts it
- * in: noise is the column where a stripe starts it, plus its pass (0 full, 1 DS4,
- * 2 DS16) in the high half.
+ * The radial geometry of the noise and temporal filters follows the gain, so the
+ * driver puts it in: column is where a stripe starts them. Stock changes some of
+ * the listed words with the gain: the file then has one template for each set.
  */
-#define ICP_IPE_VIDEO_MAGIC		0x32565049	/* "IPV2" */
-#define ICP_IPE_VIDEO_STRIPES		11
+#define ICP_IPE_VIDEO_MAGIC		0x33565049	/* "IPV3" */
+#define ICP_IPE_VIDEO_STRIPES		23	/* 4032x2272 */
 #define ICP_IPE_VIDEO_WORDS		96
+#define ICP_IPE_VIDEO_VARIANTS		8
 #define ICP_IPE_VIDEO_STRIPE_BYTES	(ICP_IPE_STILL_STRIPE_HEADER + \
 	ICP_IPE_VIDEO_STRIPES * ICP_IPE_STILL_STRIPE_SIZE)
 struct icp_ipe_video {
@@ -145,7 +148,10 @@ struct icp_ipe_video {
 		struct {
 			__le32 index, value;
 		} word[ICP_IPE_VIDEO_WORDS];
-		__le32 noise[ICP_IPE_VIDEO_STRIPES];
+		__le32 column[ICP_IPE_VIDEO_STRIPES];
+#define ICP_IPE_VIDEO_COLUMN_NOISE	GENMASK(15, 0)
+#define ICP_IPE_VIDEO_COLUMN_PASS	GENMASK(17, 16)	/* full, DS4, DS16 */
+#define ICP_IPE_VIDEO_COLUMN_TF		GENMASK(31, 18)
 		u8 data[ICP_IPE_VIDEO_STRIPE_BYTES];
 	} later, first;
 };

@@ -162,6 +162,7 @@ static void icp_ipe_job_test_layout(struct kunit *test)
 		{ 128, 96, 128 }, { 1920, 1080, 1920 }, { 2016, 1136, 2016 },
 		{ 2016, 1512, 2048 }, { 3264, 2448, 3264 }, { 4032, 3024, 4032 },
 		{ 1280, 960, 1280 }, { 1440, 1080, 1440 }, { 4624, 3468, 4640 },
+		{ 3840, 2160, 3840 }, { 4032, 2272, 4032 },
 	};
 	struct icp_ipe_requirements requirements = {};
 	struct icp_ipe_job_sizes sizes;
@@ -716,7 +717,7 @@ static void icp_ipe_job_video_chain(struct kunit *test)
 	};
 	const struct icp_ipe_requirements requirements = { PAGE_SIZE, PAGE_SIZE };
 	struct icp_ipe_ccm_dma_test state = { .next = ICP_IPE_IMAGE_IOVA + SZ_256M };
-	struct icp_ipe_video *video = kunit_kzalloc(test, sizeof(*video), GFP_KERNEL);
+	struct icp_ipe_video *video = kunit_kcalloc(test, 2, sizeof(*video), GFP_KERNEL);
 	struct icp_ipe_config config = { 1440, 1080, 1440, .tf_enable = true };
 	struct icp_ipe_iq *iq = kunit_kzalloc(test, sizeof(*iq), GFP_KERNEL);
 	struct device *dev = kunit_device_register(test, "ipe-video-dma");
@@ -739,6 +740,9 @@ static void icp_ipe_job_video_chain(struct kunit *test)
 	video->first.count = cpu_to_le32(9);
 	video->later.count = cpu_to_le32(9);
 	config.video = video;
+	config.num_video = 1;
+	video[1] = video[0];
+	video[1].first.data[0] = 1;
 	iq->video = true;
 	iq->cst_enable = true;
 	iq->ccm_enable = true;
@@ -831,6 +835,17 @@ static void icp_ipe_job_video_chain(struct kunit *test)
 		KUNIT_EXPECT_EQ(test, icp_ipe_job_prepare_cached(dev, &config, &requirements,
 				iq, image[0]->caller, image[1]->caller, NULL, &refs[write], ds,
 				NULL, 0, NULL, frame + 1, 0, &job), -EINVAL);
+		/* The second variant fits these settings. */
+		config.num_video = 2;
+		KUNIT_ASSERT_EQ(test, icp_ipe_job_prepare_cached(dev, &config, &requirements,
+				iq, image[0]->caller, image[1]->caller, NULL, &refs[write], ds,
+				NULL, 0, NULL, frame + 1, 0, &job), 0);
+		KUNIT_EXPECT_EQ(test, *(u8 *)job->buffers.stripes.vaddr, 1);
+		KUNIT_EXPECT_EQ(test, icp_ipe_frame_validate(&config, &requirements,
+							     &job->buffers, &job->iq), 0);
+		icp_ipe_job_release(job);
+		job = NULL;
+		config.num_video = 1;
 		video->first.word[3].index = 0;
 		icp_ipe_tf_history_complete(&history);
 	}
