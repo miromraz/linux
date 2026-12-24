@@ -440,6 +440,7 @@ static int mt6797_spm_probe(struct platform_device *pdev)
 	struct mt6797_pcm_image image;
 	const struct firmware *fw;
 	struct mt6797_spm *spm;
+	u32 latch[5];
 	unsigned int i;
 	int ret;
 
@@ -452,6 +453,12 @@ static int mt6797_spm_probe(struct platform_device *pdev)
 	if (IS_ERR(spm->regmap))
 		return dev_err_probe(dev, PTR_ERR(spm->regmap),
 				     "failed to get the SPM syscon\n");
+
+	/* What a hung program was doing, lost as soon as the next one runs */
+	regmap_bulk_read(spm->regmap, SPM_PCM_WDT_LATCH_0, latch, 3);
+	regmap_bulk_read(spm->regmap, SPM_PCM_WDT_LATCH_3, latch + 3, 2);
+	dev_info(dev, "PCM watchdog latches: %08x %08x %08x %08x %08x\n",
+		 latch[0], latch[1], latch[2], latch[3], latch[4]);
 
 	spm->infracfg = syscon_regmap_lookup_by_phandle(dev->of_node,
 							"mediatek,infracfg");
