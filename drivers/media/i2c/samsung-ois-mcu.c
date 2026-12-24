@@ -361,6 +361,43 @@ int samsung_ois_mcu_set_af_position(struct i2c_client *client, u16 position)
 }
 EXPORT_SYMBOL_GPL(samsung_ois_mcu_set_af_position);
 
+/* The mode while the sensor streams: at once if the MCU is powered. */
+static int ois_change_mode(struct ois_mcu *ois, u8 mode)
+{
+	struct device *dev = &ois->client->dev;
+	int ret = 0;
+
+	mutex_lock(&ois->lock);
+	WRITE_ONCE(ois->mode, mode);
+	if (pm_runtime_get_if_active(dev) > 0) {
+		ret = ois_set_mode(ois, mode);
+		pm_runtime_put(dev);
+	}
+	mutex_unlock(&ois->lock);
+	return ret;
+}
+
+int samsung_ois_mcu_set_mode(struct i2c_client *client, u8 mode)
+{
+	struct ois_mcu *ois;
+	int ret = -ENODEV;
+
+	if (!client)
+		return -ENODEV;
+
+	if (mode != OIS_MODE_STILL && mode != OIS_MODE_MOVIE)
+		return -EINVAL;
+
+	/* As above, against unbind */
+	device_lock(&client->dev);
+	ois = i2c_get_clientdata(client);
+	if (ois)
+		ret = ois_change_mode(ois, mode);
+	device_unlock(&client->dev);
+	return ret;
+}
+EXPORT_SYMBOL_GPL(samsung_ois_mcu_set_mode);
+
 static int ois_runtime_resume(struct device *dev)
 {
 	struct ois_mcu *ois = dev_get_drvdata(dev);
@@ -424,8 +461,7 @@ static int ois_runtime_suspend(struct device *dev)
  * Test knob, not ABI: the OIS_REG_MODE value used while the sensor streams
  * (0 or 1 = gyro compensation, 5 = centering, i.e. lens held centred and
  * stabilisation off). Applied at once if the MCU is powered, else at the
- * next resume. Mainline has no OIS control yet; the upstream direction is
- * V4L2_CID_IMAGE_STABILIZATION on a subdev.
+ * next resume. Users set V4L2_CID_SAMSUNG_OIS_MODE on the lens instead.
  */
 static int ois_mode_get(void *data, u64 *val)
 {
@@ -437,22 +473,11 @@ static int ois_mode_get(void *data, u64 *val)
 
 static int ois_mode_set(void *data, u64 val)
 {
-	struct ois_mcu *ois = data;
-	struct device *dev = &ois->client->dev;
-	int ret = 0;
-
 	if (val != OIS_MODE_STILL && val != OIS_MODE_MOVIE &&
 	    val != OIS_MODE_CENTERING)
 		return -EINVAL;
 
-	mutex_lock(&ois->lock);
-	WRITE_ONCE(ois->mode, val);
-	if (pm_runtime_get_if_active(dev) > 0) {
-		ret = ois_set_mode(ois, val);
-		pm_runtime_put(dev);
-	}
-	mutex_unlock(&ois->lock);
-	return ret;
+	return ois_change_mode(data, val);
 }
 DEFINE_DEBUGFS_ATTRIBUTE(ois_mode_fops, ois_mode_get, ois_mode_set, "%llu\n");
 

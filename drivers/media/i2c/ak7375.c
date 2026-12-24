@@ -8,6 +8,7 @@
 #include <linux/of.h>
 #include <linux/pm_runtime.h>
 #include <linux/regulator/consumer.h>
+#include <linux/samsung-ois-mcu.h>
 #include <media/samsung-ois-mcu.h>
 #include <media/v4l2-ctrls.h>
 #include <media/v4l2-device.h>
@@ -149,11 +150,31 @@ static int ak7375_set_ctrl(struct v4l2_ctrl *ctrl)
 		return 0;
 	}
 
+	if (ctrl->id == V4L2_CID_SAMSUNG_OIS_MODE)
+		return samsung_ois_mcu_set_mode(dev_vcm->ois, ctrl->val);
+
 	return -EINVAL;
 }
 
 static const struct v4l2_ctrl_ops ak7375_vcm_ctrl_ops = {
 	.s_ctrl = ak7375_set_ctrl,
+};
+
+static const char * const ak7375_ois_modes[] = {
+	[SAMSUNG_OIS_MODE_STILL] = "Still",
+	[SAMSUNG_OIS_MODE_MOVIE] = "Movie",
+};
+
+static const struct v4l2_ctrl_config ak7375_ois_mode = {
+	.ops = &ak7375_vcm_ctrl_ops,
+	.id = V4L2_CID_SAMSUNG_OIS_MODE,
+	.name = "OIS Mode",
+	.type = V4L2_CTRL_TYPE_MENU,
+	/* The MCU keeps the mode only while it is bound. */
+	.flags = V4L2_CTRL_FLAG_EXECUTE_ON_WRITE,
+	.max = SAMSUNG_OIS_MODE_MOVIE,
+	.def = SAMSUNG_OIS_MODE_STILL,
+	.qmenu = ak7375_ois_modes,
 };
 
 static int ak7375_open(struct v4l2_subdev *sd, struct v4l2_subdev_fh *fh)
@@ -215,10 +236,13 @@ static int ak7375_init_controls(struct ak7375_device *dev_vcm)
 	const struct v4l2_ctrl_ops *ops = &ak7375_vcm_ctrl_ops;
 	const struct ak73xx_chipdef *cdef = dev_vcm->cdef;
 
-	v4l2_ctrl_handler_init(hdl, 1);
+	v4l2_ctrl_handler_init(hdl, 2);
 
 	dev_vcm->focus = v4l2_ctrl_new_std(hdl, ops, V4L2_CID_FOCUS_ABSOLUTE,
 		0, cdef->focus_pos_max, cdef->focus_steps, 0);
+	if (cdef == &ak7374_cdef &&
+	    of_property_present(dev_vcm->sd.dev->of_node, "samsung,ois-mcu"))
+		v4l2_ctrl_new_custom(hdl, &ak7375_ois_mode, NULL);
 
 	if (hdl->error)
 		dev_err(dev_vcm->sd.dev, "%s fail error: 0x%x\n",
