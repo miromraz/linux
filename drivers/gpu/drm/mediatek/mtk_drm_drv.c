@@ -545,6 +545,7 @@ static int mtk_drm_kms_init(struct drm_device *drm)
 	drm->mode_config.helper_private = &mtk_drm_mode_config_helpers;
 
 	for (i = 0; i < private->data->mmsys_dev_num; i++) {
+		private->all_drm_private[i]->mbox_index = 0;
 		drm->dev_private = private->all_drm_private[i];
 		ret = component_bind_all(private->all_drm_private[i]->dev, drm);
 		if (ret) {
