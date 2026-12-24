@@ -28,6 +28,7 @@
 #define ICP_IPE_FORMAT_LINEAR_NV12	20
 #define ICP_IPE_NUM_PROGRAM_ARRAYS	12
 #define ICP_IPE_MAX_PROGRAMS		5
+#define ICP_IPE_PROGRAM_ICA1_LUT	9
 #define ICP_IPE_PROGRAM_ICA2_LUT	10
 #define ICP_IPE_PROGRAM_LTM_LUT		11
 #define ICP_IPE_PROGRAM_GLUT_LUT	12
@@ -58,9 +59,9 @@ struct icp_ipe_config {
 	 */
 	const struct icp_ipe_still *still;
 	/*
-	 * Non-NULL: the stock preview/video topology, 1440x1080 only: DS4 and
-	 * DS16 inputs, ANR and TF over three levels, ICA2, UBWC TP10 reference
-	 * pyramid. tf_enable is true.
+	 * Non-NULL: the stock preview/video topology in one of the sizes of
+	 * icp_ipe_video_size(): DS4 and DS16 inputs, ANR and TF over three
+	 * levels, ICA2, UBWC TP10 reference pyramid. tf_enable is true.
 	 */
 	const struct icp_ipe_video *video;
 };
@@ -113,6 +114,62 @@ struct icp_ipe_still {
 /* ICA2: the perspective LUT (per frame) and two constant grid tables. */
 #define ICP_IPE_ICA2_LUT_WORDS		72
 #define ICP_IPE_ICA2_GRID_WORDS		832
+
+/* width, height, stride, lines of a PD10 plane */
+struct icp_ipe_video_ds {
+	u16 width, height, stride, lines;
+};
+
+/*
+ * A picture size of the video node. In the stabilised one the input is larger
+ * than the output by stock's margin: ICA1 warps it by the grid of the frame
+ * and the margin is cut off. The output is always 1088 lines high in memory.
+ */
+struct icp_ipe_video_size {
+	u16 width, height;
+	u16 out_width, out_height, out_stride;
+	u16 ref_stride;
+	struct icp_ipe_video_ds ds[2], ref_ds[2];
+};
+
+const struct icp_ipe_video_size *icp_ipe_video_size(u32 width, u32 height);
+
+static inline bool icp_ipe_video_stabilised(const struct icp_ipe_video_size *size)
+{
+	return size->width != size->out_width;
+}
+
+static inline u32 icp_ipe_video_ds_bytes(const struct icp_ipe_video_ds *ds)
+{
+	return ds->stride * ds->lines;
+}
+
+/* Offsets in the reference pyramid, as ICP_IPE_VIDEO_REF_*. */
+static inline u32 icp_ipe_video_ref_meta_c(const struct icp_ipe_video_size *size)
+{
+	return ICP_IPE_VIDEO_REF_Y + size->ref_stride * ICP_IPE_VIDEO_OUT_HEIGHT;
+}
+
+static inline u32 icp_ipe_video_ref_c(const struct icp_ipe_video_size *size)
+{
+	return icp_ipe_video_ref_meta_c(size) + ICP_IPE_VIDEO_REF_C - ICP_IPE_VIDEO_REF_META_C;
+}
+
+static inline u32 icp_ipe_video_ref_ds4(const struct icp_ipe_video_size *size)
+{
+	return icp_ipe_video_ref_c(size) + size->ref_stride * ICP_IPE_VIDEO_OUT_HEIGHT / 2;
+}
+
+static inline u32 icp_ipe_video_ref_ds16(const struct icp_ipe_video_size *size)
+{
+	return icp_ipe_video_ref_ds4(size) + icp_ipe_video_ds_bytes(&size->ref_ds[0]);
+}
+
+static inline u32 icp_ipe_video_ref_size(const struct icp_ipe_video_size *size)
+{
+	return icp_ipe_video_ref_ds16(size) + icp_ipe_video_ds_bytes(&size->ref_ds[1]);
+}
+
 /* Private stock template file, as struct icp_ipe_still. */
 struct icp_ipe_video {
 	__le32 magic;
@@ -374,6 +431,8 @@ struct icp_ipe_iq {
 	bool repeat;
 	struct icp_ipe_tf tf_dc[2];
 	u32 ica2_lut[ICP_IPE_ICA2_LUT_WORDS];
+	/* Stabilised video only: the warp grid, all zero for none. */
+	u32 ica1_grid[2 * ICP_IPE_ICA2_GRID_WORDS];
 	/*
 	 * Input ICA1 settings while any stage is on. Zero leaves 8-bit input
 	 * LSB-aligned in the 10-bit pipeline (CST, ANR and TF then see a
@@ -420,6 +479,9 @@ struct icp_ipe_iq_program {
 	__le32 ica2_dmi[3 * 3];
 	__le32 padding_ica2[12];
 	__le32 ica2_lut[ICP_IPE_ICA2_LUT_WORDS + 2 * ICP_IPE_ICA2_GRID_WORDS];
+	__le32 ica1_dmi[3 * 3];
+	__le32 padding_ica1[15];
+	__le32 ica1_lut[ICP_IPE_ICA2_LUT_WORDS + 2 * ICP_IPE_ICA2_GRID_WORDS];
 };
 
 struct icp_ipe_image_info {

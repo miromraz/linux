@@ -96,7 +96,7 @@ static void pix_stream(struct kunit *test, struct vfe_device *vfe, u32 ow, u32 o
 		KUNIT_EXPECT_EQ(test, !!line->output.pix.ds_offset[i], ds);
 	}
 	KUNIT_EXPECT_EQ(test, line->output.pix.ring[VFE_PIX_RING_IMAGE].size,
-			ds ? 2557440 : (size_t)ow * oh * 3 / 2);
+			ds ? sizeimage : (size_t)ow * oh * 3 / 2);
 
 	/* stop */
 	vfe_pix_image_stop(vfe, &line->output.pix.ring[VFE_PIX_RING_IMAGE]);
@@ -156,6 +156,8 @@ static void pix_ds_per_stream(struct kunit *test)
 	pix_stream(test, vfe, 1440, 1080, 1440 * 1080 * 3 / 2, false);
 	pix_stream(test, vfe, 1920, 1088, 1920 * 1088 * 3 / 2, false);
 	pix_stream(test, vfe, 2000, 1128, 2000 * 1128 * 3 / 2, false);
+	/* a stabilised recording: 81 lines of DS16 rounded up to 82 */
+	pix_stream(test, vfe, 2304, 1296, 4887296, true);
 	/* one byte short of both planes: none */
 	pix_stream(test, vfe, 1440, 1080, 2557439, false);
 }

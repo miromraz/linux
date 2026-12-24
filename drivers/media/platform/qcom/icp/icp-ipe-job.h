@@ -41,8 +41,9 @@ struct icp_ipe_job_import {
  * done: CPU access must use the DMA-BUF begin/end_cpu_access protocol.
  * ponytail: LRU over a fixed array; buffers freed while streaming stay pinned
  * until eviction or stream stop (a vb2 buf_cleanup hook would release them).
+ * A stabilised recording holds up to 32 inputs, for the look-ahead.
  */
-#define ICP_IPE_IMPORT_CACHE_SIZE	16
+#define ICP_IPE_IMPORT_CACHE_SIZE	48
 struct icp_ipe_import_cache {
 	struct icp_ipe_job_import entry[ICP_IPE_IMPORT_CACHE_SIZE];
 	u64 clock;

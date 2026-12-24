@@ -57,10 +57,20 @@
  * pyramid per stream; TF_RESET drops it. It takes the controls above (ANR_DC
  * slots 0, 1 are DS4 and DS16) and these, all per frame.
  * TF over DS4, DS16: U32 [2][86] and [2][94]. ICA2 perspective LUT: U32 [72].
+ *
+ * Set to 2304x1296 the output queue takes the picture of a stabilised 1080p
+ * recording: capture is NV12 of 1920x1088, the picture without a margin of
+ * 192 columns and 108 lines on each side, warped by ICA1_GRID, and TF has no
+ * history. The grid, U32 [2][832], is the two ICA10 tables: 64 bit points, x in
+ * bits 33:17, y in 16:0, two's complement 1/8 pixels of a picture of 8192x6144
+ * from its centre, where a place of the picture is taken from. 25 rows of 33
+ * points 256 pixels apart and the four corners 4352, 3328 pixels off the centre;
+ * even points in the first table, odd ones in the second. All zero: no warp.
  */
 #define V4L2_CID_QCOM_ICP_IPE_TF_DC_PARAMS	(V4L2_CID_QCOM_ICP_IPE_BASE + 23)
 #define V4L2_CID_QCOM_ICP_IPE_TF_DC_REGS	(V4L2_CID_QCOM_ICP_IPE_BASE + 24)
 #define V4L2_CID_QCOM_ICP_IPE_ICA2_LUT		(V4L2_CID_QCOM_ICP_IPE_BASE + 25)
+#define V4L2_CID_QCOM_ICP_IPE_ICA1_GRID		(V4L2_CID_QCOM_ICP_IPE_BASE + 26)
 
 /* Bits of V4L2_CID_QCOM_ICP_IPE_STAGES */
 #define QCOM_ICP_IPE_STAGE_CCM		(1U << 0)

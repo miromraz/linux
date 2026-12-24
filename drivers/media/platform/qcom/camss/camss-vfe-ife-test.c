@@ -103,6 +103,8 @@ static void ife_scale_crop(struct kunit *test)
 		/* 16:9 video and the 2000x1128 viewfinder from the full mode */
 		{ 4624, 3468, 1920, 1080, 1920, 1440, 0, 180 },
 		{ 4624, 3468, 2000, 1128, 2000, 1500, 0, 186 },
+		/* the same with stock's 20 % margin for the stabiliser */
+		{ 4624, 3468, 2304, 1296, 2304, 1728, 0, 216 },
 		/* narrower than the input */
 		{ 4624, 3468, 1440, 1440, 1920, 1440, 240, 0 },
 		/* 1:1 */
