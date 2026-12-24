@@ -623,6 +623,7 @@ static void ipe_m2m_video_stock(struct kunit *test)
 	};
 	const struct icp_ipe_config config = {
 		.width = 1440, .height = 1080, .stride = 1440, .tf_enable = true, .video = tmpl,
+		.num_video = 1,
 	};
 	struct icp_ipe_buffer refs[2] = {};
 	struct icp_ipe_tf_history history;
