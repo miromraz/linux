@@ -233,7 +233,11 @@ static int pm8916_wdt_probe(struct platform_device *pdev)
 	platform_set_drvdata(pdev, wdt);
 
 	watchdog_init_timeout(&wdt->wdev, 0, dev);
-	pm8916_wdt_configure_timers(&wdt->wdev);
+	err = pm8916_wdt_configure_timers(&wdt->wdev);
+	if (err) {
+		dev_err(dev, "failed to set the timeout: %d\n", err);
+		return err;
+	}
 
 	return devm_watchdog_register_device(dev, &wdt->wdev);
 }
