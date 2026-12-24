@@ -151,7 +151,7 @@
 #define SVSB_TEMP_LOWER_BOUND		0xb2
 #define SVSB_TEMP_UPPER_BOUND		0x64
 
-/* Banks with apply_volts: distance to tzone_ltemp in millidegrees */
+/* Banks with poll_temp: distance to tzone_ltemp in millidegrees */
 #define SVSB_POLL_LTEMP_ON		10000
 #define SVSB_POLL_LTEMP_OFF		15000
 #define SVSB_POLL_INTERVAL		HZ
@@ -574,7 +574,7 @@ struct svs_bank_pdata {
  * @lock: mutex lock to protect voltage update process
  * @name: bank name
  * @phase: bank current phase
- * @poll_work: polls the temperature, if apply_volts is set
+ * @poll_work: polls the temperature, if poll_temp is set
  * @volt_od: bank voltage overdrive
  * @reg_data: bank register data in different phase for debug purpose
  * @pm_runtime_enabled_count: bank pm runtime enabled count
@@ -605,6 +605,7 @@ struct svs_bank_pdata {
  * @vbin_turn_pt: voltage bin turn point helps know which svsb_volt should be overridden
  * @agedelta: svs efuse data
  * @measure_only: log the voltages, but leave the opp table alone
+ * @poll_temp: check the temperature every second in the monitor mode
  * @apply_volts: nobody else applies a raised voltage to the running device
  * @raised: a voltage was raised, but not applied yet
  * @cold: the low temperature voltage offset is in use
@@ -659,6 +660,7 @@ struct svs_bank {
 	u8 dcmdet;
 	u8 agedelta;
 	bool measure_only;
+	bool poll_temp;
 	bool apply_volts;
 	bool raised;
 	bool cold;
@@ -807,7 +809,7 @@ static int svs_adjust_pm_opp_volts(struct svs_bank *svsb)
 		}
 
 		/* Be early, the temperature is only polled */
-		if (svsb->apply_volts)
+		if (svsb->poll_temp)
 			ltemp += svsb->cold ? SVSB_POLL_LTEMP_OFF : SVSB_POLL_LTEMP_ON;
 		svsb->cold = tzone_temp <= ltemp;
 
@@ -915,7 +917,7 @@ static void svs_bank_disable_and_restore_default_volts(struct svs_platform *svsp
 	if (svsb->mode_support == SVSB_MODE_ALL_DISABLE)
 		return;
 
-	if (svsb->apply_volts)
+	if (svsb->poll_temp)
 		cancel_delayed_work_sync(&svsb->poll_work);
 
 	svs_lock_banks(svsp, &flags);
@@ -2184,7 +2186,7 @@ static void svs_mon_mode(struct svs_platform *svsp)
 		svs_set_bank_phase(svsp, idx, SVSB_PHASE_MON);
 		svs_unlock_banks(svsp, &flags);
 
-		if (svsb->apply_volts)
+		if (svsb->poll_temp)
 			schedule_delayed_work(&svsb->poll_work, SVSB_POLL_INTERVAL);
 	}
 }
@@ -2236,6 +2238,9 @@ static int svs_big_cpu_online(unsigned int cpu)
 		svs_lock_banks(svsp, &flags);
 		svs_set_bank_phase(svsp, svsp->big_bank, SVSB_PHASE_MON);
 		svs_unlock_banks(svsp, &flags);
+
+		if (svsb->poll_temp)
+			schedule_delayed_work(&svsb->poll_work, SVSB_POLL_INTERVAL);
 	}
 
 	return 0;
@@ -2926,6 +2931,7 @@ static int svs_mt6797_platform_probe(struct svs_platform *svsp)
 
 		/* cpufreq and the CCI driver follow the opp table by themselves */
 		svsb->measure_only = svs_mt6797_mode < 2;
+		svsb->poll_temp = !svsb->measure_only;
 		svsb->apply_volts = !svsb->measure_only &&
 				    svsb->pdata.sw_id == SVSB_SWID_GPU;
 
