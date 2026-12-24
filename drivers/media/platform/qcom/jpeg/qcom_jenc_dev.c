@@ -380,6 +380,7 @@ static struct platform_driver qcom_jpeg_platform_driver = {
 		.name = QCOM_JPEG_ENC_NAME,
 		.of_match_table = qcom_jpeg_of_match,
 		.pm             = pm_ptr(&qcom_jpeg_pm_ops),
+		.suppress_bind_attrs = true,
 	},
 };
 
