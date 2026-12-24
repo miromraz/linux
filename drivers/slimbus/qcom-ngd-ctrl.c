@@ -565,9 +565,25 @@ static void qcom_slim_ngd_tx_msg_dma_cb(void *args)
 	if (desc->comp) {
 		complete(desc->comp);
 		desc->comp = NULL;
+		ctrl->tx_head = (ctrl->tx_head + 1) % QCOM_SLIM_NGD_DESC_NUM;
 	}
+	spin_unlock_irqrestore(&ctrl->tx_buf_lock, flags);
+}
 
-	ctrl->tx_head = (ctrl->tx_head + 1) % QCOM_SLIM_NGD_DESC_NUM;
+/* Take back a message that did not go out, tx_lock is held: there is only one */
+static void qcom_slim_ngd_tx_msg_drop(struct qcom_slim_ngd_ctrl *ctrl)
+{
+	unsigned long flags;
+
+	/* If the DSP is down, qcom_slim_ngd_exit_dma() is about to do this */
+	if (ctrl->state != QCOM_SLIM_NGD_CTRL_DOWN)
+		dmaengine_terminate_sync(ctrl->dma_tx_channel);
+
+	spin_lock_irqsave(&ctrl->tx_buf_lock, flags);
+	while (ctrl->tx_head != ctrl->tx_tail) {
+		ctrl->txdesc[ctrl->tx_head].comp = NULL;
+		ctrl->tx_head = (ctrl->tx_head + 1) % QCOM_SLIM_NGD_DESC_NUM;
+	}
 	spin_unlock_irqrestore(&ctrl->tx_buf_lock, flags);
 }
 
@@ -579,6 +595,9 @@ static int qcom_slim_ngd_tx_msg_post(struct qcom_slim_ngd_ctrl *ctrl,
 	int index, offset;
 
 	spin_lock_irqsave(&ctrl->tx_buf_lock, flags);
+	ctrl->tx_err = 0;
+	reinit_completion(&ctrl->tx_done);
+
 	offset = buf - ctrl->tx_base;
 	index = offset/SLIM_MSGQ_BUF_LEN;
 
@@ -774,6 +793,7 @@ static irqreturn_t qcom_slim_ngd_interrupt(int irq, void *d)
 {
 	struct qcom_slim_ngd_ctrl *ctrl = d;
 	void __iomem *base = ctrl->ngd->base;
+	bool tx_done;
 	u32 stat;
 
 	if (pm_runtime_suspended(ctrl->ctrl.dev)) {
@@ -781,19 +801,24 @@ static irqreturn_t qcom_slim_ngd_interrupt(int irq, void *d)
 		return IRQ_NONE;
 	}
 
+	/* tx_buf_lock: do not mix up this message with the next one */
+	spin_lock(&ctrl->tx_buf_lock);
 	stat = readl(base + NGD_INT_STAT);
+	tx_done = stat & NGD_INT_TX_MSG_SENT;
 
 	if ((stat & NGD_INT_MSG_BUF_CONTE) ||
 		(stat & NGD_INT_MSG_TX_INVAL) || (stat & NGD_INT_DEV_ERR) ||
 		(stat & NGD_INT_TX_NACKED_2)) {
 		dev_err(ctrl->dev, "Error Interrupt received 0x%x\n", stat);
 		ctrl->tx_err = stat & NGD_INT_MSG_TX_INVAL ? -EINVAL : -EIO;
+		tx_done = true;
 	}
 
 	writel(stat, base + NGD_INT_CLR);
 
-	if (stat & NGD_INT_TX_MSG_SENT || ctrl->tx_err)
+	if (tx_done)
 		complete(&ctrl->tx_done);
+	spin_unlock(&ctrl->tx_buf_lock);
 
 	return IRQ_HANDLED;
 }
@@ -827,14 +852,18 @@ static int qcom_slim_ngd_xfer_msg(struct slim_controller *sctrl,
 		return -EINVAL;
 	}
 
-	/* Runtime resume hides a failed power up, the queues are not set up then */
-	if (!ctrl->dma_tx_channel)
-		return -ENODEV;
+	mutex_lock(&ctrl->tx_lock);
+	/* No queues after a failed power up and while the DSP is down */
+	if (!ctrl->dma_tx_channel) {
+		ret = -ENODEV;
+		goto unlock;
+	}
 
 	pbuf = qcom_slim_ngd_tx_msg_get(ctrl, txn->rl, &tx_sent);
 	if (!pbuf) {
 		dev_err(ctrl->dev, "Message buffer unavailable\n");
-		return -ENOMEM;
+		ret = -ENOMEM;
+		goto unlock;
 	}
 
 	if (txn->mt == SLIM_MSG_MT_CORE &&
@@ -853,7 +882,8 @@ static int qcom_slim_ngd_xfer_msg(struct slim_controller *sctrl,
 			txn->mc = SLIM_USR_MC_DISCONNECT_PORT;
 			break;
 		default:
-			return -EINVAL;
+			ret = -EINVAL;
+			goto drop;
 		}
 
 		usr_msg = true;
@@ -868,7 +898,7 @@ static int qcom_slim_ngd_xfer_msg(struct slim_controller *sctrl,
 		ret = slim_alloc_txn_tid(sctrl, txn);
 		if (ret) {
 			dev_err(ctrl->dev, "Unable to allocate TID\n");
-			return ret;
+			goto drop;
 		}
 
 		wbuf[i++] = txn->tid;
@@ -904,14 +934,9 @@ static int qcom_slim_ngd_xfer_msg(struct slim_controller *sctrl,
 	if (txn->msg && txn->msg->wbuf)
 		memcpy(puc, txn->msg->wbuf, txn->msg->num_bytes);
 
-	mutex_lock(&ctrl->tx_lock);
-	ctrl->tx_err = 0;
-	reinit_completion(&ctrl->tx_done);
 	ret = qcom_slim_ngd_tx_msg_post(ctrl, pbuf, txn->rl);
-	if (ret) {
-		mutex_unlock(&ctrl->tx_lock);
-		return ret;
-	}
+	if (ret)
+		goto drop;
 
 	/* The DMA only fills the FIFO, whether the message got through comes later */
 	time_left = wait_for_completion_timeout(&tx_sent, HZ);
@@ -920,28 +945,32 @@ static int qcom_slim_ngd_xfer_msg(struct slim_controller *sctrl,
 	if (!time_left) {
 		dev_err(sctrl->dev, "TX timed out:MC:0x%x,mt:0x%x", txn->mc,
 					txn->mt);
-		mutex_unlock(&ctrl->tx_lock);
-		return -ETIMEDOUT;
+		ret = -ETIMEDOUT;
+		goto drop;
 	}
 
-	if (ctrl->tx_err) {
-		ret = ctrl->tx_err;
-		mutex_unlock(&ctrl->tx_lock);
-		return ret;
-	}
+	ret = ctrl->tx_err;
+	if (ret)
+		goto unlock;
 
 	if (usr_msg) {
 		time_left = wait_for_completion_timeout(&done, HZ);
 		if (!time_left) {
 			dev_err(sctrl->dev, "TX timed out:MC:0x%x,mt:0x%x",
 				txn->mc, txn->mt);
-			mutex_unlock(&ctrl->tx_lock);
-			return -ETIMEDOUT;
+			ret = -ETIMEDOUT;
 		}
 	}
+	goto unlock;
 
+drop:
+	qcom_slim_ngd_tx_msg_drop(ctrl);
+unlock:
+	/* A late response must not find the buffers on this stack */
+	if (ret && usr_msg)
+		slim_free_txn_tid(sctrl, txn);
 	mutex_unlock(&ctrl->tx_lock);
-	return 0;
+	return ret;
 }
 
 static int qcom_slim_ngd_xfer_msg_sync(struct slim_controller *ctrl,
@@ -953,25 +982,28 @@ static int qcom_slim_ngd_xfer_msg_sync(struct slim_controller *ctrl,
 
 	ret = pm_runtime_get_sync(ctrl->dev);
 	if (ret < 0)
-		goto pm_put;
+		goto err;
 
 	txn->comp = &done;
 
 	ret = qcom_slim_ngd_xfer_msg(ctrl, txn);
 	if (ret)
-		goto pm_put;
+		goto err;
 
 	time_left = wait_for_completion_timeout(&done, HZ);
 	if (!time_left) {
 		dev_err(ctrl->dev, "TX timed out:MC:0x%x,mt:0x%x", txn->mc,
 				txn->mt);
 		ret = -ETIMEDOUT;
-		goto pm_put;
+		goto err;
 	}
 	return 0;
 
-pm_put:
-	pm_runtime_put(ctrl->dev);
+err:
+	slim_free_txn_tid(ctrl, txn);
+	/* If the response has come after all, it gives the vote back */
+	if (!txn->tid)
+		pm_runtime_put(ctrl->dev);
 
 	return ret;
 }
@@ -1090,7 +1122,6 @@ static int qcom_slim_ngd_enable_stream(struct slim_stream_runtime *rt)
 	txn.rl = txn.msg->num_bytes + 4;
 	ret = qcom_slim_ngd_xfer_msg_sync(ctrl, &txn);
 	if (ret) {
-		slim_free_txn_tid(ctrl, &txn);
 		dev_err(&sdev->dev, "TX timed out:MC:0x%x,mt:0x%x", txn.mc,
 				txn.mt);
 		return ret;
@@ -1110,7 +1141,6 @@ static int qcom_slim_ngd_enable_stream(struct slim_stream_runtime *rt)
 	wbuf[0] = txn.tid;
 	ret = qcom_slim_ngd_xfer_msg_sync(ctrl, &txn);
 	if (ret) {
-		slim_free_txn_tid(ctrl, &txn);
 		dev_err(&sdev->dev, "TX timed out:MC:0x%x,mt:0x%x", txn.mc,
 				txn.mt);
 	}
@@ -1159,7 +1189,6 @@ static int qcom_slim_ngd_disable_stream(struct slim_stream_runtime *rt)
 	txn.rl = txn.msg->num_bytes + SLIM_MSG_HDR_LEN;
 	ret = qcom_slim_ngd_xfer_msg_sync(ctrl, &txn);
 	if (ret) {
-		slim_free_txn_tid(ctrl, &txn);
 		/* Controller restarting, the channels are gone anyway */
 		if (ret == -EREMOTEIO)
 			return 0;
@@ -1182,7 +1211,6 @@ static int qcom_slim_ngd_disable_stream(struct slim_stream_runtime *rt)
 	wbuf[0] = txn.tid;
 	ret = qcom_slim_ngd_xfer_msg_sync(ctrl, &txn);
 	if (ret) {
-		slim_free_txn_tid(ctrl, &txn);
 		dev_err(&sdev->dev, "TX timed out: MC: 0x%x, mt: 0x%x, laddr: 0x%x, ret: %d\n",
 			txn.mc, txn.mt, sdev->laddr, ret);
 	}
@@ -1220,10 +1248,8 @@ static int qcom_slim_ngd_get_laddr(struct slim_controller *ctrl,
 	memcpy(&wbuf[1], ea, sizeof(*ea));
 
 	ret = qcom_slim_ngd_xfer_msg_sync(ctrl, &txn);
-	if (ret) {
-		slim_free_txn_tid(ctrl, &txn);
+	if (ret)
 		return ret;
-	}
 
 	if (!memcmp(rbuf, failed_ea, 6))
 		return -ENXIO;
@@ -1235,6 +1261,9 @@ static int qcom_slim_ngd_get_laddr(struct slim_controller *ctrl,
 
 static int qcom_slim_ngd_exit_dma(struct qcom_slim_ngd_ctrl *ctrl)
 {
+	/* A message may still be on its way when the DSP goes down */
+	mutex_lock(&ctrl->tx_lock);
+
 	if (ctrl->dma_rx_channel) {
 		dmaengine_terminate_sync(ctrl->dma_rx_channel);
 		dma_free_coherent(ctrl->dev,
@@ -1254,17 +1283,27 @@ static int qcom_slim_ngd_exit_dma(struct qcom_slim_ngd_ctrl *ctrl)
 	}
 
 	ctrl->dma_tx_channel = ctrl->dma_rx_channel = NULL;
+	mutex_unlock(&ctrl->tx_lock);
 
 	return 0;
 }
 
-static void qcom_slim_ngd_setup(struct qcom_slim_ngd_ctrl *ctrl)
+static int qcom_slim_ngd_setup(struct qcom_slim_ngd_ctrl *ctrl)
 {
 	u32 cfg = readl_relaxed(ctrl->ngd->base);
+	int ret;
 
 	if (ctrl->state == QCOM_SLIM_NGD_CTRL_DOWN ||
-		ctrl->state == QCOM_SLIM_NGD_CTRL_ASLEEP)
-		qcom_slim_ngd_init_dma(ctrl);
+	    ctrl->state == QCOM_SLIM_NGD_CTRL_ASLEEP) {
+		/* Left over if the last attempt failed while the DSP was down */
+		qcom_slim_ngd_exit_dma(ctrl);
+
+		mutex_lock(&ctrl->tx_lock);
+		ret = qcom_slim_ngd_init_dma(ctrl);
+		mutex_unlock(&ctrl->tx_lock);
+		if (ret)
+			return ret;
+	}
 
 	/* By default enable message queues */
 	cfg |= NGD_CFG_RX_MSGQ_EN;
@@ -1275,6 +1314,8 @@ static void qcom_slim_ngd_setup(struct qcom_slim_ngd_ctrl *ctrl)
 		cfg |= NGD_CFG_ENABLE;
 
 	writel_relaxed(cfg, ctrl->ngd->base);
+
+	return 0;
 }
 
 static int qcom_slim_ngd_power_up(struct qcom_slim_ngd_ctrl *ctrl)
@@ -1318,8 +1359,7 @@ static int qcom_slim_ngd_power_up(struct qcom_slim_ngd_ctrl *ctrl)
 			dev_info(ctrl->dev, "Subsys restart: ADSP active framer\n");
 			return 0;
 		}
-		qcom_slim_ngd_setup(ctrl);
-		return 0;
+		return qcom_slim_ngd_setup(ctrl);
 	}
 
 	/*
@@ -1332,7 +1372,9 @@ static int qcom_slim_ngd_power_up(struct qcom_slim_ngd_ctrl *ctrl)
 
 	writel_relaxed(rx_msgq|SLIM_RX_MSGQ_TIMEOUT_VAL,
 				ngd->base + NGD_RX_MSGQ_CFG);
-	qcom_slim_ngd_setup(ctrl);
+	ret = qcom_slim_ngd_setup(ctrl);
+	if (ret)
+		return ret;
 
 	time_left = wait_for_completion_timeout(&ctrl->reconf, HZ);
 	if (!time_left) {
@@ -1428,10 +1470,16 @@ static int qcom_slim_ngd_runtime_resume(struct device *dev)
 		ret = qcom_slim_ngd_power_up(ctrl);
 	if (ret) {
 		/* Did SSR cause this power up failure */
-		if (ctrl->state != QCOM_SLIM_NGD_CTRL_DOWN)
-			ctrl->state = QCOM_SLIM_NGD_CTRL_ASLEEP;
-		else
-			dev_err(ctrl->dev, "HW wakeup attempt during SSR\n");
+		if (ctrl->state != QCOM_SLIM_NGD_CTRL_DOWN) {
+			/* No suspend follows, leave nothing to the next resume */
+			qcom_slim_ngd_exit_dma(ctrl);
+			/* The DSP may have gone down meanwhile */
+			if (ctrl->qmi.handle)
+				qcom_slim_qmi_power_request(ctrl, false);
+			return ret;
+		}
+		/* Stay resumed, the capability message may still come */
+		dev_err(ctrl->dev, "HW wakeup attempt during SSR\n");
 	} else {
 		ctrl->state = QCOM_SLIM_NGD_CTRL_AWAKE;
 	}
@@ -1844,12 +1892,14 @@ static int __maybe_unused qcom_slim_ngd_runtime_suspend(struct device *dev)
 		return 0;
 
 	ret = qcom_slim_qmi_power_request(ctrl, false);
-	if (ret && ret != -EBUSY)
+	if (ret)
 		dev_info(ctrl->dev, "slim resource not idle:%d\n", ret);
-	if (!ret || ret == -ETIMEDOUT)
+	/* A restart of the DSP still needs to see that it was down */
+	if (!ret || ret == -ETIMEDOUT || ctrl->state != QCOM_SLIM_NGD_CTRL_DOWN)
 		ctrl->state = QCOM_SLIM_NGD_CTRL_ASLEEP;
 
-	return ret;
+	/* The queues are gone, only a resume brings them back */
+	return 0;
 }
 
 static const struct dev_pm_ops qcom_slim_ngd_dev_pm_ops = {
