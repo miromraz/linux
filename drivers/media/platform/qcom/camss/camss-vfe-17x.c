@@ -3066,7 +3066,7 @@ static int vfe_disable_170(struct vfe_line *line)
 		return vfe_pix_disable(line);
 
 	mutex_lock(&vfe->stream_lock);
-	shared = vfe_line_is_pix(&vfe->line[VFE_LINE_PIX]) && vfe->stream_count > 1;
+	shared = vfe->stream_count > 1;
 	mutex_unlock(&vfe->stream_lock);
 
 	return shared ? vfe_rdi_disable_shared(line) : vfe_disable(line);

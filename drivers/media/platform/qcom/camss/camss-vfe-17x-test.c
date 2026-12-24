@@ -763,6 +763,35 @@ static void pix_test_rdi_stop_uses_addresses(struct kunit *test)
 	pix_assert_released(test, t);
 }
 
+/* The same beside another RDI on a VFE without PIX, as the lite one */
+static void pix_test_lite_rdi_stop_uses_addresses(struct kunit *test)
+{
+	struct pix_test *t = test->priv;
+	struct vfe_line *rdi = &t->vfe.line[VFE_LINE_RDI1];
+	const struct vfe_subdev_resources *full = t->vfe.res;
+	struct vfe_subdev_resources lite = *full;
+
+	lite.has_pix = false;
+	lite.is_lite = true;
+	t->vfe.res = &lite;
+	t->ack_reset = true;
+	KUNIT_ASSERT_EQ(test, pix_rdi_start(t, 3), 0);
+	t->vfe.stream_count++;	/* the other RDI */
+
+	schedule_delayed_work(&t->rdi_ack_work, msecs_to_jiffies(10));
+	t->resets = 0;
+	KUNIT_EXPECT_EQ(test, pix_stop(t, rdi), 0);
+	KUNIT_EXPECT_EQ(test, t->resets, 0);
+	KUNIT_EXPECT_EQ(test, t->vfe.stream_count, 1);
+	KUNIT_EXPECT_EQ(test, t->buf[2].vb.vb2_buf.state, VB2_BUF_STATE_DONE);
+	KUNIT_EXPECT_EQ(test, t->buf[3].vb.vb2_buf.state, VB2_BUF_STATE_DONE);
+	KUNIT_EXPECT_EQ(test, t->buf[4].vb.vb2_buf.state, VB2_BUF_STATE_ACTIVE);
+
+	cancel_delayed_work_sync(&t->rdi_ack_work);
+	t->vfe.stream_count = 0;
+	t->vfe.res = full;
+}
+
 /* An RDI stop beside PIX that is never acknowledged falls back to the reset */
 static void pix_test_rdi_stop_unacknowledged(struct kunit *test)
 {
@@ -4043,6 +4072,7 @@ static struct kunit_case pix_test_cases[] = {
 	KUNIT_CASE(pix_test_rdi_then_pix),
 	KUNIT_CASE(pix_test_cpu_latency_disabled),
 	KUNIT_CASE(pix_test_rdi_stop_uses_addresses),
+	KUNIT_CASE(pix_test_lite_rdi_stop_uses_addresses),
 	KUNIT_CASE(pix_test_rdi_stop_unacknowledged),
 	KUNIT_CASE(pix_test_arm_driver_frames),
 	KUNIT_CASE(pix_test_copy_order_and_starvation),
