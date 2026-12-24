@@ -26,6 +26,7 @@
 #include <linux/freezer.h>
 #include <linux/compat.h>
 #include <linux/module.h>
+#include <linux/suspend.h>
 #include <linux/time_namespace.h>
 
 #include "posix-timers.h"
@@ -190,6 +191,14 @@ static enum hrtimer_restart alarmtimer_fired(struct hrtimer *timer)
 
 	scoped_guard(spinlock_irqsave, &base->lock)
 		alarmtimer_dequeue(base, alarm);
+
+	/*
+	 * alarmtimer_suspend() only looks at the alarms that are still queued.
+	 * Abort a suspend that is on its way there, or the user of this one
+	 * is frozen and nothing wakes the system for it.
+	 */
+	if (alarmtimer_get_rtcdev())
+		pm_system_wakeup();
 
 	if (alarm->function)
 		alarm->function(alarm, base->get_ktime());
