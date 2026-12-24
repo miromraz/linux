@@ -682,6 +682,9 @@ static int video_s_fmt(struct file *file, void *fh, struct v4l2_format *f)
 	struct camss_video *video = video_drvdata(file);
 	int ret;
 
+	/* The buffer ioctls hold only this lock: no format change under them */
+	guard(mutex)(&video->q_lock);
+
 	if (vb2_is_busy(&video->vb2_q)) {
 		return -EBUSY;
 	}

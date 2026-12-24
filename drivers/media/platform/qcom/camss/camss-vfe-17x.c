@@ -2691,12 +2691,17 @@ static int vfe_enable(struct vfe_line *line)
 				vfe->id);
 			return -EIO;
 		}
-		if (vfe_line_is_pix(line))
-			vfe->pix_active = true;
 	}
 
-	if (!vfe->stream_count)
+	/*
+	 * Also beside a running RDI: the reset of a PIX stop clears the masks.
+	 * Beside PIX they are set, or off on purpose after a fault.
+	 */
+	if (!vfe->pix_active)
 		vfe_enable_irq_common(vfe);
+
+	if (vfe_line_is_pix(line))
+		vfe->pix_active = true;
 
 	vfe->stream_count++;
 
@@ -3066,7 +3071,7 @@ static int vfe_disable_170(struct vfe_line *line)
 		return vfe_pix_disable(line);
 
 	mutex_lock(&vfe->stream_lock);
-	shared = vfe_line_is_pix(&vfe->line[VFE_LINE_PIX]) && vfe->stream_count > 1;
+	shared = vfe->stream_count > 1;
 	mutex_unlock(&vfe->stream_lock);
 
 	return shared ? vfe_rdi_disable_shared(line) : vfe_disable(line);
