@@ -2020,6 +2020,53 @@ static void icp_halt_stuck_control_retains_owner(struct kunit *test)
 	}
 }
 
+static int icp_halt_test_engine_stop(struct icp_ipe_hw *hw, struct icp_ipe_reset_result *result)
+{
+	return *(int *)kunit_get_current_test()->priv;
+}
+
+/* The firmware hangs without a frame: a runtime or system suspend still ends it. */
+static void icp_suspend_hung_firmware(struct kunit *test)
+{
+	static const struct {
+		const char *name;
+		int engine_error;
+		u32 stuck_control;
+	} cases[] = {
+		{ "icp-hung", 0, 0 },
+		{ "icp-hung-engine", -ETIMEDOUT, 0 },
+		{ "icp-hung-control", 0, A5_ENABLE },
+	};
+	struct icp_halt_test_context *ctx;
+	int engine_error, ret;
+	unsigned int i;
+	bool stops;
+
+	test->priv = &engine_error;
+	kunit_activate_static_stub(test, icp_ipe_hw_stop, icp_halt_test_engine_stop);
+	for (i = 0; i < ARRAY_SIZE(cases); i++) {
+		ctx = icp_halt_test_init(test, cases[i].name);
+		KUNIT_ASSERT_NOT_NULL(test, ctx);
+		stops = !cases[i].engine_error && !cases[i].stuck_control;
+		engine_error = cases[i].engine_error;
+		ctx->stuck_control = cases[i].stuck_control;
+		ctx->icp.ipe_hw = kunit_kzalloc(test, SZ_4K, GFP_KERNEL);
+		KUNIT_ASSERT_NOT_NULL(test, ctx->icp.ipe_hw);
+		INIT_LIST_HEAD(&ctx->icp.sessions);
+		mutex_init(&ctx->icp.session_lock);
+		dev_set_drvdata(ctx->icp.dev, &ctx->icp);
+		/* no WFI, ever */
+		writel(0x200, ctx->icp.sierra + A5_STATUS);
+		mutex_lock(&ctx->icp.session_lock);
+		ret = icp_runtime_suspend_locked(ctx->icp.dev);
+		mutex_unlock(&ctx->icp.session_lock);
+		KUNIT_EXPECT_EQ(test, ret, stops ? 0 : -EBUSY);
+		KUNIT_EXPECT_EQ(test, ctx->icp.wedged, !stops);
+		KUNIT_EXPECT_EQ(test, ctx->icp.started, !stops);
+		icp_halt_test_expect_disable(test, ctx);
+	}
+}
+
 static void icp_halt_already_stopped_is_unchanged(struct kunit *test)
 {
 	struct icp_halt_test_context *ctx = icp_halt_test_init(test, "icp-halt");
@@ -2306,6 +2353,7 @@ static struct kunit_case icp_dispatch_cases[] = {
 	KUNIT_CASE(icp_halt_initial_wfi_timeout_retains_owner),
 	KUNIT_CASE(icp_halt_stuck_control_retains_owner),
 	KUNIT_CASE(icp_halt_already_stopped_is_unchanged),
+	KUNIT_CASE(icp_suspend_hung_firmware),
 	KUNIT_CASE(icp_boot_publishes_after_cpu_start),
 	KUNIT_CASE(icp_dispatch_stale_cookie),
 	KUNIT_CASE(icp_dispatch_fault_cancels),
