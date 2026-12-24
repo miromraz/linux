@@ -327,6 +327,8 @@ static bool rt5514_i2c_readable_register(struct device *dev,
 	case RT5514_DSP_MAPPING | RT5514_DSP_CTRL4:
 	case RT5514_DSP_MAPPING | RT5514_VENDOR_ID1:
 	case RT5514_DSP_MAPPING | RT5514_VENDOR_ID2:
+	case RT5514P_GPIO_CTRL:
+	case RT5514P_DSP_FILTER_RESET:
 		return true;
 
 	default:
@@ -481,11 +483,15 @@ static int rt5514p_dsp_enable(struct rt5514_priv *rt5514)
 		return ret;
 
 	/* GPIO5 low: the SPI bus belongs to us and not to a sensor hub */
-	regmap_update_bits(rt5514->i2c_regmap, RT5514P_GPIO_SEL,
-			   RT5514P_GPIO5_SEL, RT5514P_GPIO5_SEL);
-	regmap_update_bits(rt5514->i2c_regmap, RT5514P_GPIO_CTRL,
-			   RT5514P_GPIO5_OUT | RT5514P_GPIO5_HIGH,
-			   RT5514P_GPIO5_OUT);
+	ret = regmap_update_bits(rt5514->i2c_regmap, RT5514P_GPIO_SEL,
+				 RT5514P_GPIO5_SEL, RT5514P_GPIO5_SEL);
+	if (ret)
+		return ret;
+	ret = regmap_update_bits(rt5514->i2c_regmap, RT5514P_GPIO_CTRL,
+				 RT5514P_GPIO5_OUT | RT5514P_GPIO5_HIGH,
+				 RT5514P_GPIO5_OUT);
+	if (ret)
+		return ret;
 
 	regmap_write(rt5514->i2c_regmap, RT5514P_DSP_WOV_TYPE,
 		     RT5514P_DSP_WOV_HOTWORD);
@@ -507,7 +513,7 @@ static int rt5514p_dsp_enable(struct rt5514_priv *rt5514)
 				       RT5514P_DSP_FILTER_RESET, val, !val,
 				       10000, 200000);
 	if (ret)
-		dev_err(dev, "The DSP does not run\n");
+		dev_err(dev, "The DSP does not run: %d\n", ret);
 
 	return ret;
 }
