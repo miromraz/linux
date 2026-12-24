@@ -351,9 +351,13 @@ static void rt5514_spi_pcm_remove(struct snd_soc_component *component)
 static int rt5514_spi_pcm_new(struct snd_soc_component *component,
 			      struct snd_soc_pcm_runtime *rtd)
 {
-	snd_pcm_set_managed_buffer_all(rtd->pcm, SNDRV_DMA_TYPE_VMALLOC,
-				       NULL, 0, 0);
-	return 0;
+	/*
+	 * The copying starts in hw_params(). A second hw_params() must not
+	 * get another buffer while it goes on.
+	 */
+	return snd_pcm_set_fixed_buffer_all(rtd->pcm, SNDRV_DMA_TYPE_VMALLOC,
+					    NULL,
+					    rt5514_spi_pcm_hardware.buffer_bytes_max);
 }
 
 static const struct snd_soc_component_driver rt5514_spi_component = {
