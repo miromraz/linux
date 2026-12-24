@@ -358,6 +358,7 @@ int icp_ipe_job_prepare_cached(struct device *dma_dev,
 		ICP_IPE_STILL_DS4_SIZE, ICP_IPE_STILL_DS16_SIZE, ICP_IPE_STILL_DS64_SIZE,
 	};
 	struct icp_ipe_video_layout layout;
+	size_t input_size, packed[2];
 	unsigned int num_images = 2, num_ds = ICP_IPE_NUM_DS;
 	struct icp_ipe_job_sizes sizes;
 	struct icp_ipe_buffer *buffer;
@@ -371,7 +372,8 @@ int icp_ipe_job_prepare_cached(struct device *dma_dev,
 	if (!dma_dev || !config || !out || IS_ERR_OR_NULL(input) || IS_ERR_OR_NULL(output) ||
 	    input == output)
 		return -EINVAL;
-	if (!!(config->still || config->video) != !!ds)
+	/* Video without ds: DS4 and DS16 are in the input buffer. */
+	if (config->still ? !ds : ds && !config->video)
 		return -EINVAL;
 	layout = icp_ipe_video_layout(config->width, config->height);
 	if (config->video)
@@ -405,9 +407,12 @@ int icp_ipe_job_prepare_cached(struct device *dma_dev,
 	job->dma_dev = get_device(dma_dev);
 	job->work_borrowed = work;
 	deadline = jiffies + msecs_to_jiffies(1000);
+	input_size = sizes.image;
+	if (config->video && !ds)
+		input_size = icp_ipe_video_packed(&layout, sizes.image, packed);
 	for (i = 0; i < num_images; i++) {
 		enum dma_data_direction direction = i == 1 ? DMA_FROM_DEVICE : DMA_TO_DEVICE;
-		size_t minimum = i < 2 ? sizes.image :
+		size_t minimum = !i ? input_size : i == 1 ? sizes.image :
 				 config->video ? layout.ds[i - 2].size : ds_bytes[i - 2];
 		unsigned int kind = i == 1 ? ICP_IPE_KEEP_OUTPUT :
 				    i ? ICP_IPE_KEEP_DS : ICP_IPE_KEEP_INPUT;
@@ -465,11 +470,14 @@ int icp_ipe_job_prepare_cached(struct device *dma_dev,
 		}
 	}
 	for (i = 0; config->video && i < num_ds; i++) {
+		job->buffers.ds[i].iova = ds ? job->image[2 + i].iova :
+					       job->image[0].iova + packed[i];
+		job->buffers.ds[i].size = layout.ds[i].size;
+		if (!ds)
+			continue;
 		ret = icp_ipe_job_add_region(job, job->image[2 + i].iova, job->image[2 + i].size);
 		if (ret)
 			goto fail;
-		job->buffers.ds[i].iova = job->image[2 + i].iova;
-		job->buffers.ds[i].size = layout.ds[i].size;
 	}
 	for (i = 0; i < 2; i++) {
 		struct icp_ipe_buffer *planes = i ? job->buffers.output : job->buffers.input;
