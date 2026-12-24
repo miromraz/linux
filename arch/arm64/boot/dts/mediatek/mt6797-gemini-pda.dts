@@ -1325,7 +1325,12 @@
 		regulator-name = "vgpu";
 		regulator-min-microvolt = <862500>;
 		regulator-max-microvolt = <1156250>;
-		regulator-ramp-delay = <32000>;
+		/*
+		 * The vendor waits 350 us after a raise in addition to the
+		 * ramp of 32 mV/us, which takes up to 10 us in this range.
+		 */
+		regulator-settling-time-up-us = <360>;
+		regulator-settling-time-down-us = <10>;
 		regulator-allowed-modes = <0 1>;
 	};
 };

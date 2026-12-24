@@ -145,9 +145,8 @@ static int rt5735_probe(struct i2c_client *client)
 
 	/*
 	 * Program DVSUP code 6, one of the vendor's two 32 mV/us encodings,
-	 * matching its init value (TIME = 0x19). The board keeps the vendor
-	 * settling contract by describing regulator-ramp-delay as 32000 uV/us;
-	 * the regulator core then waits for every upward selector change.
+	 * matching its init value (TIME = 0x19). The board describes how long
+	 * the regulator core has to wait after a change.
 	 */
 	ret = regmap_update_bits(regmap, RT5735_REG_TIME, RT5735_DVSUP_MASK,
 				 RT5735_DVSUP_32MV_US);
