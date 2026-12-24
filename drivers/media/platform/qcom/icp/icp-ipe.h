@@ -4,6 +4,7 @@
 
 #include <linux/build_bug.h>
 #include <linux/stddef.h>
+#include <linux/mm.h>
 #include <linux/types.h>
 #include <linux/qcom-icp-ipe.h>
 #include "icp-ipe-stripe.h"
@@ -102,6 +103,18 @@ struct icp_ipe_video_layout {
 };
 
 struct icp_ipe_video_layout icp_ipe_video_layout(u32 width, u32 height);
+
+/*
+ * The VFE writes all images of a frame into one buffer: DS4 and DS16 at the
+ * next pages after the nv12 bytes. Returns the bytes in use.
+ */
+static inline size_t icp_ipe_video_packed(const struct icp_ipe_video_layout *layout,
+					  size_t nv12, size_t offset[2])
+{
+	offset[0] = PAGE_ALIGN(nv12);
+	offset[1] = PAGE_ALIGN(offset[0] + layout->ds[0].size);
+	return offset[1] + layout->ds[1].size;
+}
 
 /* ICA2: the perspective LUT (per frame) and two grid tables, unused and zero. */
 #define ICP_IPE_ICA2_LUT_WORDS		72
