@@ -720,7 +720,8 @@ static void icp_ipe_job_video_chain(struct kunit *test)
 	struct icp_ipe_config config = { 1440, 1080, 1440, .tf_enable = true };
 	struct icp_ipe_iq *iq = kunit_kzalloc(test, sizeof(*iq), GFP_KERNEL);
 	struct device *dev = kunit_device_register(test, "ipe-video-dma");
-	struct icp_ipe_job_test_export *image[ARRAY_SIZE(bytes)];
+	struct icp_ipe_job_test_export *image[ARRAY_SIZE(bytes) + 1];
+	size_t packed[2];
 	struct icp_ipe_tf_history history;
 	struct icp_ipe_buffer refs[2] = {};
 	struct icp_ipe_job *job = NULL;
@@ -755,7 +756,7 @@ static void icp_ipe_job_video_chain(struct kunit *test)
 		refs[i].iova = ICP_IPE_IMAGE_IOVA + SZ_512M + i * SZ_8M;
 		refs[i].size = PAGE_ALIGN(layout.size);
 	}
-	for (i = 0; i < ARRAY_SIZE(image); i++) {
+	for (i = 0; i < ARRAY_SIZE(bytes); i++) {
 		image[i] = icp_ipe_job_test_export_size(test, PAGE_ALIGN(bytes[i]));
 		KUNIT_ASSERT_NOT_NULL(test, image[i]);
 		image[i]->iova += i * SZ_32M;
@@ -770,6 +771,24 @@ static void icp_ipe_job_video_chain(struct kunit *test)
 		kunit_skip(test, "fake coherent operations require ARCH_HAS_DMA_OPS");
 		return;
 	}
+	/* All images in one buffer: too small without the pyramid. */
+	KUNIT_EXPECT_EQ(test, icp_ipe_job_prepare_cached(dev, &config, &requirements, iq,
+			image[0]->caller, image[1]->caller, NULL, &refs[0], NULL, NULL, 0, NULL,
+			1, 0, &job), -ENOSPC);
+	image[4] = icp_ipe_job_test_export_size(test, PAGE_ALIGN(icp_ipe_video_packed(&layout,
+			bytes[0], packed)));
+	KUNIT_ASSERT_NOT_NULL(test, image[4]);
+	KUNIT_ASSERT_EQ(test, icp_ipe_job_prepare_cached(dev, &config, &requirements, iq,
+			image[4]->caller, image[1]->caller, NULL, &refs[0], NULL, NULL, 0, NULL,
+			1, 0, &job), 0);
+	KUNIT_EXPECT_EQ(test, packed[0], 0x23a000);
+	KUNIT_EXPECT_EQ(test, packed[1], 0x26d000);
+	for (i = 0; i < 2; i++)
+		KUNIT_EXPECT_EQ(test, job->buffers.ds[i].iova, image[4]->iova + packed[i]);
+	KUNIT_EXPECT_EQ(test, icp_ipe_frame_validate(&config, &requirements,
+						     &job->buffers, &job->iq), 0);
+	icp_ipe_job_release(job);
+	job = NULL;
 	icp_ipe_tf_history_reset(&history);
 	for (frame = 0; frame < 3; frame++) {
 		const struct icp_ipe_frame_set *set;
