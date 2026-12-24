@@ -566,6 +566,15 @@ static u32 icp_ipe_reseed(u32 seed, u32 from, u32 to, unsigned int bits)
 	return (seed * inverse * to) & GENMASK(bits - 1, 0);
 }
 
+/*
+ * Where the radial noise geometry (anr.log_start of struct ipe_axis and struct
+ * ipe_anr) is in a stripe, and in the header of its pass.
+ */
+#define ICP_IPE_STRIPE_NOISE_AXIS	156
+#define ICP_IPE_STRIPE_NOISE_X		380
+#define ICP_IPE_STRIPE_NOISE_Y		396
+#define ICP_IPE_STRIPE_HEADER_NOISE_Y(pass)	(964 - 416 * (pass))
+
 int icp_ipe_stripe_build(const struct icp_ipe_config *config, const struct icp_ipe_iq *iq,
 			 void *data, size_t capacity, bool tf_first,
 			 struct icp_ipe_stripe_info *info)
@@ -579,7 +588,11 @@ int icp_ipe_stripe_build(const struct icp_ipe_config *config, const struct icp_i
 		const struct icp_ipe_video *video = config->video;
 		const struct icp_ipe_video_stripes *stripes =
 			tf_first ? &video->first : &video->later;
-		u32 count = le32_to_cpu(stripes->count);
+		/* the first radius squared at the left, its step, the first at the top */
+		const u32 *geometry[] = {
+			&iq->anr.params[5], &iq->anr_dc[0].params[5], &iq->anr_dc[1].params[5],
+		};
+		u32 count = le32_to_cpu(stripes->count), pass, x;
 
 		memset(info, 0, sizeof(*info));
 		if (le32_to_cpu(video->magic) != ICP_IPE_VIDEO_MAGIC ||
@@ -604,6 +617,16 @@ int icp_ipe_stripe_build(const struct icp_ipe_config *config, const struct icp_i
 			put_unaligned_le32(icp_ipe_reseed(get_unaligned_le32(stripe + 400),
 							  le32_to_cpu(video->cylpf_base),
 							  iq->anr.params[13], 30), stripe + 400);
+			x = le32_to_cpu(stripes->noise[i]);
+			pass = x >> 16;
+			if (pass >= ARRAY_SIZE(geometry))
+				return -EINVAL;
+			x = geometry[pass][0] + (x & U16_MAX) * geometry[pass][1];
+			put_unaligned_le32(x, stripe + ICP_IPE_STRIPE_NOISE_AXIS);
+			put_unaligned_le32(x, stripe + ICP_IPE_STRIPE_NOISE_X);
+			put_unaligned_le32(geometry[pass][2], stripe + ICP_IPE_STRIPE_NOISE_Y);
+			put_unaligned_le32(geometry[pass][2],
+					   (u8 *)data + ICP_IPE_STRIPE_HEADER_NOISE_Y(pass));
 		}
 		return 0;
 	}
