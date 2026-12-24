@@ -594,7 +594,10 @@ static const struct v4l2_ctrl_ops icp_bps_ctrl_ops = {
 	.s_ctrl = icp_bps_s_ctrl,
 };
 
-/* No v4l2_ctrl_handler_setup(): params stays empty until userspace writes. */
+/*
+ * The defaults go into params as well: V4L2 does not call s_ctrl for a write
+ * that changes nothing. No block applies before its BLOCKS bit is set.
+ */
 static int icp_bps_setup_ctrls(struct icp_bps_ctx *ctx)
 {
 	static const struct v4l2_ctrl_config blocks = {
@@ -618,7 +621,7 @@ static int icp_bps_setup_ctrls(struct icp_bps_ctx *ctx)
 
 		v4l2_ctrl_new_custom(hdl, &cfg, NULL);
 	}
-	ret = hdl->error;
+	ret = hdl->error ?: v4l2_ctrl_handler_setup(hdl);
 	if (ret)
 		v4l2_ctrl_handler_free(hdl);
 	return ret;
