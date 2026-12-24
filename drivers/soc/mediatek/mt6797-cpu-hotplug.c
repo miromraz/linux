@@ -25,6 +25,7 @@
 #include <linux/cpu.h>
 #include <linux/cpufreq.h>
 #include <linux/cpuhotplug.h>
+#include <linux/cpuidle.h>
 #include <linux/delay.h>
 #include <linux/errno.h>
 #include <linux/init.h>
@@ -43,6 +44,7 @@
 #include <uapi/linux/psci.h>
 
 #include <asm/cputype.h>
+#include <asm/cpuidle.h>
 #include <asm/smp_plat.h>
 
 #include "mt6797-spm.h"
@@ -314,6 +316,51 @@ MODULE_PARM_DESC(s2idle_hotplug,
 
 static bool s2idle_frozen;
 
+static bool s2idle_idle;
+static unsigned int s2idle_wakeups;
+
+static __cpuidle int s2idle_enter_wfi(struct cpuidle_device *dev,
+				      struct cpuidle_driver *drv, int index)
+{
+	cpu_do_idle();
+
+	return index;
+}
+
+static __cpuidle int s2idle_enter_frozen(struct cpuidle_device *dev,
+					 struct cpuidle_driver *drv, int index)
+{
+	s2idle_wakeups++;
+	cpu_do_idle();
+
+	return index;
+}
+
+/*
+ * Without a cpuidle driver the idle loop never freezes the tick, and every
+ * kernel timer wakes the CPU. The cpuidle core does not use state 0 for that.
+ */
+static struct cpuidle_driver s2idle_driver = {
+	.name = "mt6797_s2idle",
+	.states = {
+		{
+			.name = "WFI",
+			.desc = "ARM WFI",
+			.enter = s2idle_enter_wfi,
+			.exit_latency = 1,
+			.target_residency = 1,
+		}, {
+			.name = "s2idle",
+			.desc = "ARM WFI without a tick",
+			.enter = s2idle_enter_wfi,
+			.enter_s2idle = s2idle_enter_frozen,
+			.exit_latency = 1,
+			.target_residency = 1,
+		},
+	},
+	.state_count = 2,
+};
+
 /* One for each Cortex-A53 cluster. They share a supply. */
 static struct a53_limit {
 	struct cpufreq_policy *policy;
@@ -389,11 +436,22 @@ static int mt6797_s2idle_begin(void)
 	/* Not earlier, CPU0 does the work above. */
 	a53_limit_freq(0);
 
+	/* This fails while SODI has a driver of its own. Then the tick stays. */
+	s2idle_wakeups = 0;
+	s2idle_driver.cpumask = (struct cpumask *)cpumask_of(0);
+	s2idle_idle = !cpuidle_register(&s2idle_driver, NULL);
+
 	return 0;
 }
 
 static void mt6797_s2idle_end(void)
 {
+	if (s2idle_idle) {
+		cpuidle_unregister(&s2idle_driver);
+		pr_info("mt6797: CPU0 idled %u times in suspend-to-idle\n",
+			s2idle_wakeups);
+	}
+	s2idle_idle = false;
 	a53_unlimit_freq(&a53_limits[0]);
 	if (s2idle_frozen)
 		thaw_secondary_cpus();
