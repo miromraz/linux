@@ -419,8 +419,8 @@
 				"TX SWR_ADC2", "ADC2_OUTPUT",
 				"DMIC1L", "vdd-mic1",
 				"DMIC2L", "vdd-mic2",
-				"DSP Capture", "vdd-mic1",
-				"DSP Capture", "vdd-mic2";
+				"DSP Mic", "vdd-mic1",
+				"DSP Mic", "vdd-mic2";
 
 		vdd-mic1-supply = <&vreg_mic1>;
 		vdd-mic2-supply = <&vreg_mic2>;
