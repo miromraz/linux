@@ -24,6 +24,18 @@
 
 #define RPMH_TIMEOUT_MS			msecs_to_jiffies(10000)
 
+/*
+ * The Pixel 4a loses its battery supply at random during SoC deep sleep, for a
+ * reason that is not known yet. Until it is, clk-rpmh keeps the crystal on and
+ * rpmhpd keeps CX and MX at their lowest working level, also in the sleep set,
+ * so the SoC never gets there. Boot with qcom_rpmh.deep_sleep=1 to allow it.
+ * Read-only, as votes that were already sent would not change.
+ */
+bool rpmh_deep_sleep;
+module_param_named(deep_sleep, rpmh_deep_sleep, bool, 0444);
+MODULE_PARM_DESC(deep_sleep, "Allow XO shutdown and CX/MX collapse (default: false)");
+EXPORT_SYMBOL_GPL(rpmh_deep_sleep);
+
 #define DEFINE_RPMH_MSG_ONSTACK(device, s, q, name)	\
 	struct rpmh_request name = {			\
 		.msg = {				\
