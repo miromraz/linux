@@ -53,8 +53,8 @@ static int wcn3990_query(struct slim_device *sdev)
 }
 
 /*
- * The DSP hands out an address before the controller is back after a restart of
- * the bus, for example after a system suspend. So ask the controller itself.
+ * The DSP can hand out an address while the controller does not answer, for
+ * example without a radio link. So ask the controller itself.
  */
 static int wcn3990_present(struct wcn3990 *wcn)
 {
