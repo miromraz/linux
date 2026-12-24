@@ -201,7 +201,7 @@ struct mt6797_spm_wake {
 	u32 assert_pc, r12, r12_ext, raw_sta, raw_ext_sta, wake_misc;
 	u32 timer_out, r13, idle_sta, debug_flag, event_reg, isr, r0, r7;
 	u32 flags, md_settle, cg[SPM_STATUS_CG_REGS];
-	int pdn_ret;
+	int pdn_ret, wait_ret;
 	u64 ticks;
 };
 

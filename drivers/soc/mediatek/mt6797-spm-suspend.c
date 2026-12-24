@@ -1032,13 +1032,13 @@ static int spm_sleep_once(struct spm_sleep *sl, u32 flags, u32 timer,
 	 */
 	t0 = __arch_counter_get_cntvct();
 	w->pdn_ret = 0;
+	w->wait_ret = 0;
 	if (suspend_test == 1) {
 		/* The program cannot go past its wait for the WFI of this CPU. */
-		if (read_poll_timeout_atomic(mt6797_spm_read, val,
-					     val & ISRS_PCM_RETURN, 1000,
-					     (timer / 32768 + 3) * USEC_PER_SEC,
-					     false, spm, SPM_IRQ_STA))
-			dev_err(spm->dev, "test: neither the PCM timer nor its watchdog fired\n");
+		w->wait_ret = read_poll_timeout_atomic(mt6797_spm_read, val,
+						       val & ISRS_PCM_RETURN, 1000,
+						       (timer / 32768 + 3) * USEC_PER_SEC,
+						       false, spm, SPM_IRQ_STA);
 		goto woken;
 	}
 	if (!(flags & SPM_FLAG_DIS_CPU_PDN)) {
@@ -1047,9 +1047,9 @@ static int spm_sleep_once(struct spm_sleep *sl, u32 flags, u32 timer,
 			goto woken;
 
 		/* The program still runs for a moment after it powers the CPU on. */
-		read_poll_timeout_atomic(mt6797_spm_read, val,
-					 val & ISRS_PCM_RETURN, 10, 5000, false,
-					 spm, SPM_IRQ_STA);
+		w->wait_ret = read_poll_timeout_atomic(mt6797_spm_read, val,
+						       val & ISRS_PCM_RETURN, 10, 5000,
+						       false, spm, SPM_IRQ_STA);
 
 		/* The next sleep may be a WFI, which needs the GIC interface. */
 		cpu_pm_exit();
@@ -1071,6 +1071,10 @@ static int spm_sleep_once(struct spm_sleep *sl, u32 flags, u32 timer,
 	       spm->mcucfg + MP2_AXI_CONFIG);
 woken:
 	w->ticks = __arch_counter_get_cntvct() - t0;
+	if (w->wait_ret)
+		dev_err(spm->dev, "the program did not end: irq %#x pc %#x\n",
+			mt6797_spm_read(spm, SPM_IRQ_STA),
+			mt6797_spm_read(spm, SPM_PCM_REG15_DATA));
 
 	ret = mt6797_spm_collect(spm, w);
 	regmap_write(spm->regmap, SPM_SRC_REQ, SUSPEND_SRC_REQ);
@@ -1125,7 +1129,7 @@ static int spm_suspend_enter(suspend_state_t state)
 	dev_info(sl->spm->dev, "requests at wake-up:%s\n",
 		 spm_names(names, sizeof(names), w.r13, mt6797_spm_r13_names));
 
-	return 0;
+	return w.wait_ret;
 }
 
 static const struct platform_suspend_ops spm_suspend_ops = {
