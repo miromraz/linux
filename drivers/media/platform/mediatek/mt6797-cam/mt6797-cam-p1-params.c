@@ -36,9 +36,8 @@
 	(CAM_PARAMS_CONFIG_OFFSET + MT6797_ISP_PARAMS_MAX_DATA_SIZE)
 #define CAM_PARAMS_SCRATCH_OFFSET \
 	(CAM_PARAMS_DESC_OFFSET + CAM_CQ_MAX_DESCRIPTORS * 8)
-/* The LSCI sizes are not sizes less one: it may read a line and a byte more. */
 #define CAM_PARAMS_ALLOC_SIZE \
-	(CAM_PARAMS_SCRATCH_OFFSET + CAM_CQ_MAX_SCRATCH * 4 + SZ_4K)
+	(CAM_PARAMS_SCRATCH_OFFSET + CAM_CQ_MAX_SCRATCH * 4)
 
 #define CAM_PARAMS_BLOCK_SIZE(words) \
 	(sizeof(struct v4l2_isp_params_block_header) + \
@@ -270,8 +269,8 @@ static int cam_params_lsc(struct cam_param_buf *buf,
 	table = buf->dma + CAM_PARAMS_CONFIG_OFFSET + offset + sizeof(*lsc);
 	ret = cam_params_desc_value(buf, CAM_LSCI_BASE, lower_32_bits(table));
 	ret |= cam_params_desc_value(buf, CAM_LSCI_OFST, 0);
-	ret |= cam_params_desc_value(buf, CAM_LSCI_XSIZE, stride);
-	ret |= cam_params_desc_value(buf, CAM_LSCI_YSIZE, lsc->ynum + 1);
+	ret |= cam_params_desc_value(buf, CAM_LSCI_XSIZE, stride - 1);
+	ret |= cam_params_desc_value(buf, CAM_LSCI_YSIZE, lsc->ynum);
 	ret |= cam_params_desc_value(buf, CAM_LSCI_STRIDE, stride);
 	ret |= cam_params_desc_value(buf, CAM_LSCI_CON, CAM_TABLE_DMA_CON);
 	ret |= cam_params_desc_value(buf, CAM_LSCI_CON2, CAM_TABLE_DMA_CON2);
