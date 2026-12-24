@@ -3084,6 +3084,26 @@ err:
 	return ret;
 }
 
+/* Workaround: Some firmware revisions (tested with qca6174
+ * WLAN.RM.2.0-00073) have buggy powersave state machine and must be
+ * poked with peer param command.
+ *
+ * WCN3990 needs it after every vdev up with an authorized peer: 10 seconds
+ * later the firmware asserts if its powersave state machine still does not
+ * know about the peer, and only a peer command tells it.
+ */
+static void ath10k_mac_vif_poke_ps(struct ath10k_vif *arvif)
+{
+	struct ath10k *ar = arvif->ar;
+	int ret;
+
+	ret = ath10k_wmi_peer_set_param(ar, arvif->vdev_id, arvif->bssid,
+					ar->wmi.peer_param->dummy_var, 1);
+	if (ret)
+		ath10k_warn(ar, "failed to poke peer %pM param for ps workaround on vdev %i: %d\n",
+			    arvif->bssid, arvif->vdev_id, ret);
+}
+
 /* can be called only in mac80211 callbacks due to `key_count` usage */
 static void ath10k_bss_assoc(struct ieee80211_hw *hw,
 			     struct ieee80211_vif *vif,
@@ -3174,17 +3194,7 @@ static void ath10k_bss_assoc(struct ieee80211_hw *hw,
 
 	ath10k_mac_set_sar_power(ar);
 
-	/* Workaround: Some firmware revisions (tested with qca6174
-	 * WLAN.RM.2.0-00073) have buggy powersave state machine and must be
-	 * poked with peer param command.
-	 */
-	ret = ath10k_wmi_peer_set_param(ar, arvif->vdev_id, arvif->bssid,
-					ar->wmi.peer_param->dummy_var, 1);
-	if (ret) {
-		ath10k_warn(ar, "failed to poke peer %pM param for ps workaround on vdev %i: %d\n",
-			    arvif->bssid, arvif->vdev_id, ret);
-		return;
-	}
+	ath10k_mac_vif_poke_ps(arvif);
 }
 
 static void ath10k_bss_disassoc(struct ieee80211_hw *hw,
@@ -8870,6 +8880,9 @@ ath10k_mac_update_vif_chan(struct ath10k *ar,
 				    arvif->vdev_id, ret);
 			continue;
 		}
+
+		if (vifs[i].vif->type == NL80211_IFTYPE_STATION)
+			ath10k_mac_vif_poke_ps(arvif);
 	}
 
 	ath10k_monitor_recalc(ar);
