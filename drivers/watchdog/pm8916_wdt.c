@@ -238,7 +238,11 @@ static int pm8916_wdt_probe(struct platform_device *pdev)
 	return devm_watchdog_register_device(dev, &wdt->wdev);
 }
 
-static int pm8916_wdt_suspend(struct device *dev)
+/*
+ * Stop the watchdog as the last step into system sleep and start it as the
+ * first one out of it: a driver that hangs on the way then ends in a reset.
+ */
+static int pm8916_wdt_suspend_noirq(struct device *dev)
 {
 	struct pm8916_wdt *wdt = dev_get_drvdata(dev);
 
@@ -248,7 +252,7 @@ static int pm8916_wdt_suspend(struct device *dev)
 	return 0;
 }
 
-static int pm8916_wdt_resume(struct device *dev)
+static int pm8916_wdt_resume_noirq(struct device *dev)
 {
 	struct pm8916_wdt *wdt = dev_get_drvdata(dev);
 
@@ -258,8 +262,8 @@ static int pm8916_wdt_resume(struct device *dev)
 	return 0;
 }
 
-static DEFINE_SIMPLE_DEV_PM_OPS(pm8916_wdt_pm_ops, pm8916_wdt_suspend,
-			 pm8916_wdt_resume);
+static DEFINE_NOIRQ_DEV_PM_OPS(pm8916_wdt_pm_ops, pm8916_wdt_suspend_noirq,
+			       pm8916_wdt_resume_noirq);
 
 static const struct of_device_id pm8916_wdt_id_table[] = {
 	{ .compatible = "qcom,pm8916-wdt" },
