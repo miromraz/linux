@@ -6,8 +6,10 @@
 #include <kunit/platform_device.h>
 #include <kunit/test.h>
 #include <linux/interrupt.h>
+#include <linux/iopoll.h>
 #include <linux/irq.h>
 #include <linux/irqdesc.h>
+#include <linux/workqueue.h>
 
 #define VENUS_TEST_ALWAYS	UINT_MAX
 
@@ -419,6 +421,34 @@ static void venus_test_dead_at_resume(struct kunit *test)
 	venus_test_expect_usable(t);
 }
 
+/* An error or a retry just before a system sleep waits until it is over */
+static void venus_test_freeze(struct kunit *test)
+{
+	struct venus_test *t = test->priv;
+	unsigned int retries;
+
+	KUNIT_ASSERT_EQ(test, pm_runtime_put_sync(t->core.dev), 0);
+	t->power_ons = 0;
+	t->power_fail_at = 1;
+
+	freeze_workqueues_begin();
+	venus_event_notify(&t->core, EVT_SYS_ERROR);
+	msleep(100);
+	KUNIT_EXPECT_EQ(test, t->power_ons, 0);
+	thaw_workqueues();
+
+	KUNIT_EXPECT_EQ(test, read_poll_timeout(READ_ONCE, retries, retries, 10000, 5000000,
+						false, t->core.sys_err_retries), 0);
+	freeze_workqueues_begin();
+	msleep(700);
+	KUNIT_EXPECT_EQ(test, t->power_ons, 1);
+	thaw_workqueues();
+
+	venus_test_wait(t);
+	KUNIT_EXPECT_EQ(test, t->inits, 1);
+	venus_test_expect_usable(t);
+}
+
 /* A reboot right after an error: the recovery must not start the firmware */
 static void venus_test_shutdown(struct kunit *test)
 {
@@ -442,6 +472,7 @@ static struct kunit_case venus_test_cases[] = {
 	KUNIT_CASE(venus_test_resume_fails),
 	KUNIT_CASE(venus_test_power_fails),
 	KUNIT_CASE(venus_test_dead_at_resume),
+	KUNIT_CASE_SLOW(venus_test_freeze),
 	KUNIT_CASE(venus_test_shutdown),
 	{}
 };
