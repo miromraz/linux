@@ -16,6 +16,7 @@
 #include <sound/soc.h>
 
 /* Registers of the interface device */
+#define WCN3990_HW_REV_MSB		0x001
 #define WCN3990_RX_PORT_CFG(n)		(0x840 + (n))
 #define WCN3990_TX_PORT_CFG(n)		(0x850 + (n))
 #define WCN3990_PORT_ENABLE		BIT(0)
@@ -44,14 +45,30 @@ struct wcn3990 {
 };
 
 /* The device leaves the bus with Bluetooth off and may return at another address */
-static int wcn3990_find(struct slim_device *sdev)
+static int wcn3990_query(struct slim_device *sdev)
 {
-	int ret, val;
-
 	sdev->is_laddr_valid = false;
-	ret = read_poll_timeout(slim_get_logical_addr, val, !val, 5000, 100000, false, sdev);
 
-	return ret ? -ENXIO : 0;
+	return slim_get_logical_addr(sdev);
+}
+
+/*
+ * The DSP hands out an address before the controller is back after a restart of
+ * the bus, for example after a system suspend. So ask the controller itself.
+ */
+static int wcn3990_present(struct wcn3990 *wcn)
+{
+	int ret;
+
+	ret = wcn3990_query(wcn->ifc);
+	if (ret)
+		return ret;
+
+	ret = slim_readb(wcn->ifc, WCN3990_HW_REV_MSB);
+	if (ret < 0)
+		return ret;
+
+	return wcn3990_query(wcn->sdev);
 }
 
 static int wcn3990_startup(struct snd_pcm_substream *substream, struct snd_soc_dai *dai)
@@ -108,13 +125,13 @@ static int wcn3990_set_channel_map(struct snd_soc_dai *dai,
 static int wcn3990_prepare(struct snd_pcm_substream *substream, struct snd_soc_dai *dai)
 {
 	struct wcn3990 *wcn = snd_soc_dai_get_drvdata(dai);
-	int ret;
+	int ret, val;
 
-	ret = wcn3990_find(wcn->ifc) ?: wcn3990_find(wcn->sdev);
+	ret = read_poll_timeout(wcn3990_present, val, !val, 10000, 200000, false, wcn);
 	if (ret)
 		dev_err(dai->dev, "not on the bus, is Bluetooth on?\n");
 
-	return ret;
+	return ret ? -ENXIO : 0;
 }
 
 static int wcn3990_enable_port(struct wcn3990 *wcn, int stream)
