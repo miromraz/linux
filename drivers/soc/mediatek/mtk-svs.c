@@ -1691,6 +1691,9 @@ static irqreturn_t svs_isr(int irq, void *data)
 		break;
 	}
 
+	if (idx == svsp->bank_max)
+		return IRQ_NONE;
+
 	/* Without a temperature the adjustment changes the phase */
 	init_done = svsb->phase == SVSB_PHASE_INIT01 ||
 		    svsb->phase == SVSB_PHASE_INIT02;
