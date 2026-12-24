@@ -1378,12 +1378,21 @@ int qcom_jenc_v420_process_exec(struct qcom_jenc_dev *jenc, struct jenc_context 
 	spin_unlock_irqrestore(&jenc->hw_lock, flags);
 
 	if (V4L2_TYPE_IS_OUTPUT(vb->type)) {
+		/* The format may have changed since the buffer was queued */
+		rc = jpeg_store_fe_next(ectx, vb);
+		if (rc)
+			goto err_clear_ctx;
+
 		rc = jpeg_setup_fe(ectx, sq);
 		if (rc)
 			goto err_clear_ctx;
 
 		jpeg_apply_fe_addr(ectx, sq, vb);
 	} else {
+		rc = jpeg_store_we_next(ectx, vb);
+		if (rc)
+			goto err_clear_ctx;
+
 		rc = jpeg_setup_we(ectx, dq);
 		if (rc)
 			goto err_clear_ctx;
