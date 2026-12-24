@@ -879,7 +879,7 @@ static int icp_m2m_try_ctrl(struct v4l2_ctrl *ctrl)
 
 	if (ctrl->id == V4L2_CID_QCOM_ICP_IPE_STAGES)
 		return 0;
-	iq = kzalloc_obj(*iq);
+	iq = kvzalloc_obj(*iq);
 	if (!iq)
 		return -ENOMEM;
 	icp_m2m_ctrl_to_iq(iq, ctrl, ctrl->p_new);
@@ -935,7 +935,7 @@ static int icp_m2m_try_ctrl(struct v4l2_ctrl *ctrl)
 			iq->tf.refinement[27] = 1;
 	}
 	ret = icp_ipe_iq_validate(iq);
-	kfree(iq);
+	kvfree(iq);
 	return ret;
 }
 
@@ -1167,7 +1167,7 @@ static int icp_m2m_open(struct file *file)
 	struct icp_m2m_ctx *ctx;
 	int ret;
 
-	ctx = kzalloc_obj(*ctx);
+	ctx = kvzalloc_obj(*ctx);
 	if (!ctx)
 		return -ENOMEM;
 	ctx->m2m = m2m;
@@ -1202,7 +1202,7 @@ free_ctrls:
 	v4l2_ctrl_handler_free(&ctx->ctrls);
 free:
 	v4l2_fh_exit(&ctx->fh);
-	kfree(ctx);
+	kvfree(ctx);
 	return ret;
 }
 
@@ -1218,7 +1218,7 @@ static int icp_m2m_release(struct file *file)
 	v4l2_fh_exit(&ctx->fh);
 	v4l2_ctrl_handler_free(&ctx->ctrls);
 	kvfree(ctx->video);
-	kfree(ctx);
+	kvfree(ctx);
 	return 0;
 }
 
