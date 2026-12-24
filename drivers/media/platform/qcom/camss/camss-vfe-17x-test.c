@@ -3832,8 +3832,16 @@ static void pix_test_baf_invalid_inputs(struct kunit *test)
 	config.width = 2016;
 	KUNIT_EXPECT_EQ(test, vfe_baf_check(&config, 4032, 3024), -ERANGE);
 	config.width = 2015;
-	config.left = 300;
+	config.left = 152;
+	KUNIT_EXPECT_EQ(test, vfe_baf_check(&config, 4032, 3024), 0);
+	config.left = 150;
 	KUNIT_EXPECT_EQ(test, vfe_baf_check(&config, 4032, 3024), -ERANGE);
+	config.width = 219;
+	config.left = 3788;
+	KUNIT_EXPECT_EQ(test, vfe_baf_check(&config, 4032, 3024), 0);
+	config.left = 3790;
+	KUNIT_EXPECT_EQ(test, vfe_baf_check(&config, 4032, 3024), -ERANGE);
+	config.width = 2015;
 	config.left = 1008;
 	config.top = 3020;
 	KUNIT_EXPECT_EQ(test, vfe_baf_check(&config, 4032, 3024), -ERANGE);
@@ -3884,6 +3892,7 @@ static void pix_test_baf_serialization(struct kunit *test)
 
 	vfe170_baf = true;
 	vfe170_bhist = true;
+	vfe170_baf_window = true;
 	raw = kunit_kzalloc(test, vfe_stats_dma_size(), GFP_KERNEL);
 	KUNIT_ASSERT_NOT_NULL(test, raw);
 	pix_baf_fixture(&input);
@@ -3932,6 +3941,12 @@ static void pix_test_baf_serialization(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, baf->h_sharpness, 0xabcdeu);
 	KUNIT_EXPECT_EQ(test, baf->v_sum, 0x23456u);
 	KUNIT_EXPECT_EQ(test, baf->v_sharpness, 0xbcdefu);
+	/* A later setup: its window is not known. */
+	put_unaligned_le64(1, baf_data);
+	KUNIT_EXPECT_EQ(test, vfe_baf_serialize(baf, baf_data, &config,
+						MEDIA_BUS_FMT_SGRBG10_1X10), 0);
+	KUNIT_EXPECT_EQ(test, baf->frame_tag, 1ULL);
+	KUNIT_EXPECT_EQ(test, baf->left | baf->top | baf->width | baf->height, 0);
 	q1 |= BIT(53);
 	put_unaligned_le64(q1, baf_data + 16);
 	memset(baf, 0xa5, sizeof(*baf));

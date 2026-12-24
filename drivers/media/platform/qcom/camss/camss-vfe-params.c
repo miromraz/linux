@@ -713,15 +713,18 @@ static void params_upload_work(struct work_struct *work)
 	buf = list_first_entry(&p->pending, struct vfe_params_buffer, list);
 	/*
 	 * A replay names its banks: each must be the one hardware is not using.
-	 * A stream keeps the BAF window it started with, which its statistics
-	 * report.
+	 * The BAF window goes to the other bank with the tag, as in stock.
+	 * The format can change after QBUF, and a table or window that does
+	 * not fit the frame stops the whole stream.
 	 */
 	iq = &buf->config.iq;
 	if (((buf->config.mask & VFE_PARAMS_IQ) &&
 	     ((p->active_bank ^ iq->banks) & iq->classes) != iq->classes) ||
 	    ((buf->config.mask & VFE_PARAMS_BAF) &&
 	     !(vfe170_baf_live && line->stats.baf_on &&
-	       vfe_baf_same_window(&buf->config.baf, &line->stats.baf)))) {
+	       (vfe170_baf_window ||
+		vfe_baf_same_window(&buf->config.baf, &line->stats.baf)))) ||
+	    params_check_size(&buf->config, p->width, p->height)) {
 		list_del_init(&buf->list);
 		params_trace(line, 5, -EBUSY);
 		spin_unlock_irqrestore(&vfe->output_lock, flags);
@@ -819,6 +822,8 @@ int vfe_params_take(struct vfe_line *line, struct vfe_pix_params *config)
 		list_move_tail(&buf->list, &p->applied);
 	}
 	p->generation = line->output.pix.generation;
+	p->width = line->fmt[MSM_VFE_PAD_SINK].width;
+	p->height = line->fmt[MSM_VFE_PAD_SINK].height;
 	p->active = *config;
 	p->staged = *config;
 	/* Typed startup LUTs use bank 0; a replay uses the banks it names. */
