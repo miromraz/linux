@@ -395,6 +395,8 @@ static void params_test_live_begin(struct kunit *test)
 	line->output.state = VFE_OUTPUT_ON;
 	line->output.pix.sof_sequence = 7;
 	line->params.streaming = true;
+	line->params.width = 2016;
+	line->params.height = 1512;
 	KUNIT_ASSERT_EQ(test, params_test_parse(t), 0);
 	line->params.active = t->result;
 	t->buf.config = t->result;
@@ -1030,6 +1032,8 @@ static void params_test_independent_lut_banks(struct kunit *test)
 		t->buf.config.linear_lut[35] = 0x123456789aull;
 		t->buf.config.lsc_lut[1][220] = 0x1abc123;
 		t->buf.config.lsc_enabled = true;
+		t->buf.config.lsc_extent[0] = 2016;
+		t->buf.config.lsc_extent[1] = 1512;
 		list_add_tail(&t->buf.list, &line->params.pending);
 		params_upload_work(&line->params.upload_work);
 		KUNIT_EXPECT_EQ(test, t->uploaded_bank, banks[i]);
@@ -1048,36 +1052,47 @@ static void params_test_independent_lut_banks(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, t->returned, 7);
 }
 
-/* Live BAF: another bank and the same window, else the buffer fails alone. */
+/* Live BAF: another bank, and another window if allowed, else the buffer fails alone. */
 static void params_test_baf_live(struct kunit *test)
 {
 	struct params_test *t = test->priv;
 	struct vfe_line *line = params_test_line(t);
 	struct vfe_baf_config *baf = &t->buf.config.baf;
 	static const struct {
-		bool live, on;
+		bool live, window, on;
 		u16 left;
 		bool ok;
 	} rows[] = {
-		{ true, true, 750, true },
-		{ true, true, 752, false },
-		{ true, false, 750, false },
-		{ false, true, 750, false },
-		{ true, true, 750, true },
+		{ true, false, true, 750, true },
+		{ true, false, true, 752, false },
+		{ true, true, true, 752, true },
+		{ true, true, true, 1772, true },
+		{ true, true, true, 1774, false },	/* beyond the frame */
+		{ true, true, false, 750, false },
+		{ false, true, true, 750, false },
+		{ true, true, true, 750, true },
 	};
-	const bool live = vfe170_baf_live;
+	const bool live = vfe170_baf_live, window = vfe170_baf_window;
+	const bool on = vfe170_baf, bhist = vfe170_bhist;
 	unsigned int i;
 	u8 bank = 1;	/* the gamma of params_test_live_begin() */
 
 	params_test_live_begin(test);
 	vfe_params_irq(line, 0, 0, 100, VFE_PARAMS_IRQ_END);
 	vfe_params_irq(line, 0, 7, 200, VFE_PARAMS_IRQ_SOF | VFE_PARAMS_IRQ_RUP);
+	vfe170_baf = true;
+	vfe170_bhist = true;
+	baf->top = 400;
+	baf->width = 219;
+	baf->height = 99;
+	line->stats.baf = *baf;
 	line->stats.baf.left = 750;
 	t->buf.config.mask = VFE_PARAMS_BAF;
 	for (i = 0; i < ARRAY_SIZE(rows); i++) {
 		int uploads = t->uploads;
 
 		vfe170_baf_live = rows[i].live;
+		vfe170_baf_window = rows[i].window;
 		line->stats.baf_on = rows[i].on;
 		baf->left = rows[i].left;
 		baf->reg[27] = 100 + i;
@@ -1092,6 +1107,7 @@ static void params_test_baf_live(struct kunit *test)
 			vfe_params_irq(line, 0, 8 + i, 400,
 				       VFE_PARAMS_IRQ_SOF | VFE_PARAMS_IRQ_RUP);
 			KUNIT_EXPECT_EQ(test, line->params.active.baf.reg[27], 100 + i);
+			KUNIT_EXPECT_EQ(test, line->params.active.baf.left, rows[i].left);
 		}
 		KUNIT_EXPECT_EQ(test, line->params.active_bank, bank);
 		KUNIT_EXPECT_EQ(test, line->params.phase, VFE_PARAMS_IDLE);
@@ -1101,6 +1117,9 @@ static void params_test_baf_live(struct kunit *test)
 		KUNIT_EXPECT_EQ(test, t->faults, 0);
 	}
 	vfe170_baf_live = live;
+	vfe170_baf_window = window;
+	vfe170_baf = on;
+	vfe170_bhist = bhist;
 }
 
 static void params_test_lsc_fields_and_coverage(struct kunit *test)
@@ -1157,6 +1176,8 @@ static void params_test_lsc_fields_and_coverage(struct kunit *test)
 	line->fmt[MSM_VFE_PAD_SINK].height = 1128;
 	KUNIT_ASSERT_EQ(test, vfe_params_take(line, &t->result), 0);
 	KUNIT_EXPECT_TRUE(test, list_empty(&line->params.pending));
+	KUNIT_EXPECT_EQ(test, line->params.width, 2000u);
+	KUNIT_EXPECT_EQ(test, line->params.height, 1128u);
 	p->gain[3][220] = 8192;
 	KUNIT_EXPECT_EQ(test, vfe_params_parse(&t->result, input, sizeof(*input)), -ERANGE);
 	KUNIT_EXPECT_EQ(test, t->result.lsc_lut[1][220], 1544u | 1444u << 13);
