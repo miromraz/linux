@@ -13,7 +13,8 @@
  *
  * A third one, built the same way, runs the stock preview/video frame: NV12,
  * DS4, DS16 in, temporal filter with a per-stream reference pyramid. It has one
- * template per image size.
+ * template per image size. As V4L2_PIX_FMT_NV12 the output queue takes the three
+ * images in one buffer, laid out as the VFE writes them (icp_ipe_video_packed()).
  */
 
 #include <linux/dma-buf.h>
@@ -82,6 +83,8 @@ struct icp_m2m_ctx {
 	struct icp_ipe_m2m *m2m;
 	struct v4l2_ctrl_handler ctrls;
 	struct v4l2_pix_format fmt;
+	/* Video: all input images are in one plane. */
+	bool packed;
 	/* Video: the template of the size in use; the session refers to it. */
 	struct icp_ipe_video *video;
 	struct icp_ipe_session *session;
@@ -206,34 +209,40 @@ static unsigned int icp_m2m_planes(struct icp_m2m_ctx *ctx, enum v4l2_buf_type t
 {
 	if (!icp_m2m_mplane(ctx->m2m) || !V4L2_TYPE_IS_OUTPUT(type))
 		return 1;
-	return ctx->m2m->video ? 3 : ICP_M2M_PLANES;	/* NV12, DS4, DS16 */
+	if (ctx->m2m->video)
+		return ctx->packed ? 1 : 3;	/* NV12, DS4, DS16 */
+	return ICP_M2M_PLANES;
 }
 
 static struct v4l2_plane_pix_format icp_m2m_plane(const struct icp_ipe_m2m *m2m,
 						  const struct v4l2_pix_format *pix,
-						  unsigned int plane)
+						  bool packed, unsigned int plane)
 {
-	struct icp_ipe_video_layout layout;
+	const struct icp_ipe_video_layout layout = icp_ipe_video_layout(pix->width, pix->height);
+	size_t offset[2];
 
 	if (!plane)
 		return (struct v4l2_plane_pix_format) {
-			.sizeimage = pix->sizeimage, .bytesperline = pix->bytesperline,
+			.sizeimage = packed ?
+				icp_ipe_video_packed(&layout, pix->sizeimage, offset) :
+				pix->sizeimage,
+			.bytesperline = pix->bytesperline,
 		};
 	if (!m2m->video)
 		return (struct v4l2_plane_pix_format) {
 			.sizeimage = icp_m2m_ds_planes[plane - 1].sizeimage,
 			.bytesperline = icp_m2m_ds_planes[plane - 1].bytesperline,
 		};
-	layout = icp_ipe_video_layout(pix->width, pix->height);
 	return (struct v4l2_plane_pix_format) {
 		.sizeimage = layout.ds[plane - 1].size,
 		.bytesperline = layout.ds[plane - 1].stride,
 	};
 }
 
-static u32 icp_m2m_plane_size(struct icp_m2m_ctx *ctx, unsigned int plane)
+static u32 icp_m2m_plane_size(struct icp_m2m_ctx *ctx, unsigned int type, unsigned int plane)
 {
-	return icp_m2m_plane(ctx->m2m, &ctx->fmt, plane).sizeimage;
+	return icp_m2m_plane(ctx->m2m, &ctx->fmt, ctx->packed && V4L2_TYPE_IS_OUTPUT(type),
+			     plane).sizeimage;
 }
 
 static int icp_m2m_still_querycap(struct file *file, void *priv, struct v4l2_capability *cap)
@@ -247,9 +256,11 @@ static int icp_m2m_still_querycap(struct file *file, void *priv, struct v4l2_cap
 
 static int icp_m2m_still_enum_fmt(struct file *file, void *priv, struct v4l2_fmtdesc *f)
 {
-	if (f->index)
+	const bool video = icp_m2m_file2ctx(file)->m2m->video && V4L2_TYPE_IS_OUTPUT(f->type);
+
+	if (f->index > video)
 		return -EINVAL;
-	if (V4L2_TYPE_IS_OUTPUT(f->type)) {
+	if (V4L2_TYPE_IS_OUTPUT(f->type) && !f->index) {
 		f->pixelformat = V4L2_PIX_FMT_QCOM_BPS_PYR;
 		strscpy(f->description, "QCOM BPS NV12+PD10 pyramid",
 			sizeof(f->description));
@@ -279,21 +290,22 @@ static int icp_m2m_still_enum_framesizes(struct file *file, void *priv,
 }
 
 static int icp_m2m_still_get(struct icp_m2m_ctx *ctx, const struct v4l2_pix_format *fmt,
-			     struct v4l2_format *f)
+			     bool packed, struct v4l2_format *f)
 {
 	struct v4l2_pix_format_mplane *pix = &f->fmt.pix_mp;
 	unsigned int i;
 
+	packed = packed && V4L2_TYPE_IS_OUTPUT(f->type);
 	memset(pix, 0, sizeof(*pix));
 	pix->width = fmt->width;
 	pix->height = fmt->height;
-	pix->pixelformat = V4L2_TYPE_IS_OUTPUT(f->type) ? V4L2_PIX_FMT_QCOM_BPS_PYR :
-							  V4L2_PIX_FMT_NV12;
+	pix->pixelformat = V4L2_TYPE_IS_OUTPUT(f->type) && !packed ? V4L2_PIX_FMT_QCOM_BPS_PYR :
+								     V4L2_PIX_FMT_NV12;
 	pix->field = V4L2_FIELD_NONE;
 	pix->colorspace = V4L2_COLORSPACE_JPEG;
-	pix->num_planes = icp_m2m_planes(ctx, f->type);
+	pix->num_planes = packed ? 1 : icp_m2m_planes(ctx, f->type);
 	for (i = 0; i < pix->num_planes; i++)
-		pix->plane_fmt[i] = icp_m2m_plane(ctx->m2m, fmt, i);
+		pix->plane_fmt[i] = icp_m2m_plane(ctx->m2m, fmt, packed, i);
 	return 0;
 }
 
@@ -302,7 +314,7 @@ static int icp_m2m_still_fmt(struct file *file, void *priv, struct v4l2_format *
 {
 	struct icp_m2m_ctx *ctx = icp_m2m_file2ctx(file);
 
-	return icp_m2m_still_get(ctx, &ctx->fmt, f);
+	return icp_m2m_still_get(ctx, &ctx->fmt, ctx->packed, f);
 }
 
 static struct v4l2_pix_format icp_m2m_still_want(struct icp_m2m_ctx *ctx,
@@ -323,20 +335,23 @@ static int icp_m2m_still_try_fmt_out(struct file *file, void *priv, struct v4l2_
 {
 	struct icp_m2m_ctx *ctx = icp_m2m_file2ctx(file);
 	const struct v4l2_pix_format pix = icp_m2m_still_want(ctx, f);
+	const bool packed = ctx->m2m->video && f->fmt.pix_mp.pixelformat == V4L2_PIX_FMT_NV12;
 
-	return icp_m2m_still_get(ctx, &pix, f);
+	return icp_m2m_still_get(ctx, &pix, packed, f);
 }
 
 static int icp_m2m_still_s_fmt_out(struct file *file, void *priv, struct v4l2_format *f)
 {
 	struct icp_m2m_ctx *ctx = icp_m2m_file2ctx(file);
 	const struct v4l2_pix_format pix = icp_m2m_still_want(ctx, f);
+	const bool packed = ctx->m2m->video && f->fmt.pix_mp.pixelformat == V4L2_PIX_FMT_NV12;
 
 	if (vb2_is_busy(v4l2_m2m_get_vq(ctx->fh.m2m_ctx, f->type)) ||
 	    vb2_is_busy(v4l2_m2m_get_vq(ctx->fh.m2m_ctx, V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE)))
 		return -EBUSY;
 	ctx->fmt = pix;
-	return icp_m2m_still_get(ctx, &pix, f);
+	ctx->packed = packed;
+	return icp_m2m_still_get(ctx, &pix, packed, f);
 }
 
 static const struct v4l2_ioctl_ops icp_m2m_still_ioctl_ops = {
@@ -516,7 +531,8 @@ static void icp_m2m_work(struct work_struct *work)
 		ds[i] = icp_m2m_dmabuf(src, 1 + i);
 	if (!ret)
 		ret = icp_ipe_session_process_keep(ctx->session, icp_m2m_dmabuf(src, 0),
-			icp_m2m_dmabuf(dst, 0), icp_m2m_mplane(m2m) ? ds : NULL, &ctx->job_iq, keep,
+			icp_m2m_dmabuf(dst, 0), icp_m2m_mplane(m2m) && !ctx->packed ? ds : NULL,
+			&ctx->job_iq, keep,
 			ctx->sequence, &status);
 	if (ret)
 		dev_err_ratelimited(m2m->provider, "IPE frame %u failed: %d\n", ctx->sequence, ret);
@@ -560,12 +576,12 @@ static int icp_m2m_queue_setup(struct vb2_queue *vq, unsigned int *nbuffers,
 		if (*nplanes != num)
 			return -EINVAL;
 		for (i = 0; i < num; i++)
-			if (sizes[i] < icp_m2m_plane_size(ctx, i))
+			if (sizes[i] < icp_m2m_plane_size(ctx, vq->type, i))
 				return -EINVAL;
 		return 0;
 	}
 	for (i = 0; i < num; i++)
-		sizes[i] = icp_m2m_plane_size(ctx, i);
+		sizes[i] = icp_m2m_plane_size(ctx, vq->type, i);
 	*nplanes = num;
 	return 0;
 }
@@ -622,7 +638,7 @@ static int icp_m2m_buf_prepare(struct vb2_buffer *vb)
 
 	/* The engine addresses every plane from the start of its buffer. */
 	for (i = 0; i < vb->num_planes; i++)
-		if (vb2_plane_size(vb, i) < icp_m2m_plane_size(ctx, i) ||
+		if (vb2_plane_size(vb, i) < icp_m2m_plane_size(ctx, vb->type, i) ||
 		    vb->planes[i].data_offset)
 			return -EINVAL;
 	return 0;
