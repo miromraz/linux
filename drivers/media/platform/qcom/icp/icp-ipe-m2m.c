@@ -86,8 +86,9 @@ struct icp_m2m_ctx {
 	struct v4l2_pix_format fmt;
 	/* Video: all input images are in one plane. */
 	bool packed;
-	/* Video: the template of the size in use; the session refers to it. */
+	/* Video: the templates of the size in use; the session refers to them. */
 	struct icp_ipe_video *video;
+	unsigned int num_video;
 	struct icp_ipe_session *session;
 	u32 sequence;
 	bool session_tf;
@@ -342,7 +343,8 @@ static int icp_m2m_still_try_fmt_out(struct file *file, void *priv, struct v4l2_
 }
 
 /* The template is stock-derived and so is loaded at run time. */
-static void *icp_m2m_load(struct device *dev, const char *name, size_t size)
+static void *icp_m2m_load(struct device *dev, const char *name, size_t size,
+			  unsigned int max, unsigned int *num)
 {
 	const struct firmware *fw;
 	void *data;
@@ -351,10 +353,11 @@ static void *icp_m2m_load(struct device *dev, const char *name, size_t size)
 	ret = request_firmware(&fw, name, dev);
 	if (ret)
 		return ERR_PTR(ret);
-	if (fw->size != size)
+	*num = fw->size / size;
+	if (!*num || *num > max || fw->size % size)
 		data = ERR_PTR(-EINVAL);
 	else
-		data = kmemdup(fw->data, size, GFP_KERNEL) ?: ERR_PTR(-ENOMEM);
+		data = kvmemdup(fw->data, fw->size, GFP_KERNEL) ?: ERR_PTR(-ENOMEM);
 	release_firmware(fw);
 	return data;
 }
@@ -362,6 +365,7 @@ static void *icp_m2m_load(struct device *dev, const char *name, size_t size)
 static int icp_m2m_load_template(struct icp_m2m_ctx *ctx)
 {
 	struct icp_ipe_m2m *m2m = ctx->m2m;
+	unsigned int num;
 	char name[64];
 	void *data;
 
@@ -373,15 +377,17 @@ static int icp_m2m_load_template(struct icp_m2m_ctx *ctx)
 		return 0;
 	if (m2m->video) {
 		snprintf(name, sizeof(name), ICP_M2M_VIDEO_FW, ctx->fmt.width, ctx->fmt.height);
-		data = icp_m2m_load(m2m->provider, name, sizeof(*ctx->video));
+		data = icp_m2m_load(m2m->provider, name, sizeof(*ctx->video),
+				    ICP_IPE_VIDEO_VARIANTS, &num);
 	} else {
-		data = icp_m2m_load(m2m->provider, ICP_M2M_STILL_FW, sizeof(*m2m->tmpl));
+		data = icp_m2m_load(m2m->provider, ICP_M2M_STILL_FW, sizeof(*m2m->tmpl), 1, &num);
 	}
 	if (IS_ERR(data))
 		return PTR_ERR(data);
 	if (m2m->video) {
-		kfree(ctx->video);
+		kvfree(ctx->video);
 		ctx->video = data;
+		ctx->num_video = num;
 	} else {
 		m2m->tmpl = data;
 	}
@@ -511,6 +517,7 @@ static void icp_m2m_work(struct work_struct *work)
 				.width = ctx->fmt.width, .height = ctx->fmt.height,
 				.stride = ctx->fmt.bytesperline, .tf_enable = tf,
 				.still = m2m->tmpl, .video = ctx->video,
+				.num_video = ctx->num_video,
 			};
 
 			ret = icp_ipe_session_create(m2m->provider, &ctx->session);
@@ -1209,7 +1216,7 @@ static int icp_m2m_release(struct file *file)
 	v4l2_fh_del(&ctx->fh, file);
 	v4l2_fh_exit(&ctx->fh);
 	v4l2_ctrl_handler_free(&ctx->ctrls);
-	kfree(ctx->video);
+	kvfree(ctx->video);
 	kfree(ctx);
 	return 0;
 }
@@ -1232,7 +1239,7 @@ static void icp_m2m_vfd_release(struct video_device *vfd)
 	v4l2_device_unregister(&m2m->v4l2_dev);
 	put_device(m2m->provider);
 	mutex_destroy(&m2m->lock);
-	kfree(m2m->tmpl);
+	kvfree(m2m->tmpl);
 	kfree(m2m);
 }
 
