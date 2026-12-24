@@ -557,7 +557,7 @@ static void cam_hw_start(struct mt6797_cam *cam)
 {
 	const struct cam_geometry *geo = &cam->geo;
 	u32 ctl_en = CAM_CTL_EN_TG | CAM_CTL_EN_PIPE;
-	u32 ctl_sel = CAM_CTL_SEL_VAL | CAM_CTL_SEL_IMG_PURE;
+	u32 ctl_sel = CAM_CTL_SEL_VAL;
 	u32 dma_en = 0, int2 = 0;
 	unsigned int p, n;
 
@@ -579,6 +579,9 @@ static void cam_hw_start(struct mt6797_cam *cam)
 	cam_update(cam->base, CAM_SPECIAL_FUN_EN, 0, CAM_SPECIAL_FUN_VAL);
 	cam_pipe_config(cam);
 
+	/* With parameters, IMGO gets the frame they correct, as RRZO does. */
+	if (!mt6797_cam_params_busy(cam->params))
+		ctl_sel |= CAM_CTL_SEL_IMG_PURE;
 	if (cam->ports_on & BIT(CAM_IMGO)) {
 		cam_dma_config(cam, CAM_IMGO, cam_line_bytes(geo->width),
 			       geo->height, cam_bpl(geo->width));
