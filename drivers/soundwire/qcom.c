@@ -801,7 +801,9 @@ static irqreturn_t qcom_swrm_wake_irq_handler(int irq, void *dev_id)
 				    "pm_runtime_get_sync failed in %s, ret %d\n",
 				    __func__, ret);
 		pm_runtime_put_noidle(ctrl->dev);
-		return ret;
+		/* The line stays high. The next runtime suspend unmasks it. */
+		qcom_swrm_mask_wake_irq(ctrl);
+		return IRQ_HANDLED;
 	}
 
 	if (ctrl->wake_irq > 0)
@@ -1773,7 +1775,9 @@ static int qcom_swrm_probe(struct platform_device *pdev)
 		goto err_init;
 	}
 
-	clk_prepare_enable(ctrl->hclk);
+	ret = clk_prepare_enable(ctrl->hclk);
+	if (ret)
+		goto err_init;
 
 	ctrl->dev = dev;
 	dev_set_drvdata(&pdev->dev, ctrl);
@@ -1926,10 +1930,13 @@ static int swrm_runtime_resume(struct device *dev)
 	if (READ_ONCE(ctrl->adsp_down))
 		return 0;
 
+	ret = clk_prepare_enable(ctrl->hclk);
+	if (ret)
+		return ret;
+
 	if (ctrl->wake_irq > 0)
 		qcom_swrm_mask_wake_irq(ctrl);
 
-	clk_prepare_enable(ctrl->hclk);
 	enable_irq(ctrl->irq);
 
 	if (ctrl->clock_stop_not_supported) {
@@ -2062,13 +2069,11 @@ static int swrm_suspend(struct device *dev)
 static int swrm_resume(struct device *dev)
 {
 	struct qcom_swrm_ctrl *ctrl = dev_get_drvdata(dev);
-	int ret;
+	int ret = 0;
 
 	if (ctrl->sleep_forced) {
 		ctrl->sleep_forced = false;
 		ret = pm_runtime_force_resume(dev);
-		if (ret)
-			return ret;
 	}
 
 	if (ctrl->wake_irq > 0) {
@@ -2080,7 +2085,7 @@ static int swrm_resume(struct device *dev)
 			enable_irq(ctrl->wake_irq);
 	}
 
-	return 0;
+	return ret;
 }
 
 static const struct dev_pm_ops swrm_dev_pm_ops = {
