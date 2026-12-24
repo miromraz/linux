@@ -457,6 +457,9 @@ static void vfe_wm_start(struct vfe_device *vfe, u8 wm, struct vfe_line *line)
 	val = WM_STRIDE_DEFAULT_STRIDE;
 	writel_relaxed(val, vfe->base + VFE_BUS_WM_STRIDE(wm));
 
+	/* The pattern has one frame: 1 writes it, 0 drops it */
+	writel_relaxed(0, vfe->base + VFE_BUS_WM_FRAMEDROP_PERIOD(wm));
+
 	/* Enable WM */
 	val = 1 << WM_CFG_EN |
 	      MODE_MIPI_RAW << WM_CFG_MODE;
@@ -478,6 +481,7 @@ static void vfe_wm_update(struct vfe_device *vfe, u8 wm, u32 addr,
 
 	writel_relaxed(addr, vfe->base + VFE_BUS_WM_IMAGE_ADDR(wm));
 	writel_relaxed(stride * pix->height, vfe->base + VFE_BUS_WM_FRAME_INC(wm));
+	writel_relaxed(1, vfe->base + VFE_BUS_WM_FRAMEDROP_PATTERN(wm));
 }
 
 static u32 vfe_reg_update_bit(struct vfe_device *vfe, enum vfe_line_id line_id)
@@ -2835,14 +2839,21 @@ static void vfe_isr_wm_done(struct vfe_device *vfe, u8 wm)
 
 	output->buf[index] = vfe_buf_get_pending(output);
 
-	if (output->buf[index])
+	if (output->buf[index]) {
 		vfe_wm_update(vfe, output->wm_idx[0], output->buf[index]->addr[0], line);
-	else
-		output->gen2.active_num--;
+	} else if (!--output->gen2.active_num) {
+		/*
+		 * The write master keeps the address of the buffer that is
+		 * returned here: drop frames until vfe_wm_update() gives it
+		 * the next buffer.
+		 */
+		writel_relaxed(0, vfe->base + VFE_BUS_WM_FRAMEDROP_PATTERN(output->wm_idx[0]));
+		vfe_reg_update(vfe, line->id);
+	}
 
 	spin_unlock_irqrestore(&vfe->output_lock, flags);
 
-	vb2_buffer_done(&ready_buf->vb.vb2_buf, VB2_BUF_STATE_DONE);
+	vfe_pix_return_buf(ready_buf, VB2_BUF_STATE_DONE);
 
 	return;
 

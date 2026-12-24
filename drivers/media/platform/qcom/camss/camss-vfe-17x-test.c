@@ -638,6 +638,30 @@ static int pix_rdi_start(struct pix_test *t)
 	return pix_start(t, rdi);
 }
 
+/* A raw line out of buffers drops frames, the next buffer ends that */
+static void pix_test_rdi_starvation(struct kunit *test)
+{
+	struct pix_test *t = pix_test_ctx();
+	struct vfe_line *rdi = &t->vfe.line[VFE_LINE_RDI1];
+	u32 drop;
+
+	KUNIT_ASSERT_EQ(test, pix_rdi_start(t), 0);
+	drop = VFE_BUS_WM_FRAMEDROP_PATTERN(rdi->output.wm_idx[0]);
+	KUNIT_EXPECT_EQ(test, pix_reg(t, drop), 1u);
+
+	vfe_queue_buffer_v2(&rdi->video_out, &t->buf[0]);
+	vfe_isr_wm_done(&t->vfe, rdi->output.wm_idx[0]);
+	KUNIT_EXPECT_EQ(test, pix_reg(t, drop), 1u);
+	vfe_isr_wm_done(&t->vfe, rdi->output.wm_idx[0]);
+	KUNIT_EXPECT_EQ(test, t->nreturned, 2u);
+	KUNIT_EXPECT_EQ(test, pix_reg(t, drop), 0u);
+
+	vfe_queue_buffer_v2(&rdi->video_out, &t->buf[1]);
+	KUNIT_EXPECT_EQ(test, pix_reg(t, drop), 1u);
+	KUNIT_EXPECT_EQ(test, pix_reg(t, VFE_BUS_WM_IMAGE_ADDR(rdi->output.wm_idx[0])),
+			PIX_TEST_VB2(1));
+}
+
 /*
  * PIX first, then RDI1 beside it (stock runs the phase-detect RDI next to the
  * pixel path): the RDI stops alone on its register update acknowledge,
@@ -3956,6 +3980,7 @@ static struct kunit_case pix_test_cases[] = {
 	KUNIT_CASE(pix_test_diag_counter_observation),
 	KUNIT_CASE(pix_test_pix_then_rdi),
 	KUNIT_CASE(pix_test_rdi_then_pix),
+	KUNIT_CASE(pix_test_rdi_starvation),
 	KUNIT_CASE(pix_test_cpu_latency_disabled),
 	KUNIT_CASE(pix_test_rdi_stop_unacknowledged),
 	KUNIT_CASE(pix_test_arm_driver_frames),
