@@ -1153,8 +1153,10 @@ static void sm5714_charger_work(struct work_struct *work)
 	 * With a source attached, wake up from suspend for the next run, so
 	 * the watchdog keeps being kicked and the temperature watched. While
 	 * the system is up the work below runs first and pushes this out.
+	 * Forced discharge needs neither: nothing charges and only user space
+	 * ends it.
 	 */
-	if (drv->vbus)
+	if (drv->vbus && drv->behaviour != POWER_SUPPLY_CHARGE_BEHAVIOUR_FORCE_DISCHARGE)
 		alarm_start_timer(&drv->alarm, SM5714_WAKE_INTERVAL, true);
 	else
 		alarm_try_to_cancel(&drv->alarm);
