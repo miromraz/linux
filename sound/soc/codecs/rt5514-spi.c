@@ -104,7 +104,10 @@ static u32 rt5514_spi_read_reg(u32 reg)
 {
 	u8 buf[8] = { };
 
-	rt5514_spi_burst_read(reg, buf, sizeof(buf));
+	/* One failed transfer must not cost the hotword, so try twice */
+	if (!rt5514_spi_burst_read(reg, buf, sizeof(buf)) &&
+	    !rt5514_spi_burst_read(reg, buf, sizeof(buf)))
+		return 0;
 
 	return get_unaligned_le32(buf);
 }
@@ -203,6 +206,12 @@ static void rt5514_schedule_copy(struct rt5514_dsp *rt5514_dsp)
 	rt5514_dsp->buf_rp = round_down(rt5514_spi_read_reg(data->wp), 8);
 	rt5514_dsp->buf_size = rt5514_dsp->buf_limit - rt5514_dsp->buf_base;
 
+	/* 0 is no address in the buffer but a failed read */
+	if (!rt5514_dsp->buf_base ||
+	    rt5514_dsp->buf_rp < rt5514_dsp->buf_base ||
+	    rt5514_dsp->buf_rp > rt5514_dsp->buf_limit)
+		return;
+
 	/* The oldest sound in the ring is still noise from the microphones */
 	if (data->skip && data->skip < rt5514_dsp->buf_size) {
 		rt5514_dsp->buf_rp += data->skip;
@@ -211,11 +220,8 @@ static void rt5514_schedule_copy(struct rt5514_dsp *rt5514_dsp)
 		rt5514_dsp->buf_size -= data->skip;
 	}
 
-	if (rt5514_dsp->buf_base && rt5514_dsp->buf_limit &&
-		rt5514_dsp->buf_rp && rt5514_dsp->buf_size) {
-		rt5514_dsp->streaming = true;
-		schedule_delayed_work(&rt5514_dsp->copy_work, 0);
-	}
+	rt5514_dsp->streaming = true;
+	schedule_delayed_work(&rt5514_dsp->copy_work, 0);
 }
 
 /* Has the DSP heard the hotword since the last call? */
@@ -239,6 +245,9 @@ static bool rt5514_spi_triggered(struct rt5514_dsp *rt5514_dsp)
 static irqreturn_t rt5514_spi_irq(int irq, void *data)
 {
 	struct rt5514_dsp *rt5514_dsp = data;
+
+	/* Do not fall asleep over the hotword. The wake-up is armed late. */
+	pm_wakeup_hard_event(rt5514_dsp->dev);
 
 	/* Without a reader leave the flag set, hw_params() looks at it. */
 	if (!rt5514_dsp->data->flag ||
