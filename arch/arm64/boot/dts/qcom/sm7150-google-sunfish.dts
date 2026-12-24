@@ -515,6 +515,50 @@
 				sound-dai = <&codec_dsp 0>;
 			};
 		};
+
+		mm4-dai-link {
+			link-name = "MultiMedia4";
+			cpu {
+				sound-dai = <&q6asmdai MSM_FRONTEND_DAI_MULTIMEDIA4>;
+			};
+		};
+
+		mm5-dai-link {
+			link-name = "MultiMedia5";
+			cpu {
+				sound-dai = <&q6asmdai MSM_FRONTEND_DAI_MULTIMEDIA5>;
+			};
+		};
+
+		bt-voice-playback-dai-link {
+			link-name = "Bluetooth Voice Playback";
+			cpu {
+				sound-dai = <&q6afedai SLIMBUS_7_RX>;
+			};
+
+			platform {
+				sound-dai = <&q6routing>;
+			};
+
+			codec {
+				sound-dai = <&bt_codec 0>;
+			};
+		};
+
+		bt-voice-capture-dai-link {
+			link-name = "Bluetooth Voice Capture";
+			cpu {
+				sound-dai = <&q6afedai SLIMBUS_7_TX>;
+			};
+
+			platform {
+				sound-dai = <&q6routing>;
+			};
+
+			codec {
+				sound-dai = <&bt_codec 1>;
+			};
+		};
 	};
 
 	thermal-zones {
@@ -2069,6 +2113,32 @@
 };
 
 &rxmacro {
+	status = "okay";
+};
+
+&slim_bt {
+	status = "okay";
+
+	slim@3 {
+		reg = <3>;
+		#address-cells = <2>;
+		#size-cells = <0>;
+
+		bt_ifd: ifd@0,0 {
+			compatible = "slim217,220";
+			reg = <0 0>;
+		};
+
+		bt_codec: codec@1,0 {
+			compatible = "slim217,220";
+			reg = <1 0>;
+			slim-ifc-dev = <&bt_ifd>;
+			#sound-dai-cells = <1>;
+		};
+	};
+};
+
+&slimbam_bt {
 	status = "okay";
 };
 
