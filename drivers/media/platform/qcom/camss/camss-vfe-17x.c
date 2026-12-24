@@ -45,7 +45,7 @@ MODULE_PARM_DESC(titan170_tlbg, "Add stock tintless BG (WM13) to the BG statisti
 
 static bool vfe170_ds;
 module_param_named(titan170_ds, vfe170_ds, bool, 0444);
-MODULE_PARM_DESC(titan170_ds, "Append stock DS4/DS16 PD10 outputs to each PIX NV12 frame");
+MODULE_PARM_DESC(titan170_ds, "Add stock DS4/DS16 PD10 outputs to PIX NV12 buffers with room for them");
 
 static bool vfe170_iq_readback;
 module_param_named(titan170_iq_readback, vfe170_iq_readback, bool, 0444);
@@ -995,6 +995,27 @@ static int vfe_pix_ds_geometry(u32 ow, u32 oh, struct vfe_pix_ds ds[2])
 	return ow % 16 || oh % 8 ? -EINVAL : 0;
 }
 
+/*
+ * The pyramid follows the NV12 planes, each image page aligned. It is optional:
+ * without room for it in the buffer, or for a size the scalers cannot halve, a
+ * stream has the NV12 planes only. Returns the bytes in use.
+ */
+static size_t vfe_pix_ds_layout(u32 ow, u32 oh, size_t nv12, size_t room,
+				struct vfe_pix_ds ds[2], u32 offset[2])
+{
+	size_t size;
+
+	if (vfe_pix_ds_geometry(ow, oh, ds))
+		return nv12;
+	size = ALIGN(ALIGN(nv12, PAGE_SIZE) + ds[0].stride * ds[0].lines, PAGE_SIZE) +
+	       ds[1].stride * ds[1].lines;
+	if (size > room)
+		return nv12;
+	offset[0] = ALIGN(nv12, PAGE_SIZE);
+	offset[1] = size - ds[1].stride * ds[1].lines;
+	return size;
+}
+
 static void vfe_pix_ds_config(struct vfe_device *vfe, u32 ow, u32 oh,
 			      const struct vfe_pix_ds ds[2])
 {
@@ -1883,19 +1904,8 @@ static int vfe_pix_enable(struct vfe_line *line)
 	}
 
 	size = (size_t)bpl * oh * 3 / 2;
-	/* Optional PD10 pyramid after the NV12 planes, each page aligned. */
-	if (vfe170_ds) {
-		if (vfe_pix_ds_geometry(ow, oh, ds))
-			return -EINVAL;
-		ds_offset[0] = ALIGN(size, PAGE_SIZE);
-		ds_offset[1] = ALIGN(ds_offset[0] + ds[0].stride * ds[0].lines, PAGE_SIZE);
-		size = ds_offset[1] + ds[1].stride * ds[1].lines;
-		if (size > pix->plane_fmt[0].sizeimage) {
-			dev_err(vfe->camss->dev, "VFE%u PIX: DS needs sizeimage %zu\n",
-				vfe->id, size);
-			return -EINVAL;
-		}
-	}
+	if (vfe170_ds)
+		size = vfe_pix_ds_layout(ow, oh, size, pix->plane_fmt[0].sizeimage, ds, ds_offset);
 	ret = vfe_pix_ring_alloc(vfe, frame, size);
 	if (ret)
 		return ret;
@@ -1914,8 +1924,8 @@ static int vfe_pix_enable(struct vfe_line *line)
 	if (output->state > VFE_OUTPUT_RESERVED ||
 	    vfe->wm_output_map[VFE_PIX_WM_Y] != VFE_LINE_NONE ||
 	    vfe->wm_output_map[VFE_PIX_WM_C] != VFE_LINE_NONE ||
-	    (vfe170_ds && (vfe->wm_output_map[VFE_PIX_WM_DS(0)] != VFE_LINE_NONE ||
-			   vfe->wm_output_map[VFE_PIX_WM_DS(1)] != VFE_LINE_NONE))) {
+	    (ds_offset[0] && (vfe->wm_output_map[VFE_PIX_WM_DS(0)] != VFE_LINE_NONE ||
+			      vfe->wm_output_map[VFE_PIX_WM_DS(1)] != VFE_LINE_NONE))) {
 		spin_unlock_irqrestore(&vfe->output_lock, flags);
 		dev_err(vfe->camss->dev, "VFE%u PIX: output busy\n", vfe->id);
 		/* never handed to the hardware */
@@ -1945,7 +1955,7 @@ static int vfe_pix_enable(struct vfe_line *line)
 	output->wm_idx[1] = VFE_PIX_WM_C;
 	vfe->wm_output_map[VFE_PIX_WM_Y] = line->id;
 	vfe->wm_output_map[VFE_PIX_WM_C] = line->id;
-	if (vfe170_ds) {
+	if (ds_offset[0]) {
 		output->wm_num = 4;
 		output->wm_idx[2] = VFE_PIX_WM_DS(0);
 		output->wm_idx[3] = VFE_PIX_WM_DS(1);
@@ -1963,7 +1973,7 @@ static int vfe_pix_enable(struct vfe_line *line)
 	vfe_pix_diag_enable(vfe);
 	vfe_pix_wm_config(vfe, VFE_PIX_WM_Y, ow, oh, bpl);
 	vfe_pix_wm_config(vfe, VFE_PIX_WM_C, ow, oh / 2, bpl);
-	if (vfe170_ds)
+	if (ds_offset[0])
 		vfe_pix_ds_config(vfe, ow, oh, ds);
 
 	vfe_pix_ring_start(vfe, img, &vfe_pix_image_ops, &output->pending_bufs,
@@ -2020,12 +2030,12 @@ static int vfe_pix_enable(struct vfe_line *line)
 	 * composite done covers NV12 and the DS pyramid of a frame.
 	 */
 	writel_relaxed(BIT(VFE_PIX_WM_Y) | BIT(VFE_PIX_WM_C) |
-		       (vfe170_ds ? BIT(VFE_PIX_WM_DS(0)) | BIT(VFE_PIX_WM_DS(1)) : 0),
+		       (ds_offset[0] ? BIT(VFE_PIX_WM_DS(0)) | BIT(VFE_PIX_WM_DS(1)) : 0),
 		       vfe->base + VFE_BUS_COMP_MASK(VFE_PIX_COMP_GRP));
 	wmb();
 	writel_relaxed(WM_CFG_LINE_MODE_EN, vfe->base + VFE_BUS_WM_CFG(VFE_PIX_WM_Y));
 	writel_relaxed(WM_CFG_LINE_MODE_EN, vfe->base + VFE_BUS_WM_CFG(VFE_PIX_WM_C));
-	if (vfe170_ds) {
+	if (ds_offset[0]) {
 		writel_relaxed(WM_CFG_LINE_MODE_EN, vfe->base + VFE_BUS_WM_CFG(VFE_PIX_WM_DS(0)));
 		writel_relaxed(WM_CFG_LINE_MODE_EN, vfe->base + VFE_BUS_WM_CFG(VFE_PIX_WM_DS(1)));
 	}
