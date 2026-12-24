@@ -285,6 +285,12 @@ static int mtk_cpufreq_set_target(struct cpufreq_policy *policy,
 	 * current voltage, scale up voltage first.
 	 */
 	target_vproc = max(inter_vproc, vproc);
+	/*
+	 * The rate of a firmware PLL is not known before the first change, and
+	 * it may need all of the voltage that the rail has now.
+	 */
+	if (vproc_unknown && info->soc_data->firmware_pll)
+		target_vproc = max(target_vproc, pre_vproc);
 	if (pre_vproc <= target_vproc || vproc_unknown) {
 		ret = mtk_cpufreq_set_voltage(info, target_vproc);
 		if (ret) {
