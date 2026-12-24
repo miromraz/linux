@@ -63,14 +63,27 @@ struct icp_ipe_config {
 	 * pyramid. tf_enable is true.
 	 */
 	const struct icp_ipe_video *video;
+	/*
+	 * Non-NULL: one job of a photo merged from several frames, 4624x3468
+	 * only. The images are those of icp_ipe_mf_ports; tf_enable stays false.
+	 */
+	const struct icp_ipe_mf *mf;
+	enum icp_ipe_mf_job {
+		ICP_IPE_MF_PREFILTER,	/* first frame -> average */
+		ICP_IPE_MF_SCALE,	/* average DS4 -> its DS16 and DS64 */
+		ICP_IPE_MF_MERGE,	/* average, next frame -> average */
+		ICP_IPE_MF_LAST,	/* average, last frame -> picture for the BPS */
+		ICP_IPE_MF_NUM_JOBS,
+	} mf_job;
 };
 
 /*
  * The private still template file (stock-derived, loaded at run time): the
  * firmware IQ settings and striping of a stock still of one picture size. Module
  * words of iq are zero and filled from the controls; the stripe dither seeds are
- * rescaled from cylpf_base and grain_base to those of the frame. The striping
- * has room for 24 stripes; its header holds their number.
+ * rescaled from cylpf_base and grain_base to those of the frame, and the lens
+ * noise reduction words follow the ANR parameters. The striping has room for 24
+ * stripes; its header holds their number.
  */
 #define ICP_IPE_STILL_MAGIC		0x31455049	/* "IPE1" */
 #define ICP_IPE_STILL_DISPLAY_WIDTH	1280
@@ -80,8 +93,9 @@ struct icp_ipe_config {
 #define ICP_IPE_STILL_STRIPE_SIZE	628
 #define ICP_IPE_STILL_STRIPE_BYTES	(ICP_IPE_STILL_STRIPE_HEADER + \
 	ICP_IPE_STILL_STRIPES * ICP_IPE_STILL_STRIPE_SIZE)
-/* Offsets in the header: __le16 number of stripes, __le32 pixels of work. */
+/* Offsets in the header: __le16 number of stripes, __le32 passes and pixels of work. */
 #define ICP_IPE_STILL_HEADER_STRIPES	16
+#define ICP_IPE_STILL_HEADER_PASSES	20
 #define ICP_IPE_STILL_HEADER_WORK	1688
 struct icp_ipe_still {
 	__le32 magic;
@@ -123,6 +137,46 @@ struct icp_ipe_video {
 	u8 first_stripes[ICP_IPE_VIDEO_STRIPE_BYTES];
 	__le32 ica2_grid[2][ICP_IPE_ICA2_GRID_WORDS];
 };
+
+#define ICP_IPE_MF_MAGIC		0x314d5049	/* "IPM1" */
+#define ICP_IPE_MF_WIDTH		4624
+#define ICP_IPE_MF_HEIGHT		3468
+#define ICP_IPE_MF_STRIPE_CLASSES	3
+#define ICP_IPE_MF_MAX_IMAGES		10
+/*
+ * Private stock template file, as struct icp_ipe_still, for the jobs of enum
+ * icp_ipe_mf_job. The words of iq that the stripes depend on are kept: a frame
+ * with others is refused. The merges have a striping per class of TF words 35
+ * and 36: both set, 36 only, none.
+ */
+struct icp_ipe_mf {
+	__le32 magic;
+	__le32 cylpf_base;
+	__le32 iq[ICP_IPE_MF_NUM_JOBS][646];
+	u8 stripes[2][ICP_IPE_STILL_STRIPE_BYTES];
+	u8 merge_stripes[2][ICP_IPE_MF_STRIPE_CLASSES][ICP_IPE_STILL_STRIPE_BYTES];
+	__le32 ica2_grid[2][ICP_IPE_ICA2_GRID_WORDS];
+};
+
+/* One image of such a job: strides, rows and places of its two planes and their metadata. */
+struct icp_ipe_mf_layout {
+	u16 format, width, height;
+	u16 stride[ICP_IPE_NUM_PLANES], rows[ICP_IPE_NUM_PLANES];
+	u16 meta_stride[ICP_IPE_NUM_PLANES], meta_rows[ICP_IPE_NUM_PLANES];
+	u32 offset[ICP_IPE_NUM_PLANES], meta_offset[ICP_IPE_NUM_PLANES];
+	u32 size;
+};
+
+/* The images of each job, the inputs first. */
+struct icp_ipe_mf_ports {
+	u8 inputs, images;
+	struct {
+		u8 port;
+		const struct icp_ipe_mf_layout *layout;
+	} image[ICP_IPE_MF_MAX_IMAGES];
+};
+
+extern const struct icp_ipe_mf_ports icp_ipe_mf_ports[ICP_IPE_MF_NUM_JOBS];
 
 /* Firmware returns these separately for each CONFIG_IO transaction. */
 struct icp_ipe_requirements {
@@ -364,11 +418,11 @@ struct icp_ipe_iq {
 	struct icp_ipe_glut glut;
 	struct icp_ipe_asf asf;
 	struct icp_ipe_anr anr;
-	/* ANR over DS4, DS16 and DS64; used by the still only. */
+	/* ANR over DS4, DS16 and DS64; DS64 is off (all zero) once frames were merged. */
 	struct icp_ipe_anr anr_dc[ICP_IPE_NUM_DS];
 	struct icp_ipe_ltm ltm;
 	struct icp_ipe_tf tf;
-	/* Video only: TF over DS4 and DS16 (params and reg), ICA2 perspective LUT. */
+	/* Video and merge: TF over DS4 and DS16 (params and reg), ICA2 perspective LUT. */
 	bool video;
 	/* Video only: no IQ word changed since the previous frame, see the stripes. */
 	bool repeat;
@@ -622,6 +676,8 @@ struct icp_ipe_frame_buffers {
 	/* the still also has the unused stock display output. */
 	struct icp_ipe_buffer ds[ICP_IPE_NUM_DS];
 	struct icp_ipe_buffer display[ICP_IPE_NUM_PLANES];
+	/* Multi-frame jobs only: every image, as icp_ipe_mf_ports. */
+	struct icp_ipe_buffer mf[ICP_IPE_MF_MAX_IMAGES];
 };
 
 static_assert(sizeof(struct icp_ipe_image_info) == 52);
@@ -665,6 +721,7 @@ static_assert(offsetof(struct icp_ipe_iq_program, tdl_lut) == 17088);
 static_assert(offsetof(struct icp_ipe_iq_program, gra_lut) == 20992);
 static_assert(offsetof(struct icp_ipe_iq_program, ica2_lut) % 64 == 0);
 static_assert(sizeof(struct icp_ipe_still) == 19960);
+static_assert(sizeof(struct icp_ipe_mf) == 155912);
 static_assert(offsetof(struct icp_ipe_iq_settings, ltm) == 2096);
 static_assert(offsetof(struct icp_ipe_iq_settings, anr) == 384);
 static_assert(offsetof(struct icp_ipe_iq_settings, disabled_anr_passes) == 440);

@@ -643,6 +643,8 @@ static void icp_ipe_job_still_ownership(struct kunit *test)
 	still->iq[0] = cpu_to_le32(2576);
 	still->iq[1] = cpu_to_le32(1932);
 	put_unaligned_le16(15, still->stripes + ICP_IPE_STILL_HEADER_STRIPES);
+	put_unaligned_le32(4, still->stripes + ICP_IPE_STILL_HEADER_PASSES);
+	put_unaligned_le16(15, still->stripes + 24 + 408);
 	put_unaligned_le32(6642788, still->stripes + ICP_IPE_STILL_HEADER_WORK);
 	config.still = still;
 	iq->asf_enable = true;
@@ -743,6 +745,9 @@ static void icp_ipe_job_video_chain(struct kunit *test)
 	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, dev);
 	video->magic = cpu_to_le32(ICP_IPE_VIDEO_MAGIC);
 	video->cylpf_base = cpu_to_le32(1);
+	put_unaligned_le32(3, video->stripes + ICP_IPE_STILL_HEADER_PASSES);
+	put_unaligned_le16(9, video->stripes + 24 + 408);
+	memcpy(video->first_stripes, video->stripes, sizeof(video->stripes));
 	config.video = video;
 	iq->video = true;
 	iq->cst_enable = true;
