@@ -20,7 +20,7 @@
 #define PIX_TEST_H	1128
 #define PIX_TEST_BPL	2000
 #define PIX_TEST_SIZE	(PIX_TEST_BPL * PIX_TEST_H * 3 / 2)
-#define PIX_TEST_NBUF	4
+#define PIX_TEST_NBUF	5
 #define PIX_TEST_MAX_ALLOCS	32
 #define PIX_TEST_DMA(n)	(0x80000000u + (n) * 0x01000000u)
 /* vb2 buffers are CPU memory; any of these in a WM register is a bug */
@@ -111,6 +111,7 @@ struct pix_test {
 	struct delayed_work release_work, release2_work;
 	/* the ISR's RDI1 register update acknowledge */
 	struct delayed_work rdi_ack_work;
+	struct vb2_queue rdi_q;
 	struct kunit *test;
 };
 
@@ -615,24 +616,40 @@ static void pix_assert_released(struct kunit *test, struct pix_test *t)
 	}
 }
 
+/* A frame for each buffer the write master has, then the register update */
 static void pix_test_rdi_ack(struct work_struct *work)
 {
 	struct pix_test *t = container_of(to_delayed_work(work), struct pix_test,
 					  rdi_ack_work);
 
+	if (READ_ONCE(t->vfe.line[VFE_LINE_RDI1].output.buf[0])) {
+		t->vfe.isr_ops.wm_done(&t->vfe, VFE_LINE_RDI1);
+		schedule_delayed_work(&t->rdi_ack_work, msecs_to_jiffies(10));
+		return;
+	}
+
 	t->vfe.isr_ops.reg_update(&t->vfe, VFE_LINE_RDI1);
 }
 
-/* Start RDI1, as the phase-detect stream, with one queued buffer */
-static int pix_rdi_start(struct pix_test *t)
+/* Start RDI1, as the phase-detect stream, with n queued buffers from buf[2] on */
+static int pix_rdi_start(struct pix_test *t, unsigned int n)
 {
 	struct vfe_line *rdi = &t->vfe.line[VFE_LINE_RDI1];
 	unsigned long flags;
 
+	spin_lock_init(&t->rdi_q.done_lock);
+	INIT_LIST_HEAD(&t->rdi_q.done_list);
+	init_waitqueue_head(&t->rdi_q.done_wq);
+	atomic_set(&t->rdi_q.owned_by_drv_count, n);
+
 	/* no upstream link: camss_find_sensor_pad() finds no sensor */
 	rdi->subdev.entity.pads = rdi->pads;
 	spin_lock_irqsave(&t->vfe.output_lock, flags);
-	vfe_buf_add_pending(&rdi->output, &t->buf[2]);
+	for (unsigned int i = 2; i < 2 + n; i++) {
+		t->buf[i].vb.vb2_buf.vb2_queue = &t->rdi_q;
+		t->buf[i].vb.vb2_buf.state = VB2_BUF_STATE_ACTIVE;
+		vfe_buf_add_pending(&rdi->output, &t->buf[i]);
+	}
 	spin_unlock_irqrestore(&t->vfe.output_lock, flags);
 
 	return pix_start(t, rdi);
@@ -656,7 +673,7 @@ static void pix_test_pix_then_rdi(struct kunit *test)
 	KUNIT_EXPECT_TRUE(test, cpu_latency_qos_request_active(&t->vfe.pix_qos));
 	KUNIT_EXPECT_LE(test, cpu_latency_qos_limit(), 30);
 
-	KUNIT_ASSERT_EQ(test, pix_rdi_start(t), 0);
+	KUNIT_ASSERT_EQ(test, pix_rdi_start(t, 1), 0);
 	KUNIT_EXPECT_EQ(test, t->vfe.stream_count, 2);
 	KUNIT_EXPECT_EQ(test, t->vfe.wm_output_map[VFE_LINE_RDI1], VFE_LINE_RDI1);
 	KUNIT_EXPECT_NE(test, pix_reg(t, VFE_BUS_WM_CFG(VFE_LINE_RDI1)), 0);
@@ -678,6 +695,37 @@ static void pix_test_pix_then_rdi(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, t->frees, t->allocs);
 }
 
+/*
+ * The write master keeps unused addresses over a stop: an RDI that stops
+ * beside PIX lets it fill the two it has and gives it none of the others.
+ */
+static void pix_test_rdi_stop_uses_addresses(struct kunit *test)
+{
+	struct pix_test *t = test->priv;
+	struct vfe_line *rdi = &t->vfe.line[VFE_LINE_RDI1];
+	unsigned int resets;
+
+	t->ack_reset = true;
+	KUNIT_ASSERT_EQ(test, pix_start(t, pix_line(t)), 0);
+	KUNIT_ASSERT_EQ(test, pix_rdi_start(t, 3), 0);
+	KUNIT_EXPECT_EQ(test, rdi->output.gen2.active_num, 2);
+
+	resets = t->resets;
+	schedule_delayed_work(&t->rdi_ack_work, msecs_to_jiffies(10));
+	KUNIT_EXPECT_EQ(test, pix_stop(t, rdi), 0);
+	KUNIT_EXPECT_EQ(test, t->resets, resets);
+	KUNIT_EXPECT_EQ(test, t->buf[2].vb.vb2_buf.state, VB2_BUF_STATE_DONE);
+	KUNIT_EXPECT_EQ(test, t->buf[3].vb.vb2_buf.state, VB2_BUF_STATE_DONE);
+	KUNIT_EXPECT_EQ(test, t->buf[4].vb.vb2_buf.state, VB2_BUF_STATE_ACTIVE);
+	KUNIT_EXPECT_EQ(test, pix_reg(t, VFE_BUS_WM_IMAGE_ADDR(VFE_LINE_RDI1)), PIX_TEST_VB2(3));
+	KUNIT_EXPECT_EQ(test, pix_reg(t, VFE_BUS_WM_CFG(VFE_LINE_RDI1)), 0);
+	KUNIT_EXPECT_EQ(test, rdi->output.gen2.active_num, 0);
+	KUNIT_EXPECT_PTR_EQ(test, vfe_buf_get_pending(&rdi->output), &t->buf[4]);
+
+	KUNIT_EXPECT_EQ(test, pix_stop(t, pix_line(t)), 0);
+	pix_assert_released(test, t);
+}
+
 /* An RDI stop beside PIX that is never acknowledged falls back to the reset */
 static void pix_test_rdi_stop_unacknowledged(struct kunit *test)
 {
@@ -686,7 +734,7 @@ static void pix_test_rdi_stop_unacknowledged(struct kunit *test)
 
 	t->ack_reset = true;
 	KUNIT_ASSERT_EQ(test, pix_start(t, pix_line(t)), 0);
-	KUNIT_ASSERT_EQ(test, pix_rdi_start(t), 0);
+	KUNIT_ASSERT_EQ(test, pix_rdi_start(t, 1), 0);
 
 	resets = t->resets;
 	KUNIT_EXPECT_EQ(test, pix_stop(t, &t->vfe.line[VFE_LINE_RDI1]), 0);
@@ -3957,6 +4005,7 @@ static struct kunit_case pix_test_cases[] = {
 	KUNIT_CASE(pix_test_pix_then_rdi),
 	KUNIT_CASE(pix_test_rdi_then_pix),
 	KUNIT_CASE(pix_test_cpu_latency_disabled),
+	KUNIT_CASE(pix_test_rdi_stop_uses_addresses),
 	KUNIT_CASE(pix_test_rdi_stop_unacknowledged),
 	KUNIT_CASE(pix_test_arm_driver_frames),
 	KUNIT_CASE(pix_test_copy_order_and_starvation),
