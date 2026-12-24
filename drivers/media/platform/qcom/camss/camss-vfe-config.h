@@ -321,6 +321,7 @@ struct camss_stats_baf {
 	__u32 mbus_code;
 	__u32 config_flags; /* zero: raw BF v2.4 semantics */
 	__u64 frame_tag;
+	/* Of the setup the stream started with, 0 for a later one: see its tag. */
 	__u16 left, top, width, height;
 	__u16 region, region_id;
 	__u16 _pad[2];
