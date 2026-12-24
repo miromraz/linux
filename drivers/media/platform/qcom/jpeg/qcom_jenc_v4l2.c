@@ -787,8 +787,12 @@ static void mop_jpeg_m2m_job_abort(void *priv)
 	running = qcom_jenc_v420_abort(ectx);
 	mutex_unlock(&jenc->dev_mutex);
 
-	if (running)
-		jpeg_v4l2_process_cb(ectx, VB2_BUF_STATE_ERROR, 0);
+	if (!running)
+		return;
+
+	/* The thread of an interrupt of this job must not take the next one */
+	synchronize_irq(jenc->irq);
+	jpeg_v4l2_process_cb(ectx, VB2_BUF_STATE_ERROR, 0);
 }
 
 /* Without it a job that lost its interrupt holds up a system suspend forever */
