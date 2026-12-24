@@ -801,11 +801,6 @@ int mt6797_spm_kick(struct mt6797_spm *spm, const struct mt6797_spm_prog *prog,
 
 	for (i = 0; i < ARRAY_SIZE(spm_prog_cg); i++)
 		regmap_read(spm->infracfg, spm_prog_cg[i].sta, &w->cg[i]);
-	/*
-	 * The programs write to the clock control of the SCP (0x100a4034).
-	 * Without its clock the next access of the PCM to the bus never ends.
-	 */
-	regmap_write(spm->infracfg, spm_prog_cg[0].clr, INFRA_SCP_CG);
 
 	regmap_read(map, SPM_POWERON_CONFIG_EN, &val);
 	if (!(val & SPM_BCLK_CG_EN))
@@ -828,6 +823,13 @@ int mt6797_spm_kick(struct mt6797_spm *spm, const struct mt6797_spm_prog *prog,
 	if (ret)
 		return ret;
 	regmap_write(map, SPM_SW_INT_CLEAR, PCM_SW_INT0);
+
+	/*
+	 * The programs write to the clock control of the SCP (0x100a4034).
+	 * Without its clock the next access of the PCM to the bus never ends.
+	 * mt6797_spm_collect() stops it again.
+	 */
+	regmap_write(spm->infracfg, spm_prog_cg[0].clr, INFRA_SCP_CG);
 
 	/* __spm_init_pcm_register(), mt_spm_internal.c:461-472 */
 	regmap_read(map, SPM_POWER_ON_VAL0, &val);
@@ -909,11 +911,14 @@ int mt6797_spm_collect(struct mt6797_spm *spm, struct mt6797_spm_wake *w)
 
 	for (i = 0; i < ARRAY_SIZE(spm_prog_cg); i++) {
 		regmap_read(spm->infracfg, spm_prog_cg[i].sta, &val);
-		if ((val ^ w->cg[i]) & spm_prog_cg[i].mask)
-			regmap_write(spm->infracfg,
-				     w->cg[i] & spm_prog_cg[i].mask ?
-				     spm_prog_cg[i].set : spm_prog_cg[i].clr,
-				     spm_prog_cg[i].mask);
+		val = (val ^ w->cg[i]) & spm_prog_cg[i].mask;
+		/* a bit that is set means a stopped clock */
+		if (val & w->cg[i])
+			regmap_write(spm->infracfg, spm_prog_cg[i].set,
+				     val & w->cg[i]);
+		if (val & ~w->cg[i])
+			regmap_write(spm->infracfg, spm_prog_cg[i].clr,
+				     val & ~w->cg[i]);
 	}
 
 	/* __spm_get_wakeup_status(), mt_spm_internal.c:864-891 */
