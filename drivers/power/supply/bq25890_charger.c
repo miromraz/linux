@@ -11,6 +11,7 @@
 #include <linux/power/bq25890_charger.h>
 #include <linux/regmap.h>
 #include <linux/regulator/driver.h>
+#include <linux/suspend.h>
 #include <linux/types.h>
 #include <linux/gpio/consumer.h>
 #include <linux/interrupt.h>
@@ -136,7 +137,10 @@ struct bq25890_device {
 	bool read_back_init_data;
 	bool force_hiz;
 	bool ship_mode;	/* disconnect the battery at the next power-off */
-	ktime_t cut_armed;	/* cut_power_in_suspend: when, 0 if not */
+	ktime_t cut_deadline;
+	ktime_t cut_start;
+	ktime_t cut_written;
+	u8 cut_restore;
 	u32 pump_express_vbus_max;
 	u32 iinlim_percentage;
 	u8 iinlim;	/* BQ25896: IINLIM register value last written */
@@ -148,10 +152,34 @@ struct bq25890_device {
 	struct mutex lock; /* protect state data */
 };
 
-static bool cut_power_in_suspend;
-module_param(cut_power_in_suspend, bool, 0600);
+/* Serialized with the suspend callback by the module parameter lock. */
+static unsigned int cut_seconds;
+static ktime_t cut_expires;
+
+static int bq25890_cut_set(const char *val, const struct kernel_param *kp)
+{
+	unsigned int seconds;
+	int ret;
+
+	ret = kstrtouint(val, 10, &seconds);
+	if (ret)
+		return ret;
+	if (seconds > 30)
+		return -ERANGE;
+
+	cut_seconds = seconds;
+	cut_expires = ktime_add_ms(ktime_get_boottime(), seconds * 1000);
+
+	return 0;
+}
+
+static const struct kernel_param_ops cut_ops = {
+	.set = bq25890_cut_set,
+	.get = param_get_uint,
+};
+module_param_cb(cut_power_in_suspend, &cut_ops, &cut_seconds, 0600);
 MODULE_PARM_DESC(cut_power_in_suspend,
-		 "Test aid: disconnect the battery 10 to 15 s into the next suspend, unless it ends before (BQ25896 without charger only)");
+		 "BQ25896 only: seconds to arm battery disconnect on next deep suspend (0 off, max 30)");
 
 static DEFINE_IDR(bq25890_id);
 static DEFINE_MUTEX(bq25890_id_mutex);
@@ -1919,10 +1947,83 @@ static void bq25890_shutdown(struct i2c_client *client)
 		bq25890_enter_ship_mode(bq);
 }
 
+#define CUT_DIS		BIT(5)
+#define CUT_DLY		BIT(3)
+#define CUT_COMMANDS	(BIT(7) | GENMASK(1, 0)) /* FORCE_ICO, PUMPX_UP/DN */
+
+struct bq25890_cut_state {
+	unsigned int input, mode, pump, ship, status, vbus;
+	int otg, busy;
+};
+
+/* REG03 and REG04 in particular can be cached. Never read the fault latch. */
+static int bq25890_cut_read(struct bq25890_device *bq, struct bq25890_cut_state *st)
+{
+	int ret;
+
+	st->otg = gpiod_get_value_cansleep(bq->otg_gpio);
+	if (st->otg < 0)
+		return st->otg;
+	st->busy = !!work_busy(&bq->pump_express_work.work);
+
+	ret = regmap_read_bypassed(bq->rmap, 0x00, &st->input);
+	if (!ret)
+		ret = regmap_read_bypassed(bq->rmap, 0x03, &st->mode);
+	if (!ret)
+		ret = regmap_read_bypassed(bq->rmap, 0x04, &st->pump);
+	if (!ret)
+		ret = regmap_read_bypassed(bq->rmap, 0x0b, &st->status);
+	if (!ret)
+		ret = regmap_read_bypassed(bq->rmap, 0x11, &st->vbus);
+	if (!ret)
+		ret = regmap_read_bypassed(bq->rmap, 0x09, &st->ship);
+	return ret;
+}
+
+static ssize_t cut_status_show(struct device *dev, struct device_attribute *attr, char *buf)
+{
+	struct bq25890_device *bq = dev_get_drvdata(dev);
+	struct bq25890_cut_state st;
+	int ret;
+
+	if (bq->chip_version != BQ25896)
+		return -EOPNOTSUPP;
+
+	ret = bq25890_cut_read(bq, &st);
+	if (ret)
+		return ret;
+
+	return sysfs_emit(buf, "%02x %02x %02x %02x %02x %02x %d %d\n",
+			  st.input, st.mode, st.pump, st.ship, st.status, st.vbus,
+			  st.otg, st.busy);
+}
+static DEVICE_ATTR_RO(cut_status);
+
+static struct attribute *bq25890_attrs[] = {
+	&dev_attr_cut_status.attr,
+	NULL,
+};
+ATTRIBUTE_GROUPS(bq25890);
+
 #ifdef CONFIG_PM_SLEEP
 static int bq25890_suspend(struct device *dev)
 {
 	struct bq25890_device *bq = dev_get_drvdata(dev);
+
+	/*
+	 * Consume even on failure. Freeze and poweroff also use this callback.
+	 */
+	kernel_param_lock(THIS_MODULE);
+	bq->cut_deadline = cut_seconds ? cut_expires : 0;
+	cut_seconds = 0;
+	kernel_param_unlock(THIS_MODULE);
+
+	if (bq->cut_deadline) {
+		if (pm_suspend_target_state != PM_SUSPEND_MEM || bq->chip_version != BQ25896)
+			return -EOPNOTSUPP;
+		if (ktime_get_boottime() >= bq->cut_deadline)
+			return -ETIME;
+	}
 
 	/*
 	 * If charger is removed, while in suspend, make sure ADC is disabled
@@ -1958,69 +2059,97 @@ unlock:
 	return ret;
 }
 
-/* BATFET_DLY stays set: clearing it first would cut the power at once. */
+/*
+ * The chip can disconnect 10-15 s after accepting DIS, even on a failed
+ * transfer. Count the cancellation budget from before that write but the
+ * quiescent interval from after it. Never clear DLY. Reserve two seconds
+ * per I2C transfer on MT6797. An early resume error alone cannot stop thaw.
+ */
 static int bq25890_keep_battery(struct bq25890_device *bq)
 {
-	int tries = 5;
+	ktime_t until = ktime_add_ms(bq->cut_written, 16000);
+	unsigned int ship, tries = 0;
 	int ret;
+	s64 ms;
 
 	do {
-		ret = bq25890_field_write(bq, F_BATFET_DIS, 0);
+		tries++;
+		ret = regmap_write(bq->rmap, 0x09, bq->cut_restore);
+		if (!ret) {
+			ret = regmap_read(bq->rmap, 0x09, &ship);
+			if (!ret && (ship & CUT_DIS))
+				ret = -EIO;
+		}
+		ms = ktime_ms_delta(ktime_get_boottime(), bq->cut_start);
+		if (!ret && ms < 10000)
+			break;
 		if (!ret)
-			ret = bq25890_field_read(bq, F_BATFET_DIS);
-	} while (ret && --tries);
+			ret = -ETIME;
+		if (ktime_ms_delta(until, ktime_get_boottime()) <= 4100)
+			break;
+		msleep(100);
+	} while (ret);
 
-	if (ret)
-		dev_emerg(bq->dev, "Cannot keep the battery connected: %d\n", ret);
+	if (ret || tries > 1)
+		while (ktime_get_boottime() < until)
+			msleep(100);
 
+	dev_info(bq->dev, "cut was armed for %lld ms, tries %u, result %d\n",
+		 ms, tries, ret);
+	bq->cut_written = 0;
 	return ret;
 }
 
-/*
- * A way out for tests of a system sleep that may never end: let the charger
- * chip cut the power on its own, and take that back first thing in the resume.
- * The late and early phases keep the time between the two short, and are the
- * closest to the sleep in which I2C still works.
- */
 static int bq25890_suspend_late(struct device *dev)
 {
 	struct bq25890_device *bq = dev_get_drvdata(dev);
+	struct bq25890_cut_state st;
+	unsigned int ship;
 	int ret;
 
-	if (!cut_power_in_suspend)
-		return 0;
-	cut_power_in_suspend = false;
-
-	if (bq->chip_version != BQ25896)
-		return -EOPNOTSUPP;
-
-	bq->cut_armed = ktime_get_boottime();
-	ret = bq25890_enter_ship_mode(bq);
-	if (!ret && bq25890_field_read(bq, F_BATFET_DIS) == 1)
+	if (!bq->cut_deadline)
 		return 0;
 
-	/* There is no resume call after an error. */
-	bq->cut_armed = 0;
+	ret = bq25890_cut_read(bq, &st);
+	if (ret)
+		return ret;
+	if (st.otg || st.busy || (st.input & BIT(7)) || (st.mode & BIT(5)) ||
+	    (st.pump & BIT(7)) || (st.status & (GENMASK(7, 5) | BIT(2))) ||
+	    (st.vbus & BIT(7)) || (st.ship & (CUT_COMMANDS | CUT_DIS)))
+		return -EBUSY;
+
+	/* DIS is not ours until the second write. Do not clear it on refusal. */
+	bq->cut_restore = st.ship | CUT_DLY;
+	ret = regmap_write(bq->rmap, 0x09, bq->cut_restore);
+	if (!ret)
+		ret = regmap_read(bq->rmap, 0x09, &ship);
+	if (ret)
+		return ret;
+	if (ship != bq->cut_restore)
+		return -EIO;
+
+	bq->cut_start = ktime_get_boottime();
+	if (ktime_add_ms(bq->cut_start, 2000) >= bq->cut_deadline)
+		return -ETIME;
+
+	ret = regmap_write(bq->rmap, 0x09, ship | CUT_DIS);
+	bq->cut_written = ktime_get_boottime();
+	if (!ret)
+		ret = regmap_read(bq->rmap, 0x09, &ship);
+	if (!ret && ship == (bq->cut_restore | CUT_DIS) &&
+	    ktime_get_boottime() < bq->cut_deadline)
+		return 0;
+
+	/* No early resume callback follows a failed late suspend. */
 	bq25890_keep_battery(bq);
-
 	return ret ?: -EIO;
 }
 
 static int bq25890_resume_early(struct device *dev)
 {
 	struct bq25890_device *bq = dev_get_drvdata(dev);
-	int ret;
 
-	if (!bq->cut_armed)
-		return 0;
-
-	ret = bq25890_keep_battery(bq);
-	if (!ret)
-		dev_info(dev, "Battery stays connected, cut was armed for %lld ms\n",
-			 ktime_ms_delta(ktime_get_boottime(), bq->cut_armed));
-	bq->cut_armed = 0;
-
-	return ret;
+	return bq->cut_written ? bq25890_keep_battery(bq) : 0;
 }
 #endif
 
@@ -2061,6 +2190,7 @@ static struct i2c_driver bq25890_driver = {
 		.of_match_table = of_match_ptr(bq25890_of_match),
 		.acpi_match_table = ACPI_PTR(bq25890_acpi_match),
 		.pm = &bq25890_pm,
+		.dev_groups = bq25890_groups,
 	},
 	.probe = bq25890_probe,
 	.remove = bq25890_remove,
