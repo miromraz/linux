@@ -235,7 +235,7 @@ static const u32 icp_ipe_anr_reg_mask[ICP_IPE_ANR_REGS] = {
 	0x00077777, 0x0000001f, 0x0000000f,
 };
 
-static int icp_ipe_anr_validate(const struct icp_ipe_anr *anr)
+static int icp_ipe_anr_validate(const struct icp_ipe_anr *anr, bool video)
 {
 	/*
 	 * Words 5-10, the lens noise reduction geometry: fields of 24 and 17
@@ -247,13 +247,16 @@ static int icp_ipe_anr_validate(const struct icp_ipe_anr *anr)
 	if (anr->params[0] != 1)
 		return -ERANGE;
 	/*
-	 * Words 1-4: RNF luma, RNF chroma, filter 2 and CYLPF bypass. Only the
-	 * two stock module configurations are taken: stills bypass nothing,
-	 * preview and video bypass RNF and filter 2. The stripes follow them,
-	 * and the firmware hangs when the two disagree.
+	 * Words 1-4: RNF luma, RNF chroma, filter 2 and CYLPF bypass. The
+	 * stripes follow them, and the firmware hangs when the two disagree.
+	 * The stripe generator has the two stock one-pass configurations:
+	 * stills bypass nothing, preview and video bypass RNF and filter 2.
+	 * The video mode has stripes made for its settings, and in stock each
+	 * of its passes has its own set: icp_ipe_video_fits() compares them.
 	 */
-	if (anr->params[1] > 1 || anr->params[2] != anr->params[1] ||
-	    anr->params[3] != anr->params[1] || anr->params[4])
+	if (anr->params[1] > 1 || anr->params[2] > 1 || anr->params[3] > 1 || anr->params[4])
+		return -ERANGE;
+	if (!video && (anr->params[2] != anr->params[1] || anr->params[3] != anr->params[1]))
 		return -ERANGE;
 	for (i = 0; i < ARRAY_SIZE(signed_bits); i++)
 		if (sign_extend32(anr->params[5 + i], signed_bits[i] - 1) !=
@@ -691,11 +694,11 @@ int icp_ipe_iq_validate(const struct icp_ipe_iq *iq)
 	if (!ret && iq->anr_enable) {
 		unsigned int i;
 
-		ret = icp_ipe_anr_validate(&iq->anr);
+		ret = icp_ipe_anr_validate(&iq->anr, iq->video);
 		/* A lower pass that was never loaded stays all zero. */
 		for (i = 0; !ret && i < ICP_IPE_NUM_DS; i++)
 			if (iq->anr_dc[i].params[0])
-				ret = icp_ipe_anr_validate(&iq->anr_dc[i]);
+				ret = icp_ipe_anr_validate(&iq->anr_dc[i], iq->video);
 	}
 	if (!ret && iq->ltm_enable)
 		ret = icp_ipe_ltm_validate(&iq->ltm);
