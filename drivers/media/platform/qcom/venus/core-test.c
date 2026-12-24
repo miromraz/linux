@@ -19,6 +19,10 @@ struct venus_test {
 	unsigned int suspend_fails;	/* this many times from now on */
 	unsigned int resume_fails;
 	unsigned int init_crashes;
+	unsigned int power_ons;
+	unsigned int power_fail_at;	/* the POWER_ON that fails, from 1 */
+	unsigned int unpowered;		/* accesses to a core that is off */
+	bool dead;			/* no resume until the next boot */
 	unsigned int report_ms;		/* from a crash to its message */
 	unsigned int inits;
 };
@@ -51,11 +55,18 @@ static irqreturn_t venus_test_isr_thread(int irq, void *core)
 	return IRQ_HANDLED;
 }
 
+static void venus_test_access(struct venus_core *core)
+{
+	if (!to_venus_test(core)->power)
+		to_venus_test(core)->unpowered++;
+}
+
 static int venus_test_core_init(struct venus_core *core)
 {
 	struct venus_test *t = to_venus_test(core);
 
 	t->inits++;
+	venus_test_access(core);
 	/* No interrupt, no answer */
 	if (venus_test_irq_depth(t))
 		return 0;
@@ -84,7 +95,11 @@ static int venus_test_suspend(struct venus_core *core)
 
 static int venus_test_resume(struct venus_core *core)
 {
-	return venus_test_take(&to_venus_test(core)->resume_fails) ? -ETIMEDOUT : 0;
+	struct venus_test *t = to_venus_test(core);
+
+	venus_test_access(core);
+
+	return t->dead || venus_test_take(&t->resume_fails) ? -ETIMEDOUT : 0;
 }
 
 static const struct hfi_ops venus_test_hfi_ops = {
@@ -96,7 +111,12 @@ static const struct hfi_ops venus_test_hfi_ops = {
 
 static int venus_test_core_power(struct venus_core *core, int on)
 {
-	to_venus_test(core)->power += on == POWER_ON ? 1 : -1;
+	struct venus_test *t = to_venus_test(core);
+
+	if (on == POWER_ON && ++t->power_ons == t->power_fail_at)
+		return -ETIMEDOUT;
+	t->power += on == POWER_ON ? 1 : -1;
+
 	return 0;
 }
 
@@ -104,8 +124,18 @@ static const struct venus_pm_ops venus_test_pm_ops = {
 	.core_power = venus_test_core_power,
 };
 
-static int venus_test_fw(struct venus_core *core)
+static int venus_test_boot(struct venus_core *core)
 {
+	venus_test_access(core);
+	to_venus_test(core)->dead = false;
+
+	return 0;
+}
+
+static int venus_test_stop(struct venus_core *core)
+{
+	venus_test_access(core);
+
 	return 0;
 }
 
@@ -177,8 +207,8 @@ static int venus_test_init(struct kunit *test)
 						   IRQF_ONESHOT, "venus-core-test", core), 0);
 	KUNIT_ASSERT_EQ(test, venus_test_irq_depth(t), 0);
 
-	kunit_activate_static_stub(test, venus_boot, venus_test_fw);
-	kunit_activate_static_stub(test, venus_shutdown, venus_test_fw);
+	kunit_activate_static_stub(test, venus_boot, venus_test_boot);
+	kunit_activate_static_stub(test, venus_shutdown, venus_test_stop);
 	kunit_activate_static_stub(test, venus_coredump, venus_test_nop);
 	kunit_activate_static_stub(test, hfi_reinit, venus_test_nop);
 
@@ -355,6 +385,40 @@ static void venus_test_resume_fails(struct kunit *test)
 	venus_test_expect_usable(t);
 }
 
+/* The core cannot be powered up at the start or in the middle of the recovery */
+static void venus_test_power_fails(struct kunit *test)
+{
+	struct venus_test *t = test->priv;
+	unsigned int at;
+
+	KUNIT_ASSERT_EQ(test, pm_runtime_put_sync(t->core.dev), 0);
+	for (at = 1; at <= 2; at++) {
+		t->power_ons = 0;
+		t->power_fail_at = at;
+		t->inits = 0;
+		venus_event_notify(&t->core, EVT_SYS_ERROR);
+		venus_test_wait(t);
+		KUNIT_EXPECT_GE(test, t->power_ons, at + 2);
+		KUNIT_EXPECT_EQ(test, t->inits, 1);
+		KUNIT_EXPECT_EQ(test, t->unpowered, 0);
+		venus_test_expect_usable(t);
+	}
+}
+
+/* The core is suspended and its firmware does not start any more */
+static void venus_test_dead_at_resume(struct kunit *test)
+{
+	struct venus_test *t = test->priv;
+
+	KUNIT_ASSERT_EQ(test, pm_runtime_put_sync(t->core.dev), 0);
+	t->dead = true;
+	venus_event_notify(&t->core, EVT_SYS_ERROR);
+	venus_test_wait(t);
+	KUNIT_EXPECT_EQ(test, t->inits, 1);
+	KUNIT_EXPECT_EQ(test, t->unpowered, 0);
+	venus_test_expect_usable(t);
+}
+
 /* A reboot right after an error: the recovery must not start the firmware */
 static void venus_test_shutdown(struct kunit *test)
 {
@@ -376,6 +440,8 @@ static struct kunit_case venus_test_cases[] = {
 	KUNIT_CASE_SLOW(venus_test_crash_always),
 	KUNIT_CASE_SLOW(venus_test_crash_always_late),
 	KUNIT_CASE(venus_test_resume_fails),
+	KUNIT_CASE(venus_test_power_fails),
+	KUNIT_CASE(venus_test_dead_at_resume),
 	KUNIT_CASE(venus_test_shutdown),
 	{}
 };
