@@ -1006,7 +1006,8 @@ static const struct mtk_cpufreq_platform_data mt2701_platform_data = {
 
 static const struct mtk_cpufreq_platform_data mt6797_platform_data = {
 	.min_volt_shift = 100000,
-	.max_volt_shift = 300000,
+	/* The limit is 300 mV, but the SRAM regulator rounds up to 25 mV */
+	.max_volt_shift = 275000,
 	.proc_max_volt = 1200000,
 	.sram_min_volt = 1000000,
 	.sram_max_volt = 1200000,
