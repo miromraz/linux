@@ -823,6 +823,9 @@ static void pix_test_rdi_then_pix(struct kunit *test)
 	KUNIT_ASSERT_EQ(test, pix_start(t, pix_line(t)), 0);
 	KUNIT_EXPECT_EQ(test, t->vfe.stream_count, 2);
 	KUNIT_EXPECT_TRUE(test, t->vfe.pix_active);
+	/* cleared by the reset of an earlier PIX stop beside this RDI */
+	KUNIT_EXPECT_EQ(test, pix_reg(t, VFE_IRQ_MASK_0), ~0u);
+	KUNIT_EXPECT_EQ(test, pix_reg(t, VFE_BUS_IRQ_MASK(0)), ~0u);
 	KUNIT_EXPECT_EQ(test, pix_stop(t, pix_line(t)), 0);
 	KUNIT_EXPECT_EQ(test, t->vfe.stream_count, 1);
 	t->vfe.stream_count = 0;

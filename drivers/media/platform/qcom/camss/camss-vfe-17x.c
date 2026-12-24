@@ -2695,8 +2695,8 @@ static int vfe_enable(struct vfe_line *line)
 			vfe->pix_active = true;
 	}
 
-	if (!vfe->stream_count)
-		vfe_enable_irq_common(vfe);
+	/* Also beside a running line: the reset of a PIX stop clears the masks */
+	vfe_enable_irq_common(vfe);
 
 	vfe->stream_count++;
 
