@@ -273,6 +273,8 @@ struct vfe_device {
 	int stream_count;
 	/* PIX owns the VFE exclusively (titan170_pix), under stream_lock */
 	bool pix_active;
+	/* A PIX stop has reset RDIs that still stream, under stream_lock */
+	bool rdi_lost;
 	/* A reset was not acknowledged; sticky until reboot (titan170_pix) */
 	bool wedged;
 	/* A line stop failed: no stream starts until the VFE powers off */

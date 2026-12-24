@@ -64,6 +64,7 @@ struct pix_test {
 	unsigned int handoff_unpublished;
 	dma_addr_t handoff[VFE_PIX_STAGING_NUM + 1];
 	unsigned int faults;
+	unsigned long lost;
 	/* Real DMA API calls use these fake architecture operations. */
 	struct {
 		struct page *page;
@@ -157,6 +158,11 @@ static void pix_test_ack_clear(struct vfe_device *vfe)
 static void pix_test_signal_fault(struct vfe_line *line)
 {
 	pix_test_ctx()->faults++;
+}
+
+static void pix_test_signal_lost(struct vfe_line *line)
+{
+	pix_test_ctx()->lost |= BIT(line->id);
 }
 
 static int pix_test_frame_alloc(struct vfe_device *vfe, size_t size,
@@ -427,6 +433,7 @@ static int pix_test_init(struct kunit *test)
 	kunit_activate_static_stub(test, vfe_reset_ack_status, pix_test_ack_status);
 	kunit_activate_static_stub(test, vfe_reset_ack_clear, pix_test_ack_clear);
 	kunit_activate_static_stub(test, vfe_pix_signal_fault, pix_test_signal_fault);
+	kunit_activate_static_stub(test, vfe_rdi_signal_lost, pix_test_signal_lost);
 	kunit_activate_static_stub(test, vfe_pix_frame_sync, pix_test_frame_sync);
 
 	return 0;
@@ -733,6 +740,48 @@ static void pix_test_pix_then_rdi(struct kunit *test)
 }
 
 /*
+ * PIX stops while two RDIs stream: its reset stops them, too. Their queues
+ * report it, nothing starts beside them, they stop without waiting for a frame
+ * that cannot come, and then all is as before.
+ */
+static void pix_test_pix_stop_loses_rdi(struct kunit *test)
+{
+	struct pix_test *t = test->priv;
+	struct vfe_line *rdi = &t->vfe.line[VFE_LINE_RDI1];
+	unsigned int resets, allocs;
+
+	t->ack_reset = true;
+	KUNIT_ASSERT_EQ(test, pix_start(t, pix_line(t)), 0);
+	KUNIT_ASSERT_EQ(test, pix_rdi_start(t, 1), 0);
+	t->vfe.stream_count++;	/* the other RDI */
+	KUNIT_EXPECT_EQ(test, t->lost, 0);
+
+	KUNIT_EXPECT_EQ(test, pix_stop(t, pix_line(t)), 0);
+	KUNIT_EXPECT_EQ(test, t->lost, BIT(VFE_LINE_RDI1));
+	KUNIT_EXPECT_EQ(test, t->vfe.stream_count, 2);
+
+	allocs = t->allocs;
+	KUNIT_EXPECT_EQ(test, pix_start(t, pix_line(t)), -EBUSY);
+	KUNIT_EXPECT_EQ(test, t->allocs, allocs);
+	KUNIT_EXPECT_FALSE(test, t->vfe.pix_active);
+	KUNIT_EXPECT_EQ(test, t->vfe.stream_count, 2);
+
+	/* no acknowledge is scheduled: vfe_rdi_disable_shared() would reset */
+	resets = t->resets;
+	KUNIT_EXPECT_EQ(test, pix_stop(t, rdi), 0);
+	KUNIT_EXPECT_EQ(test, t->resets, resets);
+	KUNIT_EXPECT_EQ(test, t->vfe.stream_count, 1);
+	KUNIT_EXPECT_EQ(test, pix_start(t, pix_line(t)), -EBUSY);
+
+	t->vfe.stream_count = 0;	/* the other RDI has stopped */
+	KUNIT_ASSERT_EQ(test, pix_start(t, pix_line(t)), 0);
+	KUNIT_EXPECT_EQ(test, pix_reg(t, VFE_IRQ_MASK_0), ~0u);
+	KUNIT_EXPECT_EQ(test, pix_stop(t, pix_line(t)), 0);
+	pix_assert_released(test, t);
+	KUNIT_EXPECT_EQ(test, t->frees, t->allocs);
+}
+
+/*
  * The write master keeps unused addresses over a stop: an RDI that stops
  * beside PIX lets it fill the two it has and gives it none of the others.
  */
@@ -823,9 +872,6 @@ static void pix_test_rdi_then_pix(struct kunit *test)
 	KUNIT_ASSERT_EQ(test, pix_start(t, pix_line(t)), 0);
 	KUNIT_EXPECT_EQ(test, t->vfe.stream_count, 2);
 	KUNIT_EXPECT_TRUE(test, t->vfe.pix_active);
-	/* cleared by the reset of an earlier PIX stop beside this RDI */
-	KUNIT_EXPECT_EQ(test, pix_reg(t, VFE_IRQ_MASK_0), ~0u);
-	KUNIT_EXPECT_EQ(test, pix_reg(t, VFE_BUS_IRQ_MASK(0)), ~0u);
 	KUNIT_EXPECT_EQ(test, pix_stop(t, pix_line(t)), 0);
 	KUNIT_EXPECT_EQ(test, t->vfe.stream_count, 1);
 	t->vfe.stream_count = 0;
@@ -4104,6 +4150,7 @@ static struct kunit_case pix_test_cases[] = {
 	KUNIT_CASE(pix_test_two_ring_alloc_unwind),
 	KUNIT_CASE(pix_test_diag_counter_observation),
 	KUNIT_CASE(pix_test_pix_then_rdi),
+	KUNIT_CASE(pix_test_pix_stop_loses_rdi),
 	KUNIT_CASE(pix_test_rdi_then_pix),
 	KUNIT_CASE(pix_test_cpu_latency_disabled),
 	KUNIT_CASE(pix_test_rdi_stop_uses_addresses),
