@@ -59,6 +59,24 @@ static void venus_coredump(struct venus_core *core)
 	dev_coredumpv(dev, data, mem_size, GFP_KERNEL);
 }
 
+/*
+ * Errors can arrive in any number, also while the recovery runs, but the
+ * recovery enables the interrupt once. Call with core->lock held.
+ */
+static void venus_irq_off(struct venus_core *core)
+{
+	if (!core->irq_off)
+		disable_irq_nosync(core->irq);
+	core->irq_off = true;
+}
+
+static void venus_irq_on(struct venus_core *core)
+{
+	if (core->irq_off)
+		enable_irq(core->irq);
+	core->irq_off = false;
+}
+
 static void venus_event_notify(struct venus_core *core, u32 event)
 {
 	struct venus_inst *inst;
@@ -83,10 +101,10 @@ static void venus_event_notify(struct venus_core *core, u32 event)
 	set_bit(0, &core->dump_core);
 	list_for_each_entry(inst, &core->instances, list)
 		inst->ops->event_notify(inst, EVT_SESSION_ERROR, NULL);
-	mutex_unlock(&core->lock);
 
-	disable_irq_nosync(core->irq);
+	venus_irq_off(core);
 	schedule_delayed_work(&core->work, msecs_to_jiffies(10));
+	mutex_unlock(&core->lock);
 }
 
 static const struct hfi_core_ops venus_core_ops = {
@@ -157,7 +175,7 @@ static void venus_sys_error_handler(struct work_struct *work)
 		failed = true;
 	}
 
-	enable_irq(core->irq);
+	venus_irq_on(core);
 
 	mutex_unlock(&core->lock);
 
@@ -169,8 +187,16 @@ static void venus_sys_error_handler(struct work_struct *work)
 
 	pm_runtime_put_sync(core->dev);
 
+	mutex_lock(&core->lock);
+
+	/* The next error has arrived already */
+	if (core->irq_off && !failed) {
+		err_msg = "keep Venus running";
+		failed = true;
+	}
+
 	if (failed) {
-		disable_irq_nosync(core->irq);
+		venus_irq_off(core);
 		dev_warn_ratelimited(core->dev,
 				     "System error has occurred, recovery failed to %s\n",
 				     err_msg);
@@ -181,8 +207,10 @@ static void venus_sys_error_handler(struct work_struct *work)
 				core->sys_err_retries);
 			/*
 			 * Recovery is exhausted. Leave the firmware powered off
-			 * but return the core to a coherent state: balance the
-			 * disable_irq_nosync() above, then drop sys_error and
+			 * but return the core to a coherent state: drop the work
+			 * that an error during this attempt has queued, or it
+			 * would start a new episode with a new retry budget,
+			 * enable the interrupt again, then drop sys_error and
 			 * wake the open() waiters. Nothing re-inits the firmware
 			 * from here; clearing sys_error only stops open() from
 			 * sleeping on sys_err_done, so a later open() proceeds
@@ -190,8 +218,8 @@ static void venus_sys_error_handler(struct work_struct *work)
 			 * HFI timeout (-ETIMEDOUT/-EIO) instead of blocking
 			 * forever. Recovering the core needs a rebind or reboot.
 			 */
-			enable_irq(core->irq);
-			mutex_lock(&core->lock);
+			cancel_delayed_work(&core->work);
+			venus_irq_on(core);
 			clear_bit(0, &core->sys_error);
 			wake_up_all(&core->sys_err_done);
 			mutex_unlock(&core->lock);
@@ -199,6 +227,7 @@ static void venus_sys_error_handler(struct work_struct *work)
 		}
 
 		schedule_delayed_work(&core->work, msecs_to_jiffies(500));
+		mutex_unlock(&core->lock);
 		return;
 	}
 
@@ -206,7 +235,6 @@ static void venus_sys_error_handler(struct work_struct *work)
 
 	dev_warn(core->dev, "system error has occurred (recovered)\n");
 
-	mutex_lock(&core->lock);
 	clear_bit(0, &core->sys_error);
 	wake_up_all(&core->sys_err_done);
 	mutex_unlock(&core->lock);
