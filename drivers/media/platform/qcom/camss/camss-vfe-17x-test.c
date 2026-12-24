@@ -3034,6 +3034,8 @@ static void pix_test_ds_stock_registers(struct kunit *test)
 	struct pix_test *t = test->priv;
 	struct vfe_device *vfe = &t->vfe;
 	struct vfe_pix_ds ds[2];
+	const size_t nv12 = 1440 * 1080 * 3 / 2, full = 0x26d000 + 384 * 36;
+	u32 offset[2] = {};
 	static const u32 stock[][2] = {
 		{ 0xd60, 0x04380300 }, { 0xd64, 0x09016c7d }, { 0xd68, 0x021c0300 },
 		{ 0xd6c, 0x300 }, { 0xd70, 0x010e0f00 }, { 0xd74, 0x09016c7d },
@@ -3060,6 +3062,13 @@ static void pix_test_ds_stock_registers(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, ds[0].h, 270u);
 	KUNIT_EXPECT_EQ(test, ds[1].w, 90u);
 	KUNIT_EXPECT_EQ(test, ds[1].h, 68u);
+	/* No room, or no even DS16: the NV12 planes alone. */
+	KUNIT_EXPECT_EQ(test, vfe_pix_ds_layout(1440, 1080, nv12, full - 1, ds, offset), nv12);
+	KUNIT_EXPECT_EQ(test, vfe_pix_ds_layout(2016, 1512, nv12, SZ_16M, ds, offset), nv12);
+	KUNIT_EXPECT_EQ(test, offset[0], 0u);
+	KUNIT_EXPECT_EQ(test, vfe_pix_ds_layout(1440, 1080, nv12, full, ds, offset), full);
+	KUNIT_EXPECT_EQ(test, offset[0], 0x23a000u);
+	KUNIT_EXPECT_EQ(test, offset[1], 0x26d000u);
 	writel(ZOOM_EN_CST, vfe->base + VFE_MODULE_ZOOM_EN);
 	vfe_pix_ds_config(vfe, 1440, 1080, ds);
 	for (i = 0; i < ARRAY_SIZE(stock); i++)
