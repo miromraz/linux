@@ -235,6 +235,20 @@ struct camss_params_bf {
 	__u32 threshold[2];
 } __attribute__((aligned(8)));
 
+/*
+ * Digital zoom: the window of the PIX sink image, in its pixels, that fills the
+ * NV12 output and its DS4/DS16 copies from this frame on. It must lie inside the
+ * image, have the shape of the output (to two lines) and be at least as large as
+ * it; the whole image scaled by output / window may not be wider than 4096. A
+ * disabled block goes back to the largest centred window. Statistics keep the
+ * whole image.
+ */
+#define CAMSS_PARAMS_CROP_EXPERIMENTAL 0x800b
+struct camss_params_crop {
+	struct v4l2_isp_block_header header;
+	__u16 window[4]; /* left, top, width, height */
+} __attribute__((aligned(8)));
+
 /* Private experimental QCIS block, NOT an upstream-assigned statistics ID.
  * Keep separate from proposal IDs until the shared BG extension is settled.
  * Native-endian fields, row-major cells, semantic R/B/Gr/Gb channel order.

@@ -52,6 +52,11 @@ static bool vfe170_bf_params = true;
 module_param_named(titan170_bf_params, vfe170_bf_params, bool, 0444);
 MODULE_PARM_DESC(titan170_bf_params, "BF windows and filters can be set per frame (read only)");
 
+/* Tells userspace the parameters take CAMSS_PARAMS_CROP_EXPERIMENTAL */
+static bool vfe170_crop_params = true;
+module_param_named(titan170_crop_params, vfe170_crop_params, bool, 0444);
+MODULE_PARM_DESC(titan170_crop_params, "The zoom window can be set per frame (read only)");
+
 bool vfe170_rs;
 module_param_named(titan170_rs, vfe170_rs, bool, 0444);
 MODULE_PARM_DESC(titan170_rs, "Add row-sum statistics (WM17, 16x867 or 16x868) to titan170_3a");
@@ -928,11 +933,36 @@ static void vfe_pix_iq_readback(struct vfe_device *vfe, const struct vfe_iq_repl
 	readl(vfe->base + VFE_DMI_CFG);
 }
 
+/*
+ * Single-stripe MN scale covering the source pad at one ratio for both
+ * directions, chroma 4:2:0; the output crop takes the window. These, with the
+ * pre-crop of the DS outputs, are the registers stock writes for every frame.
+ */
+static void vfe_pix_window(struct vfe_device *vfe, u32 w, u32 h, u32 ow, u32 oh,
+			   const u16 crop[4], bool ds)
+{
+	u32 sw, sh, x, y;
+	unsigned int c;
+
+	vfe_pix_place(w, h, ow, oh, crop, &sw, &sh, &x, &y);
+	vfe_pix_scale(vfe, VFE_SCALE_VID_Y, w, h, sw, sh);
+	vfe_pix_scale(vfe, VFE_SCALE_VID_CBCR, w, h, sw / 2, sh / 2);
+
+	/* chroma is interleaved CbCr: ow samples per line, oh / 2 lines */
+	vfe_pix_out_rnd_clamp(vfe, VFE_FULL_OUT_Y, x, y, ow, oh, false);
+	vfe_pix_out_rnd_clamp(vfe, VFE_FULL_OUT_C, x, y / 2, ow, oh / 2, true);
+	for (c = 0; ds && c < 2; c++) {
+		writel_relaxed(vfe_pix_crop(y >> c, oh >> c),
+			       vfe->base + VFE_DS_CROP(0, c) + DS_CROP_PRE_LINE);
+		writel_relaxed(vfe_pix_crop(x, ow),
+			       vfe->base + VFE_DS_CROP(0, c) + DS_CROP_PRE_PIXEL);
+	}
+}
+
 static void vfe_pix_config(struct vfe_device *vfe, const struct vfe_pix_bayer *bayer,
 			   u32 w, u32 h, u32 ow, u32 oh,
 			   const struct vfe_pix_params *params)
 {
-	u32 sw, sh, x, y;
 	unsigned int i;
 
 	/* clock gating off for bring-up, as the stock HAL does */
@@ -1019,17 +1049,7 @@ static void vfe_pix_config(struct vfe_device *vfe, const struct vfe_pix_bayer *b
 		writel_relaxed(cst[3], vfe->base + ch + CST_CLAMP_CFG);
 	}
 
-	/*
-	 * Single-stripe MN scale covering the source pad at one ratio for both
-	 * directions, chroma 4:2:0; the output crop takes the centre.
-	 */
-	vfe_pix_scaled(w, h, ow, oh, &sw, &sh, &x, &y);
-	vfe_pix_scale(vfe, VFE_SCALE_VID_Y, w, h, sw, sh);
-	vfe_pix_scale(vfe, VFE_SCALE_VID_CBCR, w, h, sw / 2, sh / 2);
-
-	/* chroma is interleaved CbCr: ow samples per line, oh / 2 lines */
-	vfe_pix_out_rnd_clamp(vfe, VFE_FULL_OUT_Y, x, y, ow, oh, false);
-	vfe_pix_out_rnd_clamp(vfe, VFE_FULL_OUT_C, x, y / 2, ow, oh / 2, true);
+	vfe_pix_window(vfe, w, h, ow, oh, params->crop, false);
 
 	writel_relaxed(LENS_EN_DEMUX | LENS_EN_DEMO |
 		       (params->mask & VFE_PARAMS_BPC ? LENS_EN_BPC : 0) |
@@ -2146,7 +2166,7 @@ static int vfe_pix_enable(struct vfe_line *line)
 	vfe_pix_wm_config(vfe, VFE_PIX_WM_Y, ow, oh, bpl);
 	vfe_pix_wm_config(vfe, VFE_PIX_WM_C, ow, oh / 2, bpl);
 	if (use_ds) {
-		vfe_pix_scaled(w, h, ow, oh, &sw, &sh, &x, &y);
+		vfe_pix_place(w, h, ow, oh, params->crop, &sw, &sh, &x, &y);
 		vfe_pix_ds_config(vfe, ow, oh, x, y, ds);
 	}
 
@@ -2375,6 +2395,12 @@ int vfe170_params_commit(struct vfe_line *line, const struct vfe_pix_params *con
 	}
 	if (vfe170_bf && config->mask & VFE_PARAMS_BF)
 		vfe_bf_registers(vfe, config, (bank >> VFE_BANK_BF) & 1);
+	if (config->mask & VFE_PARAMS_CROP)
+		vfe_pix_window(vfe, line->fmt[MSM_VFE_PAD_SINK].width,
+			       line->fmt[MSM_VFE_PAD_SINK].height,
+			       line->fmt[MSM_VFE_PAD_SRC].width,
+			       line->fmt[MSM_VFE_PAD_SRC].height,
+			       config->crop, st->ds_offset[0]);
 	if (config->mask & VFE_PARAMS_ABF) {
 		vfe_pix_abf_registers(vfe, config, (bank >> VFE_BANK_ABF) & 1);
 		lens = readl_relaxed(vfe->base + VFE_MODULE_LENS_EN);
