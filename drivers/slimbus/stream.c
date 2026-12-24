@@ -206,7 +206,7 @@ int slim_stream_prepare(struct slim_stream_runtime *rt,
 {
 	struct slim_controller *ctrl = rt->dev->ctrl;
 	struct slim_port *port;
-	int num_ports, i, port_id, prrate;
+	int num_ports, i, port_id, prrate, ret;
 
 	if (rt->ports) {
 		dev_err(&rt->dev->dev, "Stream already Prepared\n");
@@ -261,8 +261,14 @@ int slim_stream_prepare(struct slim_stream_runtime *rt,
 		else
 			port->direction = SLIM_PORT_SOURCE;
 
-		slim_connect_port_channel(rt, port);
+		ret = slim_connect_port_channel(rt, port);
 		i++;
+		if (ret) {
+			/* This port too, after a timeout it may be connected */
+			rt->num_ports = i;
+			slim_stream_unprepare(rt);
+			return ret;
+		}
 	}
 
 	return 0;
@@ -362,6 +368,9 @@ int slim_stream_enable(struct slim_stream_runtime *stream)
 				3, SLIM_LA_MANAGER, NULL);
 	struct slim_controller *ctrl = stream->dev->ctrl;
 	int ret, i;
+
+	if (!stream->ports || !stream->num_ports)
+		return -EINVAL;
 
 	if (ctrl->enable_stream) {
 		ret = ctrl->enable_stream(stream);
