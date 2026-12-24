@@ -2679,6 +2679,13 @@ static int vfe_enable(struct vfe_line *line)
 	mutex_lock(&vfe->stream_lock);
 
 	/*
+	 * Also beside a running RDI: the reset of a PIX stop clears the masks.
+	 * Beside PIX they are set, or off on purpose after a fault.
+	 */
+	if (!vfe->pix_active)
+		vfe_enable_irq_common(vfe);
+
+	/*
 	 * With the pixel path enabled, RDI lines stream beside PIX, as stock
 	 * runs the phase-detect RDI next to the pixel path of one IFE. An RDI
 	 * stops alone (vfe_rdi_disable_shared()); a PIX stop still resets the
@@ -2694,9 +2701,6 @@ static int vfe_enable(struct vfe_line *line)
 		if (vfe_line_is_pix(line))
 			vfe->pix_active = true;
 	}
-
-	if (!vfe->stream_count)
-		vfe_enable_irq_common(vfe);
 
 	vfe->stream_count++;
 
