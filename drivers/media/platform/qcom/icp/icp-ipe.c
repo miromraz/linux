@@ -1600,12 +1600,12 @@ static bool icp_ipe_iq_valid(const struct icp_ipe_iq_settings *iq,
 	struct icp_ipe_iq_settings *expected;
 	bool valid;
 
-	expected = kmalloc_obj(*expected);
+	expected = kvmalloc_obj(*expected);
 	if (!expected)
 		return false;
 	icp_ipe_iq_init(expected, config, stages, tf_first);
 	valid = !memcmp(iq, expected, sizeof(*iq));
-	kfree(expected);
+	kvfree(expected);
 	return valid;
 }
 
@@ -1760,11 +1760,11 @@ static int icp_ipe_arrays_validate(const struct icp_ipe_program_array *arrays,
 	struct icp_ipe_iq_program *program = NULL;
 	int ret = -ENOMEM;
 
-	expected = kcalloc(ICP_IPE_NUM_PROGRAM_ARRAYS, sizeof(*expected), GFP_KERNEL);
+	expected = kvzalloc_objs(*expected, ICP_IPE_NUM_PROGRAM_ARRAYS);
 	if (!expected)
 		return -ENOMEM;
 	if (icp_ipe_iq_active(iq)) {
-		program = kmalloc_obj(*program);
+		program = kvmalloc_obj(*program);
 		if (!program)
 			goto free;
 		expected_buffers.iq_program.vaddr = program;
@@ -1774,9 +1774,9 @@ static int icp_ipe_arrays_validate(const struct icp_ipe_program_array *arrays,
 	if (memcmp(arrays, expected, ICP_IPE_NUM_PROGRAM_ARRAYS * sizeof(*expected)) ||
 	    (program && memcmp(buffers->iq_program.vaddr, program, sizeof(*program))))
 		ret = -EINVAL;
-	kfree(program);
+	kvfree(program);
 free:
-	kfree(expected);
+	kvfree(expected);
 	return ret;
 }
 
