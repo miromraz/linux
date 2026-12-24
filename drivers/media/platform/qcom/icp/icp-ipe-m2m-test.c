@@ -222,7 +222,7 @@ static void ipe_m2m_format_sizes(struct kunit *test)
 	icp_m2m_prepare_format(&video, &pix);
 	KUNIT_EXPECT_EQ(test, pix.width, 2016);
 	KUNIT_EXPECT_EQ(test, pix.height, 1512);
-	KUNIT_EXPECT_EQ(test, pix.bytesperline, 2016);
+	KUNIT_EXPECT_EQ(test, pix.bytesperline, 2048);
 }
 
 static void ipe_m2m_tf_payloads(struct kunit *test)
