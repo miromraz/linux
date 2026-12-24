@@ -242,13 +242,15 @@ struct camss_params_bf {
 #define CAMSS_STATS_AWB_BG_EXPERIMENTAL 0x8001
 #define CAMSS_STATS_HDR_BE_EXPERIMENTAL 0x8002
 #define CAMSS_STATS_HDR_BHIST_EXPERIMENTAL 0x8003
-/* Main sensor profile, 4624x3468 or 4624x2604: nonuniform Y BHIST.
+/* Stock profile, main sensor (4624x3468 or 4624x2604) and, if the read-only
+ * module option titan170_sensors is there, 4000x3000, 3264x2448 and 2576x1932:
+ * nonuniform Y BHIST.
  * Same 1024-bin layout as BHIST, deliberately a different block ID.
  */
 #define CAMSS_STATS_STOCK_BHIST_EXPERIMENTAL 0x8004
 /* Tintless BG (titan170_tlbg): camss_stats_awb_bg layout, 32x24 regions of
- * 144x144 (144x108 at 4624x2604) from (0,0), thresholds 0x3fff. Stock taps it
- * before white balance.
+ * the picture / 32 and / 24 pixels, rounded down to even, from (0,0),
+ * thresholds 0x3fff. Stock taps it before white balance.
  */
 #define CAMSS_STATS_TL_BG_EXPERIMENTAL 0x8005
 /* BF (titan170_bf) and RS (titan170_rs): struct camss_stats_bf / _rs. */
@@ -309,6 +311,8 @@ struct camss_stats_bf {
  * Row sums, row-major, from the top left pixel: 16 columns of 289 pixels and
  * 867 rows of 4 lines at 4624x3468, 868 rows of 3 lines at 4624x2604.
  * header.size covers columns * rows sums, so it can be smaller than the struct.
+ * Without a lens to focus: main's 4624x3468 size, zero rows. So is BF then, with
+ * zero regions.
  */
 struct camss_stats_rs {
 	struct v4l2_isp_block_header header;

@@ -424,7 +424,9 @@ static void pix_stats_stock_regs(struct kunit *test)
 		/* a register that is not written shows */
 		memset(regs, 0xa5, SZ_64K);
 		bg = vfe_3a_geometry(4624, pix_3a_heights[m], VFE_BG_COLS, VFE_BG_ROWS);
-		vfe_bhist_config(vfe, 4624, pix_3a_heights[m], &bg);
+		vfe_bhist_config(vfe, 4624, pix_3a_heights[m], &bg,
+				 vfe_stock_stats_find(4624, pix_3a_heights[m],
+						      MEDIA_BUS_FMT_SGRBG10_1X10));
 		for (i = 0; i < ARRAY_SIZE(pix_stats_stock); i++) {
 			u32 want = pix_stats_stock[i].val[m];
 
@@ -460,7 +462,7 @@ static void pix_stats_container(struct kunit *test)
 	struct vb2_queue *q = kunit_kzalloc(test, sizeof(*q), GFP_KERNEL);
 	struct vb2_buffer *vb;
 	unsigned int i, m;
-	size_t size, rs;
+	size_t size, rs, full = 0;
 	__le16 *raw;
 	void *dst;
 
@@ -494,6 +496,7 @@ static void pix_stats_container(struct kunit *test)
 		line->stats.height = h;
 		line->stats.bg_mbus_code = MEDIA_BUS_FMT_SGRBG10_1X10;
 		line->stats.bg_geometry = vfe_3a_geometry(4624, h, VFE_BG_COLS, VFE_BG_ROWS);
+		line->stats.stock = vfe_stock_stats_find(4624, h, MEDIA_BUS_FMT_SGRBG10_1X10);
 		KUNIT_ASSERT_EQ(test, vfe_bhist_copy(NULL, ring, frame, buf), 0);
 		KUNIT_EXPECT_EQ(test, vb2_get_plane_payload(vb, 0), 8 + head->data_size);
 
@@ -532,10 +535,37 @@ static void pix_stats_container(struct kunit *test)
 			pos += b->size;
 		}
 		KUNIT_EXPECT_EQ(test, pos, 8 + head->data_size);
+		if (!m)
+			full = pos;
+	}
+
+	/* a sensor without a lens: main's layout, no focus windows, no rows */
+	line->stats.width = 3264;
+	line->stats.height = 2448;
+	line->stats.bg_mbus_code = MEDIA_BUS_FMT_SRGGB10_1X10;
+	line->stats.bg_geometry = vfe_3a_geometry(3264, 2448, VFE_BG_COLS, VFE_BG_ROWS);
+	line->stats.stock = vfe_stock_stats_find(3264, 2448, MEDIA_BUS_FMT_SRGGB10_1X10);
+	KUNIT_ASSERT_EQ(test, vfe_bhist_copy(NULL, ring, frame, buf), 0);
+	size = 8 + ((struct vfe_bhist_buffer *)dst)->data_size;
+	KUNIT_EXPECT_EQ(test, size, full);
+	{
+		const struct camss_stats_awb_bg *bg = dst + sizeof(struct vfe_bhist_buffer);
+		const struct camss_stats_rs *sums = dst + size - 16 - 867 * 32;
+		const struct camss_stats_bf *bf = (const void *)sums - sizeof(*bf);
+
+		KUNIT_EXPECT_EQ(test, bg->region_width, 50);
+		KUNIT_EXPECT_EQ(test, bg->region_height, 50);
+		KUNIT_EXPECT_EQ(test, bg->high[0], 0x3c3f);
+		KUNIT_EXPECT_EQ(test, sums->header.type, CAMSS_STATS_RS_EXPERIMENTAL);
+		KUNIT_EXPECT_EQ(test, sums->header.size, 16 + 867 * 32);
+		KUNIT_EXPECT_EQ(test, sums->rows, 0);
+		KUNIT_EXPECT_EQ(test, sums->sums[1], 0);
+		KUNIT_EXPECT_EQ(test, bf->header.type, CAMSS_STATS_BF_EXPERIMENTAL);
+		KUNIT_EXPECT_EQ(test, bf->num_regions, 0);
 	}
 }
 
-/* The profile starts in both modes of the main sensor and in no other */
+/* The profile starts in the full-width modes of the sensors and in no other */
 static void pix_stats_modes(struct kunit *test)
 {
 	struct vfe_device *vfe = pix_test_vfe(test);
@@ -543,28 +573,147 @@ static void pix_stats_modes(struct kunit *test)
 	struct v4l2_mbus_framefmt *sink = &line->fmt[MSM_VFE_PAD_SINK];
 	struct vfe_pix_staging *st = &line->output.pix;
 	unsigned int m, i;
+	static const struct { u16 width, height; u32 code, cell, stats_en; } modes[] = {
+		{ 4624, 3468, MEDIA_BUS_FMT_SGRBG10_1X10, 0x00470047, 0x13f },
+		{ 4624, 2604, MEDIA_BUS_FMT_SGRBG10_1X10, 0x00350047, 0x13f },
+		{ 4000, 3000, MEDIA_BUS_FMT_SGRBG10_1X10, 0x003d003d, 0x11b },
+		{ 3264, 2448, MEDIA_BUS_FMT_SRGGB10_1X10, 0x00310031, 0x11b },
+		{ 2576, 1932, MEDIA_BUS_FMT_SGRBG10_1X10, 0x00270027, 0x11b },
+	};
 
 	pix_stats_all_on(test);
 	INIT_LIST_HEAD(&line->stats.pending);
 	pix_format(line, 1920, 1080, 1920 * 1080 * 3 / 2);
-	for (m = 0; m < ARRAY_SIZE(pix_3a_heights); m++) {
-		sink->height = pix_3a_heights[m];
+	for (m = 0; m < ARRAY_SIZE(modes); m++) {
+		sink->width = modes[m].width;
+		sink->height = modes[m].height;
+		sink->code = modes[m].code;
 		KUNIT_ASSERT_EQ(test, vfe_pix_enable(line), 0);
-		KUNIT_EXPECT_EQ(test, line->stats.width, 4624);
+		KUNIT_EXPECT_EQ(test, line->stats.width, sink->width);
 		KUNIT_EXPECT_EQ(test, line->stats.height, sink->height);
-		KUNIT_EXPECT_EQ(test, readl(vfe->base + 0xbd0),
-				71 | (m ? 53 : 71) << 16);
+		KUNIT_EXPECT_EQ(test, readl(vfe->base + 0xbd0), modes[m].cell);
+		KUNIT_EXPECT_EQ(test, readl(vfe->base + VFE_MODULE_STATS_EN),
+				modes[m].stats_en);
 		vfe_pix_image_stop(vfe, &st->ring[VFE_PIX_RING_IMAGE]);
 		vfe_bhist_stop(vfe, &st->ring[VFE_PIX_RING_STATS]);
 		for (i = 0; i < line->output.wm_num; i++)
 			vfe->wm_output_map[line->output.wm_idx[i]] = VFE_LINE_NONE;
 		line->output.state = VFE_OUTPUT_OFF;
 	}
+	sink->width = 4624;
 	sink->height = 2606;
+	sink->code = MEDIA_BUS_FMT_SGRBG10_1X10;
 	KUNIT_EXPECT_EQ(test, vfe_pix_enable(line), -EINVAL);
 	sink->height = 2604;
 	sink->code = MEDIA_BUS_FMT_SRGGB10_1X10;
 	KUNIT_EXPECT_EQ(test, vfe_pix_enable(line), -EINVAL);
+}
+
+/*
+ * What a stream of each sensor makes the write masters fill stays inside its
+ * frame, engine by engine, in the sizes the camera handler asks for.
+ */
+static void pix_dma_bounds(struct kunit *test)
+{
+	static const struct { u16 width, height; u32 code; } sensors[] = {
+		{ 4624, 3468, MEDIA_BUS_FMT_SGRBG10_1X10 },
+		{ 4000, 3000, MEDIA_BUS_FMT_SGRBG10_1X10 },
+		{ 3264, 2448, MEDIA_BUS_FMT_SRGGB10_1X10 },
+		{ 2576, 1932, MEDIA_BUS_FMT_SGRBG10_1X10 },
+	};
+	static const struct { u16 width, height; u32 size; } outputs[] = {
+		{ 1440, 1080, 1440 * 1080 * 3 / 2 },
+		{ 1440, 1080, 2557440 },
+		{ 1920, 1088, 1920 * 1088 * 3 / 2 },
+		{ 3840, 2176, 3840 * 2176 * 3 / 2 },
+	};
+	/* in the order of their place in a frame, bytes of the frame mode ones */
+	static const struct { u8 wm, ring; u32 bytes; } wms[] = {
+		{ VFE_PIX_WM_Y, VFE_PIX_RING_IMAGE },
+		{ VFE_PIX_WM_C, VFE_PIX_RING_IMAGE },
+		{ VFE_PIX_WM_DS(0), VFE_PIX_RING_IMAGE },
+		{ VFE_PIX_WM_DS(1), VFE_PIX_RING_IMAGE },
+		{ VFE_STATS_WM, VFE_PIX_RING_STATS, 1024 * 4 },
+		{ VFE_BG_WM, VFE_PIX_RING_STATS, 64 * 48 * 24 },
+		{ VFE_HDR_BE_WM, VFE_PIX_RING_STATS, 64 * 48 * 24 },
+		{ VFE_HDR_BHIST_WM, VFE_PIX_RING_STATS, 256 * 3 * 4 },
+		{ VFE_TL_BG_WM, VFE_PIX_RING_STATS, 32 * 24 * 24 },
+		{ VFE_BF_WM, VFE_PIX_RING_STATS, 8 + 25 * 32 },
+		{ VFE_RS_WM, VFE_PIX_RING_STATS, 16 * 868 * 2 },
+	};
+	struct vfe_device *vfe = pix_test_vfe(test);
+	struct vfe_line *line = &vfe->line[VFE_LINE_PIX];
+	struct v4l2_mbus_framefmt *sink = &line->fmt[MSM_VFE_PAD_SINK];
+	struct vfe_pix_staging *st = &line->output.pix;
+	unsigned int m, o, i;
+	u32 grid;
+
+	pix_stats_all_on(test);
+	INIT_LIST_HEAD(&line->stats.pending);
+	for (m = 0; m < ARRAY_SIZE(sensors); m++) {
+		for (o = 0; o < ARRAY_SIZE(outputs); o++) {
+			u32 end[2] = {}, done[2] = {};
+
+			pix_format(line, outputs[o].width, outputs[o].height,
+				   outputs[o].size);
+			sink->width = sensors[m].width;
+			sink->height = sensors[m].height;
+			sink->code = sensors[m].code;
+			if (outputs[o].width > sink->width ||
+			    outputs[o].height > sink->height) {
+				KUNIT_EXPECT_EQ(test, vfe_pix_enable(line), -EINVAL);
+				continue;
+			}
+			KUNIT_ASSERT_EQ(test, vfe_pix_enable(line), 0);
+			for (i = 0; i < ARRAY_SIZE(wms); i++) {
+				u8 wm = wms[i].wm, r = wms[i].ring;
+				u32 cfg = readl(vfe->base + VFE_BUS_WM_CFG(wm));
+				u32 stride = readl(vfe->base + VFE_BUS_WM_STRIDE(wm));
+				u32 inc = readl(vfe->base + VFE_BUS_WM_FRAME_INC(wm));
+				u32 lines = readl(vfe->base + VFE_BUS_WM_BUFFER_HEIGHT_CFG(wm));
+				u32 width = readl(vfe->base + VFE_BUS_WM_BUFFER_WIDTH_CFG(wm));
+				u32 at = readl(vfe->base + VFE_BUS_WM_IMAGE_ADDR(wm)) -
+					 (u32)st->ring[r].frame[0].dma;
+				u32 bytes = wms[i].bytes ?: stride * (lines - 1) + width;
+
+				if (!cfg)
+					continue;
+				kunit_info(test, "DMA|%ux%u|%ux%u|%u|%u|%u|%u|%u|%u|%u|%zu\n",
+					   sink->width, sink->height, outputs[o].width,
+					   outputs[o].height, wm, at, bytes, width, lines,
+					   stride, inc, st->ring[r].size);
+				KUNIT_EXPECT_EQ(test, cfg, wms[i].bytes ? 3 : WM_CFG_LINE_MODE_EN);
+				KUNIT_EXPECT_GE(test, at, end[r]);
+				KUNIT_EXPECT_EQ(test, at % 16, 0);
+				KUNIT_EXPECT_LE(test, bytes, inc);
+				KUNIT_EXPECT_LE(test, at + inc, st->ring[r].size);
+				end[r] = at + inc;
+				done[r] |= BIT(wm);
+			}
+			/* a frame is done when all its write masters are, no other */
+			KUNIT_EXPECT_EQ(test, done[VFE_PIX_RING_IMAGE],
+					readl(vfe->base + VFE_BUS_COMP_MASK(VFE_PIX_COMP_GRP)));
+			KUNIT_EXPECT_EQ(test, done[VFE_PIX_RING_STATS],
+					readl(vfe->base + VFE_BUS_COMP_MASK(VFE_STATS_COMP_GRP)));
+			KUNIT_EXPECT_LE(test, st->ring[VFE_PIX_RING_IMAGE].size, outputs[o].size);
+			/* the grids do not leave the picture either */
+			grid = readl(vfe->base + 0xbd0);
+			KUNIT_EXPECT_LE(test, 64 * ((grid & 0xffff) + 1), sink->width);
+			KUNIT_EXPECT_LE(test, 48 * ((grid >> 16) + 1), sink->height);
+			grid = readl(vfe->base + 0xbb4);
+			KUNIT_EXPECT_LE(test, 32 * ((grid & 0xffff) + 1), sink->width);
+			KUNIT_EXPECT_LE(test, 24 * ((grid >> 16) + 1), sink->height);
+
+			vfe_pix_image_stop(vfe, &st->ring[VFE_PIX_RING_IMAGE]);
+			vfe_bhist_stop(vfe, &st->ring[VFE_PIX_RING_STATS]);
+			for (i = 0; i < ARRAY_SIZE(wms); i++)
+				KUNIT_EXPECT_EQ(test, readl(vfe->base +
+						VFE_BUS_WM_CFG(wms[i].wm)), 0);
+			for (i = 0; i < line->output.wm_num; i++)
+				vfe->wm_output_map[line->output.wm_idx[i]] = VFE_LINE_NONE;
+			line->output.state = VFE_OUTPUT_OFF;
+		}
+	}
 }
 
 /* Focus windows a client set for the full picture do not reach a 16:9 stream */
@@ -724,6 +873,7 @@ static struct kunit_case pix_direct_cases[] = {
 	KUNIT_CASE(pix_stats_stock_regs),
 	KUNIT_CASE(pix_stats_container),
 	KUNIT_CASE(pix_stats_modes),
+	KUNIT_CASE(pix_dma_bounds),
 	KUNIT_CASE(pix_params_bf_size),
 	KUNIT_CASE(pix_late_irq),
 	KUNIT_CASE(pix_companion),

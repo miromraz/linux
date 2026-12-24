@@ -87,6 +87,8 @@ extern bool vfe170_tlbg;
 extern bool vfe170_bf;
 extern bool vfe170_rs;
 
+#define VFE_STOCK_AWB_BG_HIGH 0x3c3f	/* saturation limit, all sensors */
+
 /* BF: 8-byte tag then 32-byte regions; stock port size. */
 #define VFE_BF_DMA_SIZE 12288
 #define VFE_RS_DMA_SIZE 32768
@@ -94,6 +96,20 @@ extern bool vfe170_rs;
 static inline bool vfe_stats_has_bg(void)
 {
 	return vfe170_awbbg || vfe170_3a;
+}
+
+/*
+ * The payload layout follows the module options and the main sensor's picture.
+ * A sensor without BF or RS gets an all-zero block of no regions or rows.
+ */
+static inline bool vfe_stats_has_bf(const struct vfe_stock_stats *stock)
+{
+	return vfe170_bf && stock && stock->af;
+}
+
+static inline bool vfe_stats_has_rs(const struct vfe_stock_stats *stock)
+{
+	return vfe170_rs && stock && stock->af;
 }
 
 static inline size_t vfe_stats_payload_size(void)
@@ -145,6 +161,7 @@ struct vfe_stats {
 	u32 bg_mbus_code;
 	struct vfe_bg_geometry bg_geometry;
 	u16 width, height;	/* the picture */
+	const struct vfe_stock_stats *stock;	/* NULL without titan170_3a */
 };
 
 extern bool vfe170_bhist;
