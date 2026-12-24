@@ -769,10 +769,14 @@ static int dwc3_qcom_pm_resume(struct device *dev)
 	int ret;
 
 	ret = dwc3_qcom_resume(qcom, wakeup);
-	if (ret)
-		return ret;
-
 	qcom->pm_suspended = false;
+	if (ret) {
+		/* No clocks: the next user has to resume the controller */
+		pm_runtime_disable(dev);
+		pm_runtime_set_suspended(dev);
+		pm_runtime_enable(dev);
+		return ret;
+	}
 
 	ret = dwc3_pm_resume(&qcom->dwc);
 	if (ret)
