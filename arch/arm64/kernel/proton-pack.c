@@ -334,8 +334,9 @@ void spectre_v3a_enable_mitigation(const struct arm64_cpu_capabilities *__unused
 {
 	struct bp_hardening_data *data = this_cpu_ptr(&bp_hardening_data);
 
+	/* Runs again each time the CPU comes online, so do not add. */
 	if (this_cpu_has_cap(ARM64_SPECTRE_V3A))
-		data->slot += HYP_VECTOR_INDIRECT;
+		data->slot |= HYP_VECTOR_INDIRECT;
 }
 
 /*
