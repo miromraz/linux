@@ -90,6 +90,7 @@
 
 #define SLIM_CHAN_CTRL_CMD		GENMASK(7, 6)
 #define SLIM_CHAN_CTRL_LADDR		GENMASK(4, 0)
+#define SLIM_CHAN_DEF_LADDR		GENMASK(4, 0)
 #define SLIM_MSG_HDR_LEN		4
 
 /* Per spec.max 40 bytes per received message */
@@ -820,6 +821,10 @@ static int qcom_slim_ngd_xfer_msg(struct slim_controller *sctrl,
 		return -EINVAL;
 	}
 
+	/* Runtime resume hides a failed power up, the queues are not set up then */
+	if (!ctrl->dma_tx_channel)
+		return -ENODEV;
+
 	pbuf = qcom_slim_ngd_tx_msg_get(ctrl, txn->rl, &tx_sent);
 	if (!pbuf) {
 		dev_err(ctrl->dev, "Message buffer unavailable\n");
@@ -1027,7 +1032,8 @@ static int qcom_slim_ngd_enable_stream(struct slim_stream_runtime *rt)
 		if (txn.msg->num_bytes == 0) {
 			int exp = 0, coef = 0;
 
-			wbuf[txn.msg->num_bytes++] = sdev->laddr;
+			wbuf[txn.msg->num_bytes++] =
+				FIELD_PREP(SLIM_CHAN_DEF_LADDR, sdev->laddr);
 			wbuf[txn.msg->num_bytes] = rt->bps >> 2 |
 						   (port->ch.aux_fmt << 6);
 
@@ -1637,8 +1643,10 @@ static int of_qcom_slim_ngd_register(struct device *parent,
 			kfree(ngd);
 			return ret;
 		}
-		ngd->base = ctrl->base + ngd->id * data->offset +
-					(ngd->id - 1) * data->size;
+		/* two instances per controller, numbered on from one to the next */
+		ngd->base = ctrl->base + data->offset;
+		if (!(ngd->id % 2))
+			ngd->base += data->size;
 
 		return 0;
 	}
