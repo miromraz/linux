@@ -199,11 +199,12 @@ static void ipe_m2m_ltm_preserves_colour(struct kunit *test)
 
 static void ipe_m2m_format_sizes(struct kunit *test)
 {
+	static const struct icp_ipe_m2m m2m, video = { .video = true };
 	struct v4l2_pix_format pix = {
 		.width = 2016, .height = 1136, .bytesperline = 2016,
 	};
 
-	icp_m2m_prepare_format(&pix);
+	icp_m2m_prepare_format(&m2m, &pix);
 	KUNIT_EXPECT_EQ(test, pix.width, 2016);
 	KUNIT_EXPECT_EQ(test, pix.height, 1136);
 	KUNIT_EXPECT_EQ(test, pix.bytesperline, 2016);
@@ -214,9 +215,14 @@ static void ipe_m2m_format_sizes(struct kunit *test)
 	pix.width = 4624;
 	pix.height = 3468;
 	pix.bytesperline = 4624;
-	icp_m2m_prepare_format(&pix);
+	icp_m2m_prepare_format(&m2m, &pix);
 	KUNIT_EXPECT_EQ(test, pix.bytesperline, 4624);
 	KUNIT_EXPECT_EQ(test, pix.sizeimage, 4624 * 3468 * 3 / 2);
+
+	icp_m2m_prepare_format(&video, &pix);
+	KUNIT_EXPECT_EQ(test, pix.width, 1920);
+	KUNIT_EXPECT_EQ(test, pix.height, 1440);
+	KUNIT_EXPECT_EQ(test, pix.bytesperline, 1920);
 }
 
 static void ipe_m2m_tf_payloads(struct kunit *test)
@@ -601,18 +607,22 @@ static void ipe_m2m_stock(struct kunit *test)
 /*
  * Frames of one stock preview session, in order, through one control handler
  * and one reference history: every program register and table, nothing more,
- * IpeIQSettings, the striping and CONFIG_IO equal stock, and each frame reads
- * the reference pyramid the previous one wrote.
+ * IpeIQSettings, the striping and CONFIG_IO equal stock but for the output
+ * strides, and each frame reads the reference pyramid the previous one wrote.
  */
 static void ipe_m2m_video_stock(struct kunit *test)
 {
-	static const u32 dims[] = { 1440 * 1080, 1440 * 1080 / 2, 1536 * 1088, 1536 * 1088 / 2 };
+	const struct icp_ipe_video_layout layout = icp_ipe_video_layout(1440, 1080);
+	static const u32 dims[] = { 1440 * 1080, 1440 * 1080 / 2 };
 	struct icp_ipe_frame_buffers *b = kunit_kzalloc(test, sizeof(*b), GFP_KERNEL);
 	struct ipe_t_emitted *e = kunit_kzalloc(test, sizeof(*e), GFP_KERNEL);
 	struct icp_ipe_config_io *io = kunit_kzalloc(test, sizeof(*io), GFP_KERNEL);
 	struct icp_ipe_video *tmpl = kunit_kzalloc(test, sizeof(*tmpl), GFP_KERNEL);
 	const struct icp_ipe_requirements requirements = {
 		.scratch_bytes = SZ_1M, .cdm_bytes = SZ_64K,
+	};
+	const struct icp_ipe_config config = {
+		.width = 1440, .height = 1080, .stride = 1440, .tf_enable = true, .video = tmpl,
 	};
 	struct icp_ipe_buffer refs[2] = {};
 	struct icp_ipe_tf_history history;
@@ -653,23 +663,20 @@ static void ipe_m2m_video_stock(struct kunit *test)
 	ipe_t_buffer(test, &b->cdm, &iova, SZ_1M, false);
 	for (i = 0; i < ICP_IPE_NUM_PLANES; i++) {
 		ipe_t_buffer(test, &b->input[i], &iova, dims[i], false);
-		ipe_t_buffer(test, &b->output[i], &iova, dims[2 + i], false);
+		ipe_t_buffer(test, &b->output[i], &iova, dims[i], false);
 	}
-	ipe_t_buffer(test, &b->ds[0], &iova, ICP_IPE_VIDEO_DS4_SIZE, false);
-	ipe_t_buffer(test, &b->ds[1], &iova, ICP_IPE_VIDEO_DS16_SIZE, false);
+	ipe_t_buffer(test, &b->ds[0], &iova, layout.ds[0].size, false);
+	ipe_t_buffer(test, &b->ds[1], &iova, layout.ds[1].size, false);
 	for (i = 0; i < 2; i++)
-		ipe_t_buffer(test, &refs[i], &iova, ICP_IPE_VIDEO_REF_SIZE, false);
+		ipe_t_buffer(test, &refs[i], &iova, layout.size, false);
 
 	ctx = ipe_m2m_ctx(test);
 	ctx->iq.video = true;
 	icp_ipe_tf_history_reset(&history);
 	for (frame = 0; frame < n; frame++) {
-		const struct icp_ipe_config config = {
-			.width = 1440, .height = 1080, .stride = 1440,
-			.tf_enable = true, .video = tmpl,
-		};
 		const struct icp_ipe_frame_set *set;
 		const struct icp_ipe_frame_package *package;
+		struct icp_ipe_image_descriptor *image;
 		unsigned int records, regs = 0, dmis = 0, other = 0, read, write;
 		u32 req = get_unaligned_le32(p);
 
@@ -684,6 +691,12 @@ static void ipe_m2m_video_stock(struct kunit *test)
 							     &ctx->iq), 0);
 		ipe_t_decode(test, b, e);
 		KUNIT_ASSERT_EQ(test, icp_ipe_config_build(io, &config, 0), 0);
+		/* Stock pads its output to 1536x1088; ours has the input's strides. */
+		for (i = 0; i < ICP_IPE_NUM_PLANES; i++) {
+			image = &io->data.image[ICP_IPE_OUTPUT_DISPLAY];
+			image->plane[i].stride = cpu_to_le32(1536);
+			image->plane[i].height = cpu_to_le32(1088 >> i);
+		}
 		package = b->package.vaddr;
 		set = &package->frame.data.frame_set[0];
 		if (!b->tf_first)
@@ -752,11 +765,42 @@ static void ipe_m2m_video_stock(struct kunit *test)
 		kunit_info(test, "stock preview frame %u: %u registers, %u tables\n", req, regs,
 			   dmis);
 	}
-	v4l2_ctrl_handler_free(&ctx->ctrls);
 	KUNIT_EXPECT_PTR_EQ(test, p, end);
+
+	/* The stripes hold for the stock settings only. */
+	ctx->iq.ltm.params[3] ^= 1;
+	KUNIT_EXPECT_EQ(test, icp_ipe_frame_build(&config, &requirements, b, &ctx->iq, n, 0),
+			-EINVAL);
+	v4l2_ctrl_handler_free(&ctx->ctrls);
+}
+
+/* Stock 1440x1080, and the public UBWC TP10 sizes for 1920x1080. */
+static void ipe_m2m_video_layout(struct kunit *test)
+{
+	struct icp_ipe_video_layout l = icp_ipe_video_layout(1440, 1080);
+
+	KUNIT_EXPECT_EQ(test, l.stride, 2048);
+	KUNIT_EXPECT_EQ(test, l.lines, 1088);
+	KUNIT_EXPECT_EQ(test, l.y, 0x5000);
+	KUNIT_EXPECT_EQ(test, l.meta_c, 0x225000);
+	KUNIT_EXPECT_EQ(test, l.c, 0x228000);
+	KUNIT_EXPECT_EQ(test, l.ref_ds[0], 0x338000);
+	KUNIT_EXPECT_EQ(test, l.ds[0].size, 1536 * 136);
+	KUNIT_EXPECT_EQ(test, l.ds[1].width, 90);
+	KUNIT_EXPECT_EQ(test, l.ds[1].height, 68);
+	KUNIT_EXPECT_EQ(test, l.ds[1].size, 384 * 36);
+	KUNIT_EXPECT_EQ(test, l.size, 0x338000 + 1536 * 136 + 384 * 36);
+	l = icp_ipe_video_layout(1920, 1080);
+	KUNIT_EXPECT_EQ(test, l.stride, 2560);
+	KUNIT_EXPECT_EQ(test, l.meta[0], 20480);
+	KUNIT_EXPECT_EQ(test, l.meta[1], 12288);
+	KUNIT_EXPECT_EQ(test, l.ds[0].stride, 1920);
+	KUNIT_EXPECT_EQ(test, l.ds[1].stride, 576);
+	KUNIT_EXPECT_EQ(test, l.ds[1].height, 68);
 }
 
 static struct kunit_case ipe_m2m_test_cases[] = {
+	KUNIT_CASE(ipe_m2m_video_layout),
 	KUNIT_CASE(ipe_m2m_video_stock),
 	KUNIT_CASE(ipe_m2m_stock),
 	KUNIT_CASE(ipe_m2m_format_sizes),
