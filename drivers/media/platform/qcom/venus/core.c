@@ -106,7 +106,9 @@ static void venus_event_notify(struct venus_core *core, u32 event)
 		inst->ops->event_notify(inst, EVT_SESSION_ERROR, NULL);
 
 	venus_irq_off(core);
-	schedule_delayed_work(&core->work, msecs_to_jiffies(10));
+	/* The recovery needs the power domains, so not during a system sleep */
+	queue_delayed_work(system_freezable_wq, &core->work,
+			   msecs_to_jiffies(10));
 	mutex_unlock(&core->lock);
 }
 
@@ -240,7 +242,8 @@ check:
 			return;
 		}
 
-		schedule_delayed_work(&core->work, msecs_to_jiffies(500));
+		queue_delayed_work(system_freezable_wq, &core->work,
+				   msecs_to_jiffies(500));
 		mutex_unlock(&core->lock);
 		return;
 	}
