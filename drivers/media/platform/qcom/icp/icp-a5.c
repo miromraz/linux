@@ -970,7 +970,7 @@ static int icp_session_tf_allocate(struct icp_ipe_session *session)
 	    check_add_overflow(luma, luma / 2, &size))
 		return -EOVERFLOW;
 	if (config->video)
-		size = ICP_IPE_VIDEO_REF_SIZE;
+		size = icp_ipe_video_layout(config->width, config->height).size;
 	size = PAGE_ALIGN(size);
 	for (i = 0; i < ARRAY_SIZE(session->tf_reference); i++) {
 		struct icp_ipe_buffer *reference = &session->tf_reference[i];
