@@ -3792,7 +3792,7 @@ static int svs_probe(struct platform_device *pdev)
 	ret = svs_start(svsp);
 	if (ret) {
 		dev_err_probe(svsp->dev, ret, "svs start fail\n");
-		goto svs_probe_iounmap;
+		goto svs_probe_disable_banks;
 	}
 
 	if (!cpumask_empty(&svsp->big_cpus)) {
