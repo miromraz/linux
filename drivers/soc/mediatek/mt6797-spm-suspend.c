@@ -15,7 +15,6 @@
 
 #include <linux/bitfield.h>
 #include <linux/bits.h>
-#include <linux/cpu_pm.h>
 #include <linux/dma-mapping.h>
 #include <linux/interrupt.h>
 #include <linux/io.h>
@@ -1065,10 +1064,6 @@ static int spm_sleep_once(struct spm_sleep *sl, u32 flags, u32 timer,
 		w->wait_ret = read_poll_timeout_atomic(mt6797_spm_read, val,
 						       val & ISRS_PCM_RETURN, 10, 5000,
 						       false, spm, SPM_IRQ_STA);
-
-		/* The next sleep may be a WFI, which needs the GIC interface. */
-		cpu_pm_exit();
-		cpu_pm_enter();
 		goto woken;
 	}
 	writel(readl(spm->mcucfg + MP0_AXI_CONFIG) | ACINACTM, spm->mcucfg + MP0_AXI_CONFIG);
