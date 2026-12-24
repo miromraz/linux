@@ -150,6 +150,10 @@ static void rt5514_spi_copy_work(struct work_struct *work)
 		}
 	}
 
+	/* hw_params() may have changed the period since the last one */
+	if (rt5514_dsp->dma_offset + period_bytes > runtime->dma_bytes)
+		rt5514_dsp->dma_offset = 0;
+
 	if (rt5514_dsp->buf_rp + period_bytes <= rt5514_dsp->buf_limit) {
 		rt5514_spi_burst_read(rt5514_dsp->buf_rp,
 			runtime->dma_area + rt5514_dsp->dma_offset,
