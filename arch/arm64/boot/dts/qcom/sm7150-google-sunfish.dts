@@ -1237,7 +1237,7 @@
 		port {
 			imx363_ep: endpoint {
 				data-lanes = <1 2 3 4>;
-				link-frequencies = /bits/ 64 <669000000 918000000>;
+				link-frequencies = /bits/ 64 <669000000 993000000 918000000>;
 				remote-endpoint = <&csiphy0_ep>;
 			};
 		};
