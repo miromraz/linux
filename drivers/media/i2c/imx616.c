@@ -743,6 +743,10 @@ static struct i2c_driver imx616_i2c_driver = {
 };
 module_i2c_driver(imx616_i2c_driver);
 
+#if IS_ENABLED(CONFIG_VIDEO_A52Q_SENSOR_KUNIT_TEST)
+#include "imx616-test.c"
+#endif
+
 MODULE_DESCRIPTION("Sony IMX616 sensor driver");
 MODULE_AUTHOR("Miroslav Mráz <miroslav.mraz@techmania.cz>");
 MODULE_LICENSE("GPL");

@@ -794,6 +794,10 @@ static struct i2c_driver s5kgw1p_i2c_driver = {
 };
 module_i2c_driver(s5kgw1p_i2c_driver);
 
+#if IS_ENABLED(CONFIG_VIDEO_A52Q_SENSOR_KUNIT_TEST)
+#include "s5kgw1p-test.c"
+#endif
+
 MODULE_DESCRIPTION("Samsung S5KGW1P sensor driver");
 MODULE_AUTHOR("Miroslav Mráz <miroslav.mraz@techmania.cz>");
 MODULE_LICENSE("GPL");
