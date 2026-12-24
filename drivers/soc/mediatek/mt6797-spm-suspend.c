@@ -486,7 +486,7 @@ static void spm_pwrap_suspend(struct spm_sleep *sl, u32 vsram, u32 lq,
 /* Neither watchdog may be in doubt when the system goes to sleep. */
 static int spm_guard_arm(struct spm_sleep *sl)
 {
-	u32 mode, req, irq;
+	u32 mode, length, req, irq;
 
 	sl->wdt_mode = readl(sl->wdt + WDT_MODE);
 	sl->wdt_length = readl(sl->wdt + WDT_LENGTH);
@@ -503,13 +503,16 @@ static int spm_guard_arm(struct spm_sleep *sl)
 	       sl->wdt + WDT_REQ_IRQ_EN);
 
 	mode = readl(sl->wdt + WDT_MODE);
+	length = readl(sl->wdt + WDT_LENGTH) & GENMASK(15, 5);
 	req = readl(sl->wdt + WDT_REQ_MODE);
 	irq = readl(sl->wdt + WDT_REQ_IRQ_EN);
-	if ((mode & WDT_MODE_EN) && (req & WDT_REQ_SPM) && !(irq & WDT_REQ_SPM))
+	if ((mode & (WDT_MODE_EN | WDT_MODE_IRQ_EN | WDT_MODE_DUAL_EN)) == WDT_MODE_EN &&
+	    length == (MT6797_SPM_GUARD_SEC * 64) << 5 &&
+	    (req & WDT_REQ_SPM) && !(irq & WDT_REQ_SPM))
 		return 0;
 
-	dev_err(sl->spm->dev, "no watchdog for the sleep: mode %#x, requests %#x, irq %#x\n",
-		mode, req, irq);
+	dev_err(sl->spm->dev, "no watchdog for the sleep: mode %#x, length %#x, requests %#x, irq %#x\n",
+		mode, length, req, irq);
 	return -EIO;
 }
 
@@ -877,11 +880,23 @@ int mt6797_spm_kick(struct mt6797_spm *spm, const struct mt6797_spm_prog *prog,
 	val &= 0xffff & ~(PCM_WDT_WAKE_MODE | PCM_WDT_EN);
 	regmap_write(map, SPM_PCM_CON1, SPM_REGWR_CFG_KEY | val);
 	if (prog->wdt) {
-		regmap_write(map, SPM_PCM_WDT_VAL,
-			     pcm_wdt == 3 ? PCM_WDT_SELFTEST : timer +
-			     (pcm_wdt ? PCM_WDT_TIMEOUT_DEBUG : PCM_WDT_TIMEOUT));
-		regmap_write(map, SPM_PCM_CON1, SPM_REGWR_CFG_KEY | val | PCM_WDT_EN |
-			     (pcm_wdt == 2 ? PCM_WDT_WAKE_MODE : 0));
+		u32 wdt = pcm_wdt == 3 ? PCM_WDT_SELFTEST : timer +
+			  (pcm_wdt ? PCM_WDT_TIMEOUT_DEBUG : PCM_WDT_TIMEOUT);
+
+		val |= PCM_TIMER_EN | PCM_WDT_EN | (pcm_wdt == 2 ? PCM_WDT_WAKE_MODE : 0);
+		regmap_write(map, SPM_PCM_WDT_VAL, wdt);
+		regmap_write(map, SPM_PCM_CON1, SPM_REGWR_CFG_KEY | val);
+
+		/* Without these the program may never give the system back. */
+		if (((mt6797_spm_read(spm, SPM_PCM_CON1) ^ val) &
+		     (PCM_TIMER_EN | PCM_WDT_EN | PCM_WDT_WAKE_MODE)) ||
+		    mt6797_spm_read(spm, SPM_PCM_WDT_VAL) != wdt ||
+		    mt6797_spm_read(spm, SPM_PCM_TIMER_VAL) != timer ||
+		    mt6797_spm_read(spm, SPM_SRC_REQ) != prog->src_req) {
+			dev_err(spm->dev, "timer, watchdog or requests did not take the values\n");
+			mt6797_spm_collect(spm, w);
+			return -EIO;
+		}
 	}
 
 	/* __spm_kick_pcm_to_run(), mt_spm_internal.c:837-862 */
@@ -986,8 +1001,8 @@ int mt6797_spm_collect(struct mt6797_spm *spm, struct mt6797_spm_wake *w)
  *   stopped and started again by its own driver.
  * - A TOPRGU guard from .prepare to .finish, so the PCM timer is capped
  *   below it. There is one sleep per suspend, and the guard starts anew only
- *   right before and right after it: whatever the program does, the board
- *   resets when Linux does not come back.
+ *   right before and right after it. Not known: whether the guard and the
+ *   PCM watchdog count while the program has 26 MHz off.
  */
 static int spm_sleep_once(struct spm_sleep *sl, u32 flags, u32 timer,
 			  struct mt6797_spm_wake *w)
@@ -1020,7 +1035,7 @@ static int spm_sleep_once(struct spm_sleep *sl, u32 flags, u32 timer,
 
 	ret = mt6797_spm_kick(spm, &sl->prog, flags, timer, w);
 	if (ret)
-		return ret;
+		goto out;
 
 	/*
 	 * spm_trigger_wfi_for_sleep(), mt_spm_sleep.c:636-671: with CPU
@@ -1077,6 +1092,7 @@ woken:
 			mt6797_spm_read(spm, SPM_PCM_REG15_DATA));
 
 	ret = mt6797_spm_collect(spm, w);
+out:
 	regmap_write(spm->regmap, SPM_SRC_REQ, SUSPEND_SRC_REQ);
 
 	return ret;
