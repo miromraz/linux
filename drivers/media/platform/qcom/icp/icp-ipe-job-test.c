@@ -746,7 +746,9 @@ static void ipe_job_video(struct kunit *test, const struct icp_ipe_video_size *s
 	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, dev);
 	video->magic = cpu_to_le32(ICP_IPE_VIDEO_MAGIC);
 	video->cylpf_base = cpu_to_le32(1);
-	video->iq[0] = cpu_to_le32(size->out_width);
+	video->iq[0] = cpu_to_le32(size->width);
+	video->iq[4] = cpu_to_le32(size->out_width);
+	put_unaligned_le16(11, video->stripes + ICP_IPE_STILL_HEADER_STRIPES);
 	config.video = video;
 	iq->video = true;
 	iq->cst_enable = true;
@@ -811,11 +813,11 @@ static void ipe_job_video(struct kunit *test, const struct icp_ipe_video_size *s
 		set = &package->frame.data.frame_set[0];
 		in = le32_to_cpu(set->image[ICP_IPE_INPUT_FULL_REF].plane[0]);
 		out = le32_to_cpu(set->image[ICP_IPE_OUTPUT_FULL_REF].plane[0]);
-		KUNIT_EXPECT_EQ(test, out, refs[write].iova + ICP_IPE_VIDEO_REF_Y);
+		KUNIT_EXPECT_EQ(test, out, refs[write].iova + icp_ipe_video_ref_y(size));
 		KUNIT_EXPECT_EQ(test, in, frame && !eis ? written : out);
 		KUNIT_EXPECT_EQ(test,
 				le32_to_cpu(set->image[ICP_IPE_INPUT_FULL_REF + 2].plane[0]) -
-				in, icp_ipe_video_ref_ds16(size) - ICP_IPE_VIDEO_REF_Y);
+				in, icp_ipe_video_ref_ds16(size) - icp_ipe_video_ref_y(size));
 		written = out;
 		icp_ipe_job_release(job);
 		job = NULL;
@@ -835,6 +837,7 @@ static void icp_ipe_job_video_chain(struct kunit *test)
 	/* The measured layout */
 	KUNIT_EXPECT_EQ(test, icp_ipe_video_ds_bytes(&size->ds[0]), ICP_IPE_VIDEO_DS4_SIZE);
 	KUNIT_EXPECT_EQ(test, icp_ipe_video_ds_bytes(&size->ds[1]), ICP_IPE_VIDEO_DS16_SIZE);
+	KUNIT_EXPECT_EQ(test, icp_ipe_video_ref_y(size), ICP_IPE_VIDEO_REF_Y);
 	KUNIT_EXPECT_EQ(test, icp_ipe_video_ref_meta_c(size), ICP_IPE_VIDEO_REF_META_C);
 	KUNIT_EXPECT_EQ(test, icp_ipe_video_ref_c(size), ICP_IPE_VIDEO_REF_C);
 	KUNIT_EXPECT_EQ(test, icp_ipe_video_ref_ds4(size), ICP_IPE_VIDEO_REF_DS4);

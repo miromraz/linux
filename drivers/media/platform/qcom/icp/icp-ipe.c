@@ -544,22 +544,22 @@ static u32 icp_ipe_reseed(u32 seed, u32 from, u32 to, unsigned int bits)
 }
 
 /*
- * Measured in stock's viewfinder, and stock's layout rules (read off its CONFIG_IO
- * of other sizes) for a 1080p recording with the 20 % margin of its stabiliser.
+ * Measured in stock's viewfinder, and stock's layout rules (its CONFIG_IO of other
+ * sizes) for a 1080p recording with the 20 % margin of its stabiliser.
  */
 static const struct icp_ipe_video_size icp_ipe_video_sizes[] = {
 	{
 		.width = ICP_IPE_VIDEO_WIDTH, .height = ICP_IPE_VIDEO_HEIGHT,
 		.out_width = ICP_IPE_VIDEO_WIDTH, .out_height = ICP_IPE_VIDEO_HEIGHT,
-		.out_stride = ICP_IPE_VIDEO_OUT_STRIDE, .ref_stride = 2048,
+		.out_stride = ICP_IPE_VIDEO_OUT_STRIDE,
+		.ref_stride = 2048, .ref_lines = { 1088, 544 }, .ref_meta_lines = { 20, 12 },
 		.ds = { { 360, 270, 1536, 136 }, { 90, 68, 384, 36 } },
-		.ref_ds = { { 360, 270, 1536, 136 }, { 90, 68, 384, 36 } },
 	}, {
 		.width = 2304, .height = 1296,
 		.out_width = 1920, .out_height = 1080,
-		.out_stride = 1920, .ref_stride = 2560,
+		.out_stride = 1920,
+		.ref_stride = 3072, .ref_lines = { 1296, 656 }, .ref_meta_lines = { 24, 12 },
 		.ds = { { 576, 324, 2304, 164 }, { 144, 82, 576, 44 } },
-		.ref_ds = { { 480, 270, 1920, 136 }, { 120, 68, 576, 36 } },
 	},
 };
 
@@ -585,29 +585,39 @@ int icp_ipe_stripe_build(const struct icp_ipe_config *config, const struct icp_i
 	icp_ipe_iq_stripe_params(iq, &params);
 	if (config->video) {
 		const struct icp_ipe_video *video = config->video;
+		const u8 *first = video->first_stripes;
 
 		memset(info, 0, sizeof(*info));
+		stripes = ICP_IPE_VIDEO_STRIPES;
+		if (config->width != ICP_IPE_VIDEO_WIDTH) {
+			first = video->only_first_stripes;
+			stripes = get_unaligned_le16(first + ICP_IPE_STILL_HEADER_STRIPES);
+			if (!stripes || stripes > (sizeof(video->only_first_stripes) -
+						   ICP_IPE_STILL_STRIPE_HEADER) /
+						  ICP_IPE_STILL_STRIPE_SIZE)
+				return -EINVAL;
+		}
 		if (le32_to_cpu(video->magic) != ICP_IPE_VIDEO_MAGIC ||
 		    !(le32_to_cpu(video->cylpf_base) & 1) || !iq || !iq->anr_enable)
 			return -EINVAL;
 		/* Room as for the still. */
-		info->stripes = ICP_IPE_VIDEO_STRIPES;
+		info->stripes = stripes;
 		info->bytes = ICP_IPE_STILL_STRIPE_HEADER + 4 + 41 * 632;
-		info->used_bytes = ICP_IPE_VIDEO_STRIPE_BYTES;
+		info->used_bytes = ICP_IPE_STILL_STRIPE_HEADER +
+				   stripes * ICP_IPE_STILL_STRIPE_SIZE;
 		info->cdm_bytes = 12608 + 41 * 12064;
 		info->work_pixels = 2 * config->width * config->height;
 		if (!data || capacity < info->bytes)
 			return -ENOSPC;
 		memset(data, 0, info->bytes);
-		memcpy(data, tf_first ? video->first_stripes : video->stripes,
-		       sizeof(video->stripes));
+		memcpy(data, tf_first ? first : video->stripes, info->used_bytes);
 		/*
 		 * Header byte 0 tells the firmware to recalculate. Stock clears
 		 * it when only the ICA2 LUT differs from the previous frame.
 		 */
 		if (iq->repeat && !tf_first)
 			*(u8 *)data = 0;
-		for (i = 0; i < ICP_IPE_VIDEO_STRIPES; i++) {
+		for (i = 0; i < stripes; i++) {
 			u8 *stripe = (u8 *)data + ICP_IPE_STILL_STRIPE_HEADER +
 				     i * ICP_IPE_STILL_STRIPE_SIZE;
 
@@ -1135,7 +1145,8 @@ static int icp_ipe_config_validate(const struct icp_ipe_config *config)
 		return -EINVAL;
 	if (config->video && (config->still ||
 			      !icp_ipe_video_size(config->width, config->height) ||
-			      le32_to_cpu(config->video->iq[0]) !=
+			      le32_to_cpu(config->video->iq[0]) != config->width ||
+			      le32_to_cpu(config->video->iq[4]) !=
 				icp_ipe_video_size(config->width, config->height)->out_width ||
 			      config->stride != config->width || !config->tf_enable))
 		return -EINVAL;
@@ -1162,8 +1173,6 @@ static void icp_ipe_video_config(struct icp_ipe_config_io *dst,
 	struct icp_ipe_image_descriptor *image = &dst->data.image[ICP_IPE_OUTPUT_DISPLAY];
 	unsigned int i, k;
 
-	dst->data.stabilization_margin[0] = cpu_to_le32(size->width - size->out_width);
-	dst->data.stabilization_margin[1] = cpu_to_le32(size->height - size->out_height);
 	image->plane[0].stride = cpu_to_le32(size->out_stride);
 	image->plane[0].height = cpu_to_le32(ICP_IPE_VIDEO_OUT_HEIGHT);
 	image->plane[1].stride = cpu_to_le32(size->out_stride);
@@ -1174,13 +1183,13 @@ static void icp_ipe_video_config(struct icp_ipe_config_io *dst,
 	for (k = 0; k < ARRAY_SIZE(ref); k++) {
 		image = &dst->data.image[ref[k]];
 		image->info.format = cpu_to_le32(ICP_IPE_FORMAT_UBWC_TP10);
-		image->info.width = cpu_to_le32(size->out_width);
-		image->info.height = cpu_to_le32(size->out_height);
+		image->info.width = cpu_to_le32(size->width);
+		image->info.height = cpu_to_le32(size->height);
 		for (i = 0; i < ICP_IPE_NUM_PLANES; i++) {
 			image->plane[i].stride = cpu_to_le32(size->ref_stride);
-			image->plane[i].height = cpu_to_le32(i ? 544 : 1088);
-			image->metadata[i].stride = cpu_to_le32(1024);
-			image->metadata[i].height = cpu_to_le32(i ? 12 : 20);
+			image->plane[i].height = cpu_to_le32(size->ref_lines[i]);
+			image->metadata[i].stride = cpu_to_le32(ICP_IPE_VIDEO_REF_META_STRIDE);
+			image->metadata[i].height = cpu_to_le32(size->ref_meta_lines[i]);
 		}
 	}
 	/* DS4 and DS16 follow the full image in each port group. */
@@ -1190,7 +1199,7 @@ static void icp_ipe_video_config(struct icp_ipe_config_io *dst,
 		};
 
 		for (i = 0; i < ARRAY_SIZE(group); i++) {
-			const struct icp_ipe_video_ds *ds = i ? &size->ref_ds[k] : &size->ds[k];
+			const struct icp_ipe_video_ds *ds = &size->ds[k];
 
 			image = &dst->data.image[group[i] + 1 + k];
 			image->info.format = cpu_to_le32(ICP_IPE_FORMAT_PD10);
@@ -1790,7 +1799,7 @@ static void icp_ipe_video_addresses(struct icp_ipe_image_address *image,
 		struct icp_ipe_image_address *full = &image[port[i]];
 
 		full->metadata[0] = cpu_to_le32(ref[i] + ICP_IPE_VIDEO_REF_META_Y);
-		full->plane[0] = cpu_to_le32(ref[i] + ICP_IPE_VIDEO_REF_Y);
+		full->plane[0] = cpu_to_le32(ref[i] + icp_ipe_video_ref_y(size));
 		full->metadata[1] = cpu_to_le32(ref[i] + icp_ipe_video_ref_meta_c(size));
 		full->plane[1] = cpu_to_le32(ref[i] + icp_ipe_video_ref_c(size));
 		image[port[i] + 1].plane[0] = cpu_to_le32(ref[i] + icp_ipe_video_ref_ds4(size));
