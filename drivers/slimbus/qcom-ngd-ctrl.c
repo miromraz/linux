@@ -1892,12 +1892,14 @@ static int __maybe_unused qcom_slim_ngd_runtime_suspend(struct device *dev)
 		return 0;
 
 	ret = qcom_slim_qmi_power_request(ctrl, false);
-	if (ret && ret != -EBUSY)
+	if (ret)
 		dev_info(ctrl->dev, "slim resource not idle:%d\n", ret);
-	if (!ret || ret == -ETIMEDOUT)
+	/* A restart of the DSP still needs to see that it was down */
+	if (!ret || ret == -ETIMEDOUT || ctrl->state != QCOM_SLIM_NGD_CTRL_DOWN)
 		ctrl->state = QCOM_SLIM_NGD_CTRL_ASLEEP;
 
-	return ret;
+	/* The queues are gone, only a resume brings them back */
+	return 0;
 }
 
 static const struct dev_pm_ops qcom_slim_ngd_dev_pm_ops = {
