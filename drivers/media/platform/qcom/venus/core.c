@@ -3,6 +3,7 @@
  * Copyright (c) 2012-2016, The Linux Foundation. All rights reserved.
  * Copyright (C) 2017 Linaro Ltd.
  */
+#include <kunit/static_stub.h>
 #include <linux/init.h>
 #include <linux/interconnect.h>
 #include <linux/io.h>
@@ -40,6 +41,8 @@ static void venus_coredump(struct venus_core *core)
 	void *mem_va;
 	void *data;
 
+	KUNIT_STATIC_STUB_REDIRECT(venus_coredump, core);
+
 	dev = core->dev;
 	mem_phys = core->fw.mem_phys;
 	mem_size = core->fw.mem_size;
@@ -57,6 +60,24 @@ static void venus_coredump(struct venus_core *core)
 	memcpy(data, mem_va, mem_size);
 	memunmap(mem_va);
 	dev_coredumpv(dev, data, mem_size, GFP_KERNEL);
+}
+
+/*
+ * Errors can arrive in any number, also while the recovery runs, but the
+ * recovery enables the interrupt once. Call with core->lock held.
+ */
+static void venus_irq_off(struct venus_core *core)
+{
+	if (!core->irq_off)
+		disable_irq_nosync(core->irq);
+	core->irq_off = true;
+}
+
+static void venus_irq_on(struct venus_core *core)
+{
+	if (core->irq_off)
+		enable_irq(core->irq);
+	core->irq_off = false;
 }
 
 static void venus_event_notify(struct venus_core *core, u32 event)
@@ -83,10 +104,10 @@ static void venus_event_notify(struct venus_core *core, u32 event)
 	set_bit(0, &core->dump_core);
 	list_for_each_entry(inst, &core->instances, list)
 		inst->ops->event_notify(inst, EVT_SESSION_ERROR, NULL);
-	mutex_unlock(&core->lock);
 
-	disable_irq_nosync(core->irq);
+	venus_irq_off(core);
 	schedule_delayed_work(&core->work, msecs_to_jiffies(10));
+	mutex_unlock(&core->lock);
 }
 
 static const struct hfi_core_ops venus_core_ops = {
@@ -157,7 +178,7 @@ static void venus_sys_error_handler(struct work_struct *work)
 		failed = true;
 	}
 
-	enable_irq(core->irq);
+	venus_irq_on(core);
 
 	mutex_unlock(&core->lock);
 
@@ -169,8 +190,19 @@ static void venus_sys_error_handler(struct work_struct *work)
 
 	pm_runtime_put_sync(core->dev);
 
+	/* The interrupt thread may wait for core->lock to report an error */
+	synchronize_irq(core->irq);
+
+	mutex_lock(&core->lock);
+
+	/* The next error has arrived already */
+	if (core->irq_off && !failed) {
+		err_msg = "keep Venus running";
+		failed = true;
+	}
+
 	if (failed) {
-		disable_irq_nosync(core->irq);
+		venus_irq_off(core);
 		dev_warn_ratelimited(core->dev,
 				     "System error has occurred, recovery failed to %s\n",
 				     err_msg);
@@ -181,8 +213,10 @@ static void venus_sys_error_handler(struct work_struct *work)
 				core->sys_err_retries);
 			/*
 			 * Recovery is exhausted. Leave the firmware powered off
-			 * but return the core to a coherent state: balance the
-			 * disable_irq_nosync() above, then drop sys_error and
+			 * but return the core to a coherent state: drop the work
+			 * that an error during this attempt has queued, or it
+			 * would start a new episode with a new retry budget,
+			 * enable the interrupt again, then drop sys_error and
 			 * wake the open() waiters. Nothing re-inits the firmware
 			 * from here; clearing sys_error only stops open() from
 			 * sleeping on sys_err_done, so a later open() proceeds
@@ -190,8 +224,11 @@ static void venus_sys_error_handler(struct work_struct *work)
 			 * HFI timeout (-ETIMEDOUT/-EIO) instead of blocking
 			 * forever. Recovering the core needs a rebind or reboot.
 			 */
-			enable_irq(core->irq);
-			mutex_lock(&core->lock);
+			cancel_delayed_work(&core->work);
+			core->ops->core_deinit(core);
+			core->state = CORE_UNINIT;
+			pm_request_idle(core->dev);
+			venus_irq_on(core);
 			clear_bit(0, &core->sys_error);
 			wake_up_all(&core->sys_err_done);
 			mutex_unlock(&core->lock);
@@ -199,6 +236,7 @@ static void venus_sys_error_handler(struct work_struct *work)
 		}
 
 		schedule_delayed_work(&core->work, msecs_to_jiffies(500));
+		mutex_unlock(&core->lock);
 		return;
 	}
 
@@ -206,7 +244,6 @@ static void venus_sys_error_handler(struct work_struct *work)
 
 	dev_warn(core->dev, "system error has occurred (recovered)\n");
 
-	mutex_lock(&core->lock);
 	clear_bit(0, &core->sys_error);
 	wake_up_all(&core->sys_err_done);
 	mutex_unlock(&core->lock);
@@ -592,6 +629,7 @@ static int venus_probe(struct platform_device *pdev)
 
 	ret = pm_runtime_put_sync(dev);
 	if (ret) {
+		disable_delayed_work_sync(&core->work);
 		pm_runtime_get_noresume(dev);
 		goto err_of_depopulate;
 	}
@@ -667,6 +705,7 @@ static void venus_core_shutdown(struct platform_device *pdev)
 {
 	struct venus_core *core = platform_get_drvdata(pdev);
 
+	disable_delayed_work_sync(&core->work);
 	pm_runtime_get_sync(core->dev);
 	venus_shutdown(core);
 	venus_firmware_deinit(core);
@@ -680,8 +719,20 @@ static __maybe_unused int venus_runtime_suspend(struct device *dev)
 	int ret;
 
 	ret = hfi_core_suspend(core);
-	if (ret)
-		return ret;
+	if (ret) {
+		/*
+		 * Runtime PM only comes here when no session has used the core
+		 * for a while. A firmware that is not idle then hangs, and it
+		 * may not have reported it: start it again. A system sleep can
+		 * find it busy with a running session, so only refuse that.
+		 *
+		 * Runtime PM keeps any other error than -EBUSY and -EAGAIN and
+		 * would never resume or suspend the device again.
+		 */
+		if (pm_runtime_enabled(dev))
+			venus_event_notify(core, EVT_SYS_WATCHDOG_TIMEOUT);
+		return -EBUSY;
+	}
 
 	if (pm_ops->core_power) {
 		ret = pm_ops->core_power(core, POWER_OFF);
@@ -740,15 +791,29 @@ static __maybe_unused int venus_runtime_resume(struct device *dev)
 
 	ret = icc_set_bw(core->cpucfg_path, kbps_to_icc(1000), 0);
 	if (ret)
-		return ret;
+		goto err_video_path;
 
 	if (pm_ops->core_power) {
 		ret = pm_ops->core_power(core, POWER_ON);
 		if (ret)
-			return ret;
+			goto err_cpucfg_path;
 	}
 
-	return hfi_core_resume(core, false);
+	ret = hfi_core_resume(core, false);
+	if (ret)
+		goto err_core_power;
+
+	return 0;
+
+err_core_power:
+	if (pm_ops->core_power)
+		pm_ops->core_power(core, POWER_OFF);
+err_cpucfg_path:
+	icc_set_bw(core->cpucfg_path, 0, 0);
+err_video_path:
+	icc_set_bw(core->video_path, 0, 0);
+
+	return ret;
 }
 
 static const struct dev_pm_ops venus_pm_ops = {
@@ -1378,3 +1443,7 @@ module_platform_driver(qcom_venus_driver);
 
 MODULE_DESCRIPTION("Qualcomm Venus video encoder and decoder driver");
 MODULE_LICENSE("GPL v2");
+
+#if IS_ENABLED(CONFIG_VIDEO_QCOM_VENUS_KUNIT_TEST)
+#include "core-test.c"
+#endif

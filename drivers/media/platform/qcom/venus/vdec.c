@@ -730,7 +730,9 @@ static void vdec_release_src(struct venus_inst *inst)
 
 	if (inst->held_eos && !inst->held_src) {
 		inst->held_eos = false;
-		vdec_send_eos(inst);
+		/* The STOP command has succeeded long ago: report it here */
+		if (vdec_send_eos(inst))
+			venus_helper_vb2_queue_error(inst);
 	}
 }
 
@@ -1480,11 +1482,12 @@ static int vdec_stop_capture(struct venus_inst *inst)
 
 	switch (inst->codec_state) {
 	case VENUS_DEC_STATE_DECODING:
-		ret = hfi_session_flush(inst, HFI_FLUSH_ALL, true);
-		fallthrough;
 	case VENUS_DEC_STATE_DRAIN:
+		ret = hfi_session_flush(inst, HFI_FLUSH_ALL, true);
 		inst->codec_state = VENUS_DEC_STATE_STOPPED;
 		inst->drain_active = false;
+		/* This ends the drain, so its end of stream must not follow */
+		inst->held_eos = false;
 		fallthrough;
 	case VENUS_DEC_STATE_SEEK:
 		vdec_cancel_dst_buffers(inst);
@@ -2190,3 +2193,7 @@ module_platform_driver(qcom_venus_dec_driver);
 
 MODULE_DESCRIPTION("Qualcomm Venus video decoder driver");
 MODULE_LICENSE("GPL v2");
+
+#if IS_ENABLED(CONFIG_VIDEO_QCOM_VENUS_KUNIT_TEST)
+#include "vdec-test.c"
+#endif

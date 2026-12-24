@@ -1,0 +1,390 @@
+// SPDX-License-Identifier: GPL-2.0-only
+/*
+ * KUnit tests for the recovery and runtime PM of the Venus core with a faked
+ * firmware and interrupt. Included by core.c.
+ */
+#include <kunit/platform_device.h>
+#include <kunit/test.h>
+#include <linux/interrupt.h>
+#include <linux/irq.h>
+#include <linux/irqdesc.h>
+
+#define VENUS_TEST_ALWAYS	UINT_MAX
+
+struct venus_test {
+	struct venus_core core;
+	struct kunit *test;
+	int power;			/* POWER_ON minus POWER_OFF */
+	int suspend_err;
+	unsigned int suspend_fails;	/* this many times from now on */
+	unsigned int resume_fails;
+	unsigned int init_crashes;
+	unsigned int report_ms;		/* from a crash to its message */
+	unsigned int inits;
+};
+
+static struct venus_test *to_venus_test(struct venus_core *core)
+{
+	return container_of(core, struct venus_test, core);
+}
+
+static bool venus_test_take(unsigned int *count)
+{
+	if (!*count)
+		return false;
+	if (*count != VENUS_TEST_ALWAYS)
+		--*count;
+	return true;
+}
+
+static unsigned int venus_test_irq_depth(struct venus_test *t)
+{
+	return irq_to_desc(t->core.irq)->depth;
+}
+
+/* The only message of this firmware is that it has crashed */
+static irqreturn_t venus_test_isr_thread(int irq, void *core)
+{
+	msleep(to_venus_test(core)->report_ms);
+	venus_event_notify(core, EVT_SYS_ERROR);
+
+	return IRQ_HANDLED;
+}
+
+static int venus_test_core_init(struct venus_core *core)
+{
+	struct venus_test *t = to_venus_test(core);
+
+	t->inits++;
+	/* No interrupt, no answer */
+	if (venus_test_irq_depth(t))
+		return 0;
+
+	if (venus_test_take(&t->init_crashes)) {
+		generic_handle_irq_safe(core->irq);
+	} else {
+		core->error = HFI_ERR_NONE;
+		complete(&core->done);
+	}
+
+	return 0;
+}
+
+static int venus_test_core_deinit(struct venus_core *core)
+{
+	return 0;
+}
+
+static int venus_test_suspend(struct venus_core *core)
+{
+	struct venus_test *t = to_venus_test(core);
+
+	return venus_test_take(&t->suspend_fails) ? t->suspend_err : 0;
+}
+
+static int venus_test_resume(struct venus_core *core)
+{
+	return venus_test_take(&to_venus_test(core)->resume_fails) ? -ETIMEDOUT : 0;
+}
+
+static const struct hfi_ops venus_test_hfi_ops = {
+	.core_init = venus_test_core_init,
+	.core_deinit = venus_test_core_deinit,
+	.suspend = venus_test_suspend,
+	.resume = venus_test_resume,
+};
+
+static int venus_test_core_power(struct venus_core *core, int on)
+{
+	to_venus_test(core)->power += on == POWER_ON ? 1 : -1;
+	return 0;
+}
+
+static const struct venus_pm_ops venus_test_pm_ops = {
+	.core_power = venus_test_core_power,
+};
+
+static int venus_test_fw(struct venus_core *core)
+{
+	return 0;
+}
+
+static void venus_test_nop(struct venus_core *core)
+{
+}
+
+/* The stubs belong to the test thread, so lend them to the worker */
+static void venus_test_recover(struct work_struct *work)
+{
+	struct venus_core *core = container_of(work, struct venus_core, work.work);
+
+	current->kunit_test = to_venus_test(core)->test;
+	venus_sys_error_handler(work);
+	current->kunit_test = NULL;
+}
+
+static int venus_test_probe(struct platform_device *pdev)
+{
+	return 0;
+}
+
+static struct platform_driver venus_test_driver = {
+	.probe = venus_test_probe,
+	.driver = {
+		.name = "venus-core-test",
+		.pm = &venus_pm_ops,
+	},
+};
+
+static struct device *venus_test_device(struct kunit *test, const char *name,
+					void *data)
+{
+	struct platform_device *pdev;
+
+	pdev = kunit_platform_device_alloc(test, name, PLATFORM_DEVID_NONE);
+	KUNIT_ASSERT_NOT_NULL(test, pdev);
+	platform_set_drvdata(pdev, data);
+	KUNIT_ASSERT_EQ(test, kunit_platform_device_add(test, pdev), 0);
+	pm_runtime_enable(&pdev->dev);
+
+	return &pdev->dev;
+}
+
+/* A core with started firmware, in use once */
+static int venus_test_init(struct kunit *test)
+{
+	struct venus_test *t = kunit_kzalloc(test, sizeof(*t), GFP_KERNEL);
+	struct venus_core *core = &t->core;
+
+	KUNIT_ASSERT_NOT_NULL(test, t);
+	t->test = test;
+	t->suspend_err = -ETIMEDOUT;
+
+	core->irq = irq_alloc_desc(0);
+	KUNIT_ASSERT_GT(test, core->irq, 0);
+	irq_set_chip_and_handler(core->irq, &dummy_irq_chip, handle_simple_irq);
+
+	mutex_init(&core->lock);
+	INIT_LIST_HEAD(&core->instances);
+	INIT_DELAYED_WORK(&core->work, venus_test_recover);
+	init_waitqueue_head(&core->sys_err_done);
+	init_completion(&core->done);
+	core->ops = &venus_test_hfi_ops;
+	core->core_ops = &venus_core_ops;
+	core->pm_ops = &venus_test_pm_ops;
+	core->state = CORE_INIT;
+	KUNIT_ASSERT_EQ(test, request_threaded_irq(core->irq, NULL, venus_test_isr_thread,
+						   IRQF_ONESHOT, "venus-core-test", core), 0);
+	KUNIT_ASSERT_EQ(test, venus_test_irq_depth(t), 0);
+
+	kunit_activate_static_stub(test, venus_boot, venus_test_fw);
+	kunit_activate_static_stub(test, venus_shutdown, venus_test_fw);
+	kunit_activate_static_stub(test, venus_coredump, venus_test_nop);
+	kunit_activate_static_stub(test, hfi_reinit, venus_test_nop);
+
+	KUNIT_ASSERT_EQ(test, kunit_platform_driver_register(test, &venus_test_driver), 0);
+	core->dev = venus_test_device(test, "venus-core-test", core);
+	core->dev_dec = venus_test_device(test, "venus-dec-test", NULL);
+	core->dev_enc = venus_test_device(test, "venus-enc-test", NULL);
+	KUNIT_ASSERT_PTR_EQ(test, core->dev->driver, &venus_test_driver.driver);
+	KUNIT_ASSERT_EQ(test, pm_runtime_get_sync(core->dev), 0);
+	KUNIT_ASSERT_EQ(test, t->power, 1);
+
+	test->priv = t;
+	return 0;
+}
+
+static void venus_test_exit(struct kunit *test)
+{
+	struct venus_test *t = test->priv;
+
+	if (!t)
+		return;
+	disable_delayed_work_sync(&t->core.work);
+	pm_runtime_disable(t->core.dev);
+	pm_runtime_disable(t->core.dev_dec);
+	pm_runtime_disable(t->core.dev_enc);
+	free_irq(t->core.irq, &t->core);
+	irq_free_desc(t->core.irq);
+}
+
+/* Wait until the recovery has ended, in one way or the other */
+static void venus_test_wait(struct venus_test *t)
+{
+	KUNIT_EXPECT_GT(t->test,
+			wait_event_timeout(t->core.sys_err_done,
+					   !test_bit(0, &t->core.sys_error),
+					   30 * HZ), 0);
+	flush_delayed_work(&t->core.work);
+}
+
+static void venus_test_expect_usable(struct venus_test *t)
+{
+	struct device *dev = t->core.dev;
+
+	KUNIT_EXPECT_EQ(t->test, t->core.state, CORE_INIT);
+	KUNIT_EXPECT_EQ(t->test, venus_test_irq_depth(t), 0);
+	KUNIT_EXPECT_FALSE(t->test, delayed_work_pending(&t->core.work));
+	KUNIT_EXPECT_TRUE(t->test, pm_runtime_suspended(dev));
+	KUNIT_EXPECT_EQ(t->test, t->power, 0);
+	/* Open and close */
+	KUNIT_EXPECT_EQ(t->test, pm_runtime_resume_and_get(dev), 0);
+	KUNIT_EXPECT_EQ(t->test, t->power, 1);
+	KUNIT_EXPECT_EQ(t->test, pm_runtime_put_sync(dev), 0);
+	KUNIT_EXPECT_EQ(t->test, t->power, 0);
+	/* System sleep */
+	KUNIT_EXPECT_EQ(t->test, pm_runtime_force_suspend(dev), 0);
+	KUNIT_EXPECT_EQ(t->test, pm_runtime_force_resume(dev), 0);
+}
+
+/* The firmware neither gets idle nor reports an error */
+static void venus_test_hang(struct kunit *test)
+{
+	struct venus_test *t = test->priv;
+
+	t->suspend_fails = 1;
+	KUNIT_EXPECT_EQ(test, pm_runtime_put_sync(t->core.dev), -EBUSY);
+	venus_test_wait(t);
+	KUNIT_EXPECT_EQ(test, t->inits, 1);
+	venus_test_expect_usable(t);
+}
+
+/* The core shall suspend between a reported error and the recovery */
+static void venus_test_suspend_after_error(struct kunit *test)
+{
+	struct venus_test *t = test->priv;
+
+	t->suspend_fails = 1;
+	t->suspend_err = -EINVAL;
+	venus_event_notify(&t->core, EVT_SYS_ERROR);
+	pm_runtime_put_sync(t->core.dev);
+	venus_test_wait(t);
+	KUNIT_EXPECT_EQ(test, t->inits, 1);
+	venus_test_expect_usable(t);
+}
+
+/* A system sleep finds a session at work: no sleep, but no restart either */
+static void venus_test_sleep_busy(struct kunit *test)
+{
+	struct venus_test *t = test->priv;
+
+	t->suspend_fails = 1;
+	KUNIT_EXPECT_LT(test, pm_runtime_force_suspend(t->core.dev), 0);
+	KUNIT_EXPECT_FALSE(test, delayed_work_pending(&t->core.work));
+	KUNIT_EXPECT_FALSE(test, test_bit(0, &t->core.sys_error));
+	KUNIT_EXPECT_EQ(test, pm_runtime_put_sync(t->core.dev), 0);
+	KUNIT_EXPECT_EQ(test, t->inits, 0);
+	venus_test_expect_usable(t);
+}
+
+/*
+ * The core never suspends, not even after a restart: give up, do not loop, and
+ * switch it off, or no system sleep would be possible any more.
+ */
+static void venus_test_hang_always(struct kunit *test)
+{
+	struct venus_test *t = test->priv;
+
+	t->suspend_fails = VENUS_TEST_ALWAYS;
+	pm_runtime_put_sync(t->core.dev);
+	venus_test_wait(t);
+	msleep(1000);
+	KUNIT_EXPECT_EQ(test, t->inits, VENUS_MAX_SYS_ERR_RETRIES + 1);
+	KUNIT_EXPECT_EQ(test, t->core.state, CORE_UNINIT);
+	KUNIT_EXPECT_EQ(test, venus_test_irq_depth(t), 0);
+	KUNIT_EXPECT_TRUE(test, pm_runtime_suspended(t->core.dev));
+	KUNIT_EXPECT_EQ(test, t->power, 0);
+	KUNIT_EXPECT_EQ(test, pm_runtime_force_suspend(t->core.dev), 0);
+	KUNIT_EXPECT_EQ(test, pm_runtime_force_resume(t->core.dev), 0);
+}
+
+/* The firmware crashes again while the recovery starts it */
+static void venus_test_crash_in_recovery(struct kunit *test)
+{
+	struct venus_test *t = test->priv;
+
+	t->init_crashes = 1;
+	venus_event_notify(&t->core, EVT_SYS_ERROR);
+	pm_runtime_put_sync(t->core.dev);
+	venus_test_wait(t);
+	KUNIT_EXPECT_EQ(test, t->inits, 2);
+	venus_test_expect_usable(t);
+}
+
+/* The firmware crashes at every start: give up, do not loop */
+static void venus_test_give_up(struct kunit *test, unsigned int report_ms)
+{
+	struct venus_test *t = test->priv;
+
+	t->report_ms = report_ms;
+	t->init_crashes = VENUS_TEST_ALWAYS;
+	venus_event_notify(&t->core, EVT_SYS_ERROR);
+	pm_runtime_put_sync(t->core.dev);
+	venus_test_wait(t);
+	msleep(1500);
+	KUNIT_EXPECT_EQ(test, t->inits, VENUS_MAX_SYS_ERR_RETRIES + 1);
+	KUNIT_EXPECT_FALSE(test, delayed_work_pending(&t->core.work));
+	KUNIT_EXPECT_FALSE(test, test_bit(0, &t->core.sys_error));
+	KUNIT_EXPECT_EQ(test, venus_test_irq_depth(t), 0);
+	KUNIT_EXPECT_EQ(test, t->power, 0);
+}
+
+static void venus_test_crash_always(struct kunit *test)
+{
+	venus_test_give_up(test, 0);
+}
+
+/* The message comes just after hfi_core_init() has given up waiting */
+static void venus_test_crash_always_late(struct kunit *test)
+{
+	venus_test_give_up(test, 1100);
+}
+
+/* The firmware does not start at a resume */
+static void venus_test_resume_fails(struct kunit *test)
+{
+	struct venus_test *t = test->priv;
+	struct device *dev = t->core.dev;
+
+	KUNIT_ASSERT_EQ(test, pm_runtime_put_sync(dev), 0);
+	t->resume_fails = 2;
+	KUNIT_EXPECT_EQ(test, pm_runtime_resume_and_get(dev), -ETIMEDOUT);
+	KUNIT_EXPECT_EQ(test, t->power, 0);
+	KUNIT_EXPECT_EQ(test, pm_runtime_resume_and_get(dev), -ETIMEDOUT);
+	KUNIT_EXPECT_EQ(test, t->power, 0);
+	venus_test_expect_usable(t);
+}
+
+/* A reboot right after an error: the recovery must not start the firmware */
+static void venus_test_shutdown(struct kunit *test)
+{
+	struct venus_test *t = test->priv;
+
+	venus_event_notify(&t->core, EVT_SYS_ERROR);
+	KUNIT_ASSERT_TRUE(test, delayed_work_pending(&t->core.work));
+	venus_core_shutdown(to_platform_device(t->core.dev));
+	msleep(100);
+	KUNIT_EXPECT_EQ(test, t->inits, 0);
+}
+
+static struct kunit_case venus_test_cases[] = {
+	KUNIT_CASE(venus_test_hang),
+	KUNIT_CASE(venus_test_suspend_after_error),
+	KUNIT_CASE(venus_test_sleep_busy),
+	KUNIT_CASE_SLOW(venus_test_hang_always),
+	KUNIT_CASE_SLOW(venus_test_crash_in_recovery),
+	KUNIT_CASE_SLOW(venus_test_crash_always),
+	KUNIT_CASE_SLOW(venus_test_crash_always_late),
+	KUNIT_CASE(venus_test_resume_fails),
+	KUNIT_CASE(venus_test_shutdown),
+	{}
+};
+
+static struct kunit_suite venus_test_suite = {
+	.name = "venus-core",
+	.init = venus_test_init,
+	.exit = venus_test_exit,
+	.test_cases = venus_test_cases,
+};
+
+kunit_test_suite(venus_test_suite);

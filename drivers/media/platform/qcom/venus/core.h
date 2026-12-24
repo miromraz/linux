@@ -184,6 +184,7 @@ struct venus_format {
  * @done:	a completion for sync HFI operations
  * @error:	an error returned during last HFI sync operations
  * @sys_error:	an error flag that signal system error event
+ * @irq_off:	the interrupt is disabled until the recovery (under @lock)
  * @sys_err_retries: consecutive failed sys_error recovery attempts
  * @sys_err_done: a waitqueue to wait for system error recovery end
  * @core_ops:	the core operations
@@ -248,6 +249,7 @@ struct venus_core {
 	unsigned int error;
 	unsigned long sys_error;
 	unsigned int sys_err_retries;
+	bool irq_off;
 	wait_queue_head_t sys_err_done;
 	const struct hfi_core_ops *core_ops;
 	const struct venus_pm_ops *pm_ops;
