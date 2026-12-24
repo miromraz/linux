@@ -730,7 +730,9 @@ static void vdec_release_src(struct venus_inst *inst)
 
 	if (inst->held_eos && !inst->held_src) {
 		inst->held_eos = false;
-		vdec_send_eos(inst);
+		/* The STOP command has succeeded long ago: report it here */
+		if (vdec_send_eos(inst))
+			venus_helper_vb2_queue_error(inst);
 	}
 }
 
@@ -1484,6 +1486,8 @@ static int vdec_stop_capture(struct venus_inst *inst)
 		ret = hfi_session_flush(inst, HFI_FLUSH_ALL, true);
 		inst->codec_state = VENUS_DEC_STATE_STOPPED;
 		inst->drain_active = false;
+		/* This ends the drain, so its end of stream must not follow */
+		inst->held_eos = false;
 		fallthrough;
 	case VENUS_DEC_STATE_SEEK:
 		vdec_cancel_dst_buffers(inst);
