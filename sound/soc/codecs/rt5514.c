@@ -476,8 +476,10 @@ static int rt5514p_dsp_enable(struct rt5514_priv *rt5514)
 	unsigned int val;
 	int ret;
 
-	regmap_multi_reg_write(rt5514->i2c_regmap, rt5514p_i2c_patch,
-			       ARRAY_SIZE(rt5514p_i2c_patch));
+	ret = regmap_multi_reg_write(rt5514->i2c_regmap, rt5514p_i2c_patch,
+				     ARRAY_SIZE(rt5514p_i2c_patch));
+	if (ret)
+		return ret;
 	ret = regmap_multi_reg_write(rt5514->i2c_regmap, rt5514p_dsp_prepare,
 				     ARRAY_SIZE(rt5514p_dsp_prepare));
 	if (ret)
@@ -494,21 +496,32 @@ static int rt5514p_dsp_enable(struct rt5514_priv *rt5514)
 	if (ret)
 		return ret;
 
-	regmap_write(rt5514->i2c_regmap, RT5514P_DSP_WOV_TYPE,
-		     RT5514P_DSP_WOV_HOTWORD);
+	ret = regmap_write(rt5514->i2c_regmap, RT5514P_DSP_WOV_TYPE,
+			   RT5514P_DSP_WOV_HOTWORD);
+	if (ret)
+		return ret;
 
 	ret = rt5514p_dsp_load(rt5514);
 	if (ret)
 		return ret;
 
 	/* DSP clk = mux_out (40 MHz) */
-	regmap_write(rt5514->i2c_regmap, 0x18002f08, 0x0000000b);
+	ret = regmap_write(rt5514->i2c_regmap, 0x18002f08, 0x0000000b);
+	if (ret)
+		return ret;
 	/* DSP run */
-	regmap_write(rt5514->i2c_regmap, 0x18002f00, 0x00055148);
+	ret = regmap_write(rt5514->i2c_regmap, 0x18002f00, 0x00055148);
+	if (ret)
+		return ret;
 	usleep_range(10000, 11000);
-	regmap_write(rt5514->i2c_regmap, RT5514P_DSP_FUNC, RT5514P_DSP_FUNC_WOV);
+	ret = regmap_write(rt5514->i2c_regmap, RT5514P_DSP_FUNC,
+			   RT5514P_DSP_FUNC_WOV);
+	if (ret)
+		return ret;
 	/* Filter reset. The running firmware clears the bit. */
-	regmap_write(rt5514->i2c_regmap, RT5514P_DSP_FILTER_RESET, 1);
+	ret = regmap_write(rt5514->i2c_regmap, RT5514P_DSP_FILTER_RESET, 1);
+	if (ret)
+		return ret;
 
 	ret = regmap_read_poll_timeout(rt5514->i2c_regmap,
 				       RT5514P_DSP_FILTER_RESET, val, !val,
