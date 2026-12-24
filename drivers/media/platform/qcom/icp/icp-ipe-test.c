@@ -1020,6 +1020,18 @@ static void ipe_anr_ranges(struct kunit *test)
 	iq->anr.params[1] = 1;
 	iq->anr.params[2] = 1;
 	KUNIT_EXPECT_EQ(test, icp_ipe_iq_validate(iq), -ERANGE);
+	/* The passes of the video mode have them one by one, still as flags. */
+	iq->video = true;
+	iq->anr_dc[1].params[0] = 1;
+	iq->anr_dc[1].params[3] = 1;
+	KUNIT_EXPECT_EQ(test, icp_ipe_iq_validate(iq), 0);
+	iq->anr_dc[1].params[3] = 2;
+	KUNIT_EXPECT_EQ(test, icp_ipe_iq_validate(iq), -ERANGE);
+	iq->anr_dc[1].params[3] = 1;
+	iq->anr_dc[1].params[4] = 1;
+	KUNIT_EXPECT_EQ(test, icp_ipe_iq_validate(iq), -ERANGE);
+	memset(&iq->anr_dc[1], 0, sizeof(iq->anr_dc[1]));
+	iq->video = false;
 	iq->anr.params[3] = 1;
 	KUNIT_EXPECT_EQ(test, icp_ipe_iq_validate(iq), 0);
 	KUNIT_EXPECT_EQ(test, icp_ipe_iq_stripe_asf(iq),
