@@ -623,6 +623,7 @@ static int venus_probe(struct platform_device *pdev)
 
 	ret = pm_runtime_put_sync(dev);
 	if (ret) {
+		disable_delayed_work_sync(&core->work);
 		pm_runtime_get_noresume(dev);
 		goto err_of_depopulate;
 	}
@@ -711,8 +712,20 @@ static __maybe_unused int venus_runtime_suspend(struct device *dev)
 	int ret;
 
 	ret = hfi_core_suspend(core);
-	if (ret)
-		return ret;
+	if (ret) {
+		/*
+		 * Runtime PM only comes here when no session has used the core
+		 * for a while. A firmware that is not idle then hangs, and it
+		 * may not have reported it: start it again. A system sleep can
+		 * find it busy with a running session, so only refuse that.
+		 *
+		 * Runtime PM keeps any other error than -EBUSY and -EAGAIN and
+		 * would never resume or suspend the device again.
+		 */
+		if (pm_runtime_enabled(dev))
+			venus_event_notify(core, EVT_SYS_WATCHDOG_TIMEOUT);
+		return -EBUSY;
+	}
 
 	if (pm_ops->core_power) {
 		ret = pm_ops->core_power(core, POWER_OFF);
