@@ -21,6 +21,10 @@
 #define SEC_TDM_BCLK_RATE	1536000	/* 2 slots x 16 bit @ 48 kHz */
 #define TER_TDM_BCLK_RATE	12288000	/* 8 slots x 32 bit @ 48 kHz */
 
+/* SLIMbus channels of Bluetooth voice */
+#define BT_VOICE_RX_CHANNEL	157
+#define BT_VOICE_TX_CHANNEL	161
+
 /*
  * RT5514 clocking. Values mirror the codec enums/rate in
  * sound/soc/codecs/rt5514.h (RT5514_SCLK_S_PLL1, RT5514_PLL1_S_BCLK); that
@@ -94,8 +98,18 @@ static int sm8250_be_hw_params_fixup(struct snd_soc_pcm_runtime *rtd,
 					SNDRV_PCM_HW_PARAM_CHANNELS);
 	struct snd_mask *fmt = hw_param_mask(params, SNDRV_PCM_HW_PARAM_FORMAT);
 
-	rate->min = rate->max = 48000;
-	channels->min = channels->max = 2;
+	switch (snd_soc_rtd_to_cpu(rtd, 0)->id) {
+	case SLIMBUS_7_RX:
+	case SLIMBUS_7_TX:
+		/* Bluetooth voice */
+		rate->min = rate->max = 8000;
+		channels->min = channels->max = 1;
+		break;
+	default:
+		rate->min = rate->max = 48000;
+		channels->min = channels->max = 2;
+		break;
+	}
 	snd_mask_set_format(fmt, SNDRV_PCM_FORMAT_S16_LE);
 
 	return 0;
@@ -267,9 +281,24 @@ static int sm8250_snd_hw_params(struct snd_pcm_substream *substream,
 	struct snd_soc_dai *cpu_dai = snd_soc_rtd_to_cpu(rtd, 0);
 	struct sm8250_snd_data *data = snd_soc_card_get_drvdata(rtd->card);
 	unsigned int tdm_offset[2] = { 0, 2 };
+	unsigned int slim_ch;
 	int ret;
 
 	switch (cpu_dai->id) {
+	case SLIMBUS_7_RX:
+		slim_ch = BT_VOICE_RX_CHANNEL;
+		ret = snd_soc_dai_set_channel_map(cpu_dai, 0, NULL, 1, &slim_ch);
+		if (ret)
+			return ret;
+		return snd_soc_dai_set_channel_map(snd_soc_rtd_to_codec(rtd, 0),
+						   0, NULL, 1, &slim_ch);
+	case SLIMBUS_7_TX:
+		slim_ch = BT_VOICE_TX_CHANNEL;
+		ret = snd_soc_dai_set_channel_map(cpu_dai, 1, &slim_ch, 0, NULL);
+		if (ret)
+			return ret;
+		return snd_soc_dai_set_channel_map(snd_soc_rtd_to_codec(rtd, 0),
+						   1, &slim_ch, 0, NULL);
 	case SECONDARY_TDM_RX_0:
 		if (!data->is_sunfish)
 			break;
