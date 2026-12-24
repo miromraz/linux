@@ -820,6 +820,10 @@ static int qcom_slim_ngd_xfer_msg(struct slim_controller *sctrl,
 		return -EINVAL;
 	}
 
+	/* Runtime resume hides a failed power up, the queues are not set up then */
+	if (!ctrl->dma_tx_channel)
+		return -ENODEV;
+
 	pbuf = qcom_slim_ngd_tx_msg_get(ctrl, txn->rl, &tx_sent);
 	if (!pbuf) {
 		dev_err(ctrl->dev, "Message buffer unavailable\n");
