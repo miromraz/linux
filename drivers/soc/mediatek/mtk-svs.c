@@ -2062,11 +2062,9 @@ static int svs_mt6797_init01(struct svs_platform *svsp)
 		ret = regulator_get_mode(svsb->buck);
 		if (ret > 0 && !regulator_set_mode(svsb->buck, REGULATOR_MODE_FAST))
 			svsb->buck_mode = ret;
-		else
-			dev_notice(svsb->dev, "buck stays in its mode\n");
 
 		ret = -ERANGE;
-		if (svs_at_vboot(svsb)) {
+		if (svsb->buck_mode && svs_at_vboot(svsb)) {
 			svs_lock_banks(svsp, &flags);
 			svs_set_bank_phase(svsp, idx, SVSB_PHASE_INIT01);
 			svs_unlock_banks(svsp, &flags);
@@ -2078,9 +2076,9 @@ static int svs_mt6797_init01(struct svs_platform *svsp)
 				ret = 0;
 		}
 		if (ret) {
-			dev_warn(svsb->dev, "no init01, buck at %d uV instead of %u uV: %d\n",
-				 regulator_get_voltage(svsb->buck),
-				 svs_vboot(svsb), ret);
+			dev_warn(svsb->dev, "no init01, buck at %d uV instead of %u uV%s: %d\n",
+				 regulator_get_voltage(svsb->buck), svs_vboot(svsb),
+				 svsb->buck_mode ? "" : ", no PWM mode", ret);
 			svs_bank_disable_and_restore_default_volts(svsp, svsb);
 			svsb->mode_support = SVSB_MODE_ALL_DISABLE;
 		}
