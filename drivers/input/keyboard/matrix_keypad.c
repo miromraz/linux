@@ -370,6 +370,7 @@ static int matrix_keypad_suspend(struct device *dev)
 {
 	struct matrix_keypad *keypad = dev_get_drvdata(dev);
 	int ret, unwind;
+	bool wake;
 
 	/* Polling mode is driven by the freezable input-core timer. */
 	if (keypad->poll_interval_ms)
@@ -377,8 +378,11 @@ static int matrix_keypad_suspend(struct device *dev)
 
 	guard(mutex)(&keypad->input_dev->mutex);
 
+	/* Nobody wants the keys of an inhibited device, a closed lid presses some. */
+	wake = device_may_wakeup(dev) && !keypad->input_dev->inhibited;
+
 	/* Arm before stopping scans so a transition cannot silently lose wake. */
-	if (device_may_wakeup(dev)) {
+	if (wake) {
 		scoped_guard(mutex, &keypad->lock)
 			keypad->wake_armed = true;
 
@@ -403,7 +407,7 @@ static int matrix_keypad_suspend(struct device *dev)
 	 * configuration from GPIO setup. Do not scan (and acknowledge expander
 	 * inputs) again. A held key must also abort this suspend attempt.
 	 */
-	if (device_may_wakeup(dev) && read_row_state(keypad))
+	if (wake && read_row_state(keypad))
 		pm_wakeup_hard_event(dev);
 
 	return 0;
