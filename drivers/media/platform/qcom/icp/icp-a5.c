@@ -1710,6 +1710,29 @@ static int icp_halt(struct icp_a5 *icp)
 	return 0;
 }
 
+/*
+ * As icp_halt(), with no frame in flight. Hung firmware never reaches WFI, but
+ * then a disabled CPU and the confirmed reset of the idle engines are enough to
+ * remove the power, as in icp_recover().
+ */
+static int icp_halt_idle(struct icp_a5 *icp)
+{
+	struct icp_ipe_reset_result reset = {};
+	int ret;
+
+	ret = icp_halt(icp);
+	if (!ret || !icp->ipe_hw ||
+	    readl(icp->sierra + A5_CONTROL) & (A5_ENABLE | A5_WAKE) ||
+	    icp_ipe_hw_stop(icp->ipe_hw, &reset))
+		return ret;
+	dev_warn(icp->dev, "A5 did not stop by itself; CPU disabled and engines reset\n");
+	icp->wedged = false;
+	icp->started = false;
+	icp->hfi_ready = false;
+	icp->pc_disabled = false;
+	return 0;
+}
+
 static int icp_runtime_resume_locked(struct device *dev)
 {
 	struct icp_a5 *icp = dev_get_drvdata(dev);
@@ -1745,7 +1768,7 @@ static int icp_runtime_resume_locked(struct device *dev)
 		ret = icp_initialize(icp);
 	if (!ret)
 		return 0;
-	if (icp_halt(icp))
+	if (icp_halt_idle(icp))
 		return ret;
 	/* A5 is disabled and no BPS/IPE image job was ever submitted. */
 	icp_power_off(icp);
@@ -1826,7 +1849,7 @@ static int icp_runtime_suspend_locked(struct device *dev)
 		return -EBUSY;
 	if (icp->active_sessions && !icp->removing && !icp->system_suspending)
 		return -EBUSY;
-	ret = icp_halt(icp);
+	ret = icp_halt_idle(icp);
 	if (ret)
 		return ret;
 	/* A failed restart left the registers without power. */
