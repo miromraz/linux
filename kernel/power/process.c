@@ -20,6 +20,8 @@
 #include <trace/events/power.h>
 #include <linux/cpuset.h>
 
+#include "power.h"
+
 /*
  * Timeout for stopping processes
  */
@@ -112,13 +114,12 @@ static int try_to_freeze_tasks(bool user_only)
 }
 
 /**
- * freeze_processes - Signal user space processes to enter the refrigerator.
- * The current thread will not be frozen.  The same process that calls
- * freeze_processes must later call thaw_processes.
+ * __freeze_processes - freeze_processes() for a transition that is under way.
  *
- * On success, returns 0.  On failure, -errno and system is fully thawed.
+ * Wakeup events reported before the call are kept and make it fail, or the
+ * suspend of devices after it.
  */
-int freeze_processes(void)
+int __freeze_processes(void)
 {
 	int error;
 
@@ -132,7 +133,6 @@ int freeze_processes(void)
 	if (!pm_freezing)
 		static_branch_inc(&freezer_active);
 
-	pm_wakeup_clear(0);
 	pm_freezing = true;
 	error = try_to_freeze_tasks(true);
 	if (!error)
@@ -152,6 +152,19 @@ int freeze_processes(void)
 	if (error)
 		thaw_processes();
 	return error;
+}
+
+/**
+ * freeze_processes - Signal user space processes to enter the refrigerator.
+ * The current thread will not be frozen.  The same process that calls
+ * freeze_processes must later call thaw_processes.
+ *
+ * On success, returns 0.  On failure, -errno and system is fully thawed.
+ */
+int freeze_processes(void)
+{
+	pm_wakeup_clear(0);
+	return __freeze_processes();
 }
 
 /**

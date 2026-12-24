@@ -606,6 +606,9 @@ static int enter_state(suspend_state_t state)
 			goto Unlock;
 
 		trace_suspend_resume(TPS("sync_filesystems"), 0, false);
+	} else {
+		/* pm_sleep_fs_sync() starts with this */
+		pm_wakeup_clear(0);
 	}
 
 	pm_pr_dbg("Preparing system for sleep (%s)\n", mem_sleep_labels[state]);
