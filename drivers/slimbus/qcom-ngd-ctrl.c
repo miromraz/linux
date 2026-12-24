@@ -565,9 +565,25 @@ static void qcom_slim_ngd_tx_msg_dma_cb(void *args)
 	if (desc->comp) {
 		complete(desc->comp);
 		desc->comp = NULL;
+		ctrl->tx_head = (ctrl->tx_head + 1) % QCOM_SLIM_NGD_DESC_NUM;
 	}
+	spin_unlock_irqrestore(&ctrl->tx_buf_lock, flags);
+}
 
-	ctrl->tx_head = (ctrl->tx_head + 1) % QCOM_SLIM_NGD_DESC_NUM;
+/* Take back a message that did not go out, tx_lock is held: there is only one */
+static void qcom_slim_ngd_tx_msg_drop(struct qcom_slim_ngd_ctrl *ctrl)
+{
+	unsigned long flags;
+
+	/* If the DSP is down, qcom_slim_ngd_exit_dma() is about to do this */
+	if (ctrl->state != QCOM_SLIM_NGD_CTRL_DOWN)
+		dmaengine_terminate_sync(ctrl->dma_tx_channel);
+
+	spin_lock_irqsave(&ctrl->tx_buf_lock, flags);
+	while (ctrl->tx_head != ctrl->tx_tail) {
+		ctrl->txdesc[ctrl->tx_head].comp = NULL;
+		ctrl->tx_head = (ctrl->tx_head + 1) % QCOM_SLIM_NGD_DESC_NUM;
+	}
 	spin_unlock_irqrestore(&ctrl->tx_buf_lock, flags);
 }
 
@@ -579,6 +595,9 @@ static int qcom_slim_ngd_tx_msg_post(struct qcom_slim_ngd_ctrl *ctrl,
 	int index, offset;
 
 	spin_lock_irqsave(&ctrl->tx_buf_lock, flags);
+	ctrl->tx_err = 0;
+	reinit_completion(&ctrl->tx_done);
+
 	offset = buf - ctrl->tx_base;
 	index = offset/SLIM_MSGQ_BUF_LEN;
 
@@ -774,6 +793,7 @@ static irqreturn_t qcom_slim_ngd_interrupt(int irq, void *d)
 {
 	struct qcom_slim_ngd_ctrl *ctrl = d;
 	void __iomem *base = ctrl->ngd->base;
+	bool tx_done;
 	u32 stat;
 
 	if (pm_runtime_suspended(ctrl->ctrl.dev)) {
@@ -781,19 +801,24 @@ static irqreturn_t qcom_slim_ngd_interrupt(int irq, void *d)
 		return IRQ_NONE;
 	}
 
+	/* tx_buf_lock: do not mix up this message with the next one */
+	spin_lock(&ctrl->tx_buf_lock);
 	stat = readl(base + NGD_INT_STAT);
+	tx_done = stat & NGD_INT_TX_MSG_SENT;
 
 	if ((stat & NGD_INT_MSG_BUF_CONTE) ||
 		(stat & NGD_INT_MSG_TX_INVAL) || (stat & NGD_INT_DEV_ERR) ||
 		(stat & NGD_INT_TX_NACKED_2)) {
 		dev_err(ctrl->dev, "Error Interrupt received 0x%x\n", stat);
 		ctrl->tx_err = stat & NGD_INT_MSG_TX_INVAL ? -EINVAL : -EIO;
+		tx_done = true;
 	}
 
 	writel(stat, base + NGD_INT_CLR);
 
-	if (stat & NGD_INT_TX_MSG_SENT || ctrl->tx_err)
+	if (tx_done)
 		complete(&ctrl->tx_done);
+	spin_unlock(&ctrl->tx_buf_lock);
 
 	return IRQ_HANDLED;
 }
@@ -858,7 +883,7 @@ static int qcom_slim_ngd_xfer_msg(struct slim_controller *sctrl,
 			break;
 		default:
 			ret = -EINVAL;
-			goto unlock;
+			goto drop;
 		}
 
 		usr_msg = true;
@@ -873,7 +898,7 @@ static int qcom_slim_ngd_xfer_msg(struct slim_controller *sctrl,
 		ret = slim_alloc_txn_tid(sctrl, txn);
 		if (ret) {
 			dev_err(ctrl->dev, "Unable to allocate TID\n");
-			goto unlock;
+			goto drop;
 		}
 
 		wbuf[i++] = txn->tid;
@@ -909,11 +934,9 @@ static int qcom_slim_ngd_xfer_msg(struct slim_controller *sctrl,
 	if (txn->msg && txn->msg->wbuf)
 		memcpy(puc, txn->msg->wbuf, txn->msg->num_bytes);
 
-	ctrl->tx_err = 0;
-	reinit_completion(&ctrl->tx_done);
 	ret = qcom_slim_ngd_tx_msg_post(ctrl, pbuf, txn->rl);
 	if (ret)
-		goto unlock;
+		goto drop;
 
 	/* The DMA only fills the FIFO, whether the message got through comes later */
 	time_left = wait_for_completion_timeout(&tx_sent, HZ);
@@ -923,7 +946,7 @@ static int qcom_slim_ngd_xfer_msg(struct slim_controller *sctrl,
 		dev_err(sctrl->dev, "TX timed out:MC:0x%x,mt:0x%x", txn->mc,
 					txn->mt);
 		ret = -ETIMEDOUT;
-		goto unlock;
+		goto drop;
 	}
 
 	ret = ctrl->tx_err;
@@ -938,7 +961,10 @@ static int qcom_slim_ngd_xfer_msg(struct slim_controller *sctrl,
 			ret = -ETIMEDOUT;
 		}
 	}
+	goto unlock;
 
+drop:
+	qcom_slim_ngd_tx_msg_drop(ctrl);
 unlock:
 	/* A late response must not find the buffers on this stack */
 	if (ret && usr_msg)
