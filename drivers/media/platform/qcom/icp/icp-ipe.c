@@ -607,6 +607,8 @@ int icp_ipe_stripe_build(const struct icp_ipe_config *config, const struct icp_i
 
 		memset(info, 0, sizeof(*info));
 		if (le32_to_cpu(video->magic) != ICP_IPE_VIDEO_MAGIC ||
+		    le32_to_cpu(video->width) != config->width ||
+		    le32_to_cpu(video->height) != config->height ||
 		    !(le32_to_cpu(video->cylpf_base) & 1) || !iq || !iq->anr_enable ||
 		    !count || count > ICP_IPE_VIDEO_STRIPES)
 			return -EINVAL;
