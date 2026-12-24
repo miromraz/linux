@@ -242,12 +242,13 @@ struct camss_params_bf {
 #define CAMSS_STATS_AWB_BG_EXPERIMENTAL 0x8001
 #define CAMSS_STATS_HDR_BE_EXPERIMENTAL 0x8002
 #define CAMSS_STATS_HDR_BHIST_EXPERIMENTAL 0x8003
-/* Fixed 4624x3468 profile: STATS_CFG=0xf48, nonuniform Y BHIST.
+/* Main sensor profile, 4624x3468 or 4624x2604: nonuniform Y BHIST.
  * Same 1024-bin layout as BHIST, deliberately a different block ID.
  */
 #define CAMSS_STATS_STOCK_BHIST_EXPERIMENTAL 0x8004
 /* Tintless BG (titan170_tlbg): camss_stats_awb_bg layout, 32x24 regions of
- * 144x144 at (0,0), thresholds 0x3fff. Stock taps it before white balance.
+ * 144x144 (144x108 at 4624x2604) from (0,0), thresholds 0x3fff. Stock taps it
+ * before white balance.
  */
 #define CAMSS_STATS_TL_BG_EXPERIMENTAL 0x8005
 /* BF (titan170_bf) and RS (titan170_rs): struct camss_stats_bf / _rs. */
@@ -279,7 +280,9 @@ struct camss_stats_awb_bg {
 
 /* HDR-BE uses camss_stats_awb_bg's layout with its own type and thresholds.
  * HDR-BHIST bins are interleaved R/G/B, 256 bins per channel, 25-bit counts.
- * The green channel and field selection are recorded in stats_cfg.
+ * The green channel and field selection are recorded in stats_cfg: 0xf48 at
+ * 4624x3468, 0xd48 at 4624x2604. They differ in bits 9..11, the right shift of
+ * the row sums; the histogram is the same.
  */
 struct camss_stats_hdr_bhist {
 	struct v4l2_isp_block_header header;
@@ -302,11 +305,15 @@ struct camss_stats_bf {
 	__u64 regions[25][4];
 } __attribute__((aligned(8)));
 
-/* Row sums, row-major, 16 columns x 867 rows from the top left pixel. */
+/*
+ * Row sums, row-major, from the top left pixel: 16 columns of 289 pixels and
+ * 867 rows of 4 lines at 4624x3468, 868 rows of 3 lines at 4624x2604.
+ * header.size covers columns * rows sums, so it can be smaller than the struct.
+ */
 struct camss_stats_rs {
 	struct v4l2_isp_block_header header;
 	__u16 columns, rows, region_width, region_height;
-	__u16 sums[867 * 16];
+	__u16 sums[868 * 16];
 } __attribute__((aligned(8)));
 
 #endif

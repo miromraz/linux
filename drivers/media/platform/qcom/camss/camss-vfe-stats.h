@@ -59,6 +59,16 @@ static inline int vfe_bg_geometry(u32 width, u32 height,
 	return 0;
 }
 
+/* The stock 3A profile's grid, see vfe_stats_cell() */
+static inline struct vfe_bg_geometry vfe_3a_geometry(u32 width, u32 height,
+						     u32 cols, u32 rows)
+{
+	return (struct vfe_bg_geometry) {
+		.width = vfe_stats_cell(width, cols),
+		.height = vfe_stats_cell(height, rows),
+	};
+}
+
 extern bool vfe170_awbbg;
 extern bool vfe170_3a;
 extern bool vfe170_tlbg;
@@ -66,7 +76,6 @@ extern bool vfe170_tlbg;
 #define VFE_HDR_BE_OFFSET (VFE_STATS_DMA_SIZE + VFE_BG_DMA_SIZE)
 #define VFE_HDR_BHIST_OFFSET (VFE_HDR_BE_OFFSET + VFE_BG_DMA_SIZE)
 #define VFE_HDR_BHIST_DMA_SIZE (256 * 3 * sizeof(u32))
-#define VFE_STOCK_STATS_CFG 0xf48
 #define VFE_TL_BG_COLS 32
 #define VFE_TL_BG_ROWS 24
 #define VFE_TL_BG_REGIONS (VFE_TL_BG_COLS * VFE_TL_BG_ROWS)
@@ -132,8 +141,10 @@ struct vfe_stats {
 	/* Protected by the parent VFE output_lock. */
 	bool streaming;
 	bool registered;
-	u32 bg_mbus_code; /* Frozen at PIX start, never read mutable formats in copy. */
+	/* Frozen at PIX start, never read mutable formats in copy. */
+	u32 bg_mbus_code;
 	struct vfe_bg_geometry bg_geometry;
+	u16 width, height;	/* the picture */
 };
 
 extern bool vfe170_bhist;

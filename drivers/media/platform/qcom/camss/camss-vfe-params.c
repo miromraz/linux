@@ -597,6 +597,13 @@ int vfe_params_parse(struct vfe_pix_params *config, const void *data, size_t siz
 
 static int params_check_size(const struct vfe_pix_params *config, u32 w, u32 h)
 {
+	unsigned int i;
+
+	/* parsing only knows the largest picture */
+	if (config->mask & VFE_PARAMS_BF)
+		for (i = 0; i < ARRAY_SIZE(config->bf_roi); i++)
+			if (!vfe_stats_bf_window_inside(config->bf_roi[i], w, h))
+				return -ERANGE;
 	if (config->lsc_enabled && (!w || !h || w % 2 || h % 2 ||
 	    w > config->lsc_extent[0] || h > config->lsc_extent[1]))
 		return -ERANGE;

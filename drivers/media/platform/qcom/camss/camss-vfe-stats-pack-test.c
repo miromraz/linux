@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0
-/* Grid register packing against the stock main-sensor 4624x3468 captures. */
+/* Grid register packing against the stock main-sensor captures. */
 #include <kunit/test.h>
 
 #include "camss-vfe-stats-pack.h"
@@ -25,44 +25,52 @@ static void stats_grid_stock(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, val[2], 0x0015001d);
 }
 
-/*
- * The stock ROI LUT entries of all 25 regions (identical in three recordings).
- * Right-IFE entries count "left" from that IFE's first pixel, 2028.
- */
+/* The stock ROI LUT entries of all 25 regions, recorded with one IFE in both modes. */
 static void stats_bf_roi_stock(struct kunit *test)
 {
-	static const struct { u64 word; bool right; } stock[VFE_BF_REGIONS] = {
-		{ 0x000ca825f044c0d1ULL, 0 },
-		{ 0x004ed025f044c0d1ULL, 0 },
-		{ 0x0090f825f044c0d1ULL, 0 },
-		{ 0x00c34825f044c0d1ULL, 1 },
-		{ 0x01057825f044c0d1ULL, 1 },
-		{ 0x014ca82c8044c0d1ULL, 0 },
-		{ 0x018ed02c8044c0d1ULL, 0 },
-		{ 0x01d0f82c8044c0d1ULL, 0 },
-		{ 0x0203482c8044c0d1ULL, 1 },
-		{ 0x0245782c8044c0d1ULL, 1 },
-		{ 0x028ca8332044c0d1ULL, 0 },
-		{ 0x02ced0332044c0d1ULL, 0 },
-		{ 0x0310f8332044c0d1ULL, 0 },
-		{ 0x034348332044c0d1ULL, 1 },
-		{ 0x038578332044c0d1ULL, 1 },
-		{ 0x03cca839b044c0d1ULL, 0 },
-		{ 0x040ed039b044c0d1ULL, 0 },
-		{ 0x0450f839b044c0d1ULL, 0 },
-		{ 0x04834839b044c0d1ULL, 1 },
-		{ 0x04c57839b044c0d1ULL, 1 },
-		{ 0x050ca8405044c0d1ULL, 0 },
-		{ 0x054ed0405044c0d1ULL, 0 },
-		{ 0x0590f8405044c0d1ULL, 0 },
-		{ 0x05c348405044c0d1ULL, 1 },
-		{ 0x060578405044c0d1ULL, 1 },
+	static const u64 full[VFE_BF_REGIONS] = {
+		0x000ca425f044c0d1ULL, 0x004ecc25f044c0d1ULL, 0x0090f825f044c0d1ULL,
+		0x00d32025f044c0d1ULL, 0x01154c25f044c0d1ULL, 0x014ca42c8044c0d1ULL,
+		0x018ecc2c8044c0d1ULL, 0x01d0f82c8044c0d1ULL, 0x0213202c8044c0d1ULL,
+		0x02554c2c8044c0d1ULL, 0x028ca4332044c0d1ULL, 0x02cecc332044c0d1ULL,
+		0x0310f8332044c0d1ULL, 0x035320332044c0d1ULL, 0x03954c332044c0d1ULL,
+		0x03cca439b044c0d1ULL, 0x040ecc39b044c0d1ULL, 0x0450f839b044c0d1ULL,
+		0x04932039b044c0d1ULL, 0x04d54c39b044c0d1ULL, 0x050ca4405044c0d1ULL,
+		0x054ecc405044c0d1ULL, 0x0590f8405044c0d1ULL, 0x05d320405044c0d1ULL,
+		0x06154c405044c0d1ULL,
+	}, wide[VFE_BF_REGIONS] = {
+		0x000ca41c8044c09dULL, 0x004ecc1c8044c09dULL, 0x0090f81c8044c09dULL,
+		0x00d3201c8044c09dULL, 0x01154c1c8044c09dULL, 0x014ca4217044c09dULL,
+		0x018ecc217044c09dULL, 0x01d0f8217044c09dULL, 0x021320217044c09dULL,
+		0x02554c217044c09dULL, 0x028ca4267044c09dULL, 0x02cecc267044c09dULL,
+		0x0310f8267044c09dULL, 0x035320267044c09dULL, 0x03954c267044c09dULL,
+		0x03cca42b6044c09dULL, 0x040ecc2b6044c09dULL, 0x0450f82b6044c09dULL,
+		0x0493202b6044c09dULL, 0x04d54c2b6044c09dULL, 0x050ca4306044c09dULL,
+		0x054ecc306044c09dULL, 0x0590f8306044c09dULL, 0x05d320306044c09dULL,
+		0x06154c306044c09dULL,
 	};
 	unsigned int i;
 
-	for (i = 0; i < VFE_BF_REGIONS; i++)
-		KUNIT_EXPECT_EQ(test, vfe_stats_pack_bf_roi(i),
-				stock[i].word + (stock[i].right ? 2028ULL << 41 : 0));
+	for (i = 0; i < VFE_BF_REGIONS; i++) {
+		KUNIT_EXPECT_EQ(test, vfe_stats_pack_bf_roi(i, 3468), full[i]);
+		KUNIT_EXPECT_EQ(test, vfe_stats_pack_bf_roi(i, 2604), wide[i]);
+		KUNIT_EXPECT_TRUE(test, vfe_stats_bf_window_inside(wide[i], 4624, 2604));
+	}
+}
+
+/* Windows are held against the picture of the stream, to the pixel */
+static void stats_bf_window_inside(struct kunit *test)
+{
+	KUNIT_EXPECT_TRUE(test, vfe_stats_bf_window_inside(
+			vfe_stats_pack_bf_window(24, 4348, 3258, 276, 210), 4624, 3468));
+	KUNIT_EXPECT_FALSE(test, vfe_stats_bf_window_inside(
+			vfe_stats_pack_bf_window(24, 4348, 3258, 276, 210), 4624, 2604));
+	KUNIT_EXPECT_TRUE(test, vfe_stats_bf_window_inside(
+			vfe_stats_pack_bf_window(24, 4348, 2394, 276, 210), 4624, 2604));
+	KUNIT_EXPECT_FALSE(test, vfe_stats_bf_window_inside(
+			vfe_stats_pack_bf_window(24, 4348, 2395, 276, 210), 4624, 2604));
+	KUNIT_EXPECT_FALSE(test, vfe_stats_bf_window_inside(
+			vfe_stats_pack_bf_window(24, 4350, 0, 276, 210), 4624, 2604));
 }
 
 /* The stock startup window 0 and the bounds of per-frame windows */
@@ -85,6 +93,7 @@ static struct kunit_case stats_pack_cases[] = {
 	KUNIT_CASE(stats_grid_stock),
 	KUNIT_CASE(stats_bf_roi_stock),
 	KUNIT_CASE(stats_bf_window),
+	KUNIT_CASE(stats_bf_window_inside),
 	{}
 };
 
