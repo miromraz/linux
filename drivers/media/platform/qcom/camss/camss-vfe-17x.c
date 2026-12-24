@@ -2833,7 +2833,13 @@ static void vfe_isr_wm_done(struct vfe_device *vfe, u8 wm)
 	if (output->buf[0])
 		index = 1;
 
-	output->buf[index] = vfe_buf_get_pending(output);
+	/* vfe_rdi_disable_shared() waits until the master has used its addresses */
+	if (output->state == VFE_OUTPUT_STOPPING) {
+		output->buf[index] = NULL;
+		complete(&output->reg_update);
+	} else {
+		output->buf[index] = vfe_buf_get_pending(output);
+	}
 
 	if (output->buf[index])
 		vfe_wm_update(vfe, output->wm_idx[0], output->buf[index]->addr[0], line);
@@ -2986,11 +2992,14 @@ static int vfe_pix_disable(struct vfe_line *line)
 /*
  * vfe_rdi_disable_shared - Stop an RDI line while another line streams
  *
- * The global reset of vfe_disable() would stop the other lines too. Disable
- * the write master as stock cam_vfe_bus_stop_wm() does and latch it with the
- * RDI's register update; once that is acknowledged, at the RDI's next frame
- * boundary, the master writes no more and the buffers can be returned.
- * Without the acknowledge reset after all: that stops every line, but no
+ * The global reset of vfe_disable() would stop the other lines too. The write
+ * master keeps the image addresses it has not used yet, also when disabled,
+ * and would write to them after the next start. Give it no new ones and let
+ * it fill those it has, at most two frames. Then disable it as stock
+ * cam_vfe_bus_stop_wm() does and latch it with the RDI's register update;
+ * once that is acknowledged, at the RDI's next frame boundary, the master
+ * writes no more and the buffers can be returned. If a frame or the
+ * acknowledge does not come reset after all: that stops every line, but no
  * DMA reaches a returned buffer.
  */
 static int vfe_rdi_disable_shared(struct vfe_line *line)
@@ -2998,21 +3007,33 @@ static int vfe_rdi_disable_shared(struct vfe_line *line)
 	struct vfe_device *vfe = to_vfe(line);
 	struct vfe_output *output = &line->output;
 	unsigned long flags;
+	bool filling;
 	int ret = 0;
 
 	spin_lock_irqsave(&vfe->output_lock, flags);
-	vfe_wm_stop(vfe, output->wm_idx[0]);
+	output->state = VFE_OUTPUT_STOPPING;
 	reinit_completion(&output->reg_update);
-	output->wait_reg_update = 1;
-	vfe_reg_update(vfe, line->id);
 	spin_unlock_irqrestore(&vfe->output_lock, flags);
 
-	if (!wait_for_completion_timeout(&output->reg_update,
-					 msecs_to_jiffies(VFE_RDI_STOP_TIMEOUT_MS))) {
-		dev_err(vfe->camss->dev, "VFE%u RDI%u: stop not acknowledged, resetting\n",
-			vfe->id, line->id);
-		ret = vfe_reset(vfe);
-	}
+	do {
+		spin_lock_irqsave(&vfe->output_lock, flags);
+		filling = output->buf[0];
+		if (!filling) {
+			vfe_wm_stop(vfe, output->wm_idx[0]);
+			reinit_completion(&output->reg_update);
+			output->wait_reg_update = 1;
+			vfe_reg_update(vfe, line->id);
+		}
+		spin_unlock_irqrestore(&vfe->output_lock, flags);
+
+		if (!wait_for_completion_timeout(&output->reg_update,
+						 msecs_to_jiffies(VFE_RDI_STOP_TIMEOUT_MS))) {
+			dev_err(vfe->camss->dev, "VFE%u RDI%u: stop not acknowledged, resetting\n",
+				vfe->id, line->id);
+			ret = vfe_reset(vfe);
+			break;
+		}
+	} while (filling);
 
 	spin_lock_irqsave(&vfe->output_lock, flags);
 	output->wait_reg_update = 0;
