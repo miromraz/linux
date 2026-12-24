@@ -350,6 +350,18 @@ static void venus_test_resume_fails(struct kunit *test)
 	venus_test_expect_usable(t);
 }
 
+/* A reboot right after an error: the recovery must not start the firmware */
+static void venus_test_shutdown(struct kunit *test)
+{
+	struct venus_test *t = test->priv;
+
+	venus_event_notify(&t->core, EVT_SYS_ERROR);
+	KUNIT_ASSERT_TRUE(test, delayed_work_pending(&t->core.work));
+	venus_core_shutdown(to_platform_device(t->core.dev));
+	msleep(100);
+	KUNIT_EXPECT_EQ(test, t->inits, 0);
+}
+
 static struct kunit_case venus_test_cases[] = {
 	KUNIT_CASE(venus_test_hang),
 	KUNIT_CASE(venus_test_suspend_after_error),
@@ -359,6 +371,7 @@ static struct kunit_case venus_test_cases[] = {
 	KUNIT_CASE_SLOW(venus_test_crash_always),
 	KUNIT_CASE_SLOW(venus_test_crash_always_late),
 	KUNIT_CASE(venus_test_resume_fails),
+	KUNIT_CASE(venus_test_shutdown),
 	{}
 };
 
