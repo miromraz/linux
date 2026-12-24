@@ -1804,6 +1804,28 @@ static void icp_ipe_video_addresses(struct icp_ipe_image_address *image,
 	}
 }
 
+/* The stripes of a frame whose settings are in buffers->iq. */
+static int icp_ipe_frame_stripes(const struct icp_ipe_config *config,
+				 const struct icp_ipe_frame_buffers *buffers,
+				 const struct icp_ipe_iq *iq, void *data, size_t size,
+				 struct icp_ipe_stripe_info *info)
+{
+	struct icp_ipe_config fit = *config;
+
+	if (config->video) {
+		const struct icp_ipe_video *end = config->video + config->num_video;
+
+		while (fit.video < end &&
+		       !icp_ipe_video_fits(buffers->tf_first ? &fit.video->first :
+							       &fit.video->later,
+					   buffers->iq.vaddr))
+			fit.video++;
+		if (fit.video == end)
+			return -EINVAL;
+	}
+	return icp_ipe_stripe_build(&fit, iq, data, size, buffers->tf_first, info);
+}
+
 int icp_ipe_frame_build(const struct icp_ipe_config *config,
 			const struct icp_ipe_requirements *requirements,
 			const struct icp_ipe_frame_buffers *buffers,
@@ -1821,16 +1843,12 @@ int icp_ipe_frame_build(const struct icp_ipe_config *config,
 	if (ret)
 		return ret;
 
-	ret = icp_ipe_stripe_build(config, iq, buffers->stripes.vaddr, buffers->stripes.size,
-				   buffers->tf_first, &info);
+	icp_ipe_iq_init(buffers->iq.vaddr, config, iq, buffers->tf_first);
+	ret = icp_ipe_frame_stripes(config, buffers, iq, buffers->stripes.vaddr,
+				    buffers->stripes.size, &info);
 	if (ret)
 		return ret;
 
-	icp_ipe_iq_init(buffers->iq.vaddr, config, iq, buffers->tf_first);
-	if (config->video && !icp_ipe_video_fits(buffers->tf_first ? &config->video->first :
-								     &config->video->later,
-						 buffers->iq.vaddr))
-		return -EINVAL;
 	package = buffers->package.vaddr;
 	memset(package, 0, sizeof(*package));
 	frame = &package->frame.data;
@@ -1895,21 +1913,20 @@ int icp_ipe_frame_validate(const struct icp_ipe_config *config,
 	ret = icp_ipe_frame_preflight(config, requirements, buffers, iq, &info);
 	if (ret)
 		return ret;
+	if (!icp_ipe_iq_valid(buffers->iq.vaddr, config, iq, buffers->tf_first))
+		return -EINVAL;
 	{
 		u8 *canonical = kvzalloc(info.bytes, GFP_KERNEL);
 
 		if (!canonical)
 			return -ENOMEM;
-		ret = icp_ipe_stripe_build(config, iq, canonical, info.bytes,
-					   buffers->tf_first, &info);
+		ret = icp_ipe_frame_stripes(config, buffers, iq, canonical, info.bytes, &info);
 		if (!ret && memcmp(buffers->stripes.vaddr, canonical, info.bytes))
 			ret = -EINVAL;
 		kvfree(canonical);
 	}
 	if (ret)
 		return ret;
-	if (!icp_ipe_iq_valid(buffers->iq.vaddr, config, iq, buffers->tf_first))
-		return -EINVAL;
 
 	package = buffers->package.vaddr;
 	ret = icp_ipe_arrays_validate(package->array, buffers, iq, config);
