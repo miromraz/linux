@@ -68,6 +68,13 @@
 
 #define RT5514_DSP_MAPPING			0x18000000
 
+/* GPIO5 of the RT5514P, other bits belong to other pins */
+#define RT5514P_GPIO_SEL			0x18002070
+#define RT5514P_GPIO5_SEL			BIT(8)
+#define RT5514P_GPIO_CTRL			0x18002074
+#define RT5514P_GPIO5_HIGH			BIT(21)
+#define RT5514P_GPIO5_OUT			BIT(22)
+
 /* Mailbox of the RT5514P firmware */
 #define RT5514P_DSP_FILTER_RESET		0x18001014
 #define RT5514P_DSP_WOV_TYPE			0x18002fac
@@ -297,6 +304,7 @@ struct rt5514_priv {
 	struct snd_soc_component *component;
 	struct regmap *i2c_regmap, *regmap;
 	struct clk *mclk, *dsp_calib_clk;
+	struct gpio_desc *reset;
 	int sysclk;
 	int sysclk_src;
 	int lrck;
@@ -304,6 +312,7 @@ struct rt5514_priv {
 	int pll_src;
 	int pll_in;
 	int pll_out;
+	struct mutex dsp_lock;	/* RT5514P: dsp_enabled against hw_params */
 	int dsp_enabled;
 	unsigned int pll3_cal_value;
 	bool v_p;
