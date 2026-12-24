@@ -11,6 +11,8 @@
 
 
 #if IS_ENABLED(CONFIG_QCOM_RPMH)
+extern bool rpmh_deep_sleep;
+
 int rpmh_read(const struct device *dev, struct tcs_cmd *cmd);
 
 int rpmh_write(const struct device *dev, enum rpmh_state state,
