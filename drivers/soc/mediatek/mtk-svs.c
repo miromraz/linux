@@ -2716,12 +2716,12 @@ static bool svs_mt6797_efuse_parsing(struct svs_platform *svsp,
 			continue;
 		}
 
-		if (!mon) {
+		/* Voltages measured once on a warm chip are too low on a cold one */
+		if (!mon || !svs_get_fuse_val(svsp->efuse, &dfmap[BDEV_MONEN], 1)) {
 			svsb->mode_support &= ~SVSB_MODE_MON;
+			svsb->measure_only = true;
 			continue;
 		}
-		if (!svs_get_fuse_val(svsp->efuse, &dfmap[BDEV_MONEN], 1))
-			svsb->mode_support &= ~SVSB_MODE_MON;
 
 		/* The hottest sensor of the bank */
 		if (svsb->pdata.sw_id == SVSB_SWID_CPU_BIG)
