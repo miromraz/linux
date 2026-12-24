@@ -637,9 +637,11 @@ static const struct icp_ipe_anr *icp_ipe_anr_pass(const struct icp_ipe_iq *iq, u
  * cleans the picture at the reference ports, whose columns come second. The
  * passes run from the smallest picture to the full one. Law found from the stock
  * layout code in all light conditions; it holds for every recorded striping.
+ * A zoom window that starts at line @top is read from a multiple of 8 on, and its
+ * left stripe, like that of a whole picture, has no overlap.
  */
 static int icp_ipe_stripe_radial(u8 *data, unsigned int stripes, const struct icp_ipe_iq *iq,
-				 bool merge)
+				 bool merge, u32 top)
 {
 	const unsigned int passes = get_unaligned_le32(data + ICP_IPE_STILL_HEADER_PASSES);
 	u8 *stripe = data + ICP_IPE_STILL_STRIPE_HEADER;
@@ -650,19 +652,24 @@ static int icp_ipe_stripe_radial(u8 *data, unsigned int stripes, const struct ic
 	for (k = 0; k < passes; k++) {
 		const u32 *params = icp_ipe_anr_pass(iq, passes - 1 - k)->params;
 		u8 *pass = data + 24 + 416 * k;
+		u32 line = params[7];
 
+		if (k == passes - 1)
+			line += round_down(top, 8) / 2 * params[9];
 		n = get_unaligned_le16(pass + 408);
 		total += n;
 		if (total > stripes)
 			return -EINVAL;
-		put_unaligned_le32(params[7], pass + 108);
+		put_unaligned_le32(line, pass + 108);
 		for (; n; n--, stripe += ICP_IPE_STILL_STRIPE_SIZE) {
 			u32 x = get_unaligned_le16(stripe + (merge ? 4 : 0));
 
-			x = params[5] + (x ? (x + 6) / 2 : 0) * params[6];
+			if (x && (merge || x != get_unaligned_le16(stripe + 4)))
+				x += 6;
+			x = params[5] + x / 2 * params[6];
 			put_unaligned_le32(x, stripe + 156);
 			put_unaligned_le32(x, stripe + 380);
-			put_unaligned_le32(params[7], stripe + 396);
+			put_unaligned_le32(line, stripe + 396);
 		}
 	}
 	return total == stripes ? 0 : -EINVAL;
@@ -754,7 +761,7 @@ static int icp_ipe_mf_stripe_build(const struct icp_ipe_config *config,
 						  le32_to_cpu(mf->cylpf_base),
 						  iq->anr.params[13], 30), seed);
 	}
-	return icp_ipe_stripe_radial(data, info->stripes, iq, icp_ipe_mf_merges(config));
+	return icp_ipe_stripe_radial(data, info->stripes, iq, icp_ipe_mf_merges(config), 0);
 }
 
 int icp_ipe_stripe_build(const struct icp_ipe_config *config, const struct icp_ipe_iq *iq,
@@ -812,7 +819,8 @@ int icp_ipe_stripe_build(const struct icp_ipe_config *config, const struct icp_i
 							  le32_to_cpu(video->cylpf_base),
 							  iq->anr.params[13], 30), stripe + 400);
 		}
-		return icp_ipe_stripe_radial(data, stripes, iq, false);
+		return icp_ipe_stripe_radial(data, stripes, iq, false,
+					     le32_to_cpu(video->iq[3]));
 	}
 	if (!still)
 		return icp_ipe_stripe_generate_params(data, capacity, config->width,
@@ -852,7 +860,7 @@ int icp_ipe_stripe_build(const struct icp_ipe_config *config, const struct icp_i
 						  iq->gra_enable ? iq->gra.frame_seed : 0, 28),
 				   stripe + 564);
 	}
-	return icp_ipe_stripe_radial(data, info->stripes, iq, false);
+	return icp_ipe_stripe_radial(data, info->stripes, iq, false, 0);
 }
 
 int icp_ipe_iq_validate(const struct icp_ipe_iq *iq)
