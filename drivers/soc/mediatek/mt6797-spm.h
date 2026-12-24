@@ -242,6 +242,7 @@ static inline int mt6797_spm_suspend_init(struct platform_device *pdev,
 #endif
 
 #ifdef CONFIG_MTK_MT6797_SPM_SODI
+void mt6797_spm_sodi_remove(struct platform_device *pdev);
 int mt6797_spm_sodi_init(struct mt6797_spm *spm);
 #else
 static inline int mt6797_spm_sodi_init(struct mt6797_spm *spm) { return 0; }

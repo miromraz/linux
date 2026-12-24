@@ -512,6 +512,10 @@ MODULE_DEVICE_TABLE(of, mt6797_spm_of_match);
 
 static struct platform_driver mt6797_spm_driver = {
 	.probe = mt6797_spm_probe,
+#ifdef CONFIG_MTK_MT6797_SPM_SODI
+	/* The idle program is allocated lazily, after probe devres. */
+	.remove = mt6797_spm_sodi_remove,
+#endif
 	.driver = {
 		.name = "mt6797-spm",
 		.of_match_table = mt6797_spm_of_match,

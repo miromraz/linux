@@ -574,11 +574,16 @@ module_param_cb(sodi, &sodi_param_ops, NULL, 0644);
 MODULE_PARM_DESC(sodi,
 		 "Idle state of CPU0 with its cluster off, stops the VCORE and DRAM scaling (experimental, only at runtime, default off)");
 
-static void sodi_remove(void *data)
+void mt6797_spm_sodi_remove(struct platform_device *pdev)
 {
-	struct sodi *so = data;
+	struct sodi *so;
 
 	kernel_param_lock(THIS_MODULE);
+	so = sodi;
+	if (!so || so->spm->dev != &pdev->dev) {
+		kernel_param_unlock(THIS_MODULE);
+		return;
+	}
 	sodi_disable(so);
 	sodi = NULL;
 	kernel_param_unlock(THIS_MODULE);
@@ -612,9 +617,11 @@ int mt6797_spm_sodi_init(struct mt6797_spm *spm)
 
 	so->debugfs = debugfs_create_file("mt6797-spm-sodi", 0400, NULL, so,
 					  &sodi_fops);
+	kernel_param_lock(THIS_MODULE);
 	sodi = so;
+	kernel_param_unlock(THIS_MODULE);
 
-	return devm_add_action_or_reset(dev, sodi_remove, so);
+	return 0;
 }
 
 MODULE_FIRMWARE(MT6797_SPM_FW_SODI);
