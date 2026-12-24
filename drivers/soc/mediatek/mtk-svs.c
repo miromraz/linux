@@ -3729,7 +3729,11 @@ static int svs_probe(struct platform_device *pdev)
 		return -ENOMEM;
 
 	svsp->dev = &pdev->dev;
-	svsp->banks = svsp_data->banks;
+	svsp->banks = devm_kmemdup_array(&pdev->dev, svsp_data->banks,
+					 svsp_data->bank_max, sizeof(*svsp->banks),
+					 GFP_KERNEL);
+	if (!svsp->banks)
+		return -ENOMEM;
 	svsp->regs = svsp_data->regs;
 	svsp->bank_max = svsp_data->bank_max;
 	svsp->ts_coeff = svsp_data->ts_coeff;
