@@ -124,6 +124,71 @@ static void bps_m2m_sizes(struct kunit *test)
 	}
 }
 
+/* The two jobs of a merged photo, as S_FMT chooses them: output first, then capture. */
+static void bps_m2m_merge_formats(struct kunit *test)
+{
+	struct v4l2_format *f = kunit_kzalloc(test, sizeof(*f), GFP_KERNEL);
+	struct v4l2_pix_format_mplane *pix = &f->fmt.pix_mp;
+	struct icp_bps_color color = { .colorspace = V4L2_COLORSPACE_RAW };
+	struct v4l2_frmsizeenum size = {};
+	struct v4l2_fmtdesc desc = {};
+	const struct icp_still_mode *mode;
+
+	KUNIT_ASSERT_NOT_NULL(test, f);
+	f->type = V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE;
+	pix->pixelformat = V4L2_PIX_FMT_QCOM_MF_MERGED;
+	pix->width = 640;
+	mode = icp_bps_mode(pix);
+	KUNIT_EXPECT_PTR_EQ(test, mode, &icp_bps_mode_merged);
+	icp_bps_fill_format(mode, &color, f);
+	KUNIT_EXPECT_EQ(test, pix->pixelformat, V4L2_PIX_FMT_QCOM_MF_MERGED);
+	KUNIT_EXPECT_EQ(test, pix->width, 4624);
+	KUNIT_EXPECT_EQ(test, pix->num_planes, 1);
+	KUNIT_EXPECT_EQ(test, pix->plane_fmt[0].bytesperline, 18624);
+	KUNIT_EXPECT_EQ(test, pix->plane_fmt[0].sizeimage, 32331264);
+	f->type = V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE;
+	KUNIT_EXPECT_PTR_EQ(test, icp_bps_cap_mode(mode, V4L2_PIX_FMT_QCOM_BPS_PYR_REG), mode);
+	icp_bps_fill_format(mode, &color, f);
+	KUNIT_EXPECT_EQ(test, pix->pixelformat, V4L2_PIX_FMT_QCOM_BPS_PYR);
+	KUNIT_EXPECT_EQ(test, pix->num_planes, 4);
+
+	mode = icp_bps_cap_mode(&icp_still_modes[0], V4L2_PIX_FMT_QCOM_BPS_PYR_REG);
+	KUNIT_EXPECT_PTR_EQ(test, mode, &icp_bps_mode_frame);
+	icp_bps_fill_format(mode, &color, f);
+	KUNIT_EXPECT_EQ(test, pix->pixelformat, V4L2_PIX_FMT_QCOM_BPS_PYR_REG);
+	KUNIT_ASSERT_EQ(test, pix->num_planes, 5);
+	KUNIT_EXPECT_EQ(test, pix->plane_fmt[0].sizeimage, 24054048);
+	KUNIT_EXPECT_EQ(test, pix->plane_fmt[3].sizeimage, 10752);
+	KUNIT_EXPECT_EQ(test, pix->plane_fmt[4].bytesperline, 1600);
+	KUNIT_EXPECT_EQ(test, pix->plane_fmt[4].sizeimage, 2918400);
+	f->type = V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE;
+	icp_bps_fill_format(mode, &color, f);
+	KUNIT_EXPECT_EQ(test, pix->pixelformat, V4L2_PIX_FMT_SGRBG10P);
+	/* ... and back; the other cameras have no such job. */
+	KUNIT_EXPECT_PTR_EQ(test, icp_bps_cap_mode(mode, V4L2_PIX_FMT_QCOM_BPS_PYR),
+			    &icp_still_modes[0]);
+	KUNIT_EXPECT_PTR_EQ(test, icp_bps_cap_mode(&icp_still_modes[1],
+						   V4L2_PIX_FMT_QCOM_BPS_PYR_REG),
+			    &icp_still_modes[1]);
+
+	/* libcamera looks for the format in this list. */
+	desc.type = V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE;
+	desc.index = 1;
+	KUNIT_EXPECT_EQ(test, icp_bps_enum_fmt(NULL, NULL, &desc), 0);
+	KUNIT_EXPECT_EQ(test, desc.pixelformat, V4L2_PIX_FMT_QCOM_BPS_PYR_REG);
+	desc.index = 2;
+	KUNIT_EXPECT_EQ(test, icp_bps_enum_fmt(NULL, NULL, &desc), -EINVAL);
+	size.pixel_format = V4L2_PIX_FMT_QCOM_BPS_PYR_REG;
+	KUNIT_EXPECT_EQ(test, icp_bps_enum_framesizes(NULL, NULL, &size), 0);
+	KUNIT_EXPECT_EQ(test, size.discrete.width, 4624);
+	size.index = 1;
+	KUNIT_EXPECT_EQ(test, icp_bps_enum_framesizes(NULL, NULL, &size), -EINVAL);
+	size.pixel_format = V4L2_PIX_FMT_QCOM_BPS_PYR;
+	size.index = 3;
+	KUNIT_EXPECT_EQ(test, icp_bps_enum_framesizes(NULL, NULL, &size), 0);
+	KUNIT_EXPECT_EQ(test, size.discrete.width, 2576);
+}
+
 /* The controls of libcamera a52q11 and older keep their sizes and offsets. */
 static void bps_m2m_ctrl_old_abi(struct kunit *test)
 {
@@ -246,6 +311,13 @@ static void bps_m2m_ctrl_values(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, bps_m2m_set(ctx, V4L2_CID_QCOM_ICP_BPS_DEMOSAIC, &dm),
 			-ERANGE);
 	KUNIT_EXPECT_EQ(test, bps_m2m_set(ctx, V4L2_CID_QCOM_ICP_BPS_CC, &cc), -ERANGE);
+	/* Only what stock leaves out can be switched off. */
+	KUNIT_EXPECT_EQ(test, ctx->params.off, 0);
+	KUNIT_EXPECT_EQ(test, v4l2_ctrl_s_ctrl(v4l2_ctrl_find(&ctx->ctrls,
+						V4L2_CID_QCOM_ICP_BPS_MODULES_OFF),
+					       QCOM_ICP_BPS_BLOCK_HNR | QCOM_ICP_BPS_BLOCK_WB), 0);
+	KUNIT_EXPECT_EQ(test, ctx->params.off, ICP_BPS_SET_HNR);
+	KUNIT_EXPECT_EQ(test, ctx->params.valid, ICP_BPS_SET_WB);
 	/* Bit 16 is not a block. */
 	KUNIT_EXPECT_EQ(test, v4l2_ctrl_s_ctrl(blocks, BIT(16)), 0);
 	KUNIT_EXPECT_EQ(test, ctx->params.valid, 0);
@@ -302,6 +374,7 @@ static void bps_m2m_replies(struct kunit *test)
 static struct kunit_case bps_m2m_cases[] = {
 	KUNIT_CASE(bps_m2m_formats),
 	KUNIT_CASE(bps_m2m_sizes),
+	KUNIT_CASE(bps_m2m_merge_formats),
 	KUNIT_CASE(bps_m2m_ctrl_defaults),
 	KUNIT_CASE(bps_m2m_ctrls_are_the_job),
 	KUNIT_CASE(bps_m2m_ctrl_old_abi),

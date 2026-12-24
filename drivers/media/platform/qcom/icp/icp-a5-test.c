@@ -1997,17 +1997,17 @@ static bool icp_session_test_bps_frame(struct icp_session_test_context *ctx, u32
 struct icp_bps_test {
 	struct icp_session_test_context *ctx;
 	struct icp_ipe_session *session;
-	struct icp_process_test_image image[ICP_BPS_NUM_IMAGES];
-	struct dma_buf *buf[ICP_BPS_NUM_IMAGES];
+	unsigned int num;
+	struct icp_process_test_image image[ICP_BPS_MAX_IMAGES];
+	struct dma_buf *buf[ICP_BPS_MAX_IMAGES];
 };
 
-/* A configured BPS session and five fake images; NULL: fake DMA is unavailable. */
-static struct icp_bps_test *icp_bps_test_init(struct kunit *test)
+/* A configured BPS session and its fake images; NULL: fake DMA is unavailable. */
+static struct icp_bps_test *icp_bps_test_init(struct kunit *test,
+					      const struct icp_still_mode *mode)
 {
 	struct icp_bps_test *t = kunit_kzalloc(test, sizeof(*t), GFP_KERNEL);
 	struct icp_bps_template *tmpl = kunit_kzalloc(test, sizeof(*tmpl), GFP_KERNEL);
-	/* The smallest size: buffers of the main sensor's would not show a wrong check. */
-	const struct icp_still_mode *mode = icp_still_mode_find(2576, 1932);
 	unsigned int i;
 
 	KUNIT_ASSERT_NOT_NULL(test, mode);
@@ -2016,7 +2016,8 @@ static struct icp_bps_test *icp_bps_test_init(struct kunit *test)
 	t->ctx = icp_process_test_init(test);
 	if (!t->ctx)
 		return NULL;
-	for (i = 0; i < ICP_BPS_NUM_IMAGES; i++) {
+	t->num = icp_still_num_images(mode);
+	for (i = 0; i < t->num; i++) {
 		DEFINE_DMA_BUF_EXPORT_INFO(export);
 
 		t->image[i].iova = ICP_IMAGE_IOVA + SZ_128M + i * SZ_32M;
@@ -2038,18 +2039,18 @@ static void icp_bps_test_close(struct icp_bps_test *t)
 {
 	unsigned int i;
 
-	for (i = 0; i < ICP_BPS_NUM_IMAGES; i++)
+	for (i = 0; i < t->num; i++)
 		dma_buf_put(t->buf[i]);
 	flush_delayed_fput();
 }
 
-static void icp_bps_roundtrip(struct kunit *test)
+static void icp_bps_roundtrip_mode(struct kunit *test, const struct icp_still_mode *mode)
 {
-	struct icp_bps_test *t = icp_bps_test_init(test);
+	struct icp_bps_test *t = icp_bps_test_init(test, mode);
 	struct icp_bps_params *p = kunit_kzalloc(test, sizeof(*p), GFP_KERNEL);
 	struct icp_ipe_process_status status = {};
 	struct icp_session_test_context *ctx;
-	struct dma_buf *twice[ICP_BPS_NUM_IMAGES];
+	struct dma_buf *twice[ICP_BPS_MAX_IMAGES];
 	struct icp_ipe_requirements requirements;
 	unsigned int i;
 
@@ -2064,7 +2065,10 @@ static void icp_bps_roundtrip(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, icp_ipe_session_process(t->session, t->buf[0], t->buf[1],
 						      1, &status), -EINVAL);
 	memcpy(twice, t->buf, sizeof(twice));
-	twice[1] = twice[0];
+	twice[t->num - 1] = twice[0];
+	KUNIT_EXPECT_EQ(test, icp_bps_session_process(t->session, twice, p, 1, &status),
+			-EINVAL);
+	twice[t->num - 1] = NULL;
 	KUNIT_EXPECT_EQ(test, icp_bps_session_process(t->session, twice, p, 1, &status),
 			-EINVAL);
 	for (i = 0; i < 2; i++) {
@@ -2075,9 +2079,9 @@ static void icp_bps_roundtrip(struct kunit *test)
 		KUNIT_EXPECT_FALSE(test, status.dma_uncertain);
 	}
 	KUNIT_EXPECT_EQ(test, ctx->frames, 2);
-	KUNIT_EXPECT_EQ(test, ctx->maps, 4 + 2 * ICP_BPS_NUM_IMAGES);
-	KUNIT_EXPECT_EQ(test, ctx->unmaps, 2 * ICP_BPS_NUM_IMAGES);
-	for (i = 0; i < ICP_BPS_NUM_IMAGES; i++) {
+	KUNIT_EXPECT_EQ(test, ctx->maps, 4 + 2 * t->num);
+	KUNIT_EXPECT_EQ(test, ctx->unmaps, 2 * t->num);
+	for (i = 0; i < t->num; i++) {
 		KUNIT_EXPECT_EQ(test, t->image[i].mapped, 2);
 		KUNIT_EXPECT_EQ(test, t->image[i].unmapped, 2);
 	}
@@ -2087,15 +2091,26 @@ static void icp_bps_roundtrip(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, ctx->releases, 1);
 	KUNIT_EXPECT_TRUE(test, list_empty(&ctx->icp.sessions));
 	icp_bps_test_close(t);
-	for (i = 0; i < ICP_BPS_NUM_IMAGES; i++)
+	for (i = 0; i < t->num; i++)
 		KUNIT_EXPECT_EQ(test, t->image[i].released, 1);
 	KUNIT_EXPECT_EQ(test, ctx->responder_error, 0);
+}
+
+/* The smallest size: buffers of the main sensor's would not show a wrong check. */
+static void icp_bps_roundtrip(struct kunit *test)
+{
+	icp_bps_roundtrip_mode(test, icp_still_mode_find(2576, 1932));
+}
+
+static void icp_bps_roundtrip_frame(struct kunit *test)
+{
+	icp_bps_roundtrip_mode(test, &icp_bps_mode_frame);
 }
 
 static void icp_bps_failure_retains(struct kunit *test, enum icp_session_test_failure failure,
 				    int expected)
 {
-	struct icp_bps_test *t = icp_bps_test_init(test);
+	struct icp_bps_test *t = icp_bps_test_init(test, icp_still_mode_find(2576, 1932));
 	struct icp_bps_params *p = kunit_kzalloc(test, sizeof(*p), GFP_KERNEL);
 	struct icp_ipe_process_status status = {};
 	struct icp_session_test_context *ctx;
@@ -2117,7 +2132,7 @@ static void icp_bps_failure_retains(struct kunit *test, enum icp_session_test_fa
 	mutex_lock(&ctx->icp.session_lock);
 	KUNIT_EXPECT_EQ(test, icp_retire_sessions(&ctx->icp), -EBUSY);
 	KUNIT_EXPECT_EQ(test, ctx->work_frees, 0);
-	for (i = 0; i < ICP_BPS_NUM_IMAGES; i++)
+	for (i = 0; i < t->num; i++)
 		KUNIT_EXPECT_EQ(test, t->image[i].released, 0);
 	/* Test-only independent engine STOP; no DMA or AXI was emulated. */
 	t->session->frame_submitted = false;
@@ -2125,7 +2140,7 @@ static void icp_bps_failure_retains(struct kunit *test, enum icp_session_test_fa
 	mutex_unlock(&ctx->icp.session_lock);
 	flush_delayed_fput();
 	KUNIT_EXPECT_EQ(test, ctx->work_frees, 3);
-	for (i = 0; i < ICP_BPS_NUM_IMAGES; i++)
+	for (i = 0; i < t->num; i++)
 		KUNIT_EXPECT_EQ(test, t->image[i].released, 1);
 	KUNIT_EXPECT_TRUE(test, list_empty(&ctx->icp.sessions));
 	KUNIT_EXPECT_EQ(test, ctx->responder_error, 0);
@@ -2320,7 +2335,7 @@ static void icp_recover_bps_watchdog(struct kunit *test)
 	unsigned int i;
 
 	KUNIT_ASSERT_NOT_NULL(test, p);
-	b = icp_bps_test_init(test);
+	b = icp_bps_test_init(test, icp_still_mode_find(2576, 1932));
 	if (!b)
 		return;
 	ctx = b->ctx;
@@ -2486,6 +2501,7 @@ static struct kunit_case icp_dispatch_cases[] = {
 	KUNIT_CASE(icp_process_nested_error_quarantines),
 	KUNIT_CASE(icp_process_timeout_quarantines),
 	KUNIT_CASE(icp_bps_roundtrip),
+	KUNIT_CASE(icp_bps_roundtrip_frame),
 	KUNIT_CASE(icp_bps_nested_error_quarantines),
 	KUNIT_CASE(icp_bps_timeout_quarantines),
 	KUNIT_CASE(icp_process_full_ring_does_not_publish_frame),

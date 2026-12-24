@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /*
  * BPS memory-to-memory video device: one RAW10 frame in the picture size of one
- * of the sensors in, linear NV12 plus the DS4/DS16/DS64 pyramid planes out. The
- * formats and controls are described in <linux/qcom-icp-bps.h>.
+ * of the sensors in, linear NV12 plus the DS4/DS16/DS64 pyramid planes out; also
+ * the two BPS jobs of a photo merged from several frames. The formats and controls
+ * are described in <linux/qcom-icp-bps.h>.
  */
 
 #include <linux/dma-buf.h>
@@ -24,7 +25,7 @@
 #include "icp-bps.h"
 
 #define ICP_BPS_M2M_NAME	"qcom-icp-bps"
-#define ICP_BPS_CAP_PLANES	(ICP_BPS_NUM_IMAGES - 1)
+#define ICP_BPS_CAP_PLANES	(ICP_BPS_MAX_IMAGES - 1)
 
 /* The uAPI structs are the job builder's. */
 static_assert(sizeof(struct qcom_icp_bps_wb) == sizeof(struct icp_bps_wb));
@@ -124,23 +125,43 @@ static struct icp_bps_ctx *icp_bps_file2ctx(struct file *file)
 	return container_of(file_to_v4l2_fh(file), struct icp_bps_ctx, fh);
 }
 
-static u32 icp_bps_raw_format(const struct icp_still_mode *mode)
+static u32 icp_bps_format(const struct icp_still_mode *mode, enum v4l2_buf_type type)
 {
+	if (!V4L2_TYPE_IS_OUTPUT(type))
+		return icp_still_num_images(mode) > ICP_STILL_REG ? V4L2_PIX_FMT_QCOM_BPS_PYR_REG :
+								    V4L2_PIX_FMT_QCOM_BPS_PYR;
+	if (mode->merged)
+		return V4L2_PIX_FMT_QCOM_MF_MERGED;
 	return mode->rggb ? V4L2_PIX_FMT_SRGGB10P : V4L2_PIX_FMT_SGRBG10P;
 }
 
-/* The nearest size in this colour order; any other pixel format counts as GRBG. */
+/*
+ * The output format sets the job to the photo with the nearest size in this
+ * colour order; any other pixel format but that of a merged picture counts as
+ * GRBG.
+ */
 static const struct icp_still_mode *icp_bps_mode(const struct v4l2_pix_format_mplane *pix)
 {
 	const bool rggb = pix->pixelformat == V4L2_PIX_FMT_SRGGB10P;
 
+	if (pix->pixelformat == V4L2_PIX_FMT_QCOM_MF_MERGED)
+		return &icp_bps_mode_merged;
 	return icp_still_mode_nearest(pix->width, pix->height, !rggb, rggb);
 }
 
-/* The first image and the number of images of a queue. */
-static unsigned int icp_bps_images(enum v4l2_buf_type type, unsigned int *num)
+/* The capture format can then turn the main camera's photo into a frame to be merged. */
+static const struct icp_still_mode *icp_bps_cap_mode(const struct icp_still_mode *mode, u32 format)
 {
-	*num = V4L2_TYPE_IS_OUTPUT(type) ? 1 : ICP_BPS_CAP_PLANES;
+	if (mode != &icp_still_modes[0] && mode != &icp_bps_mode_frame)
+		return mode;
+	return format == V4L2_PIX_FMT_QCOM_BPS_PYR_REG ? &icp_bps_mode_frame : &icp_still_modes[0];
+}
+
+/* The first image and the number of images of a queue. */
+static unsigned int icp_bps_images(const struct icp_still_mode *mode, enum v4l2_buf_type type,
+				   unsigned int *num)
+{
+	*num = V4L2_TYPE_IS_OUTPUT(type) ? 1 : icp_still_num_images(mode) - 1;
 	return V4L2_TYPE_IS_OUTPUT(type) ? ICP_STILL_RAW : ICP_STILL_NV12;
 }
 
@@ -149,13 +170,12 @@ static void icp_bps_fill_format(const struct icp_still_mode *mode,
 				const struct icp_bps_color *color, struct v4l2_format *f)
 {
 	struct v4l2_pix_format_mplane *pix = &f->fmt.pix_mp;
-	unsigned int i, num, first = icp_bps_images(f->type, &num);
+	unsigned int i, num, first = icp_bps_images(mode, f->type, &num);
 
 	memset(pix, 0, sizeof(*pix));
 	pix->width = mode->image[ICP_STILL_RAW].width;
 	pix->height = mode->image[ICP_STILL_RAW].height;
-	pix->pixelformat = first == ICP_STILL_RAW ? icp_bps_raw_format(mode) :
-						    V4L2_PIX_FMT_QCOM_BPS_PYR;
+	pix->pixelformat = icp_bps_format(mode, f->type);
 	pix->field = V4L2_FIELD_NONE;
 	pix->colorspace = color->colorspace;
 	pix->ycbcr_enc = color->ycbcr_enc;
@@ -179,29 +199,40 @@ static int icp_bps_querycap(struct file *file, void *priv, struct v4l2_capabilit
 
 static int icp_bps_enum_fmt(struct file *file, void *priv, struct v4l2_fmtdesc *f)
 {
-	if (f->index > (V4L2_TYPE_IS_OUTPUT(f->type) ? 1 : 0))
+	/* The core has no name for a private fourcc. */
+	static const struct fmt {
+		u32 format;
+		const char *name;
+	} out[] = {
+		{ V4L2_PIX_FMT_SGRBG10P }, { V4L2_PIX_FMT_SRGGB10P },
+		{ V4L2_PIX_FMT_QCOM_MF_MERGED, "QCOM merged picture" },
+	}, cap[] = {
+		{ V4L2_PIX_FMT_QCOM_BPS_PYR, "QCOM BPS NV12+PD10 pyramid" },
+		{ V4L2_PIX_FMT_QCOM_BPS_PYR_REG, "QCOM BPS pyramid+registration" },
+	};
+	const struct fmt *fmt = V4L2_TYPE_IS_OUTPUT(f->type) ? out : cap;
+
+	if (f->index >= (V4L2_TYPE_IS_OUTPUT(f->type) ? ARRAY_SIZE(out) : ARRAY_SIZE(cap)))
 		return -EINVAL;
-	if (V4L2_TYPE_IS_OUTPUT(f->type)) {
-		f->pixelformat = f->index ? V4L2_PIX_FMT_SRGGB10P : V4L2_PIX_FMT_SGRBG10P;
-	} else {
-		f->pixelformat = V4L2_PIX_FMT_QCOM_BPS_PYR;
-		/* The core has no name for a private fourcc. */
-		strscpy(f->description, "QCOM BPS NV12+PD10 pyramid",
-			sizeof(f->description));
-	}
+	f->pixelformat = fmt[f->index].format;
+	if (fmt[f->index].name)
+		strscpy(f->description, fmt[f->index].name, sizeof(f->description));
 	return 0;
 }
 
 static int icp_bps_enum_framesizes(struct file *file, void *priv,
 				   struct v4l2_frmsizeenum *fsize)
 {
+	const u32 format = fsize->pixel_format;
+	const bool main_only = format == V4L2_PIX_FMT_QCOM_BPS_PYR_REG ||
+			       format == V4L2_PIX_FMT_QCOM_MF_MERGED;
 	unsigned int i, index = fsize->index;
 
-	for (i = 0; i < ICP_STILL_NUM_MODES; i++) {
+	for (i = 0; i < (main_only ? 1 : ICP_STILL_NUM_MODES); i++) {
 		const struct icp_still_mode *mode = &icp_still_modes[i];
 
-		if ((fsize->pixel_format != V4L2_PIX_FMT_QCOM_BPS_PYR &&
-		     fsize->pixel_format != icp_bps_raw_format(mode)) || index--)
+		if ((!main_only && format != V4L2_PIX_FMT_QCOM_BPS_PYR &&
+		     format != icp_bps_format(mode, V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE)) || index--)
 			continue;
 		fsize->type = V4L2_FRMSIZE_TYPE_DISCRETE;
 		fsize->discrete.width = mode->image[ICP_STILL_RAW].width;
@@ -211,12 +242,19 @@ static int icp_bps_enum_framesizes(struct file *file, void *priv,
 	return -EINVAL;
 }
 
-/* g_fmt and try_fmt of both queues, s_fmt of the capture queue. */
 static int icp_bps_g_fmt(struct file *file, void *priv, struct v4l2_format *f)
 {
 	struct icp_bps_ctx *ctx = icp_bps_file2ctx(file);
 
 	icp_bps_fill_format(ctx->mode, &ctx->color, f);
+	return 0;
+}
+
+static int icp_bps_try_fmt_cap(struct file *file, void *priv, struct v4l2_format *f)
+{
+	struct icp_bps_ctx *ctx = icp_bps_file2ctx(file);
+
+	icp_bps_fill_format(icp_bps_cap_mode(ctx->mode, f->fmt.pix_mp.pixelformat), &ctx->color, f);
 	return 0;
 }
 
@@ -244,12 +282,23 @@ static int icp_bps_try_fmt_out(struct file *file, void *priv, struct v4l2_format
 	return 0;
 }
 
+/* Only while the capture queue has no buffers, so that no session reads the template. */
+static void icp_bps_set_mode(struct icp_bps_ctx *ctx, const struct icp_still_mode *mode)
+{
+	if (ctx->mode == mode)
+		return;
+	kfree(ctx->tmpl);
+	ctx->tmpl = NULL;
+	ctx->mode = mode;
+}
+
 static int icp_bps_s_fmt_cap(struct file *file, void *priv, struct v4l2_format *f)
 {
 	struct icp_bps_ctx *ctx = icp_bps_file2ctx(file);
 
 	if (vb2_is_busy(v4l2_m2m_get_vq(ctx->fh.m2m_ctx, f->type)))
 		return -EBUSY;
+	icp_bps_set_mode(ctx, icp_bps_cap_mode(ctx->mode, f->fmt.pix_mp.pixelformat));
 	return icp_bps_g_fmt(file, priv, f);
 }
 
@@ -263,12 +312,7 @@ static int icp_bps_s_fmt_out(struct file *file, void *priv, struct v4l2_format *
 					V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE)))
 		return -EBUSY;
 	icp_bps_try_fmt_out(file, priv, f);
-	if (ctx->mode != mode) {
-		/* Neither queue has buffers, so no session reads the template. */
-		kfree(ctx->tmpl);
-		ctx->tmpl = NULL;
-		ctx->mode = mode;
-	}
+	icp_bps_set_mode(ctx, mode);
 	ctx->color.colorspace = f->fmt.pix_mp.colorspace;
 	ctx->color.ycbcr_enc = f->fmt.pix_mp.ycbcr_enc;
 	ctx->color.quantization = f->fmt.pix_mp.quantization;
@@ -281,7 +325,7 @@ static const struct v4l2_ioctl_ops icp_bps_ioctl_ops = {
 	.vidioc_enum_framesizes		= icp_bps_enum_framesizes,
 	.vidioc_enum_fmt_vid_cap	= icp_bps_enum_fmt,
 	.vidioc_g_fmt_vid_cap_mplane	= icp_bps_g_fmt,
-	.vidioc_try_fmt_vid_cap_mplane	= icp_bps_g_fmt,
+	.vidioc_try_fmt_vid_cap_mplane	= icp_bps_try_fmt_cap,
 	.vidioc_s_fmt_vid_cap_mplane	= icp_bps_s_fmt_cap,
 	.vidioc_enum_fmt_vid_out	= icp_bps_enum_fmt,
 	.vidioc_g_fmt_vid_out_mplane	= icp_bps_g_fmt,
@@ -338,7 +382,7 @@ static void icp_bps_work(struct work_struct *work)
 	struct icp_bps_ctx *ctx = v4l2_m2m_get_curr_priv(m2m->m2m_dev);
 	enum vb2_buffer_state state = VB2_BUF_STATE_ERROR;
 	struct icp_ipe_process_status status = {};
-	struct dma_buf *images[ICP_BPS_NUM_IMAGES];
+	struct dma_buf *images[ICP_BPS_MAX_IMAGES] = {};
 	struct vb2_v4l2_buffer *src, *dst;
 	unsigned int i;
 	int ret = 0;
@@ -357,7 +401,7 @@ static void icp_bps_work(struct work_struct *work)
 						     &ctx->session);
 	}
 	images[0] = icp_bps_dmabuf(&src->vb2_buf, 0);
-	for (i = 0; i < ICP_BPS_CAP_PLANES; i++)
+	for (i = 0; i < dst->vb2_buf.num_planes; i++)
 		images[1 + i] = icp_bps_dmabuf(&dst->vb2_buf, i);
 	if (!ret)
 		ret = icp_bps_session_process(ctx->session, images, &ctx->job_params,
@@ -375,7 +419,7 @@ static void icp_bps_work(struct work_struct *work)
 	v4l2_m2m_buf_copy_metadata(src, dst);
 	src->sequence = ctx->sequence;
 	dst->sequence = ctx->sequence++;
-	for (i = 0; i < ICP_BPS_CAP_PLANES; i++)
+	for (i = 0; i < dst->vb2_buf.num_planes; i++)
 		vb2_set_plane_payload(&dst->vb2_buf, i,
 				      icp_still_size(ctx->mode, ICP_STILL_NV12 + i));
 	/* The session keeps buffers of an uncertain frame; nothing more runs here. */
@@ -403,7 +447,7 @@ static int icp_bps_queue_setup(struct vb2_queue *vq, unsigned int *nbuffers,
 			       struct device *alloc_devs[])
 {
 	struct icp_bps_ctx *ctx = vb2_get_drv_priv(vq);
-	unsigned int i, num, first = icp_bps_images(vq->type, &num);
+	unsigned int i, num, first = icp_bps_images(ctx->mode, vq->type, &num);
 
 	if (*nplanes) {
 		if (*nplanes != num)
@@ -466,7 +510,7 @@ static int icp_bps_buf_out_validate(struct vb2_buffer *vb)
 static int icp_bps_buf_prepare(struct vb2_buffer *vb)
 {
 	struct icp_bps_ctx *ctx = vb2_get_drv_priv(vb->vb2_queue);
-	unsigned int i, num, first = icp_bps_images(vb->vb2_queue->type, &num);
+	unsigned int i, num, first = icp_bps_images(ctx->mode, vb->vb2_queue->type, &num);
 
 	/* The engine addresses every plane from the start of its buffer. */
 	for (i = 0; i < vb->num_planes; i++)
@@ -565,7 +609,7 @@ static int icp_bps_try_ctrl(struct v4l2_ctrl *ctrl)
 	struct icp_bps_params *params;
 	int ret;
 
-	if (!c)		/* BLOCKS */
+	if (!c)		/* BLOCKS, MODULES_OFF */
 		return 0;
 	params = kzalloc_obj(*params);
 	if (!params)
@@ -584,6 +628,8 @@ static int icp_bps_s_ctrl(struct v4l2_ctrl *ctrl)
 
 	if (c)
 		memcpy((u8 *)&ctx->params + c->offset, ctrl->p_new.p, c->size);
+	else if (ctrl->id == V4L2_CID_QCOM_ICP_BPS_MODULES_OFF)
+		ctx->params.off = ctrl->val;
 	else
 		ctx->params.valid = ctrl->val;
 	return 0;
@@ -604,13 +650,18 @@ static int icp_bps_setup_ctrls(struct icp_bps_ctx *ctx)
 		.ops = &icp_bps_ctrl_ops, .id = V4L2_CID_QCOM_ICP_BPS_BLOCKS,
 		.name = "BPS Blocks From Controls", .type = V4L2_CTRL_TYPE_BITMASK,
 		.max = ICP_BPS_SET_ALL,
+	}, off = {
+		.ops = &icp_bps_ctrl_ops, .id = V4L2_CID_QCOM_ICP_BPS_MODULES_OFF,
+		.name = "BPS Modules Off", .type = V4L2_CTRL_TYPE_BITMASK,
+		.max = ICP_BPS_OFF_ALL,
 	};
 	struct v4l2_ctrl_handler *hdl = &ctx->ctrls;
 	unsigned int i;
 	int ret;
 
-	v4l2_ctrl_handler_init(hdl, 1 + ARRAY_SIZE(icp_bps_ctrls));
+	v4l2_ctrl_handler_init(hdl, 2 + ARRAY_SIZE(icp_bps_ctrls));
 	v4l2_ctrl_new_custom(hdl, &blocks, NULL);
+	v4l2_ctrl_new_custom(hdl, &off, NULL);
 	for (i = 0; i < ARRAY_SIZE(icp_bps_ctrls); i++) {
 		const struct v4l2_ctrl_config cfg = {
 			.ops = &icp_bps_ctrl_ops, .id = icp_bps_ctrls[i].id,
@@ -760,6 +811,8 @@ MODULE_FIRMWARE("qcom/sm7125/a52q-bps-still.bin");
 MODULE_FIRMWARE("qcom/sm7125/a52q-bps-still-4000x3000.bin");
 MODULE_FIRMWARE("qcom/sm7125/a52q-bps-still-3264x2448.bin");
 MODULE_FIRMWARE("qcom/sm7125/a52q-bps-still-2576x1932.bin");
+MODULE_FIRMWARE("qcom/sm7125/a52q-bps-mfnr.bin");
+MODULE_FIRMWARE("qcom/sm7125/a52q-bps-merged.bin");
 
 #if IS_ENABLED(CONFIG_VIDEO_QCOM_ICP_KUNIT_TEST)
 #include "icp-bps-m2m-test.c"
