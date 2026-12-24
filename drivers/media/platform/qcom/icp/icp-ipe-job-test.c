@@ -710,9 +710,9 @@ static void icp_ipe_job_still_ownership(struct kunit *test)
  */
 static void icp_ipe_job_video_chain(struct kunit *test)
 {
-	static const size_t bytes[] = {
-		1440 * 1080 * 3 / 2, 1536 * 1088 * 3 / 2, ICP_IPE_VIDEO_DS4_SIZE,
-		ICP_IPE_VIDEO_DS16_SIZE,
+	const struct icp_ipe_video_layout layout = icp_ipe_video_layout(1440, 1080);
+	const size_t bytes[] = {
+		1440 * 1080 * 3 / 2, 1440 * 1080 * 3 / 2, layout.ds[0].size, layout.ds[1].size,
 	};
 	const struct icp_ipe_requirements requirements = { PAGE_SIZE, PAGE_SIZE };
 	struct icp_ipe_ccm_dma_test state = { .next = ICP_IPE_IMAGE_IOVA + SZ_256M };
@@ -733,6 +733,10 @@ static void icp_ipe_job_video_chain(struct kunit *test)
 	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, dev);
 	video->magic = cpu_to_le32(ICP_IPE_VIDEO_MAGIC);
 	video->cylpf_base = cpu_to_le32(1);
+	video->width = cpu_to_le32(1440);
+	video->height = cpu_to_le32(1080);
+	video->first.count = cpu_to_le32(9);
+	video->later.count = cpu_to_le32(9);
 	config.video = video;
 	iq->video = true;
 	iq->cst_enable = true;
@@ -749,7 +753,7 @@ static void icp_ipe_job_video_chain(struct kunit *test)
 		iq->anr_dc[i].params[0] = 1;
 		iq->tf_dc[i].params[0] = 1;
 		refs[i].iova = ICP_IPE_IMAGE_IOVA + SZ_512M + i * SZ_8M;
-		refs[i].size = PAGE_ALIGN(ICP_IPE_VIDEO_REF_SIZE);
+		refs[i].size = PAGE_ALIGN(layout.size);
 	}
 	for (i = 0; i < ARRAY_SIZE(image); i++) {
 		image[i] = icp_ipe_job_test_export_size(test, PAGE_ALIGN(bytes[i]));
@@ -789,14 +793,26 @@ static void icp_ipe_job_video_chain(struct kunit *test)
 		set = &package->frame.data.frame_set[0];
 		in = le32_to_cpu(set->image[ICP_IPE_INPUT_FULL_REF].plane[0]);
 		out = le32_to_cpu(set->image[ICP_IPE_OUTPUT_FULL_REF].plane[0]);
-		KUNIT_EXPECT_EQ(test, out, refs[write].iova + ICP_IPE_VIDEO_REF_Y);
+		KUNIT_EXPECT_EQ(test, out, refs[write].iova + layout.y);
 		KUNIT_EXPECT_EQ(test, in, frame ? written : out);
 		KUNIT_EXPECT_EQ(test,
 				le32_to_cpu(set->image[ICP_IPE_INPUT_FULL_REF + 2].plane[0]) -
-				in, ICP_IPE_VIDEO_REF_DS16 - ICP_IPE_VIDEO_REF_Y);
+				in, layout.ref_ds[1] - layout.y);
 		written = out;
 		icp_ipe_job_release(job);
 		job = NULL;
+		/* A template of another size, or made for other settings. */
+		video->width = cpu_to_le32(1920);
+		KUNIT_EXPECT_EQ(test, icp_ipe_job_prepare_cached(dev, &config, &requirements,
+				iq, image[0]->caller, image[1]->caller, NULL, &refs[write], ds,
+				NULL, 0, NULL, frame + 1, 0, &job), -EINVAL);
+		video->width = cpu_to_le32(1440);
+		video->first.word[3].index =
+			cpu_to_le32(offsetof(struct icp_ipe_iq_settings, ltm) / 4);
+		KUNIT_EXPECT_EQ(test, icp_ipe_job_prepare_cached(dev, &config, &requirements,
+				iq, image[0]->caller, image[1]->caller, NULL, &refs[write], ds,
+				NULL, 0, NULL, frame + 1, 0, &job), -EINVAL);
+		video->first.word[3].index = 0;
 		icp_ipe_tf_history_complete(&history);
 	}
 	KUNIT_EXPECT_EQ(test, state.allocations, state.frees);
