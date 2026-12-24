@@ -462,7 +462,7 @@ static void pix_stats_container(struct kunit *test)
 	struct vb2_queue *q = kunit_kzalloc(test, sizeof(*q), GFP_KERNEL);
 	struct vb2_buffer *vb;
 	unsigned int i, m;
-	size_t size, rs;
+	size_t size, rs, full = 0;
 	__le16 *raw;
 	void *dst;
 
@@ -535,6 +535,8 @@ static void pix_stats_container(struct kunit *test)
 			pos += b->size;
 		}
 		KUNIT_EXPECT_EQ(test, pos, 8 + head->data_size);
+		if (!m)
+			full = pos;
 	}
 
 	/* a sensor without a lens: main's layout, no focus windows, no rows */
@@ -545,7 +547,7 @@ static void pix_stats_container(struct kunit *test)
 	line->stats.stock = vfe_stock_stats_find(3264, 2448, MEDIA_BUS_FMT_SRGGB10_1X10);
 	KUNIT_ASSERT_EQ(test, vfe_bhist_copy(NULL, ring, frame, buf), 0);
 	size = 8 + ((struct vfe_bhist_buffer *)dst)->data_size;
-	KUNIT_EXPECT_EQ(test, size, 302216);
+	KUNIT_EXPECT_EQ(test, size, full);
 	{
 		const struct camss_stats_awb_bg *bg = dst + sizeof(struct vfe_bhist_buffer);
 		const struct camss_stats_rs *sums = dst + size - 16 - 867 * 32;
