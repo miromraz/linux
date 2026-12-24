@@ -246,6 +246,9 @@ static irqreturn_t rt5514_spi_irq(int irq, void *data)
 {
 	struct rt5514_dsp *rt5514_dsp = data;
 
+	/* Do not fall asleep over the hotword. The wake-up is armed late. */
+	pm_wakeup_hard_event(rt5514_dsp->dev);
+
 	/* Without a reader leave the flag set, hw_params() looks at it. */
 	if (!rt5514_dsp->data->flag ||
 	    (rt5514_dsp->substream && rt5514_spi_triggered(rt5514_dsp)))
