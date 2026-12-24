@@ -117,6 +117,7 @@ struct jenc_context {
 	struct qcom_jenc_header	hdr_cache;
 
 	struct work_struct finish_work;
+	struct delayed_work job_timeout;
 };
 
 #endif
