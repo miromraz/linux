@@ -21,6 +21,9 @@
 #include "qcom_jenc_v420.h"
 #include "qcom_jenc_v4l2.h"
 
+/* The largest pictures take less than a tenth of this */
+#define JPEG_JOB_TIMEOUT_MS	1000
+
 /* JPEG hardware constraints */
 #define QCOM_JPEG_HW_MAX_WIDTH	8192
 #define QCOM_JPEG_HW_MAX_HEIGHT	8192
@@ -436,6 +439,8 @@ static void jpeg_finish_work(struct work_struct *work)
 {
 	struct jenc_context *ctx = container_of(work, struct jenc_context, finish_work);
 
+	/* before the next job of this context can start it again */
+	cancel_delayed_work_sync(&ctx->job_timeout);
 	v4l2_m2m_job_finish(ctx->jenc->m2m_dev, ctx->fh.m2m_ctx);
 }
 
@@ -756,6 +761,8 @@ static void mop_jpeg_m2m_job_run(void *priv)
 
 	v4l2_m2m_buf_copy_metadata(src_vb, dst_vb);
 
+	schedule_delayed_work(&ectx->job_timeout, msecs_to_jiffies(JPEG_JOB_TIMEOUT_MS));
+
 	mutex_unlock(&jenc->dev_mutex);
 	return;
 
@@ -782,6 +789,16 @@ static void mop_jpeg_m2m_job_abort(void *priv)
 
 	if (running)
 		jpeg_v4l2_process_cb(ectx, VB2_BUF_STATE_ERROR, 0);
+}
+
+/* Without it a job that lost its interrupt holds up a system suspend forever */
+static void jpeg_job_timeout(struct work_struct *work)
+{
+	struct jenc_context *ctx = container_of(to_delayed_work(work), struct jenc_context,
+						job_timeout);
+
+	dev_err(ctx->dev, "job timed out\n");
+	mop_jpeg_m2m_job_abort(ctx);
 }
 
 static const struct v4l2_m2m_ops qcom_jpeg_v4l2_m2m_ops = {
@@ -1026,6 +1043,7 @@ static int fop_jpeg_file_open(struct file *file)
 	mutex_init(&ectx->quality_mutex);
 
 	INIT_WORK(&ectx->finish_work, jpeg_finish_work);
+	INIT_DELAYED_WORK(&ectx->job_timeout, jpeg_job_timeout);
 
 	rc = jpeg_v4l2_set_defaults(ectx);
 	if (rc)
