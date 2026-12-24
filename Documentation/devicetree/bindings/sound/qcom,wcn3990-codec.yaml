@@ -1,0 +1,59 @@
+# SPDX-License-Identifier: GPL-2.0-only OR BSD-2-Clause
+%YAML 1.2
+---
+$id: http://devicetree.org/schemas/sound/qcom,wcn3990-codec.yaml#
+$schema: http://devicetree.org/meta-schemas/core.yaml#
+
+title: Voice of the Qualcomm WCN3990 Bluetooth controller over SLIMbus
+
+maintainers:
+  - Srinivas Kandagatla <srini@kernel.org>
+
+description:
+  The WCN3990 carries the audio of Bluetooth voice links (SCO) over SLIMbus. It
+  is on the bus only while Bluetooth is powered. Two devices of the chip take
+  part, the one with the audio ports and an interface device with the registers
+  of these ports.
+
+allOf:
+  - $ref: dai-common.yaml#
+
+properties:
+  compatible:
+    const: slim217,220
+
+  reg:
+    maxItems: 1
+
+  slim-ifc-dev:
+    description: SLIMbus interface device
+    $ref: /schemas/types.yaml#/definitions/phandle
+
+  "#sound-dai-cells":
+    description: 0 is playback to the remote side, 1 is capture from it
+    const: 1
+
+required:
+  - compatible
+  - reg
+
+unevaluatedProperties: false
+
+examples:
+  - |
+    slim {
+        #address-cells = <2>;
+        #size-cells = <0>;
+
+        wcn3990_ifd: ifd@0,0 {
+            compatible = "slim217,220";
+            reg = <0 0>;
+        };
+
+        codec@1,0 {
+            compatible = "slim217,220";
+            reg = <1 0>;
+            slim-ifc-dev = <&wcn3990_ifd>;
+            #sound-dai-cells = <1>;
+        };
+    };
