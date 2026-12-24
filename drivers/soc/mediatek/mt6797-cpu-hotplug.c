@@ -305,6 +305,56 @@ static struct platform_driver a72_power_driver = {
 	},
 };
 
+#ifdef CONFIG_SUSPEND
+static bool s2idle_hotplug;
+module_param(s2idle_hotplug, bool, 0644);
+MODULE_PARM_DESC(s2idle_hotplug,
+		 "Only CPU0 stays online in suspend-to-idle (experimental, default off)");
+
+static bool s2idle_frozen;
+
+/*
+ * Runs before the devices suspend: the last Cortex-A72 can only go offline
+ * while the I2C bus of its regulator still works. The PM core calls .end in any
+ * case, also when this fails.
+ */
+static int mt6797_s2idle_begin(void)
+{
+	unsigned int cpu;
+
+	if (!s2idle_hotplug)
+		return 0;
+	if (!mt6797_cpus_can_power_off())
+		return -EBUSY;
+
+	/* They come back in ascending order, see a72_power_up(). */
+	for_each_online_cpu(cpu) {
+		if (!is_a72(cpu_logical_map(cpu)))
+			continue;
+		if (MPIDR_AFFINITY_LEVEL(cpu_logical_map(cpu), 0))
+			return -EBUSY;
+		break;
+	}
+
+	/* This has to be undone also when it fails or stops half way. */
+	s2idle_frozen = true;
+
+	return freeze_secondary_cpus(0);
+}
+
+static void mt6797_s2idle_end(void)
+{
+	if (s2idle_frozen)
+		thaw_secondary_cpus();
+	s2idle_frozen = false;
+}
+
+static const struct platform_s2idle_ops mt6797_s2idle_ops = {
+	.begin = mt6797_s2idle_begin,
+	.end = mt6797_s2idle_end,
+};
+#endif
+
 static int __init mt6797_cpu_hotplug_init(void)
 {
 	int ret;
@@ -320,6 +370,8 @@ static int __init mt6797_cpu_hotplug_init(void)
 	 */
 	if (mem_sleep_default == PM_SUSPEND_MAX)
 		mem_sleep_default = PM_SUSPEND_TO_IDLE;
+
+	s2idle_set_ops(&mt6797_s2idle_ops);
 #endif
 
 	ret = cpuhp_setup_state_nocalls(CPUHP_BP_PREPARE_DYN,
