@@ -1423,11 +1423,12 @@ static void qcom_slim_ngd_master_worker(struct work_struct *work)
 	txn.msg = &msg;
 	txn.msg->wbuf = wbuf;
 	txn.msg->num_bytes = 4;
-	txn.rl = 8;
 
 	dev_info(ctrl->dev, "SLIM SAT: Rcvd master capability\n");
 
 capability_retry:
+	/* The transfer counts it down */
+	txn.rl = 8;
 	ret = qcom_slim_ngd_xfer_msg(&ctrl->ctrl, &txn);
 	if (!ret) {
 		if (ctrl->state >= QCOM_SLIM_NGD_CTRL_ASLEEP)
