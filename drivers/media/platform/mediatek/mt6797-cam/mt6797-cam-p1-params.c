@@ -36,8 +36,9 @@
 	(CAM_PARAMS_CONFIG_OFFSET + MT6797_ISP_PARAMS_MAX_DATA_SIZE)
 #define CAM_PARAMS_SCRATCH_OFFSET \
 	(CAM_PARAMS_DESC_OFFSET + CAM_CQ_MAX_DESCRIPTORS * 8)
+/* The LSCI sizes are not sizes less one: it may read a line and a byte more. */
 #define CAM_PARAMS_ALLOC_SIZE \
-	(CAM_PARAMS_SCRATCH_OFFSET + CAM_CQ_MAX_SCRATCH * 4)
+	(CAM_PARAMS_SCRATCH_OFFSET + CAM_CQ_MAX_SCRATCH * 4 + SZ_4K)
 
 #define CAM_PARAMS_BLOCK_SIZE(words) \
 	(sizeof(struct v4l2_isp_params_block_header) + \
@@ -135,6 +136,12 @@ static u32 cam_params_ctl_en(const struct cam_params *params, u32 blocks)
 		if (blocks & BIT(i))
 			val |= cam_block_enables[i];
 	return val;
+}
+
+static u32 cam_params_dma_en(const struct cam_params *params, u32 blocks)
+{
+	return params->base_dma_en |
+	       (blocks & BIT(MT6797_ISP_BLK_LSC) ? CAM_CTL_DMA_EN_LSCI : 0);
 }
 
 static struct v4l2_isp_params_block_header *
@@ -263,8 +270,8 @@ static int cam_params_lsc(struct cam_param_buf *buf,
 	table = buf->dma + CAM_PARAMS_CONFIG_OFFSET + offset + sizeof(*lsc);
 	ret = cam_params_desc_value(buf, CAM_LSCI_BASE, lower_32_bits(table));
 	ret |= cam_params_desc_value(buf, CAM_LSCI_OFST, 0);
-	ret |= cam_params_desc_value(buf, CAM_LSCI_XSIZE, table_size - 1);
-	ret |= cam_params_desc_value(buf, CAM_LSCI_YSIZE, 0);
+	ret |= cam_params_desc_value(buf, CAM_LSCI_XSIZE, stride);
+	ret |= cam_params_desc_value(buf, CAM_LSCI_YSIZE, lsc->ynum + 1);
 	ret |= cam_params_desc_value(buf, CAM_LSCI_STRIDE, stride);
 	ret |= cam_params_desc_value(buf, CAM_LSCI_CON, CAM_TABLE_DMA_CON);
 	ret |= cam_params_desc_value(buf, CAM_LSCI_CON2, CAM_TABLE_DMA_CON2);
@@ -456,7 +463,8 @@ static int cam_params_buf_prepare(struct vb2_buffer *vb)
 
 	ret = cam_params_desc_value(buf, CAM_CTL_EN,
 				    cam_params_ctl_en(params, blocks));
-	ret |= cam_params_desc_value(buf, CAM_CTL_DMA_EN, params->base_dma_en);
+	ret |= cam_params_desc_value(buf, CAM_CTL_DMA_EN,
+				     cam_params_dma_en(params, blocks));
 	if (ret)
 		return ret;
 	buf->desc[buf->desc_count].command = cpu_to_le32(CAM_CQ_END);
@@ -554,7 +562,8 @@ static void cam_params_arm(struct cam_params *params)
 	}
 	buf->scratch[buf->ctl_scratch] =
 		cpu_to_le32(cam_params_ctl_en(params, buf->blocks));
-	buf->scratch[buf->dma_scratch] = cpu_to_le32(params->base_dma_en);
+	buf->scratch[buf->dma_scratch] =
+		cpu_to_le32(cam_params_dma_en(params, buf->blocks));
 
 	writel(lower_32_bits(buf->dma + CAM_PARAMS_DESC_OFFSET),
 	       params->base + CAM_CQ_THR0_BASE);
