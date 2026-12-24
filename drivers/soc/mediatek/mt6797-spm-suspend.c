@@ -93,6 +93,9 @@
 #define SPM_SYSCLK_SETTLE		99
 /* PCM WDT margin after the PCM timer, include/spm_v2/mt_spm_internal.h:42 */
 #define PCM_WDT_TIMEOUT			(30 * 32768)
+/* With the pcm_wdt parameter: before the TOPRGU guard fires */
+#define PCM_WDT_TIMEOUT_DEBUG		(2 * 32768)
+#define WAKE_SRC_PCM_WDT		BIT(13)
 
 /*
  * Blocks outside the SPM that the experimental suspend entry touches
@@ -407,6 +410,11 @@ MODULE_PARM_DESC(pmic_sleep,
 static unsigned int pcm_flags;
 module_param(pcm_flags, hexint, 0644);
 MODULE_PARM_DESC(pcm_flags, "SPM_SW_FLAG override, 0 = default (plain WFI, no VCORE DVS)");
+
+static unsigned int pcm_wdt;
+module_param(pcm_wdt, uint, 0644);
+MODULE_PARM_DESC(pcm_wdt,
+		 "When the program has not returned 2 s after its timer: 1 = reset by the PCM watchdog, which latches the program state in PCM_WDT_LATCH_*, 2 = wake up (for debugging, default 0 = the guard resets)");
 
 static unsigned int wake_src = WAKE_SRC_DEFAULT;
 module_param(wake_src, hexint, 0644);
@@ -836,8 +844,10 @@ int mt6797_spm_kick(struct mt6797_spm *spm, const struct mt6797_spm_prog *prog,
 	val &= 0xffff & ~(PCM_WDT_WAKE_MODE | PCM_WDT_EN);
 	regmap_write(map, SPM_PCM_CON1, SPM_REGWR_CFG_KEY | val);
 	if (prog->wdt) {
-		regmap_write(map, SPM_PCM_WDT_VAL, timer + PCM_WDT_TIMEOUT);
-		regmap_write(map, SPM_PCM_CON1, SPM_REGWR_CFG_KEY | val | PCM_WDT_EN);
+		regmap_write(map, SPM_PCM_WDT_VAL, timer +
+			     (pcm_wdt ? PCM_WDT_TIMEOUT_DEBUG : PCM_WDT_TIMEOUT));
+		regmap_write(map, SPM_PCM_CON1, SPM_REGWR_CFG_KEY | val | PCM_WDT_EN |
+			     (pcm_wdt == 2 ? PCM_WDT_WAKE_MODE : 0));
 	}
 
 	/* __spm_kick_pcm_to_run(), mt_spm_internal.c:837-862 */
@@ -962,7 +972,7 @@ static int spm_sleep_once(struct spm_sleep *sl, u32 flags, u32 timer,
 	 * With a wake-up already pending the program neither powers the CPU off
 	 * nor on again, and the CPU would stay in the firmware for good.
 	 */
-	sl->prog.wake_src = wake_src;
+	sl->prog.wake_src = wake_src | (pcm_wdt == 2 ? WAKE_SRC_PCM_WDT : 0);
 	if (mt6797_spm_read(spm, SPM_WAKEUP_STA) & wake_src)
 		flags |= SPM_FLAG_DIS_CPU_PDN;
 
