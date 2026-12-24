@@ -125,10 +125,8 @@ static void rt5514_spi_copy_work(struct work_struct *work)
 
 	runtime = rt5514_dsp->substream->runtime;
 	period_bytes = snd_pcm_lib_period_bytes(rt5514_dsp->substream);
-	if (!period_bytes) {
-		schedule_delayed_work(&rt5514_dsp->copy_work, 5);
-		return;
-	}
+	if (!period_bytes)
+		goto again;
 
 	if (rt5514_dsp->buf_size % period_bytes)
 		rt5514_dsp->buf_size = (rt5514_dsp->buf_size / period_bytes) *
@@ -144,10 +142,9 @@ static void rt5514_spi_copy_work(struct work_struct *work)
 				(rt5514_dsp->buf_limit - rt5514_dsp->buf_rp) +
 				(cur_wp - rt5514_dsp->buf_base);
 
-		if (remain_data < period_bytes) {
-			schedule_delayed_work(&rt5514_dsp->copy_work, 5);
-			return;
-		}
+		/* 0 is no address in the buffer but a failed read */
+		if (!cur_wp || remain_data < period_bytes)
+			goto again;
 	}
 
 	/* hw_params() may have changed the period since the last one */
@@ -155,9 +152,10 @@ static void rt5514_spi_copy_work(struct work_struct *work)
 		rt5514_dsp->dma_offset = 0;
 
 	if (rt5514_dsp->buf_rp + period_bytes <= rt5514_dsp->buf_limit) {
-		rt5514_spi_burst_read(rt5514_dsp->buf_rp,
+		if (!rt5514_spi_burst_read(rt5514_dsp->buf_rp,
 			runtime->dma_area + rt5514_dsp->dma_offset,
-			period_bytes);
+			period_bytes))
+			goto again;
 
 		if (rt5514_dsp->buf_rp + period_bytes == rt5514_dsp->buf_limit)
 			rt5514_dsp->buf_rp = rt5514_dsp->buf_base;
@@ -165,13 +163,15 @@ static void rt5514_spi_copy_work(struct work_struct *work)
 			rt5514_dsp->buf_rp += period_bytes;
 	} else {
 		truncated_bytes = rt5514_dsp->buf_limit - rt5514_dsp->buf_rp;
-		rt5514_spi_burst_read(rt5514_dsp->buf_rp,
+		if (!rt5514_spi_burst_read(rt5514_dsp->buf_rp,
 			runtime->dma_area + rt5514_dsp->dma_offset,
-			truncated_bytes);
+			truncated_bytes))
+			goto again;
 
-		rt5514_spi_burst_read(rt5514_dsp->buf_base,
+		if (!rt5514_spi_burst_read(rt5514_dsp->buf_base,
 			runtime->dma_area + rt5514_dsp->dma_offset +
-			truncated_bytes, period_bytes - truncated_bytes);
+			truncated_bytes, period_bytes - truncated_bytes))
+			goto again;
 
 		rt5514_dsp->buf_rp = rt5514_dsp->buf_base + period_bytes -
 			truncated_bytes;
@@ -184,6 +184,7 @@ static void rt5514_spi_copy_work(struct work_struct *work)
 
 	snd_pcm_period_elapsed(rt5514_dsp->substream);
 
+again:
 	schedule_delayed_work(&rt5514_dsp->copy_work, 5);
 }
 
