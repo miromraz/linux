@@ -458,11 +458,15 @@ static int qcom_qg_get_property(struct power_supply *psy,
 		val->intval = chip->batt_info->charge_full_design_uah;
 		break;
 	case POWER_SUPPLY_PROP_CHARGE_FULL:
+		val->intval = 0;
 		ret = nvmem_device_read(chip->sdam,
 				QG_SDAM_LEARNED_CAPACITY_OFFSET, 2, &val->intval);
 		if (ret < 0)
 			return ret;
 		val->intval *= 1000; /* mAh to uAh */
+		/* Nothing learned, or the memory lost its supply */
+		if (!val->intval || val->intval == U16_MAX * 1000)
+			val->intval = chip->batt_info->charge_full_design_uah;
 		break;
 	case POWER_SUPPLY_PROP_CAPACITY:
 		ret = qcom_qg_get_charge(chip, &val->intval, &ocv);
