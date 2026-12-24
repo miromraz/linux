@@ -36,6 +36,7 @@
  *	table, then the control registers from 0x1e00
  * @MT6797_DIP_BLK_SEEE: edge enhancement and effects, 0x990, 27 words
  * @MT6797_DIP_BLK_LCE: local contrast, see &struct mt6797_dip_lce_block
+ * @MT6797_DIP_BLK_NR3D: temporal noise reduction, 0xa48, 31 words
  * @MT6797_DIP_BLK_NUM: number of block types
  *
  * Each block but LCE carries the 32-bit register words of one DIP processing block
@@ -50,6 +51,10 @@
  * header. Blocks a buffer does not carry keep their state. Every block
  * starts off, except UDM, G2G, GGM and G2C: these are always on, start with a
  * neutral setting and return to it when they are disabled.
+ *
+ * NR3D mixes each frame with the one before. It only runs for a frame that
+ * goes to the img2o node; the driver keeps the last frame. A disabled block, a
+ * failed frame or a new stream starts afresh.
  *
  * ANR2, CCR and BOK make up the NBC2 stage, which runs as soon as one of
  * them is on.
@@ -73,6 +78,7 @@ enum mt6797_dip_block_type {
 	MT6797_DIP_BLK_PCA,
 	MT6797_DIP_BLK_SEEE,
 	MT6797_DIP_BLK_LCE,
+	MT6797_DIP_BLK_NR3D,
 	MT6797_DIP_BLK_NUM,
 };
 
@@ -130,6 +136,6 @@ struct mt6797_dip_lce_block {
 	 ((((words) * 4) + 7) & ~7))
 
 /* Room for every block once, in a &struct v4l2_isp_params_buffer. */
-#define MT6797_DIP_PARAMS_MAX_SIZE	8192
+#define MT6797_DIP_PARAMS_MAX_SIZE	8704
 
 #endif /* __UAPI_MT6797_DIP_CONFIG_H */

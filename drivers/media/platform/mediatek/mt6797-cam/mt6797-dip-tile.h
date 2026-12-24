@@ -50,6 +50,8 @@
  * @nbc2_bok: NBC2 runs in bokeh mode
  * @seee_edge: SEEE edge mode
  * @pca_filter: PCA runs one of its two filters, CFC and CNV
+ * @nr3d_en: NR3D is on: VIPI reads the last frame's reference and IMG3O writes
+ *	the next one, both at the input size. Only with @scale.
  * @lce_en: LCE and its input LCEI are on
  * @lce_x: first input column in the picture the luminance grid covers
  * @lce_y: first input row in that picture
@@ -96,6 +98,8 @@ struct mt6797_dip_tile_cfg {
 	bool nbc2_bok;
 	u32 seee_edge;
 	bool pca_filter;
+
+	bool nr3d_en;
 
 	bool lce_en;
 	u32 lce_x;
