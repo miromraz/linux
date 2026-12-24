@@ -2570,11 +2570,16 @@ static int a6xx_gmu_bind(struct device *dev, struct device *master, void *data)
 	int (*bind)(struct a6xx_gpu *gpu, struct device *dev) = of_device_get_match_data(dev);
 	struct msm_drm_private *priv = msm_drm_get_priv(master);
 	struct msm_gpu *gpu = dev_to_gpu(&priv->gpu_pdev->dev);
+	int ret;
 
 	if (WARN_ON(!gpu))
 		return -ENODEV;
 
-	return bind(to_a6xx_gpu(to_adreno_gpu(gpu)), dev);
+	ret = bind(to_a6xx_gpu(to_adreno_gpu(gpu)), dev);
+	if (ret)
+		pm_runtime_disable(dev);	/* enabled first thing by bind() */
+
+	return ret;
 }
 
 static void a6xx_gmu_unbind(struct device *dev, struct device *master, void *data)
