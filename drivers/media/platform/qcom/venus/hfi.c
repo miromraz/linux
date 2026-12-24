@@ -3,6 +3,7 @@
  * Copyright (c) 2012-2016, The Linux Foundation. All rights reserved.
  * Copyright (C) 2017 Linaro Ltd.
  */
+#include <kunit/static_stub.h>
 #include <linux/slab.h>
 #include <linux/mutex.h>
 #include <linux/list.h>
@@ -565,5 +566,7 @@ void hfi_destroy(struct venus_core *core)
 
 void hfi_reinit(struct venus_core *core)
 {
+	KUNIT_STATIC_STUB_REDIRECT(hfi_reinit, core);
+
 	venus_hfi_queues_reinit(core);
 }

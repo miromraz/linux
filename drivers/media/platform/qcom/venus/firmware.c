@@ -10,6 +10,7 @@
 #include <linux/io.h>
 #include <linux/of.h>
 #include <linux/of_reserved_mem.h>
+#include <kunit/static_stub.h>
 #include <linux/platform_device.h>
 #include <linux/of_device.h>
 #include <linux/firmware/qcom/qcom_pas.h>
@@ -218,6 +219,8 @@ int venus_boot(struct venus_core *core)
 	size_t mem_size;
 	int ret;
 
+	KUNIT_STATIC_STUB_REDIRECT(venus_boot, core);
+
 	if (!IS_ENABLED(CONFIG_QCOM_MDT_LOADER) ||
 	    (core->use_tz && !qcom_pas_is_available()))
 		return -EPROBE_DEFER;
@@ -273,6 +276,8 @@ int venus_boot(struct venus_core *core)
 int venus_shutdown(struct venus_core *core)
 {
 	int ret;
+
+	KUNIT_STATIC_STUB_REDIRECT(venus_shutdown, core);
 
 	if (core->use_tz)
 		ret = qcom_pas_shutdown(VENUS_PAS_ID);

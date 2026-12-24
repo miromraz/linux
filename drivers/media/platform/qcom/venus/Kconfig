@@ -14,3 +14,11 @@ config VIDEO_QCOM_VENUS
 	  hardware. It accelerates encoding and decoding operations
 	  on various Qualcomm SoCs.
 	  To compile this driver as a module choose m here.
+
+config VIDEO_QCOM_VENUS_KUNIT_TEST
+	bool "KUnit tests for the Qualcomm Venus driver" if !KUNIT_ALL_TESTS
+	depends on VIDEO_QCOM_VENUS=y && KUNIT=y
+	default KUNIT_ALL_TESTS
+	help
+	  Tests for the error recovery and runtime PM of the core and for the
+	  end of a drain in the decoder, against a faked firmware.
