@@ -25,7 +25,7 @@ struct icp_bps_mem {
 	} work[3];		/* FW, CDM, LUT */
 	u32 work_size;		/* cdmBufferSize of the CONFIG_IO ACK */
 	/* The imports of one frame. */
-	struct icp_ipe_job_import image[ICP_BPS_NUM_IMAGES];
+	struct icp_ipe_job_import image[ICP_BPS_MAX_IMAGES];
 	unsigned int images_mapped;
 };
 
@@ -231,12 +231,12 @@ int icp_bps_session_create(struct device *provider, const struct icp_still_mode 
 }
 
 /*
- * One frame. The caller keeps all five buffers queued until this returns. On a
+ * One frame. The caller keeps all its buffers queued until this returns. On a
  * frame without a clean ACK every session ends and the ICP restarts, as for the
  * IPE.
  */
 int icp_bps_session_process(struct icp_ipe_session *session,
-			    struct dma_buf * const images[ICP_BPS_NUM_IMAGES],
+			    struct dma_buf * const images[ICP_BPS_MAX_IMAGES],
 			    const struct icp_bps_params *params, u32 request_id,
 			    struct icp_ipe_process_status *status)
 {
@@ -247,7 +247,7 @@ int icp_bps_session_process(struct icp_ipe_session *session,
 	struct icp_a5 *icp;
 	__le32 packet[10], address;
 	bool completed = false;
-	unsigned int i, j;
+	unsigned int i, j, num;
 	u64 cookie;
 	int ret, bytes;
 
@@ -256,13 +256,6 @@ int icp_bps_session_process(struct icp_ipe_session *session,
 	memset(status, 0, sizeof(*status));
 	if (!session || !images || !params)
 		return -EINVAL;
-	for (i = 0; i < ICP_BPS_NUM_IMAGES; i++) {
-		if (IS_ERR_OR_NULL(images[i]))
-			return -EINVAL;
-		for (j = 0; j < i; j++)
-			if (images[i] == images[j])
-				return -EINVAL;
-	}
 	icp = session->icp;
 	device_lock(icp->dev);
 	mutex_lock(&icp->session_lock);
@@ -280,13 +273,23 @@ int icp_bps_session_process(struct icp_ipe_session *session,
 		ret = -EOPNOTSUPP;
 	if (ret)
 		goto unlock;
+	num = icp_still_num_images(bps->mode);
+	for (i = 0; i < num; i++) {
+		if (IS_ERR_OR_NULL(images[i]))
+			ret = -EINVAL;
+		for (j = 0; j < i; j++)
+			if (images[i] == images[j])
+				ret = -EINVAL;
+	}
+	if (ret)
+		goto unlock;
 
 	/*
 	 * ponytail: every frame imports its buffers; reuse the IPE import cache
 	 * if a BPS preview ever needs it.
 	 */
 	deadline = jiffies + msecs_to_jiffies(1000);
-	for (i = 0; i < ICP_BPS_NUM_IMAGES; i++) {
+	for (i = 0; i < num; i++) {
 		ret = icp_ipe_job_import_map(&icp->context->dev, images[i],
 					     i ? DMA_FROM_DEVICE : DMA_TO_DEVICE,
 					     icp_still_size(bps->mode, i), deadline,
@@ -297,7 +300,7 @@ int icp_bps_session_process(struct icp_ipe_session *session,
 	addrs = (struct icp_bps_addrs){
 		.raw = bps->image[0].iova, .full = bps->image[1].iova,
 		.ds4 = bps->image[2].iova, .ds16 = bps->image[3].iova,
-		.ds64 = bps->image[4].iova,
+		.ds64 = bps->image[4].iova, .reg = bps->image[ICP_STILL_REG].iova,
 		.fw = bps->work[0].dma, .cdm = bps->work[1].dma, .lut = bps->work[2].dma,
 		.work_size = bps->work_size, .request_id = request_id,
 	};
@@ -307,7 +310,7 @@ int icp_bps_session_process(struct icp_ipe_session *session,
 	ret = icp_bps_build(bps->mode, bps->tmpl, params, &addrs, &buffers);
 	if (ret)
 		goto release;
-	for (i = 0; i < ICP_BPS_NUM_IMAGES; i++) {
+	for (i = 0; i < num; i++) {
 		bps->images_mapped++;
 		ret = icp_bps_mem_map(session, bps->image[i].iova, bps->image[i].size, true);
 		/* A lost MAP reply leaves the extent firmware owned: destroy() decides. */

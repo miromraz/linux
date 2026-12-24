@@ -31,6 +31,7 @@
 #define S5K3L6XX_REG_LANE_MODE	CCI_REG8(0x0114)
 #define S5K3L6XX_REG_EXPOSURE	CCI_REG16(0x0202)	/* coarse integration time */
 #define S5K3L6XX_REG_ANALOG_GAIN CCI_REG16(0x0204)
+#define S5K3L6XX_REG_DIGITAL_GAIN CCI_REG16(0x020e)
 #define S5K3L6XX_REG_FLL	CCI_REG16(0x0340)	/* frame length lines */
 #define S5K3L6XX_REG_LLP	CCI_REG16(0x0342)	/* line length pck */
 #define S5K3L6XX_REG_TEST_PATTERN CCI_REG8(0x0601)
@@ -48,6 +49,9 @@
 /* Vendor maxAnalogGain 16.0; the gain register is gain * 32. */
 #define S5K3L6XX_AGAIN_MIN	0x20
 #define S5K3L6XX_AGAIN_MAX	0x200
+/* 8.8 fixed point; stock uses it above 16x analogue, up to 24x in all */
+#define S5K3L6XX_DGAIN_MIN	0x100
+#define S5K3L6XX_DGAIN_MAX	0x300
 /* OP PLL: 19.2 MHz / 3 * 93 = 595.2 MHz (1190.4 Mbps/lane). */
 #define S5K3L6XX_LINK_FREQ	595200000LL
 /*
@@ -294,6 +298,9 @@ static int s5k3l6xx_set_ctrl(struct v4l2_ctrl *ctrl)
 	case V4L2_CID_ANALOGUE_GAIN:
 		ret = cci_write(s->regmap, S5K3L6XX_REG_ANALOG_GAIN, ctrl->val, NULL);
 		break;
+	case V4L2_CID_DIGITAL_GAIN:
+		ret = cci_write(s->regmap, S5K3L6XX_REG_DIGITAL_GAIN, ctrl->val, NULL);
+		break;
 	case V4L2_CID_VBLANK:
 		ret = cci_write(s->regmap, S5K3L6XX_REG_FLL,
 				s->mode->height + ctrl->val, NULL);
@@ -496,6 +503,9 @@ static int s5k3l6xx_init_ctrls(struct s5k3l6xx *s)
 	v4l2_ctrl_new_std(h, &s5k3l6xx_ctrl_ops, V4L2_CID_ANALOGUE_GAIN,
 			  S5K3L6XX_AGAIN_MIN, S5K3L6XX_AGAIN_MAX, 1,
 			  S5K3L6XX_AGAIN_MIN);
+	v4l2_ctrl_new_std(h, &s5k3l6xx_ctrl_ops, V4L2_CID_DIGITAL_GAIN,
+			  S5K3L6XX_DGAIN_MIN, S5K3L6XX_DGAIN_MAX, 1,
+			  S5K3L6XX_DGAIN_MIN);
 	s->vblank = v4l2_ctrl_new_std(h, &s5k3l6xx_ctrl_ops, V4L2_CID_VBLANK,
 				      s->mode->fll_min - s->mode->height,
 				      S5K3L6XX_FLL_MAX - s->mode->height, 1,

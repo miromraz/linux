@@ -543,9 +543,11 @@ static const u8 *ipe_t_compare(struct kunit *test, const struct icp_ipe_frame_bu
 		}
 		p += bytes;
 	}
-	/* Nothing beyond the stock frame is written. */
-	KUNIT_EXPECT_EQ(test, e->regs, regs);
-	KUNIT_EXPECT_EQ(test, e->dmis, dmis);
+	/* Nothing beyond the stock frame is written. Frames in other light have no registers. */
+	if (regs) {
+		KUNIT_EXPECT_EQ(test, e->regs, regs);
+		KUNIT_EXPECT_EQ(test, e->dmis, dmis);
+	}
 	KUNIT_EXPECT_EQ(test, other, 3);
 	kunit_info(test, "stock still %u: %u registers, %u tables\n", still, regs, dmis);
 	return p;
@@ -627,38 +629,44 @@ static void ipe_m2m_stock(struct kunit *test)
 	KUNIT_EXPECT_PTR_EQ(test, p, end);
 }
 
-/* As above, one photo each of the ultra-wide, the front and the macro camera. */
-static void ipe_m2m_stock_native(struct kunit *test)
+/* The private file at @name with the magic @magic, in memory of the test; skips without it. */
+static const u8 *ipe_t_load(struct kunit *test, const char *name, u32 magic, const u8 **end)
+{
+	const struct firmware *fw;
+	struct device *dev;
+	u8 *copy;
+
+	dev = kunit_device_register(test, "icp-ipe-test");
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, dev);
+	if (firmware_request_nowarn(&fw, name, dev))
+		kunit_skip(test, "no private golden blob");
+	copy = kunit_kmalloc(test, fw->size, GFP_KERNEL);
+	if (copy)
+		memcpy(copy, fw->data, fw->size);
+	*end = copy + fw->size;
+	release_firmware(fw);
+	KUNIT_ASSERT_NOT_NULL(test, copy);
+	KUNIT_ASSERT_EQ(test, get_unaligned_le32(copy), magic);
+	return copy + 4;
+}
+
+/* As above, with a template per photo: @shots of them. */
+static void ipe_t_stock_sizes(struct kunit *test, const char *name, unsigned int shots)
 {
 	struct icp_ipe_frame_buffers *b = ipe_t_buffers(test);
 	struct ipe_t_emitted *e = kunit_kzalloc(test, sizeof(*e), GFP_KERNEL);
 	struct icp_ipe_config_io *io = kunit_kzalloc(test, sizeof(*io), GFP_KERNEL);
 	struct icp_ipe_still *tmpl = kunit_kzalloc(test, sizeof(*tmpl), GFP_KERNEL);
-	const struct firmware *fw;
-	unsigned int still, n;
+	unsigned int still;
 	const u8 *p, *end;
-	struct device *dev;
-	u8 *copy;
 
 	KUNIT_ASSERT_NOT_NULL(test, e);
 	KUNIT_ASSERT_NOT_NULL(test, io);
 	KUNIT_ASSERT_NOT_NULL(test, tmpl);
-	dev = kunit_device_register(test, "icp-ipe-test");
-	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, dev);
-	if (firmware_request_nowarn(&fw, IPE_T_NATIVE, dev))
-		kunit_skip(test, "no private golden blob");
-	copy = kunit_kmalloc(test, fw->size, GFP_KERNEL);
-	if (copy)
-		memcpy(copy, fw->data, fw->size);
-	p = copy;
-	end = copy + fw->size;
-	release_firmware(fw);
-	KUNIT_ASSERT_NOT_NULL(test, copy);
-	KUNIT_ASSERT_EQ(test, get_unaligned_le32(p), IPE_T_NATIVE_MAGIC);
-	n = get_unaligned_le32(p + 4);
-	KUNIT_ASSERT_EQ(test, n, ICP_STILL_NUM_MODES - 1);
-	p += 8;
-	for (still = 0; still < n; still++) {
+	p = ipe_t_load(test, name, IPE_T_NATIVE_MAGIC, &end);
+	KUNIT_ASSERT_EQ(test, get_unaligned_le32(p), shots);
+	p += 4;
+	for (still = 0; still < shots; still++) {
 		struct icp_m2m_ctx *ctx = ipe_m2m_ctx(test);
 		struct icp_ipe_config config = {
 			.width = get_unaligned_le32(p), .height = get_unaligned_le32(p + 4),
@@ -677,8 +685,189 @@ static void ipe_m2m_stock_native(struct kunit *test)
 		ctx->iq.anr_dc[0].params[3] = 1;
 		KUNIT_EXPECT_EQ(test, icp_ipe_iq_validate(&ctx->iq), 0);
 		KUNIT_EXPECT_EQ(test, ipe_t_frame(test, ctx, b, tmpl), -EINVAL);
+		ctx->iq.anr_dc[0].params[1] = 0;
+		ctx->iq.anr_dc[0].params[2] = 0;
+		ctx->iq.anr_dc[0].params[3] = 0;
+		KUNIT_EXPECT_EQ(test, ipe_t_frame(test, ctx, b, tmpl), 0);
+		/* and of the passes that ran */
+		ctx->iq.anr_dc[2].params[0] ^= 1;
+		KUNIT_EXPECT_EQ(test, ipe_t_frame(test, ctx, b, tmpl), -EINVAL);
 		v4l2_ctrl_handler_free(&ctx->ctrls);
 	}
+	KUNIT_EXPECT_PTR_EQ(test, p, end);
+}
+
+/* One photo each of the ultra-wide, the front and the macro camera. */
+static void ipe_m2m_stock_native(struct kunit *test)
+{
+	ipe_t_stock_sizes(test, IPE_T_NATIVE, ICP_STILL_NUM_MODES - 1);
+}
+
+/*
+ * The last job of a photo merged from three frames: the recorded one, whose stripes
+ * the stock layout code made again for our output, and three in other light.
+ */
+static void ipe_m2m_stock_mf_final(struct kunit *test)
+{
+	ipe_t_stock_sizes(test, "qcom-icp-test/ipe-final-golden.bin", 4);
+}
+
+static int ipe_t_mf_frame(struct kunit *test, const struct icp_ipe_config *config,
+			  const struct icp_ipe_frame_buffers *b, const struct icp_ipe_iq *iq)
+{
+	const struct icp_ipe_requirements requirements = {
+		.scratch_bytes = SZ_1M, .cdm_bytes = SZ_64K,
+	};
+	int ret = icp_ipe_frame_build(config, &requirements, b, iq, 1, 0);
+
+	return ret ?: icp_ipe_frame_validate(config, &requirements, b, iq);
+}
+
+/*
+ * The other IPE jobs of that photo: the five recorded ones, then all but the scaler
+ * in other light, where the parameters are the generator's and the stripes those of the
+ * stock layout code. Registers, tables, IQ words, stripes, CONFIG_IO, the place of every
+ * plane in its buffer and the list of programs equal stock.
+ */
+static void ipe_m2m_stock_mf(struct kunit *test)
+{
+	static const u32 cpu[] = {
+		sizeof(struct icp_ipe_frame_package), sizeof(struct icp_ipe_iq_settings),
+		IPE_T_STRIPES, sizeof(struct icp_ipe_iq_program),
+	};
+	struct icp_ipe_frame_buffers *b = kunit_kzalloc(test, sizeof(*b), GFP_KERNEL);
+	struct ipe_t_emitted *e = kunit_kzalloc(test, sizeof(*e), GFP_KERNEL);
+	struct icp_ipe_config_io *io = kunit_kzalloc(test, sizeof(*io), GFP_KERNEL);
+	struct icp_ipe_mf *tmpl = kunit_kzalloc(test, sizeof(*tmpl), GFP_KERNEL);
+	const struct icp_ipe_frame_package *package;
+	struct icp_ipe_buffer program;
+	unsigned int job, i, j, n, kinds = 0;
+	u32 iova = 0x20000000;
+	const u8 *p, *end;
+
+	KUNIT_ASSERT_NOT_NULL(test, b);
+	KUNIT_ASSERT_NOT_NULL(test, e);
+	KUNIT_ASSERT_NOT_NULL(test, io);
+	KUNIT_ASSERT_NOT_NULL(test, tmpl);
+	p = ipe_t_load(test, "qcom-icp-test/ipe-mfnr-golden.bin", 0x324d5049, &end);
+	n = get_unaligned_le32(p);
+	KUNIT_ASSERT_EQ(test, get_unaligned_le32(p + 4), sizeof(*tmpl));
+	memcpy(tmpl, p + 8, sizeof(*tmpl));
+	p += 8 + sizeof(*tmpl);
+	ipe_t_buffer(test, &b->package, &iova, cpu[0], true);
+	ipe_t_buffer(test, &b->iq, &iova, cpu[1], true);
+	ipe_t_buffer(test, &b->stripes, &iova, cpu[2], true);
+	ipe_t_buffer(test, &program, &iova, cpu[3], true);
+	ipe_t_buffer(test, &b->scratch, &iova, SZ_1M, false);
+	ipe_t_buffer(test, &b->cdm, &iova, SZ_1M, false);
+	package = b->package.vaddr;
+	for (job = 0; job < n; job++) {
+		struct icp_m2m_ctx *ctx = ipe_m2m_ctx(test);
+		struct icp_ipe_config config = {
+			.width = IPE_T_WIDTH, .height = IPE_T_HEIGHT, .stride = IPE_T_WIDTH,
+			.mf = tmpl, .mf_job = get_unaligned_le32(p),
+		};
+		const struct icp_ipe_mf_ports *ports = &icp_ipe_mf_ports[config.mf_job];
+		const struct icp_ipe_frame_set *set = &package->frame.data.frame_set[0];
+		const struct icp_ipe_iq *iq = &ctx->iq;
+
+		KUNIT_ASSERT_LT(test, config.mf_job, ICP_IPE_MF_NUM_JOBS);
+		kinds |= BIT(config.mf_job);
+		ctx->iq.video = true;
+		p = ipe_t_apply(test, ctx, p + 4);
+		b->iq_program = program;
+		if (config.mf_job == ICP_IPE_MF_SCALE) {
+			iq = NULL;
+			memset(&b->iq_program, 0, sizeof(b->iq_program));
+		}
+		iova = 0x40000000;
+		memset(b->mf, 0, sizeof(b->mf));
+		for (i = 0; i < ports->images; i++)
+			ipe_t_buffer(test, &b->mf[i], &iova, ports->image[i].layout->size, false);
+		KUNIT_ASSERT_EQ(test, ipe_t_mf_frame(test, &config, b, iq), 0);
+		ipe_t_decode(test, b, e);
+		KUNIT_ASSERT_EQ(test, icp_ipe_config_build(io, &config, 0), 0);
+		/* Stock has Cr first in these pictures, this driver Cb everywhere. */
+		for (i = 0; i < ICP_IPE_NUM_PORTS; i++)
+			if (io->data.image[i].info.format ==
+			    cpu_to_le32(ICP_IPE_FORMAT_LINEAR_NV12))
+				io->data.image[i].info.byte_swap = cpu_to_le32(1);
+		p = ipe_t_compare(test, b, e, io, job, p, end);
+
+		/* Per port plane, plane, metadata, metadata from the start of the image, plus 1. */
+		for (i = 0; i < ICP_IPE_NUM_PORTS; i++) {
+			u32 base = 0;
+
+			for (j = 0; j < ports->images; j++)
+				if (ports->image[j].port == i)
+					base = b->mf[j].iova;
+			for (j = 0; j < 4; j++, p += 4) {
+				u32 at = le32_to_cpu(j < 2 ? set->image[i].plane[j] :
+							     set->image[i].metadata[j - 2]);
+
+				KUNIT_EXPECT_EQ_MSG(test, at ? at - base + 1 : 0,
+						    get_unaligned_le32(p),
+						    "job %u port %u address %u", job, i, j);
+			}
+		}
+		/* Per list the number of programs (0 or 1), its type and length. */
+		for (i = 0; i < ICP_IPE_NUM_PROGRAM_ARRAYS; i++, p += 12) {
+			const struct icp_ipe_program_array *array = &package->array[i];
+			u32 type = le32_to_cpu(array->program[0].type);
+			u64 bl = le64_to_cpu(array->program[0].base_length);
+
+			KUNIT_EXPECT_EQ_MSG(test, le32_to_cpu(array->count),
+					    get_unaligned_le32(p), "job %u list %u", job, i);
+			KUNIT_EXPECT_EQ(test, type, get_unaligned_le32(p + 4));
+			KUNIT_EXPECT_EQ(test, bl ? (bl >> 44) + 1 : 0, get_unaligned_le32(p + 8));
+		}
+
+		/* No image may be short, misplaced or in the way of another buffer. */
+		for (i = 0; i < ports->images; i++) {
+			struct icp_ipe_buffer good = b->mf[i];
+
+			b->mf[i].size--;
+			KUNIT_EXPECT_EQ(test, ipe_t_mf_frame(test, &config, b, iq), -ENOSPC);
+			b->mf[i] = good;
+			b->mf[i].iova += 64;
+			KUNIT_EXPECT_EQ(test, ipe_t_mf_frame(test, &config, b, iq), -EINVAL);
+			b->mf[i].iova = i ? b->mf[0].iova + b->mf[0].size - SZ_4K : b->cdm.iova;
+			b->mf[i].iova = ALIGN_DOWN(b->mf[i].iova, SZ_4K);
+			KUNIT_EXPECT_EQ(test, ipe_t_mf_frame(test, &config, b, iq), -EINVAL);
+			b->mf[i] = good;
+		}
+		config.width = 4000;
+		KUNIT_EXPECT_EQ(test, ipe_t_mf_frame(test, &config, b, iq), -EINVAL);
+		config.width = IPE_T_WIDTH;
+		KUNIT_EXPECT_EQ(test, ipe_t_mf_frame(test, &config, b, iq ? NULL : &ctx->iq),
+				-EINVAL);
+		if (iq) {
+			/* The stripes are not those of a changed layout word. */
+			static const u8 word[] = { 2, 30, 38, 41 };
+
+			for (i = 0; i < ARRAY_SIZE(word); i++) {
+				ctx->iq.tf.params[word[i]] ^= 1;
+				KUNIT_EXPECT_LT(test, ipe_t_mf_frame(test, &config, b, iq), 0);
+				ctx->iq.tf.params[word[i]] ^= 1;
+			}
+			ctx->iq.anr_dc[2].params[0] ^= 1;
+			KUNIT_EXPECT_EQ(test, ipe_t_mf_frame(test, &config, b, iq), -EINVAL);
+			ctx->iq.anr_dc[2].params[0] ^= 1;
+			ctx->iq.ccm_enable = true;
+			KUNIT_EXPECT_EQ(test, ipe_t_mf_frame(test, &config, b, iq), -EINVAL);
+			ctx->iq.ccm_enable = false;
+		}
+		if (config.mf_job >= ICP_IPE_MF_MERGE) {
+			ctx->iq.tf_dc[1].params[2] ^= 1;
+			KUNIT_EXPECT_EQ(test, ipe_t_mf_frame(test, &config, b, iq), -EINVAL);
+			ctx->iq.tf_dc[1].params[2] ^= 1;
+			ctx->iq.tf.params[35] = 1;
+			ctx->iq.tf.params[36] = 0;
+			KUNIT_EXPECT_EQ(test, ipe_t_mf_frame(test, &config, b, iq), -EINVAL);
+		}
+		v4l2_ctrl_handler_free(&ctx->ctrls);
+	}
+	KUNIT_EXPECT_EQ(test, kinds, BIT(ICP_IPE_MF_NUM_JOBS) - 1);
 	KUNIT_EXPECT_PTR_EQ(test, p, end);
 }
 
@@ -734,6 +923,113 @@ static void ipe_m2m_still_sizes(struct kunit *test)
 		KUNIT_EXPECT_EQ(test, planes, 1);
 		KUNIT_EXPECT_EQ(test, sizes[0], want[i].planes[0]);
 		KUNIT_EXPECT_EQ(test, f->fmt.pix_mp.plane_fmt[0].sizeimage, sizes[0]);
+	}
+}
+
+/*
+ * The jobs of the MFNR node through its format calls: the output format sets the
+ * job, the capture format makes a merge the last one, and nothing else is taken.
+ */
+static void ipe_m2m_mf_formats(struct kunit *test)
+{
+	static const struct {
+		u32 out, cap;
+		enum icp_ipe_mf_job job;
+		u32 want_out, want_cap;
+		unsigned int planes[2];
+		u32 size[ICP_IPE_MF_MAX_IMAGES], stride[ICP_IPE_MF_MAX_IMAGES];
+	} t[] = {
+		{ V4L2_PIX_FMT_QCOM_BPS_PYR, V4L2_PIX_FMT_QCOM_MF_MERGED, ICP_IPE_MF_PREFILTER,
+		  V4L2_PIX_FMT_QCOM_BPS_PYR, V4L2_PIX_FMT_QCOM_MF_AVG, { 4, 2 },
+		  { 24054048, 2092800, 150528, 10752, 33554432, 2092800 },
+		  { 4624, 4800, 1344, 384, 6400, 4800 } },
+		{ V4L2_PIX_FMT_QCOM_MF_DS4, V4L2_PIX_FMT_QCOM_MF_AVG, ICP_IPE_MF_SCALE,
+		  V4L2_PIX_FMT_QCOM_MF_DS4, V4L2_PIX_FMT_QCOM_MF_DS, { 1, 2 },
+		  { 2092800, 150528, 10752 }, { 4800, 1344, 384 } },
+		{ V4L2_PIX_FMT_QCOM_MF_PAIR, V4L2_PIX_FMT_QCOM_MF_MERGED, ICP_IPE_MF_LAST,
+		  V4L2_PIX_FMT_QCOM_MF_PAIR, V4L2_PIX_FMT_QCOM_MF_MERGED, { 8, 1 },
+		  { 33554432, 2092800, 150528, 10752, 24054048, 2092800, 150528, 10752, 32331264 },
+		  { 6400, 4800, 1344, 384, 4624, 4800, 1344, 384, 18624 } },
+		{ V4L2_PIX_FMT_QCOM_MF_PAIR, V4L2_PIX_FMT_QCOM_MF_AVG, ICP_IPE_MF_MERGE,
+		  V4L2_PIX_FMT_QCOM_MF_PAIR, V4L2_PIX_FMT_QCOM_MF_AVG, { 8, 2 },
+		  { 33554432, 2092800, 150528, 10752, 24054048, 2092800, 150528, 10752,
+		    33554432, 2092800 },
+		  { 6400, 4800, 1344, 384, 4624, 4800, 1344, 384, 6400, 4800 } },
+		/* No format of the output queue: the first frame's job. */
+		{ V4L2_PIX_FMT_NV12, V4L2_PIX_FMT_NV12, ICP_IPE_MF_PREFILTER,
+		  V4L2_PIX_FMT_QCOM_BPS_PYR, V4L2_PIX_FMT_QCOM_MF_AVG, { 4, 2 },
+		  { 24054048, 2092800, 150528, 10752, 33554432, 2092800 },
+		  { 4624, 4800, 1344, 384, 6400, 4800 } },
+	};
+	struct v4l2_format *f = kunit_kzalloc(test, sizeof(*f), GFP_KERNEL);
+	struct icp_m2m_ctx *ctx = kunit_kzalloc(test, sizeof(*ctx), GFP_KERNEL);
+	struct vb2_queue *vq = kunit_kzalloc(test, sizeof(*vq), GFP_KERNEL);
+	unsigned int i, j, q;
+
+	KUNIT_ASSERT_NOT_NULL(test, f);
+	KUNIT_ASSERT_NOT_NULL(test, ctx);
+	KUNIT_ASSERT_NOT_NULL(test, vq);
+	ctx->m2m = kunit_kzalloc(test, sizeof(*ctx->m2m), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, ctx->m2m);
+	ctx->m2m->mfnr = true;
+	vq->drv_priv = ctx;
+	for (i = 0; i < ARRAY_SIZE(t); i++) {
+		for (q = 0, j = 0; q < 2; q++) {
+			unsigned int buffers = 1, planes = 0, k, sizes[VIDEO_MAX_PLANES] = {};
+			const struct v4l2_pix_format_mplane *pix = &f->fmt.pix_mp;
+
+			vq->type = q ? V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE :
+				       V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE;
+			f->type = vq->type;
+			f->fmt.pix_mp.pixelformat = q ? t[i].cap : t[i].out;
+			ctx->mf_job = icp_m2m_mf_find(ctx, f);
+			icp_m2m_mf_fill_fmt(ctx->mf_job, f);
+			KUNIT_EXPECT_EQ(test, pix->pixelformat, q ? t[i].want_cap : t[i].want_out);
+			KUNIT_EXPECT_EQ(test, pix->width, 4624);
+			KUNIT_EXPECT_EQ(test, pix->height, 3468);
+			KUNIT_EXPECT_EQ(test, pix->num_planes, t[i].planes[q]);
+			KUNIT_EXPECT_EQ(test, icp_m2m_queue_setup(vq, &buffers, &planes, sizes,
+								  NULL), 0);
+			KUNIT_ASSERT_EQ(test, planes, t[i].planes[q]);
+			for (k = 0; k < planes; k++, j++) {
+				KUNIT_EXPECT_EQ(test, sizes[k], t[i].size[j]);
+				KUNIT_EXPECT_EQ(test, pix->plane_fmt[k].sizeimage, sizes[k]);
+				KUNIT_EXPECT_EQ(test, pix->plane_fmt[k].bytesperline,
+						t[i].stride[j]);
+			}
+			/* REQBUFS with one byte less in the last plane. */
+			sizes[planes - 1]--;
+			KUNIT_EXPECT_EQ(test, icp_m2m_queue_setup(vq, &buffers, &planes, sizes,
+								  NULL), -EINVAL);
+		}
+		KUNIT_EXPECT_EQ(test, ctx->mf_job, t[i].job);
+	}
+}
+
+/* A job gets the template of its node, its size and, in a merged photo, its passes. */
+static void ipe_m2m_templates(struct kunit *test)
+{
+	struct icp_m2m_ctx *ctx = kunit_kzalloc(test, sizeof(*ctx), GFP_KERNEL);
+	struct icp_ipe_m2m *m2m = kunit_kzalloc(test, sizeof(*m2m), GFP_KERNEL);
+	unsigned int i;
+
+	KUNIT_ASSERT_NOT_NULL(test, ctx);
+	KUNIT_ASSERT_NOT_NULL(test, m2m);
+	ctx->m2m = m2m;
+	for (i = 0; i < ARRAY_SIZE(m2m->tmpl); i++)
+		m2m->tmpl[i] = &m2m->tmpl[i];
+	KUNIT_EXPECT_NULL(test, icp_m2m_template(ctx));
+	m2m->mfnr = true;
+	KUNIT_EXPECT_PTR_EQ(test, icp_m2m_template(ctx), m2m->tmpl[0]);
+	m2m->mfnr = false;
+	m2m->still = true;
+	for (i = 0; i < ICP_STILL_NUM_MODES; i++) {
+		ctx->mode = &icp_still_modes[i];
+		ctx->job_iq.anr_dc[2].params[0] = 1;
+		KUNIT_EXPECT_PTR_EQ(test, icp_m2m_template(ctx), m2m->tmpl[i]);
+		ctx->job_iq.anr_dc[2].params[0] = 0;
+		KUNIT_EXPECT_PTR_EQ(test, icp_m2m_template(ctx),
+				    m2m->tmpl[i ? i : ICP_STILL_NUM_MODES]);
 	}
 }
 
@@ -953,7 +1249,11 @@ static struct kunit_case ipe_m2m_test_cases[] = {
 	KUNIT_CASE(ipe_m2m_video_sizes),
 	KUNIT_CASE(ipe_m2m_stock),
 	KUNIT_CASE(ipe_m2m_stock_native),
+	KUNIT_CASE(ipe_m2m_stock_mf_final),
+	KUNIT_CASE(ipe_m2m_stock_mf),
 	KUNIT_CASE(ipe_m2m_still_sizes),
+	KUNIT_CASE(ipe_m2m_mf_formats),
+	KUNIT_CASE(ipe_m2m_templates),
 	KUNIT_CASE(ipe_m2m_format_sizes),
 	KUNIT_CASE(ipe_m2m_ctrls_are_the_job),
 	KUNIT_CASE(ipe_m2m_asf_defaults),

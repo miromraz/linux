@@ -643,6 +643,8 @@ static void icp_ipe_job_still_ownership(struct kunit *test)
 	still->iq[0] = cpu_to_le32(2576);
 	still->iq[1] = cpu_to_le32(1932);
 	put_unaligned_le16(15, still->stripes + ICP_IPE_STILL_HEADER_STRIPES);
+	put_unaligned_le32(4, still->stripes + ICP_IPE_STILL_HEADER_PASSES);
+	put_unaligned_le16(15, still->stripes + 24 + 408);
 	put_unaligned_le32(6642788, still->stripes + ICP_IPE_STILL_HEADER_WORK);
 	config.still = still;
 	iq->asf_enable = true;
@@ -714,6 +716,93 @@ static void icp_ipe_job_still_ownership(struct kunit *test)
 	}
 }
 
+/* The scale job of a merged photo: every failure gives all memory and images back. */
+static void icp_ipe_job_mf_ownership(struct kunit *test)
+{
+	const struct icp_ipe_mf_ports *ports = &icp_ipe_mf_ports[ICP_IPE_MF_SCALE];
+	const struct icp_ipe_requirements requirements = { PAGE_SIZE, PAGE_SIZE };
+	struct icp_ipe_ccm_dma_test state = { .next = ICP_IPE_IMAGE_IOVA + SZ_256M };
+	struct icp_ipe_mf *mf = kunit_kzalloc(test, sizeof(*mf), GFP_KERNEL);
+	struct device *dev = kunit_device_register(test, "ipe-mf-dma");
+	struct icp_ipe_job_test_export *image[ICP_IPE_MF_MAX_IMAGES];
+	struct dma_buf *images[ICP_IPE_MF_MAX_IMAGES] = {};
+	struct icp_ipe_config config = {
+		.width = ICP_IPE_MF_WIDTH, .height = ICP_IPE_MF_HEIGHT,
+		.stride = ICP_IPE_MF_WIDTH, .mf = mf, .mf_job = ICP_IPE_MF_SCALE,
+	};
+	struct icp_ipe_job *job = NULL;
+	unsigned int i;
+
+	KUNIT_ASSERT_NOT_NULL(test, mf);
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, dev);
+	mf->magic = cpu_to_le32(ICP_IPE_MF_MAGIC);
+	mf->cylpf_base = cpu_to_le32(1);
+	put_unaligned_le16(5, mf->stripes[1] + ICP_IPE_STILL_HEADER_STRIPES);
+	put_unaligned_le32(1, mf->stripes[1] + ICP_IPE_STILL_HEADER_WORK);
+	for (i = 0; i < ports->images; i++) {
+		image[i] = icp_ipe_job_test_export_size(test,
+							PAGE_ALIGN(ports->image[i].layout->size));
+		KUNIT_ASSERT_NOT_NULL(test, image[i]);
+		image[i]->iova += i * SZ_32M;
+		images[i] = image[i]->caller;
+	}
+	dev->coherent_dma_mask = DMA_BIT_MASK(32);
+	dev->dma_mask = &dev->coherent_dma_mask;
+	dev_set_drvdata(dev, &state);
+	set_dma_ops(dev, &icp_ipe_ccm_test_dma_ops);
+	if (get_dma_ops(dev) != &icp_ipe_ccm_test_dma_ops) {
+		kunit_skip(test, "fake coherent operations require ARCH_HAS_DMA_OPS");
+		return;
+	}
+	/* Package, IQ, stripes, scratch and CDM: this job has no IQ programs. */
+	for (i = 1; i <= 5; i++) {
+		state.calls = 0;
+		state.fail_call = i;
+		KUNIT_EXPECT_EQ(test, icp_ipe_job_prepare_mf(dev, &config, &requirements, NULL,
+							     images, 1, 0, &job), -ENOMEM);
+	}
+	state.fail_call = 0;
+	for (i = 0; i < ports->images; i++) {
+		image[i]->map_error = -EIO;
+		KUNIT_EXPECT_EQ(test, icp_ipe_job_prepare_mf(dev, &config, &requirements, NULL,
+							     images, 1, 0, &job), -EIO);
+		image[i]->map_error = 0;
+		/* A buffer for one picture only, and one that is a page short. */
+		images[i] = i ? images[0] : images[1];
+		KUNIT_EXPECT_EQ(test, icp_ipe_job_prepare_mf(dev, &config, &requirements, NULL,
+							     images, 1, 0, &job), -EINVAL);
+		images[i] = NULL;
+		KUNIT_EXPECT_EQ(test, icp_ipe_job_prepare_mf(dev, &config, &requirements, NULL,
+							     images, 1, 0, &job), -EINVAL);
+		images[i] = image[i]->caller;
+		image[i]->length -= PAGE_SIZE;
+		KUNIT_EXPECT_NE(test, icp_ipe_job_prepare_mf(dev, &config, &requirements, NULL,
+							     images, 1, 0, &job), 0);
+		image[i]->length += PAGE_SIZE;
+	}
+	/* The one-frame entry does not take this job. */
+	KUNIT_EXPECT_EQ(test, icp_ipe_job_prepare_cached(dev, &config, &requirements, NULL,
+			images[0], images[1], NULL, NULL, NULL, NULL, 0, 1, 0, &job), -EINVAL);
+	KUNIT_EXPECT_NULL(test, job);
+	KUNIT_EXPECT_EQ(test, state.allocations, state.frees);
+	KUNIT_ASSERT_EQ(test, icp_ipe_job_prepare_mf(dev, &config, &requirements, NULL, images,
+						     2, 0, &job), 0);
+	KUNIT_EXPECT_EQ(test, job->num_regions, 5 + ports->images);
+	KUNIT_EXPECT_EQ(test, icp_ipe_frame_validate(&config, &requirements, &job->buffers, NULL),
+			0);
+	for (i = 0; i < ports->images; i++) {
+		KUNIT_EXPECT_EQ(test, job->regions[5 + i].iova, image[i]->iova);
+		KUNIT_EXPECT_EQ(test, image[i]->direction,
+				i < ports->inputs ? DMA_TO_DEVICE : DMA_FROM_DEVICE);
+	}
+	icp_ipe_job_release(job);
+	KUNIT_EXPECT_EQ(test, state.allocations, state.frees);
+	for (i = 0; i < ports->images; i++) {
+		KUNIT_EXPECT_EQ(test, image[i]->attached, image[i]->detached);
+		KUNIT_EXPECT_EQ(test, image[i]->mapped, image[i]->unmapped);
+	}
+}
+
 /*
  * A persistent video session over two frames: the history plan the session
  * uses, the second frame reading the pyramid the first one wrote. A stabilised
@@ -748,7 +837,10 @@ static void ipe_job_video(struct kunit *test, const struct icp_ipe_video_size *s
 	video->cylpf_base = cpu_to_le32(1);
 	video->iq[0] = cpu_to_le32(size->width);
 	video->iq[4] = cpu_to_le32(size->out_width);
-	put_unaligned_le16(11, video->stripes + ICP_IPE_STILL_HEADER_STRIPES);
+	put_unaligned_le32(3, video->stripes + ICP_IPE_STILL_HEADER_PASSES);
+	put_unaligned_le16(eis ? 11 : 9, video->stripes + ICP_IPE_STILL_HEADER_STRIPES);
+	put_unaligned_le16(eis ? 11 : 9, video->stripes + 24 + 408);
+	memcpy(video->first_stripes, video->stripes, sizeof(video->stripes));
 	config.video = video;
 	iq->video = true;
 	iq->cst_enable = true;
@@ -855,6 +947,7 @@ static struct kunit_case icp_ipe_job_test_cases[] = {
 	KUNIT_CASE(icp_ipe_job_video_chain),
 	KUNIT_CASE(icp_ipe_job_video_stabilised),
 	KUNIT_CASE(icp_ipe_job_still_ownership),
+	KUNIT_CASE(icp_ipe_job_mf_ownership),
 	KUNIT_CASE(icp_ipe_job_tf_references),
 	KUNIT_CASE(icp_ipe_job_ccm_ownership),
 	KUNIT_CASE(icp_ipe_job_test_layout),

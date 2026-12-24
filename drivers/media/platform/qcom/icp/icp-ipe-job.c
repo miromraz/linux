@@ -46,10 +46,10 @@ struct icp_ipe_job {
 	struct device *dma_dev;
 	struct icp_ipe_frame_buffers buffers;
 	/*
-	 * Input, output and the still pyramid. Owned imports; a cached image fills
-	 * only iova/size, so release skips it.
+	 * Input, output and the still pyramid, or the images of a multi-frame job.
+	 * Owned imports; a cached image fills only iova/size, so release skips it.
 	 */
-	struct icp_ipe_job_import image[2 + ICP_IPE_NUM_DS];
+	struct icp_ipe_job_import image[ICP_IPE_MF_MAX_IMAGES];
 	struct icp_ipe_job_region regions[ICP_IPE_JOB_MAX_REGIONS];
 	unsigned int num_regions;
 	struct icp_ipe_iq iq;
@@ -328,6 +328,107 @@ void icp_ipe_job_release(struct icp_ipe_job *job)
 	kfree(job);
 }
 
+/* A job without buffers: the caller's IQ is copied before any import or wait. */
+static struct icp_ipe_job *icp_ipe_job_alloc(struct device *dma_dev,
+					     const struct icp_ipe_config *config,
+					     const struct icp_ipe_requirements *requirements,
+					     const struct icp_ipe_iq *iq,
+					     struct icp_ipe_job_sizes *sizes)
+{
+	struct icp_ipe_job *job = kzalloc(sizeof(*job), GFP_KERNEL);
+	int ret;
+
+	if (!job)
+		return ERR_PTR(-ENOMEM);
+	if (iq) {
+		job->iq = *iq;
+		job->iq_enabled = true;
+	}
+	ret = icp_ipe_job_layout(config, requirements, job->iq_enabled ? &job->iq : NULL, sizes);
+	if (ret) {
+		kfree(job);
+		return ERR_PTR(ret);
+	}
+	job->dma_dev = get_device(dma_dev);
+	return job;
+}
+
+static int icp_ipe_job_alloc_work(struct icp_ipe_job *job, const struct icp_ipe_job_sizes *sizes)
+{
+	struct icp_ipe_buffer *buffer;
+	dma_addr_t iova;
+	unsigned int i;
+	int ret;
+
+	for (i = 0; i < ARRAY_SIZE(sizes->work); i++) {
+		if (!sizes->work[i])
+			continue;
+		buffer = icp_ipe_job_work_buffer(job, i);
+		buffer->vaddr = dma_alloc_coherent(job->dma_dev, sizes->work[i], &iova, GFP_KERNEL);
+		if (!buffer->vaddr)
+			return -ENOMEM;
+		buffer->iova = iova;
+		buffer->size = sizes->work[i];
+		memset(buffer->vaddr, 0, buffer->size);
+		ret = icp_ipe_job_add_region(job, iova, buffer->size);
+		if (ret)
+			return ret;
+	}
+	return 0;
+}
+
+int icp_ipe_job_prepare_mf(struct device *dma_dev,
+			   const struct icp_ipe_config *config,
+			   const struct icp_ipe_requirements *requirements,
+			   const struct icp_ipe_iq *iq, struct dma_buf *const *images,
+			   u32 request_id, u64 user_arg, struct icp_ipe_job **out)
+{
+	const unsigned long deadline = jiffies + msecs_to_jiffies(1000);
+	const struct icp_ipe_mf_ports *ports;
+	struct icp_ipe_job_sizes sizes;
+	struct icp_ipe_job *job;
+	unsigned int i, j;
+	int ret;
+
+	if (!dma_dev || !config || !config->mf || config->mf_job >= ICP_IPE_MF_NUM_JOBS ||
+	    !images || !out)
+		return -EINVAL;
+	ports = &icp_ipe_mf_ports[config->mf_job];
+	for (i = 0; i < ports->images; i++) {
+		if (IS_ERR_OR_NULL(images[i]))
+			return -EINVAL;
+		for (j = 0; j < i; j++)
+			if (images[i] == images[j])
+				return -EINVAL;
+	}
+	job = icp_ipe_job_alloc(dma_dev, config, requirements, iq, &sizes);
+	if (IS_ERR(job))
+		return PTR_ERR(job);
+	ret = icp_ipe_job_alloc_work(job, &sizes);
+	for (i = 0; !ret && i < ports->images; i++) {
+		struct icp_ipe_job_import *image = &job->image[i];
+		const size_t size = ports->image[i].layout->size;
+
+		ret = icp_ipe_job_import_map(dma_dev, images[i],
+					     i < ports->inputs ? DMA_TO_DEVICE : DMA_FROM_DEVICE,
+					     size, deadline, image);
+		if (!ret)
+			ret = icp_ipe_job_add_region(job, image->iova, image->size);
+		job->buffers.mf[i].iova = image->iova;
+		job->buffers.mf[i].size = size;
+	}
+	if (!ret)
+		ret = icp_ipe_frame_build(config, requirements, &job->buffers,
+					  job->iq_enabled ? &job->iq : NULL, request_id, user_arg);
+	if (ret) {
+		/* No HFI command has been sent, so all partially prepared memory is safe. */
+		icp_ipe_job_release(job);
+		return ret;
+	}
+	*out = job;
+	return 0;
+}
+
 int icp_ipe_job_prepare_cached(struct device *dma_dev,
 			       const struct icp_ipe_config *config,
 			       const struct icp_ipe_requirements *requirements,
@@ -345,15 +446,13 @@ int icp_ipe_job_prepare_cached(struct device *dma_dev,
 	unsigned int num_images = 2, num_ds = ICP_IPE_NUM_DS;
 	size_t out_luma, out_image;
 	struct icp_ipe_job_sizes sizes;
-	struct icp_ipe_buffer *buffer;
 	struct icp_ipe_job *job;
 	unsigned long deadline;
-	dma_addr_t iova;
 	unsigned int i;
 	int ret;
 
 	if (!dma_dev || !config || !out || IS_ERR_OR_NULL(input) || IS_ERR_OR_NULL(output) ||
-	    input == output)
+	    input == output || config->mf)
 		return -EINVAL;
 	if (!!(config->still || config->video) != !!ds)
 		return -EINVAL;
@@ -386,23 +485,11 @@ int icp_ipe_job_prepare_cached(struct device *dma_dev,
 	    (config->tf_enable && !reference_output) ||
 	    (!config->tf_enable && (reference_input || reference_output)))
 		return -EINVAL;
-	job = kzalloc(sizeof(*job), GFP_KERNEL);
-	if (!job)
-		return -ENOMEM;
-	/* Snapshot the caller's IQ before any import or wait. */
-	if (iq) {
-		job->iq = *iq;
-		job->iq_enabled = true;
-	}
-	ret = icp_ipe_job_layout(config, requirements, job->iq_enabled ? &job->iq : NULL,
-				 &sizes);
-	if (ret) {
-		kfree(job);
-		return ret;
-	}
+	job = icp_ipe_job_alloc(dma_dev, config, requirements, iq, &sizes);
+	if (IS_ERR(job))
+		return PTR_ERR(job);
 	out_luma = video ? video->out_stride * ICP_IPE_VIDEO_OUT_HEIGHT : sizes.luma;
 	out_image = config->video ? out_luma * 3 / 2 : sizes.image;
-	job->dma_dev = get_device(dma_dev);
 	deadline = jiffies + msecs_to_jiffies(1000);
 	for (i = 0; i < num_images; i++) {
 		enum dma_data_direction direction = i == 1 ? DMA_FROM_DEVICE : DMA_TO_DEVICE;
@@ -419,22 +506,9 @@ int icp_ipe_job_prepare_cached(struct device *dma_dev,
 		if (ret)
 			goto fail;
 	}
-	for (i = 0; i < ARRAY_SIZE(sizes.work); i++) {
-		if (!sizes.work[i])
-			continue;
-		buffer = icp_ipe_job_work_buffer(job, i);
-		buffer->vaddr = dma_alloc_coherent(dma_dev, sizes.work[i], &iova, GFP_KERNEL);
-		if (!buffer->vaddr) {
-			ret = -ENOMEM;
-			goto fail;
-		}
-		buffer->iova = iova;
-		buffer->size = sizes.work[i];
-		memset(buffer->vaddr, 0, buffer->size);
-		ret = icp_ipe_job_add_region(job, iova, buffer->size);
-		if (ret)
-			goto fail;
-	}
+	ret = icp_ipe_job_alloc_work(job, &sizes);
+	if (ret)
+		goto fail;
 	if (config->still) {
 		struct icp_ipe_buffer *display = job->buffers.display;
 		const size_t luma = ICP_IPE_STILL_DISPLAY_WIDTH * ICP_IPE_STILL_DISPLAY_HEIGHT;

@@ -18,7 +18,8 @@ struct icp_ipe_job;
 
 /* Resource policy for coherent working memory, not an IPE hardware limit. */
 #define ICP_IPE_JOB_WORK_LIMIT	(128UL * 1024 * 1024)
-#define ICP_IPE_JOB_MAX_REGIONS	14
+/* Six work buffers and the ten images of a multi-frame merge. */
+#define ICP_IPE_JOB_MAX_REGIONS	16
 
 /* One DMA-BUF import: a reference, a static attachment and its DMA mapping. */
 struct icp_ipe_job_import {
@@ -112,6 +113,16 @@ int icp_ipe_job_prepare_cached(struct device *dma_dev,
 			       struct dma_buf *const *ds,
 			       struct icp_ipe_import_cache *cache, unsigned int keep,
 			       u32 request_id, u64 user_arg, struct icp_ipe_job **out);
+/*
+ * A job of a photo merged from several frames (config->mf): images are the
+ * separate dma-bufs in the order of icp_ipe_mf_ports[config->mf_job]. All of them
+ * are mapped for this job only.
+ */
+int icp_ipe_job_prepare_mf(struct device *dma_dev,
+			   const struct icp_ipe_config *config,
+			   const struct icp_ipe_requirements *requirements,
+			   const struct icp_ipe_iq *iq, struct dma_buf *const *images,
+			   u32 request_id, u64 user_arg, struct icp_ipe_job **out);
 u32 icp_ipe_job_frame_iova(const struct icp_ipe_job *job);
 const struct icp_ipe_job_region *icp_ipe_job_regions(const struct icp_ipe_job *job,
 						 unsigned int *count);

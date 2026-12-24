@@ -11,6 +11,17 @@
  * PD10 is the engine's packed 10-bit pyramid format that the IPE reads; its
  * pixel layout is not otherwise documented here.
  *
+ * A photo merged from several frames (4624x3468 only) uses more formats, on this
+ * node and on the IPE node "qcom-icp-ipe-mfnr". The pair of formats is the job;
+ * the size of every plane is what G_FMT returns:
+ *   BPS   SGRBG10P -> BPS_PYR_REG  a frame, noise reduction off
+ *   IPE   BPS_PYR  -> MF_AVG       the first frame starts the average
+ *   IPE   MF_DS4   -> MF_DS        smaller planes of the average for a merge
+ *   IPE   MF_PAIR  -> MF_AVG       the average and a further frame, merged
+ *   IPE   MF_PAIR  -> MF_MERGED    the same with the last frame
+ *   BPS   MF_MERGED -> BPS_PYR     noise reduction of the merged picture
+ * and "qcom-icp-ipe-still" makes the photo from that pyramid.
+ *
  * Controls hold hardware field values, never addresses or register offsets.
  * Each block control is a V4L2_CTRL_TYPE_U16 array overlaying one struct
  * below (set it through v4l2_ext_control.ptr). A block is used only while its
@@ -29,6 +40,18 @@
 #include <linux/videodev2.h>
 
 #define V4L2_PIX_FMT_QCOM_BPS_PYR	v4l2_fourcc('Q', 'B', 'P', 'Y')
+/* 5 planes: those of BPS_PYR, then the registration image, linear NV12 1600x1216 */
+#define V4L2_PIX_FMT_QCOM_BPS_PYR_REG	v4l2_fourcc('Q', 'B', 'P', 'R')
+/* 2 planes: average full (UBWC TP10, opaque), average DS4 */
+#define V4L2_PIX_FMT_QCOM_MF_AVG	v4l2_fourcc('Q', 'M', 'A', 'V')
+/* 1 plane: average DS4 */
+#define V4L2_PIX_FMT_QCOM_MF_DS4	v4l2_fourcc('Q', 'M', 'D', '4')
+/* 2 planes: average DS16 and DS64 */
+#define V4L2_PIX_FMT_QCOM_MF_DS		v4l2_fourcc('Q', 'M', 'D', 'S')
+/* 8 planes: average full, DS4, DS16, DS64, then the same of the new frame */
+#define V4L2_PIX_FMT_QCOM_MF_PAIR	v4l2_fourcc('Q', 'M', 'P', 'A')
+/* 1 plane: the merged picture, full size PD10 */
+#define V4L2_PIX_FMT_QCOM_MF_MERGED	v4l2_fourcc('Q', 'M', 'M', 'G')
 
 #define V4L2_CID_QCOM_ICP_BPS_BASE	(V4L2_CID_USER_BASE + 0x1340)
 #define V4L2_CID_QCOM_ICP_BPS_BLOCKS	(V4L2_CID_QCOM_ICP_BPS_BASE + 0)
@@ -48,6 +71,12 @@
 #define V4L2_CID_QCOM_ICP_BPS_HNR	(V4L2_CID_QCOM_ICP_BPS_BASE + 14)
 #define V4L2_CID_QCOM_ICP_BPS_GIC_SCALE	(V4L2_CID_QCOM_ICP_BPS_BASE + 15)
 #define V4L2_CID_QCOM_ICP_BPS_GIC_RADIUS	(V4L2_CID_QCOM_ICP_BPS_BASE + 16)
+/*
+ * Bitmask of blocks to switch off, whatever BLOCKS and the template say: LIN, GTM
+ * and HNR. Two jobs do not follow it: BPS_PYR_REG never runs HNR, and MF_MERGED
+ * runs HNR and nothing else. Without HNR a BPS_PYR job fails.
+ */
+#define V4L2_CID_QCOM_ICP_BPS_MODULES_OFF	(V4L2_CID_QCOM_ICP_BPS_BASE + 17)
 
 /* Bits of V4L2_CID_QCOM_ICP_BPS_BLOCKS */
 #define QCOM_ICP_BPS_BLOCK_WB		(1U << 0)

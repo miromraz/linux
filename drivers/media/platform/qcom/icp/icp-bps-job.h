@@ -19,7 +19,9 @@ enum icp_still_image {
 	ICP_STILL_DS4,
 	ICP_STILL_DS16,
 	ICP_STILL_DS64,
-	ICP_BPS_NUM_IMAGES
+	ICP_BPS_NUM_IMAGES,
+	ICP_STILL_REG = ICP_BPS_NUM_IMAGES,	/* NV12, frames to be merged only */
+	ICP_BPS_MAX_IMAGES
 };
 
 /*
@@ -31,13 +33,18 @@ struct icp_still_mode {
 	struct icp_still_plane {
 		u16 width, height;
 		u16 stride, rows;	/* bytes, lines (luma) */
-	} image[ICP_BPS_NUM_IMAGES];
+	} image[ICP_BPS_MAX_IMAGES];
 	bool rggb;			/* else GRBG */
+	bool merged;			/* the input is a merged picture, PD10 */
 	const char *bps_fw, *ipe_fw;
 };
 
 #define ICP_STILL_NUM_MODES	4
 extern const struct icp_still_mode icp_still_modes[ICP_STILL_NUM_MODES];
+
+/* The BPS jobs of a photo merged from several frames; icp_still_mode_*() skip them. */
+extern const struct icp_still_mode icp_bps_mode_frame;	/* noise reduction off, with REG */
+extern const struct icp_still_mode icp_bps_mode_merged;	/* noise reduction only */
 
 /* NULL if there is no such size. */
 const struct icp_still_mode *icp_still_mode_find(u32 width, u32 height);
@@ -49,7 +56,12 @@ static inline u32 icp_still_size(const struct icp_still_mode *mode, enum icp_sti
 {
 	u32 size = mode->image[i].stride * mode->image[i].rows;
 
-	return i == ICP_STILL_NV12 ? size * 3 / 2 : size;
+	return i == ICP_STILL_NV12 || i == ICP_STILL_REG ? size * 3 / 2 : size;
+}
+
+static inline unsigned int icp_still_num_images(const struct icp_still_mode *mode)
+{
+	return mode->image[ICP_STILL_REG].stride ? ICP_BPS_MAX_IMAGES : ICP_BPS_NUM_IMAGES;
 }
 
 /*
@@ -79,7 +91,7 @@ static inline u32 icp_still_size(const struct icp_still_mode *mode, enum icp_sti
  * Stock-derived words that cannot live in the kernel tree (IQ policy words,
  * striping output, default register and LUT values). Loaded at run time with
  * request_firmware(), one file per mode; made from stock captures by
- * cameras/bps/make_blobs.py and kernel-r7/r25-native.py.
+ * cameras/bps/make_blobs.py, kernel-r7/r25-native.py and kernel-r7/r27-mfnr.py.
  */
 #define ICP_BPS_TEMPLATE_MAGIC	0x54535042	/* "BPST" */
 #define ICP_BPS_TEMPLATE_VERSION 1
@@ -117,6 +129,7 @@ struct icp_bps_template {
 #define ICP_BPS_SET_GIC_SCALE	BIT(14)
 #define ICP_BPS_SET_GIC_RADIUS	BIT(15)
 #define ICP_BPS_SET_ALL		GENMASK(15, 0)
+#define ICP_BPS_OFF_ALL		(ICP_BPS_SET_LIN | ICP_BPS_SET_GTM | ICP_BPS_SET_HNR)
 
 struct icp_bps_wb {
 	u16 r, g, b;		/* Q10, 1..32767 */
@@ -302,6 +315,7 @@ struct icp_bps_params {
 	struct icp_bps_hnr hnr;
 	struct icp_bps_gic_scale gic_scale;
 	struct icp_bps_gic_radius gic_radius;
+	u32 off;		/* modules of ICP_BPS_OFF_ALL that do not run */
 };
 
 /* Device addresses, page aligned. Kernel owned. */
@@ -311,6 +325,7 @@ struct icp_bps_addrs {
 	u32 work_size;		/* cdmBufferSize of the CONFIG_IO ACK */
 	u32 request_id;
 	u32 user_arg;
+	u32 reg;		/* only in icp_bps_mode_frame */
 };
 
 /*

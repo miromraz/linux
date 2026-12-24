@@ -28,6 +28,7 @@
 #define IMX616_REG_MODE_SELECT	CCI_REG8(0x0100)
 #define IMX616_REG_EXPOSURE	CCI_REG16(0x0202)	/* coarse integration time */
 #define IMX616_REG_ANALOG_GAIN	CCI_REG16(0x0204)
+#define IMX616_REG_DIGITAL_GAIN	CCI_REG16(0x020e)
 #define IMX616_REG_FLL		CCI_REG16(0x0340)	/* frame length lines */
 #define IMX616_REG_LLP		CCI_REG16(0x0342)	/* line length pck */
 #define IMX616_REG_TEST_PATTERN	CCI_REG16(0x0600)
@@ -48,11 +49,14 @@
 
 /*
  * Limits from the vendor sensor library (com.samsung.sensor.imx616.so):
- * analogue gain = 1024 / (1024 - reg), reg 112 (1.12x) .. 960 (16x);
+ * analogue gain = 1024 / (1024 - reg), reg 112 (1.12x) .. 1008 (64x);
+ * digital gain = reg / 256, 1x .. 15x, only used on top of 64x;
  * coarse integration time >= 16 lines and <= frame_length_lines - 48.
  */
 #define IMX616_AGAIN_MIN	112
-#define IMX616_AGAIN_MAX	960
+#define IMX616_AGAIN_MAX	1008
+#define IMX616_DGAIN_MIN	256
+#define IMX616_DGAIN_MAX	3840
 #define IMX616_EXPOSURE_MIN	16
 #define IMX616_EXPOSURE_MARGIN	48
 
@@ -265,6 +269,9 @@ static int imx616_set_ctrl(struct v4l2_ctrl *ctrl)
 		break;
 	case V4L2_CID_ANALOGUE_GAIN:
 		ret = cci_write(s->regmap, IMX616_REG_ANALOG_GAIN, ctrl->val, NULL);
+		break;
+	case V4L2_CID_DIGITAL_GAIN:
+		ret = cci_write(s->regmap, IMX616_REG_DIGITAL_GAIN, ctrl->val, NULL);
 		break;
 	case V4L2_CID_VBLANK:
 		ret = cci_write(s->regmap, IMX616_REG_FLL,
@@ -508,6 +515,8 @@ static int imx616_init_ctrls(struct imx616 *s)
 					1, mode->fll - IMX616_EXPOSURE_MARGIN);
 	v4l2_ctrl_new_std(h, &imx616_ctrl_ops, V4L2_CID_ANALOGUE_GAIN,
 			  IMX616_AGAIN_MIN, IMX616_AGAIN_MAX, 1, IMX616_AGAIN_MIN);
+	v4l2_ctrl_new_std(h, &imx616_ctrl_ops, V4L2_CID_DIGITAL_GAIN,
+			  IMX616_DGAIN_MIN, IMX616_DGAIN_MAX, 1, IMX616_DGAIN_MIN);
 	s->vblank = v4l2_ctrl_new_std(h, &imx616_ctrl_ops, V4L2_CID_VBLANK,
 				      mode->fll - mode->height,
 				      0xffff - mode->height, 1,
