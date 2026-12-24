@@ -1505,7 +1505,9 @@ static int vfe_pix_frame_alloc(struct vfe_device *vfe, size_t size,
 		return -EINVAL;
 
 	/* The SMMU supplies a contiguous DMA address without contiguous pages. */
-	sgt = dma_alloc_noncontiguous(dev, size, DMA_FROM_DEVICE, GFP_KERNEL, 0);
+	/* Padding and lost frames reach user space: no old memory in them. */
+	sgt = dma_alloc_noncontiguous(dev, size, DMA_FROM_DEVICE,
+				      GFP_KERNEL | __GFP_ZERO, 0);
 	if (!sgt)
 		return -ENOMEM;
 
