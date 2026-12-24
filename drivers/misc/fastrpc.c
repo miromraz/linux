@@ -224,6 +224,20 @@ struct fastrpc_invoke_rsp {
 	int retval;		/* invoke return value */
 };
 
+/* Experiments for the CDSP that hangs under repeated process creation, all off by default, can change at any time */
+static unsigned int exp_id;
+module_param(exp_id, uint, 0644);
+MODULE_PARM_DESC(exp_id, "process id sent to the DSP: 0 session index + 1, 1 new for every open, 2 tgid as downstream");
+static bool exp_args6;
+module_param(exp_args6, bool, 0644);
+MODULE_PARM_DESC(exp_args6, "send attributes and signature length as arguments 5 and 6 of a create, as downstream");
+static unsigned int exp_linger_ms;
+module_param(exp_linger_ms, uint, 0644);
+MODULE_PARM_DESC(exp_linger_ms, "keep the memory of an ended process mapped this long");
+static unsigned int exp_iova_max;
+module_param(exp_iova_max, uint, 0644);
+MODULE_PARM_DESC(exp_iova_max, "highest DSP address, downstream 0xf7ffffff, 0 = leave it alone");
+
 struct fastrpc_buf_overlap {
 	u64 start;
 	u64 end;
@@ -249,6 +263,7 @@ struct fastrpc_buf {
 	/* mmap support */
 	struct list_head node; /* list of user requested mmaps */
 	uintptr_t raddr;
+	struct delayed_work linger;
 };
 
 struct fastrpc_dma_buf_attachment {
@@ -344,6 +359,7 @@ struct fastrpc_channel_ctx {
 	bool valid_attributes;
 	/* Flag if audio PD init mem was allocated */
 	bool audio_init_mem;
+	u32 exp_opens;
 	/* Audio PD reserved remote heap region */
 	phys_addr_t remote_heap_addr;
 	u64 remote_heap_size;
@@ -498,6 +514,25 @@ static void fastrpc_buf_free(struct fastrpc_buf *buf)
 	kfree(buf);
 }
 
+#define EXP_LINGER_MAX	10000U
+static struct workqueue_struct *fastrpc_linger_wq;
+
+static void fastrpc_buf_linger(struct work_struct *work)
+{
+	fastrpc_buf_free(container_of(to_delayed_work(work), struct fastrpc_buf, linger));
+}
+
+static void fastrpc_buf_free_later(struct fastrpc_buf *buf)
+{
+	unsigned int ms = min(READ_ONCE(exp_linger_ms), EXP_LINGER_MAX);
+
+	if (!buf || !ms)
+		return fastrpc_buf_free(buf);
+
+	INIT_DELAYED_WORK(&buf->linger, fastrpc_buf_linger);
+	queue_delayed_work(fastrpc_linger_wq, &buf->linger, msecs_to_jiffies(ms));
+}
+
 static int __fastrpc_buf_alloc(struct fastrpc_user *fl, struct device *dev,
 			     u64 size, struct fastrpc_buf **obuf)
 {
@@ -518,6 +553,8 @@ static int __fastrpc_buf_alloc(struct fastrpc_user *fl, struct device *dev,
 	buf->dev = dev;
 	buf->raddr = 0;
 
+	if (READ_ONCE(exp_iova_max))
+		dev->bus_dma_limit = READ_ONCE(exp_iova_max);
 	buf->virt = dma_alloc_coherent(dev, buf->size, &buf->dma_addr,
 				       GFP_KERNEL);
 	if (!buf->virt) {
@@ -593,7 +630,7 @@ static void fastrpc_user_free(struct kref *ref)
 	list_del(&fl->user);
 	spin_unlock_irqrestore(&cctx->lock, flags);
 
-	fastrpc_buf_free(fl->init_mem);
+	fastrpc_buf_free_later(fl->init_mem);
 
 	list_for_each_entry_safe(map, m, &fl->maps, node)
 		fastrpc_map_put(map);
@@ -1859,7 +1896,7 @@ static int fastrpc_init_create_process(struct fastrpc_user *fl,
 
 	sc = FASTRPC_SCALARS(FASTRPC_RMID_INIT_CREATE, 4, 0);
 	if (init.attrs)
-		sc = FASTRPC_SCALARS(FASTRPC_RMID_INIT_CREATE_ATTR, 4, 0);
+		sc = FASTRPC_SCALARS(FASTRPC_RMID_INIT_CREATE_ATTR, exp_args6 ? 6 : 4, 0);
 
 	err = fastrpc_internal_invoke(fl, true, FASTRPC_INIT_HANDLE,
 				      sc, args);
@@ -1896,6 +1933,10 @@ static struct fastrpc_session_ctx *fastrpc_session_alloc(
 			session = &cctx->session[i];
 			/* any non-zero ID will work, session_idx + 1 is the simplest one */
 			fl->client_id = i + 1;
+			if (exp_id == 1)	/* unique among the living: the session index is part of it */
+				fl->client_id = (++cctx->exp_opens & 0x3fffff) << 8 | (i + 1);
+			else if (exp_id == 2)
+				fl->client_id = current->tgid;
 			break;
 		}
 	}
@@ -3156,7 +3197,16 @@ static struct rpmsg_driver fastrpc_driver = {
 
 static int __init fastrpc_init(void)
 {
-	return register_rpmsg_driver(&fastrpc_driver);
+	int ret;
+
+	fastrpc_linger_wq = alloc_workqueue("fastrpc_linger", WQ_UNBOUND, 0);
+	if (!fastrpc_linger_wq)
+		return -ENOMEM;
+
+	ret = register_rpmsg_driver(&fastrpc_driver);
+	if (ret)
+		destroy_workqueue(fastrpc_linger_wq);
+	return ret;
 }
 module_init(fastrpc_init);
 
@@ -3164,6 +3214,8 @@ static void __exit fastrpc_exit(void)
 {
 	cancel_work_sync(&fastrpc_restart_work);
 	unregister_rpmsg_driver(&fastrpc_driver);
+	msleep(EXP_LINGER_MAX + 100);
+	destroy_workqueue(fastrpc_linger_wq);
 	/* Exported dma-bufs and open fastrpc files pin the module, none is left */
 	device_for_each_child_reverse(&platform_bus, NULL, fastrpc_cb_device_destroy);
 }
