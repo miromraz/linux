@@ -671,6 +671,12 @@ static void ipe_m2m_stock_native(struct kunit *test)
 		ipe_t_build(test, ctx, b, tmpl, e);
 		KUNIT_ASSERT_EQ(test, icp_ipe_config_build(io, &config, 0), 0);
 		p = ipe_t_compare(test, b, e, io, still, p, end);
+		/* the stripes are those of a 1/4 pass that bypasses nothing */
+		ctx->iq.anr_dc[0].params[1] = 1;
+		ctx->iq.anr_dc[0].params[2] = 1;
+		ctx->iq.anr_dc[0].params[3] = 1;
+		KUNIT_EXPECT_EQ(test, icp_ipe_iq_validate(&ctx->iq), 0);
+		KUNIT_EXPECT_EQ(test, ipe_t_frame(test, ctx, b, tmpl), -EINVAL);
 		v4l2_ctrl_handler_free(&ctx->ctrls);
 	}
 	KUNIT_EXPECT_PTR_EQ(test, p, end);

@@ -956,6 +956,18 @@ static void ipe_anr_ranges(struct kunit *test)
 	iq->anr.params[4] = 0;
 	iq->anr.params[0] = 0;
 	KUNIT_EXPECT_EQ(test, icp_ipe_iq_validate(iq), -ERANGE);
+	iq->anr.params[0] = 1;
+	/* The ultra-wide photo's 1/16 pass bypasses RNF alone; the 1/4 pass must not. */
+	for (i = 0; i < ICP_IPE_NUM_DS; i++) {
+		iq->anr_dc[i].params[0] = 1;
+		iq->anr_dc[i].params[1] = 1;
+		KUNIT_EXPECT_EQ(test, icp_ipe_iq_validate(iq), -ERANGE);
+		iq->anr_dc[i].params[2] = 1;
+		KUNIT_EXPECT_EQ(test, icp_ipe_iq_validate(iq), i ? 0 : -ERANGE);
+		iq->anr_dc[i].params[3] = 1;
+		KUNIT_EXPECT_EQ(test, icp_ipe_iq_validate(iq), 0);
+	}
+	iq->anr.params[0] = 0;
 	/* A disabled stage is not looked at. */
 	iq->anr_enable = false;
 	KUNIT_EXPECT_EQ(test, icp_ipe_iq_validate(iq), 0);

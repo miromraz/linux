@@ -236,7 +236,7 @@ static const u32 icp_ipe_anr_reg_mask[ICP_IPE_ANR_REGS] = {
 	0x00077777, 0x0000001f, 0x0000000f,
 };
 
-static int icp_ipe_anr_validate(const struct icp_ipe_anr *anr)
+static int icp_ipe_anr_validate(const struct icp_ipe_anr *anr, bool one_stripe)
 {
 	unsigned int i;
 
@@ -244,12 +244,15 @@ static int icp_ipe_anr_validate(const struct icp_ipe_anr *anr)
 		return -ERANGE;
 	/*
 	 * Words 1-4: RNF luma, RNF chroma, filter 2 and CYLPF bypass. Only the
-	 * two stock module configurations are taken: stills bypass nothing,
-	 * preview and video bypass RNF and filter 2. The stripes follow them,
-	 * and the firmware hangs when the two disagree.
+	 * stock module configurations are taken: stills bypass nothing, preview
+	 * and video bypass RNF and filter 2. The stripes follow them, and the
+	 * firmware hangs when the two disagree. The 1/16 and 1/64 passes are a
+	 * single stripe that the words do not change (stock's layout code, run
+	 * on four photos): there the ultra-wide photo bypasses RNF alone.
 	 */
 	if (anr->params[1] > 1 || anr->params[2] != anr->params[1] ||
-	    anr->params[3] != anr->params[1] || anr->params[4])
+	    (anr->params[3] != anr->params[1] && !(one_stripe && !anr->params[3])) ||
+	    anr->params[4])
 		return -ERANGE;
 	for (i = 0; i < ICP_IPE_ANR_REGS; i++)
 		if (anr->reg[i] & ~icp_ipe_anr_reg_mask[i])
@@ -600,6 +603,9 @@ int icp_ipe_stripe_build(const struct icp_ipe_config *config, const struct icp_i
 	for (i = 0; i < ICP_IPE_NUM_DS; i++)
 		if (!iq->anr_dc[i].params[0])
 			return -EINVAL;
+	/* So is what the 1/4 pass bypasses, nothing in every stock still. */
+	if (iq->anr_dc[0].params[1])
+		return -EINVAL;
 	stripes = get_unaligned_le16(still->stripes + ICP_IPE_STILL_HEADER_STRIPES);
 	if (!stripes || stripes > ICP_IPE_STILL_STRIPES)
 		return -EINVAL;
@@ -648,11 +654,11 @@ int icp_ipe_iq_validate(const struct icp_ipe_iq *iq)
 	if (!ret && iq->anr_enable) {
 		unsigned int i;
 
-		ret = icp_ipe_anr_validate(&iq->anr);
+		ret = icp_ipe_anr_validate(&iq->anr, false);
 		/* A lower pass that was never loaded stays all zero. */
 		for (i = 0; !ret && i < ICP_IPE_NUM_DS; i++)
 			if (iq->anr_dc[i].params[0])
-				ret = icp_ipe_anr_validate(&iq->anr_dc[i]);
+				ret = icp_ipe_anr_validate(&iq->anr_dc[i], i > 0);
 	}
 	if (!ret && iq->ltm_enable)
 		ret = icp_ipe_ltm_validate(&iq->ltm);
