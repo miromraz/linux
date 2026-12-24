@@ -125,10 +125,8 @@ static void rt5514_spi_copy_work(struct work_struct *work)
 
 	runtime = rt5514_dsp->substream->runtime;
 	period_bytes = snd_pcm_lib_period_bytes(rt5514_dsp->substream);
-	if (!period_bytes) {
-		schedule_delayed_work(&rt5514_dsp->copy_work, 5);
-		return;
-	}
+	if (!period_bytes)
+		goto again;
 
 	if (rt5514_dsp->buf_size % period_bytes)
 		rt5514_dsp->buf_size = (rt5514_dsp->buf_size / period_bytes) *
@@ -144,16 +142,20 @@ static void rt5514_spi_copy_work(struct work_struct *work)
 				(rt5514_dsp->buf_limit - rt5514_dsp->buf_rp) +
 				(cur_wp - rt5514_dsp->buf_base);
 
-		if (remain_data < period_bytes) {
-			schedule_delayed_work(&rt5514_dsp->copy_work, 5);
-			return;
-		}
+		/* 0 is no address in the buffer but a failed read */
+		if (!cur_wp || remain_data < period_bytes)
+			goto again;
 	}
 
+	/* hw_params() may have changed the period since the last one */
+	if (rt5514_dsp->dma_offset + period_bytes > runtime->dma_bytes)
+		rt5514_dsp->dma_offset = 0;
+
 	if (rt5514_dsp->buf_rp + period_bytes <= rt5514_dsp->buf_limit) {
-		rt5514_spi_burst_read(rt5514_dsp->buf_rp,
+		if (!rt5514_spi_burst_read(rt5514_dsp->buf_rp,
 			runtime->dma_area + rt5514_dsp->dma_offset,
-			period_bytes);
+			period_bytes))
+			goto again;
 
 		if (rt5514_dsp->buf_rp + period_bytes == rt5514_dsp->buf_limit)
 			rt5514_dsp->buf_rp = rt5514_dsp->buf_base;
@@ -161,13 +163,15 @@ static void rt5514_spi_copy_work(struct work_struct *work)
 			rt5514_dsp->buf_rp += period_bytes;
 	} else {
 		truncated_bytes = rt5514_dsp->buf_limit - rt5514_dsp->buf_rp;
-		rt5514_spi_burst_read(rt5514_dsp->buf_rp,
+		if (!rt5514_spi_burst_read(rt5514_dsp->buf_rp,
 			runtime->dma_area + rt5514_dsp->dma_offset,
-			truncated_bytes);
+			truncated_bytes))
+			goto again;
 
-		rt5514_spi_burst_read(rt5514_dsp->buf_base,
+		if (!rt5514_spi_burst_read(rt5514_dsp->buf_base,
 			runtime->dma_area + rt5514_dsp->dma_offset +
-			truncated_bytes, period_bytes - truncated_bytes);
+			truncated_bytes, period_bytes - truncated_bytes))
+			goto again;
 
 		rt5514_dsp->buf_rp = rt5514_dsp->buf_base + period_bytes -
 			truncated_bytes;
@@ -180,6 +184,7 @@ static void rt5514_spi_copy_work(struct work_struct *work)
 
 	snd_pcm_period_elapsed(rt5514_dsp->substream);
 
+again:
 	schedule_delayed_work(&rt5514_dsp->copy_work, 5);
 }
 
@@ -351,9 +356,13 @@ static void rt5514_spi_pcm_remove(struct snd_soc_component *component)
 static int rt5514_spi_pcm_new(struct snd_soc_component *component,
 			      struct snd_soc_pcm_runtime *rtd)
 {
-	snd_pcm_set_managed_buffer_all(rtd->pcm, SNDRV_DMA_TYPE_VMALLOC,
-				       NULL, 0, 0);
-	return 0;
+	/*
+	 * The copying starts in hw_params(). A second hw_params() must not
+	 * get another buffer while it goes on.
+	 */
+	return snd_pcm_set_fixed_buffer_all(rtd->pcm, SNDRV_DMA_TYPE_VMALLOC,
+					    NULL,
+					    rt5514_spi_pcm_hardware.buffer_bytes_max);
 }
 
 static const struct snd_soc_component_driver rt5514_spi_component = {
@@ -453,13 +462,14 @@ EXPORT_SYMBOL_GPL(rt5514_spi_burst_read);
  * @len: Data length, it must be a multiple of 8.
  *
  *
- * Returns true for success.
+ * Returns 0 for success or a negative error code.
  */
 int rt5514_spi_burst_write(u32 addr, const u8 *txbuf, size_t len)
 {
 	u8 spi_cmd = RT5514_SPI_CMD_BURST_WRITE;
 	u8 *write_buf;
 	unsigned int i, end, offset = 0;
+	int ret = 0;
 
 	write_buf = kmalloc(RT5514_SPI_BUF_LEN + 6, GFP_KERNEL);
 
@@ -491,14 +501,16 @@ int rt5514_spi_burst_write(u32 addr, const u8 *txbuf, size_t len)
 
 		write_buf[end + 5] = spi_cmd;
 
-		spi_write(rt5514_spi, write_buf, end + 6);
+		ret = spi_write(rt5514_spi, write_buf, end + 6);
+		if (ret)
+			break;
 
 		offset += RT5514_SPI_BUF_LEN;
 	}
 
 	kfree(write_buf);
 
-	return 0;
+	return ret;
 }
 EXPORT_SYMBOL_GPL(rt5514_spi_burst_write);
 
@@ -521,7 +533,11 @@ static int rt5514_spi_probe(struct spi_device *spi)
 
 static int rt5514_suspend(struct device *dev)
 {
+	struct rt5514_dsp *rt5514_dsp = dev_get_drvdata(dev);
 	int irq = to_spi_device(dev)->irq;
+
+	if (rt5514_dsp)
+		cancel_delayed_work_sync(&rt5514_dsp->copy_work);
 
 	if (device_may_wakeup(dev))
 		enable_irq_wake(irq);
@@ -537,9 +553,14 @@ static int rt5514_resume(struct device *dev)
 	if (device_may_wakeup(dev))
 		disable_irq_wake(irq);
 
-	if (rt5514_dsp && rt5514_dsp->substream &&
-	    rt5514_spi_triggered(rt5514_dsp))
-		rt5514_schedule_copy(rt5514_dsp);
+	if (rt5514_dsp && rt5514_dsp->substream) {
+		if (rt5514_spi_triggered(rt5514_dsp))
+			rt5514_schedule_copy(rt5514_dsp);
+
+		/* Go on where rt5514_suspend() stopped */
+		if (rt5514_dsp->streaming)
+			schedule_delayed_work(&rt5514_dsp->copy_work, 0);
+	}
 
 	return 0;
 }
