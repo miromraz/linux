@@ -1617,8 +1617,8 @@ static int vfe_pix_copy(struct vfe_device *vfe, struct vfe_pix_ring *ring,
 
 	KUNIT_STATIC_STUB_REDIRECT(vfe_pix_copy, vfe, ring, f, buf);
 
-	if (!dst)
-		return -ENOMEM;
+	if (!dst || vb2_plane_size(&buf->vb.vb2_buf, 0) < ring->size)
+		return -EINVAL;
 
 	memcpy(dst, f->cpu, ring->size);
 
