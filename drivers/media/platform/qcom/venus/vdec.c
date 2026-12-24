@@ -2193,3 +2193,7 @@ module_platform_driver(qcom_venus_dec_driver);
 
 MODULE_DESCRIPTION("Qualcomm Venus video decoder driver");
 MODULE_LICENSE("GPL v2");
+
+#if IS_ENABLED(CONFIG_VIDEO_QCOM_VENUS_KUNIT_TEST)
+#include "vdec-test.c"
+#endif
