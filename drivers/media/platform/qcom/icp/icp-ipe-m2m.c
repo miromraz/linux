@@ -341,16 +341,72 @@ static int icp_m2m_still_try_fmt_out(struct file *file, void *priv, struct v4l2_
 	return icp_m2m_still_get(ctx, &pix, packed, f);
 }
 
+/* The template is stock-derived and so is loaded at run time. */
+static void *icp_m2m_load(struct device *dev, const char *name, size_t size)
+{
+	const struct firmware *fw;
+	void *data;
+	int ret;
+
+	ret = request_firmware(&fw, name, dev);
+	if (ret)
+		return ERR_PTR(ret);
+	if (fw->size != size)
+		data = ERR_PTR(-EINVAL);
+	else
+		data = kmemdup(fw->data, size, GFP_KERNEL) ?: ERR_PTR(-ENOMEM);
+	release_firmware(fw);
+	return data;
+}
+
+static int icp_m2m_load_template(struct icp_m2m_ctx *ctx)
+{
+	struct icp_ipe_m2m *m2m = ctx->m2m;
+	char name[64];
+	void *data;
+
+	/* A size cannot change under a session, so the old template is free. */
+	if (m2m->video && ctx->video && le32_to_cpu(ctx->video->width) == ctx->fmt.width &&
+	    le32_to_cpu(ctx->video->height) == ctx->fmt.height)
+		return 0;
+	if (m2m->tmpl)
+		return 0;
+	if (m2m->video) {
+		snprintf(name, sizeof(name), ICP_M2M_VIDEO_FW, ctx->fmt.width, ctx->fmt.height);
+		data = icp_m2m_load(m2m->provider, name, sizeof(*ctx->video));
+	} else {
+		data = icp_m2m_load(m2m->provider, ICP_M2M_STILL_FW, sizeof(*m2m->tmpl));
+	}
+	if (IS_ERR(data))
+		return PTR_ERR(data);
+	if (m2m->video) {
+		kfree(ctx->video);
+		ctx->video = data;
+	} else {
+		m2m->tmpl = data;
+	}
+	return 0;
+}
+
 static int icp_m2m_still_s_fmt_out(struct file *file, void *priv, struct v4l2_format *f)
 {
 	struct icp_m2m_ctx *ctx = icp_m2m_file2ctx(file);
-	const struct v4l2_pix_format pix = icp_m2m_still_want(ctx, f);
+	const struct v4l2_pix_format pix = icp_m2m_still_want(ctx, f), old = ctx->fmt;
 	const bool packed = ctx->m2m->video && f->fmt.pix_mp.pixelformat == V4L2_PIX_FMT_NV12;
 
 	if (vb2_is_busy(v4l2_m2m_get_vq(ctx->fh.m2m_ctx, f->type)) ||
 	    vb2_is_busy(v4l2_m2m_get_vq(ctx->fh.m2m_ctx, V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE)))
 		return -EBUSY;
 	ctx->fmt = pix;
+	if (ctx->m2m->video) {
+		/* Without a template of this size no frame would work. */
+		int ret = icp_m2m_load_template(ctx);
+
+		if (ret) {
+			ctx->fmt = old;
+			return ret;
+		}
+	}
 	ctx->packed = packed;
 	return icp_m2m_still_get(ctx, &pix, packed, f);
 }
@@ -404,53 +460,6 @@ static const struct v4l2_ioctl_ops icp_m2m_ioctl_ops = {
 	.vidioc_subscribe_event		= v4l2_ctrl_subscribe_event,
 	.vidioc_unsubscribe_event	= v4l2_event_unsubscribe,
 };
-
-/* The template is stock-derived and so is loaded at run time. */
-static void *icp_m2m_load(struct device *dev, const char *name, size_t size)
-{
-	const struct firmware *fw;
-	void *data;
-	int ret;
-
-	ret = request_firmware(&fw, name, dev);
-	if (ret)
-		return ERR_PTR(ret);
-	if (fw->size != size)
-		data = ERR_PTR(-EINVAL);
-	else
-		data = kmemdup(fw->data, size, GFP_KERNEL) ?: ERR_PTR(-ENOMEM);
-	release_firmware(fw);
-	return data;
-}
-
-static int icp_m2m_load_template(struct icp_m2m_ctx *ctx)
-{
-	struct icp_ipe_m2m *m2m = ctx->m2m;
-	char name[64];
-	void *data;
-
-	/* A size cannot change under a session, so the old template is free. */
-	if (m2m->video && ctx->video && le32_to_cpu(ctx->video->width) == ctx->fmt.width &&
-	    le32_to_cpu(ctx->video->height) == ctx->fmt.height)
-		return 0;
-	if (m2m->tmpl)
-		return 0;
-	if (m2m->video) {
-		snprintf(name, sizeof(name), ICP_M2M_VIDEO_FW, ctx->fmt.width, ctx->fmt.height);
-		data = icp_m2m_load(m2m->provider, name, sizeof(*ctx->video));
-	} else {
-		data = icp_m2m_load(m2m->provider, ICP_M2M_STILL_FW, sizeof(*m2m->tmpl));
-	}
-	if (IS_ERR(data))
-		return PTR_ERR(data);
-	if (m2m->video) {
-		kfree(ctx->video);
-		ctx->video = data;
-	} else {
-		m2m->tmpl = data;
-	}
-	return 0;
-}
 
 static struct dma_buf *icp_m2m_dmabuf(struct vb2_v4l2_buffer *vbuf, unsigned int plane)
 {
