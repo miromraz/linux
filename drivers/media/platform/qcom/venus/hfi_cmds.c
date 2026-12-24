@@ -1225,6 +1225,20 @@ pkt_session_set_property_4xx(struct hfi_session_set_property_pkt *pkt,
 		pkt->shdr.hdr.size += sizeof(u32) + sizeof(*wm);
 		break;
 	}
+	case HFI_PROPERTY_PARAM_VENC_LOW_LATENCY_MODE: {
+		struct hfi_enable *in = pdata, *en = prop_data;
+
+		en->enable = in->enable;
+		pkt->shdr.hdr.size += sizeof(u32) + sizeof(*en);
+		break;
+	}
+	case HFI_PROPERTY_CONFIG_VENC_VBV_HRD_BUF_SIZE: {
+		struct hfi_vbv_hrd_buf_size *in = pdata, *vbv = prop_data;
+
+		vbv->size_ms = in->size_ms;
+		pkt->shdr.hdr.size += sizeof(u32) + sizeof(*vbv);
+		break;
+	}
 	case HFI_PROPERTY_CONFIG_VIDEOCORES_USAGE: {
 		struct hfi_videocores_usage_type *in = pdata, *cu = prop_data;
 

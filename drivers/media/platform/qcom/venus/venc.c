@@ -736,6 +736,135 @@ static void venc_pm_touch(struct venus_inst *inst)
 	pm_runtime_mark_last_busy(inst->core->dev_enc);
 }
 
+/* H.264 Table A-1: MaxMBPS, MaxFS (macroblocks), MaxBR (kbit/s, Baseline/Main) */
+static const struct {
+	u32 level, mbps, fs, br;
+} venc_h264_limits[] = {
+	{ V4L2_MPEG_VIDEO_H264_LEVEL_1_0, 1485, 99, 64 },
+	{ V4L2_MPEG_VIDEO_H264_LEVEL_1_1, 3000, 396, 192 },
+	{ V4L2_MPEG_VIDEO_H264_LEVEL_1_2, 6000, 396, 384 },
+	{ V4L2_MPEG_VIDEO_H264_LEVEL_1_3, 11880, 396, 768 },
+	{ V4L2_MPEG_VIDEO_H264_LEVEL_2_0, 11880, 396, 2000 },
+	{ V4L2_MPEG_VIDEO_H264_LEVEL_2_1, 19800, 792, 4000 },
+	{ V4L2_MPEG_VIDEO_H264_LEVEL_2_2, 20250, 1620, 4000 },
+	{ V4L2_MPEG_VIDEO_H264_LEVEL_3_0, 40500, 1620, 10000 },
+	{ V4L2_MPEG_VIDEO_H264_LEVEL_3_1, 108000, 3600, 14000 },
+	{ V4L2_MPEG_VIDEO_H264_LEVEL_3_2, 216000, 5120, 20000 },
+	{ V4L2_MPEG_VIDEO_H264_LEVEL_4_0, 245760, 8192, 20000 },
+	{ V4L2_MPEG_VIDEO_H264_LEVEL_4_1, 245760, 8192, 50000 },
+	{ V4L2_MPEG_VIDEO_H264_LEVEL_4_2, 522240, 8704, 50000 },
+	{ V4L2_MPEG_VIDEO_H264_LEVEL_5_0, 589824, 22080, 135000 },
+	{ V4L2_MPEG_VIDEO_H264_LEVEL_5_1, 983040, 36864, 240000 },
+};
+
+/*
+ * The bitrate the level must hold, in kbit/s: in VBR the firmware may go up
+ * to the peak (layer bitrates are not counted).
+ */
+static u32 venc_level_kbps(struct venus_inst *inst)
+{
+	struct venc_controls *ctr = &inst->controls.enc;
+	u32 br = ctr->bitrate;
+
+	if (ctr->bitrate_mode == V4L2_MPEG_VIDEO_BITRATE_MODE_VBR)
+		br = max(br, ctr->bitrate_peak);
+
+	return DIV_ROUND_UP(br, 1000);
+}
+
+/*
+ * The level control has no "unset" value and defaults to 1.0, which tags a
+ * 1080p stream as level 1. Downstream leaves an unset level to the firmware
+ * (HFI_LEVEL_UNKNOWN). Send the lowest level the stream fits instead, or the
+ * client's level if that is higher.
+ *
+ * The raised level is not written back to the control: the control value
+ * persists, so a later, smaller stream would keep the raised level, and
+ * clients read the control while negotiating the format, before
+ * STREAMON, so a write-back here would come too late for them. The SPS
+ * carries the level that applies.
+ */
+static u32 venc_h264_level(struct venus_inst *inst)
+{
+	struct venc_controls *ctr = &inst->controls.enc;
+	u32 fs = DIV_ROUND_UP(inst->width, 16) * DIV_ROUND_UP(inst->height, 16);
+	u64 mbps = (u64)fs * inst->fps;
+	u32 br = venc_level_kbps(inst);
+	unsigned int i;
+
+	/* High and above: cpbBrVclFactor 1250 instead of 1000 */
+	if (ctr->profile.h264 >= V4L2_MPEG_VIDEO_H264_PROFILE_HIGH)
+		br = DIV_ROUND_UP(br * 4, 5);
+
+	for (i = 0; i < ARRAY_SIZE(venc_h264_limits) - 1; i++)
+		if (fs <= venc_h264_limits[i].fs &&
+		    mbps <= venc_h264_limits[i].mbps &&
+		    br <= venc_h264_limits[i].br)
+			break;
+
+	return max_t(u32, ctr->level.h264, venc_h264_limits[i].level);
+}
+
+/* HEVC Tables A.8/A.9: MaxLumaSr, MaxLumaPs (samples), MaxBR (kbit/s, Main tier, Main/Main 10) */
+static const struct {
+	u32 level, sr, ps, br;
+} venc_hevc_limits[] = {
+	{ V4L2_MPEG_VIDEO_HEVC_LEVEL_1, 552960, 36864, 128 },
+	{ V4L2_MPEG_VIDEO_HEVC_LEVEL_2, 3686400, 122880, 1500 },
+	{ V4L2_MPEG_VIDEO_HEVC_LEVEL_2_1, 7372800, 245760, 3000 },
+	{ V4L2_MPEG_VIDEO_HEVC_LEVEL_3, 16588800, 552960, 6000 },
+	{ V4L2_MPEG_VIDEO_HEVC_LEVEL_3_1, 33177600, 983040, 10000 },
+	{ V4L2_MPEG_VIDEO_HEVC_LEVEL_4, 66846720, 2228224, 12000 },
+	{ V4L2_MPEG_VIDEO_HEVC_LEVEL_4_1, 133693440, 2228224, 20000 },
+	{ V4L2_MPEG_VIDEO_HEVC_LEVEL_5, 267386880, 8912896, 25000 },
+	{ V4L2_MPEG_VIDEO_HEVC_LEVEL_5_1, 534773760, 8912896, 40000 },
+	{ V4L2_MPEG_VIDEO_HEVC_LEVEL_5_2, 1069547520, 8912896, 60000 },
+	{ V4L2_MPEG_VIDEO_HEVC_LEVEL_6, 1069547520, 35651584, 60000 },
+	{ V4L2_MPEG_VIDEO_HEVC_LEVEL_6_1, 2139095040, 35651584, 120000 },
+	{ V4L2_MPEG_VIDEO_HEVC_LEVEL_6_2, 4278190080U, 35651584, 240000 },
+};
+
+/* As venc_h264_level(): the HEVC level control defaults to 1 as well. */
+static u32 venc_hevc_level(struct venus_inst *inst)
+{
+	struct venc_controls *ctr = &inst->controls.enc;
+	u32 ps = ALIGN(inst->width, 8) * ALIGN(inst->height, 8);
+	u64 sr = (u64)ps * inst->fps;
+	u32 br = venc_level_kbps(inst);
+	unsigned int i;
+
+	for (i = 0; i < ARRAY_SIZE(venc_hevc_limits) - 1; i++)
+		if (ps <= venc_hevc_limits[i].ps &&
+		    sr <= venc_hevc_limits[i].sr &&
+		    br <= venc_hevc_limits[i].br)
+			break;
+
+	return max_t(u32, ctr->level.hevc, venc_hevc_limits[i].level);
+}
+
+/*
+ * What downstream adds to a CBR session on AR50, next to work mode 1 (see
+ * venus_helper_set_work_mode()): low latency, and a VBV buffer of 500 ms up to
+ * 720p30 and 1000 ms above. Low latency is also switched off explicitly: the
+ * properties are set twice, at session init and at STREAMON, and the client
+ * may change the bitrate mode in between.
+ */
+static int venc_set_cbr_config(struct venus_inst *inst, bool cbr)
+{
+	u32 mbs = DIV_ROUND_UP(inst->width, 16) * DIV_ROUND_UP(inst->height, 16);
+	struct hfi_vbv_hrd_buf_size vbv;
+	struct hfi_enable en = { .enable = cbr };
+	int ret;
+
+	ret = hfi_session_set_property(inst, HFI_PROPERTY_PARAM_VENC_LOW_LATENCY_MODE, &en);
+	if (ret || !cbr)
+		return ret;
+
+	vbv.size_ms = mbs * inst->fps <= 80 * 45 * 30 ? 500 : 1000;
+
+	return hfi_session_set_property(inst, HFI_PROPERTY_CONFIG_VENC_VBV_HRD_BUF_SIZE, &vbv);
+}
+
 static int venc_set_properties(struct venus_inst *inst)
 {
 	struct venc_controls *ctr = &inst->controls.enc;
@@ -913,6 +1042,15 @@ static int venc_set_properties(struct venus_inst *inst)
 	if (ret)
 		return ret;
 
+	if (IS_AR50(inst->core) && inst->hfi_codec != HFI_VIDEO_CODEC_VP8) {
+		bool cbr = rate_control == HFI_RATE_CONTROL_CBR_CFR ||
+			   rate_control == HFI_RATE_CONTROL_CBR_VFR;
+
+		ret = venc_set_cbr_config(inst, cbr);
+		if (ret)
+			return ret;
+	}
+
 	if (rate_control == HFI_RATE_CONTROL_CQ && ctr->const_quality) {
 		struct hfi_heic_frame_quality quality = {};
 
@@ -1027,7 +1165,7 @@ static int venc_set_properties(struct venus_inst *inst)
 	switch (inst->hfi_codec) {
 	case HFI_VIDEO_CODEC_H264:
 		profile = ctr->profile.h264;
-		level = ctr->level.h264;
+		level = venc_h264_level(inst);
 		break;
 	case HFI_VIDEO_CODEC_MPEG4:
 		profile = ctr->profile.mpeg4;
@@ -1043,7 +1181,7 @@ static int venc_set_properties(struct venus_inst *inst)
 		break;
 	case HFI_VIDEO_CODEC_HEVC:
 		profile = ctr->profile.hevc;
-		level = ctr->level.hevc;
+		level = venc_hevc_level(inst);
 		break;
 	case HFI_VIDEO_CODEC_MPEG2:
 	default:
@@ -1491,6 +1629,80 @@ error:
 	return ret;
 }
 
+/*
+ * The AR50 firmware rate control budgets bits by the deltas of the input
+ * timestamps, also with HFI_PROPERTY_PARAM_VENC_DISABLE_RC_TIMESTAMP set
+ * (measured on SM7150: 75 Mb/s for 17 Mb/s either way). OUTPUT timestamps are
+ * opaque to the driver: GStreamer queues frame numbers as seconds, which
+ * leaves the stream at the minimum QP whatever the bitrate. Give the firmware
+ * a constant-rate clock from the S_PARM frame interval instead, as the encoder
+ * API defines the frame rate, and give the client its own timestamps back: on
+ * OUTPUT buffers by index before vb2 returns them (buf_finish), on CAPTURE
+ * buffers through the timestamp ring, looked up by value. The clock only
+ * advances, so its values are unique and an S_PARM change alters later deltas
+ * only.
+ */
+static bool venc_rc_clock(struct venus_inst *inst)
+{
+	struct device_node *np = inst->core->dev->of_node;
+
+	return of_device_is_compatible(np, "qcom,sm7150-venus") ||
+	       of_device_is_compatible(np, "qcom,sc7180-venus");
+}
+
+static void venc_ts_restore(struct venus_inst *inst, struct vb2_buffer *vb)
+{
+	if (test_and_clear_bit(vb->index, inst->enc_out_fw))
+		vb->timestamp = inst->enc_out_ts[vb->index];
+}
+
+static void venc_ts_to_fw(struct venus_inst *inst, struct vb2_buffer *vb)
+{
+	struct venus_ts_metadata *ts;
+	u64 us_per_frame;
+
+	/* a buffer handed back by a failed STREAMON is queued again */
+	venc_ts_restore(inst, vb);
+
+	/* the same bounds as the HFI frame rate from venc_s_parm() */
+	us_per_frame = div_u64((u64)inst->timeperframe.numerator * USEC_PER_SEC,
+			       inst->timeperframe.denominator);
+	us_per_frame = clamp_t(u64, us_per_frame, USEC_PER_SEC / VENUS_MAX_FPS,
+			       USEC_PER_SEC);
+
+	/* the clock starts at one interval: the EOS input carries 0 */
+	inst->enc_ts_us += us_per_frame;
+	ts = &inst->tss[inst->enc_frames++ % ARRAY_SIZE(inst->tss)];
+	ts->used = true;
+	ts->ts_us = inst->enc_ts_us;
+	ts->ts_ns = vb->timestamp;
+	inst->enc_out_ts[vb->index] = vb->timestamp;
+	set_bit(vb->index, inst->enc_out_fw);
+	vb->timestamp = inst->enc_ts_us * NSEC_PER_USEC;
+}
+
+static u64 venc_ts_from_fw(struct venus_inst *inst, u64 ts_us)
+{
+	unsigned int i;
+
+	for (i = 0; i < ARRAY_SIZE(inst->tss); i++) {
+		if (inst->tss[i].used && inst->tss[i].ts_us == ts_us)
+			return inst->tss[i].ts_ns;
+	}
+
+	dev_warn_ratelimited(inst->core->dev, "no client timestamp for %llu us\n",
+			     ts_us);
+	return ts_us * NSEC_PER_USEC;
+}
+
+static void venc_vb2_buf_finish(struct vb2_buffer *vb)
+{
+	struct venus_inst *inst = vb2_get_drv_priv(vb->vb2_queue);
+
+	if (vb->type == V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE)
+		venc_ts_restore(inst, vb);
+}
+
 static void venc_vb2_buf_queue(struct vb2_buffer *vb)
 {
 	struct venus_inst *inst = vb2_get_drv_priv(vb->vb2_queue);
@@ -1509,6 +1721,9 @@ static void venc_vb2_buf_queue(struct vb2_buffer *vb)
 		return;
 	}
 
+	if (vb->type == V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE && venc_rc_clock(inst))
+		venc_ts_to_fw(inst, vb);
+
 	venus_helper_vb2_buf_queue(vb);
 	mutex_unlock(&inst->lock);
 }
@@ -1518,6 +1733,7 @@ static const struct vb2_ops venc_vb2_ops = {
 	.buf_init = venc_buf_init,
 	.buf_cleanup = venc_buf_cleanup,
 	.buf_prepare = venus_helper_vb2_buf_prepare,
+	.buf_finish = venc_vb2_buf_finish,
 	.start_streaming = venc_start_streaming,
 	.stop_streaming = venus_helper_vb2_stop_streaming,
 	.buf_queue = venc_vb2_buf_queue,
@@ -1549,6 +1765,9 @@ static void venc_buf_done(struct venus_inst *inst, unsigned int buf_type,
 		vb2_set_plane_payload(vb, 0, bytesused + data_offset);
 		vb->planes[0].data_offset = data_offset;
 		vb->timestamp = timestamp_us * NSEC_PER_USEC;
+		/* an empty buffer (drain, flush) answers no input frame */
+		if (venc_rc_clock(inst) && bytesused)
+			vb->timestamp = venc_ts_from_fw(inst, timestamp_us);
 		vbuf->sequence = inst->sequence_cap++;
 		if ((vbuf->flags & V4L2_BUF_FLAG_LAST) &&
 		    inst->enc_state == VENUS_ENC_STATE_DRAIN) {
@@ -1600,6 +1819,8 @@ static int m2m_queue_init(void *priv, struct vb2_queue *src_vq,
 	src_vq->buf_struct_size = sizeof(struct venus_buffer);
 	src_vq->allow_zero_bytesused = 1;
 	src_vq->min_queued_buffers = 1;
+	/* enc_out_ts[] and enc_out_fw are indexed by the OUTPUT buffer index */
+	src_vq->max_num_buffers = ARRAY_SIZE(inst->enc_out_ts);
 	src_vq->dev = inst->core->dev;
 	src_vq->lock = &inst->ctx_q_lock;
 	if (inst->core->res->hfi_version == HFI_VERSION_1XX)

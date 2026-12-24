@@ -1166,6 +1166,11 @@ static u32 venus_helper_get_work_mode(struct venus_inst *inst)
 		if (inst->hfi_codec == HFI_VIDEO_CODEC_VP8 &&
 		    num_mbs <= NUM_MBS_4K)
 			mode = VIDC_WORK_MODE_1;
+		/* one stage: the rate control sees each frame's size at once */
+		if (IS_AR50(inst->core) && inst->controls.enc.rc_enable &&
+		    inst->controls.enc.bitrate_mode ==
+		    V4L2_MPEG_VIDEO_BITRATE_MODE_CBR)
+			mode = VIDC_WORK_MODE_1;
 	}
 
 	return mode;
