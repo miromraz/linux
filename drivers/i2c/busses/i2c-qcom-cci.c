@@ -826,7 +826,11 @@ static int cci_probe(struct platform_device *pdev)
 	if (ret < 0)
 		goto disable_clocks;
 
-	pm_runtime_set_autosuspend_delay(dev, MSEC_PER_SEC);
+	/*
+	 * Short enough to suspend while a sensor is powered off and on again
+	 * (20 ms and more until its first transfer), see cci_resume_runtime().
+	 */
+	pm_runtime_set_autosuspend_delay(dev, 20);
 	ret = devm_pm_runtime_set_active_enabled(dev);
 	if (ret)
 		goto disable_clocks;
