@@ -10,7 +10,8 @@
  *
  *   IMGI (10-bit Bayer) -> UNP -> [DBS2 RMG2 BNR2 RMM2 PGN] -> UDM -> G2G
  *     -> GGM -> G2C -> C42 -> [NBC PCA SEEE NBC2]
- *     -> IMG3O, or -> CRZ -> IMG2O (both YUYV)
+ *     -> IMG3O, or -> CRZ -> IMG2O (both YUYV),
+ *     or -> NR3D (with VIPI) -> IMG3O, and -> CRZ -> IMG2O
  *
  * The blocks in brackets are optional.
  *
@@ -48,8 +49,8 @@
 /* The blocks in hardware order; the last one is the output DMA */
 enum {
 	N_IMGI, N_UNP, N_DBS2, N_RMG2, N_BNR2, N_RMM2, N_PGN, N_UDM, N_G2G,
-	N_GGM, N_G2C, N_C42, N_NBC, N_PCA, N_SEEE, N_NBC2, N_CRZ, N_OUT,
-	N_NUM
+	N_GGM, N_G2C, N_C42, N_NBC, N_PCA, N_SEEE, N_NBC2, N_NR3D, N_CRZ,
+	N_OUT, N_NUM
 };
 
 /* Properties of an enabled node: type, input and output line buffer */
@@ -75,6 +76,7 @@ static const struct dt_prop dt_props[N_NUM] = {
 	[N_PCA]		= { T_LOSS | T_CROP, TW, TW },
 	[N_SEEE]	= { T_LOSS | T_CROP, TW, TW },
 	[N_NBC2]	= { T_LOSS | T_CROP, TW, TW },
+	[N_NR3D]	= { T_LOSS | T_CROP, TW, TW },
 	[N_CRZ]		= { T_CROP, TW, TW },
 	[N_OUT]		= { T_CROP, TW, TW },
 };
@@ -94,6 +96,7 @@ struct dt_ctx {
 	s16 w, h, ow, oh;
 	s16 sink_last_xe, sink_bwd_xs, sink_bwd_xe, sink_bias;
 	s16 crz_bwd_xs, crz_bwd_xe;
+	s16 ref_xs, ref_xe;	/* IMG3O with NR3D */
 	s32 crz_lo, crz_ls, crz_co, crz_cs;
 	unsigned int tile;
 };
@@ -609,6 +612,7 @@ static int dt_forward(struct dt_ctx *c)
 
 /* Module enables in the first three words after a tile's header */
 #define DT_EN0_IMGI	BIT(0)
+#define DT_EN0_VIPI	BIT(4)
 #define DT_EN0_LCEI	BIT(7)
 #define DT_EN0_IMG2O	BIT(11)
 #define DT_EN0_IMG3O	BIT(13)
@@ -625,6 +629,7 @@ static int dt_forward(struct dt_ctx *c)
 #define DT_EN1_PCA	BIT(3)
 #define DT_EN1_SEEE	BIT(4)
 #define DT_EN1_LCE	BIT(5)
+#define DT_EN1_NR3D	BIT(6)
 #define DT_EN1_SL2B	BIT(7)
 #define DT_EN1_SL2C	BIT(8)
 #define DT_EN1_SL2D	BIT(9)
@@ -635,8 +640,8 @@ static int dt_forward(struct dt_ctx *c)
 #define DT_EN2_BNR2	BIT(3)
 #define DT_EN2_RMM2	BIT(4)
 
-/* Words of a tile with every module on: 4 of header, 32 of modules */
-#define DT_MAX_WORDS	52
+/* Words of a tile with every module on: 4 of header, 58 of modules */
+#define DT_MAX_WORDS	62
 
 /* Tile losses of the enabled modules, as the stock init functions set them */
 static void dt_losses(const struct mt6797_dip_tile_cfg *cfg, int id, u8 *l,
@@ -680,6 +685,9 @@ static void dt_losses(const struct mt6797_dip_tile_cfg *cfg, int id, u8 *l,
 		else if (cfg->nbc2_filter)
 			v = nbc2_scale[cfg->nbc2_scale_mode];
 		break;
+	case N_NR3D:
+		v = 4;
+		break;
 	}
 	*l = v;
 	*r = v;
@@ -706,6 +714,8 @@ static bool dt_enabled(const struct mt6797_dip_tile_cfg *cfg, int id)
 		return cfg->seee_en;
 	case N_NBC2:
 		return cfg->nbc2_en;
+	case N_NR3D:
+		return cfg->nr3d_en;
 	case N_CRZ:
 		return cfg->scale;
 	}
@@ -716,6 +726,8 @@ static int dt_check(const struct mt6797_dip_tile_cfg *cfg)
 {
 	if (cfg->width < 64 || cfg->width > 4224 || cfg->width % 2 ||
 	    cfg->height < 80 || cfg->height % 2)
+		return -EINVAL;
+	if (cfg->nr3d_en && !cfg->scale)
 		return -EINVAL;
 	/* These come from the parameters buffer. */
 	if ((cfg->sl2_en || cfg->nbc_en || cfg->nbc2_en || cfg->seee_en) &&
@@ -741,6 +753,7 @@ static void dt_init(struct dt_ctx *c, const struct mt6797_dip_tile_cfg *cfg)
 	c->h = cfg->height;
 	c->ow = cfg->out_width;
 	c->oh = cfg->out_height;
+	c->ref_xe = -1;
 
 	for (id = 0; id < N_NUM; id++) {
 		struct dt_node *f = &c->n[id];
@@ -832,6 +845,7 @@ static unsigned int dt_tile(const struct dt_ctx *c, bool last, u32 *out)
 	out[k++] = DT_EN0_IMGI | DT_EN0_UNP | DT_EN0_UDM | DT_EN0_G2G |
 		   DT_EN0_GGM | DT_EN0_G2C | DT_EN0_C42 |
 		   (cfg->scale ? DT_EN0_IMG2O : DT_EN0_IMG3O) |
+		   (cfg->nr3d_en ? DT_EN0_VIPI | DT_EN0_IMG3O : 0) |
 		   (cfg->lce_en ? DT_EN0_LCEI : 0) |
 		   (cfg->pgn_en ? DT_EN0_PGN : 0) |
 		   (cfg->sl2_en ? DT_EN0_SL2 : 0);
@@ -840,6 +854,7 @@ static unsigned int dt_tile(const struct dt_ctx *c, bool last, u32 *out)
 		   (cfg->pca_en ? DT_EN1_PCA : 0) |
 		   (cfg->seee_en ? DT_EN1_SEEE | DT_EN1_SL2D : 0) |
 		   (cfg->lce_en ? DT_EN1_LCE : 0) |
+		   (cfg->nr3d_en ? DT_EN1_NR3D : 0) |
 		   (cfg->scale ? DT_EN1_CRZ : 0);
 	out[k++] = (cfg->dbs2_en ? DT_EN2_DBS2 : 0) |
 		   (cfg->obc2_en ? DT_EN2_OBC2 : 0) |
@@ -866,11 +881,26 @@ static unsigned int dt_tile(const struct dt_ctx *c, bool last, u32 *out)
 		out[k++] = (lx.num - 1) | (ly.num - 1) << 16;
 	}
 
+	/* VIPI, 2 bytes a pixel: offset, size */
+	if (cfg->nr3d_en) {
+		f = &n[N_NR3D];
+		out[k++] = 2 * f->in_xs;
+		out[k++] = (2 * (f->in_xe + 1 - f->in_xs) - 1) | (c->h - 1) << 16;
+	}
+
 	/* IMG2O or IMG3O, 2 bytes a pixel: offset, size, crop */
 	f = &n[N_OUT];
 	out[k++] = 2 * f->out_xs;
 	out[k++] = (2 * (f->out_xe + 1 - f->out_xs) - 1) | (c->oh - 1) << 16;
 	out[k++] = c->sink_bias;
+
+	/* The next reference: what NR3D has beyond the last tile's part */
+	if (cfg->nr3d_en) {
+		out[k++] = 2 * c->ref_xs;
+		out[k++] = (2 * (c->ref_xe + 1 - c->ref_xs) - 1) |
+			   (c->h - 1) << 16;
+		out[k++] = c->ref_xs - n[N_NR3D].out_xs;
+	}
 
 	/* UNP: start and end bit */
 	f = &n[N_UNP];
@@ -928,6 +958,23 @@ static unsigned int dt_tile(const struct dt_ctx *c, bool last, u32 *out)
 		out[k++] = 0;
 		out[k++] = c->crz_cs;
 		out[k++] = 0;
+	}
+
+	/*
+	 * NR3D: the part for the statistics, in chroma pixels and without what
+	 * the last tile had, then offset and size of the filtered part, edges
+	 */
+	if (cfg->nr3d_en) {
+		u32 w, skip;
+
+		f = &n[N_NR3D];
+		w = f->in_xe + 1 - f->in_xs;
+		skip = c->ref_xs ? (c->ref_xs - f->out_xs) / 2 + 4 : 0;
+		out[k++] = skip;
+		out[k++] = (w / 2 - skip) | c->h << 16;
+		out[k++] = 0;
+		out[k++] = w | c->h << 16;
+		out[k++] = f->edge;
 	}
 
 	out[k++] = n[N_C42].edge;
@@ -995,9 +1042,14 @@ int mt6797_dip_tile_build(const struct mt6797_dip_tile_cfg *cfg, u32 *words,
 			return -E2BIG;
 		dt_backward(&c);
 		end = in->h_end;
+		c.ref_xs = c.ref_xe + 1;
 		ret = dt_forward(&c);
 		if (ret)
 			return ret;
+		c.ref_xe = c.n[N_NR3D].out_xe;
+		if (cfg->nr3d_en && (c.n[N_NR3D].out_xs > c.ref_xs ||
+				     c.ref_xe < c.ref_xs))
+			return -EINVAL;
 		tiles[c.tile] = (struct mt6797_dip_tile_info){
 			.in_xs = in->in_xs, .in_xe = in->in_xe,
 			.in_ys = 0, .in_ye = c.h - 1, .word = k,

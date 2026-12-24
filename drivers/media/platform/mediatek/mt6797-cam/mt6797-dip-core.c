@@ -74,6 +74,7 @@
 #define DIP_YUV_NBC2			BIT(6)
 #define DIP_YUV_PCA			BIT(7)
 #define DIP_YUV_SEEE			BIT(8)
+#define DIP_YUV_NR3D			BIT(10)
 #define DIP_YUV_SL2B			BIT(11)
 #define DIP_YUV_SL2C			BIT(12)
 #define DIP_YUV_SL2D			BIT(13)
@@ -94,6 +95,7 @@
 #define DIP_RGB_RMM2			BIT(14)
 #define DIP_DMA_EN			0x010
 #define DIP_DMA_IMGI			BIT(0)
+#define DIP_DMA_VIPI			BIT(4)
 #define DIP_DMA_LCEI			BIT(7)
 #define DIP_DMA_IMG2O			BIT(11)
 #define DIP_DMA_IMG3O			BIT(13)
@@ -123,6 +125,7 @@
 #define DIP_TDR_EN2			0x05c
 #define DIP_TDR_EN_IMGI			BIT_ULL(1)
 #define DIP_TDR_EN_LCEI			BIT_ULL(5)
+#define DIP_TDR_EN_VIPI			BIT_ULL(6)
 #define DIP_TDR_EN_IMG2O		BIT_ULL(11)
 #define DIP_TDR_EN_IMG3O		BIT_ULL(13)
 #define DIP_TDR_EN_UNP			BIT_ULL(19)
@@ -156,7 +159,16 @@
 #define DIP_IMG2O			0x230
 #define DIP_IMG3O			0x290
 #define DIP_IMGI			0x400
+#define DIP_VIPI			0x490
 #define DIP_LCEI			0x580
+
+/* The temporal noise reduction; its tuning starts at 0xa48 */
+#define DIP_NR3D			0xa30
+#define DIP_NR3D_CTL_VAL		0x00100f00
+#define DIP_NR3D_CTL_ON			BIT(4)
+#define DIP_NR3D_ON_OFST		0xa34
+#define DIP_NR3D_ON_SIZE		0xa38
+#define DIP_NR3D_LOAD_WORDS		39
 
 /* The CRZ resizer */
 #define DIP_CRZ				0xc10
@@ -191,7 +203,9 @@
 #define DIP_CQ_SLOT_IMG2O		13
 #define DIP_CQ_SLOT_IMG3O		21
 #define DIP_CQ_SLOT_IMGI		40
+#define DIP_CQ_SLOT_VIPI		49
 #define DIP_CQ_SLOT_LCEI		64
+#define DIP_CQ_SLOT_NR3D		101
 #define DIP_CQ_SLOT_CRZ			116
 
 /* Shared memory: shadow registers, CQ descriptors, tile table, LCE grid. */
@@ -237,6 +251,7 @@ enum {
 	DIP_PCA_WORDS = 391,
 	DIP_SEEE_WORDS = 27,
 	DIP_LCE_WORDS = 9,
+	DIP_NR3D_WORDS = 31,
 };
 
 struct dip_block {
@@ -273,6 +288,7 @@ static const struct dip_block dip_blocks[MT6797_DIP_BLK_NUM] = {
 	DIP_BLOCK(PCA, 0x1800, 170, 1, DIP_YUV_PCA, BIT_ULL(43)),
 	DIP_BLOCK(SEEE, 0x990, 98, 1, DIP_YUV_SEEE, BIT_ULL(44)),
 	DIP_BLOCK(LCE, 0xec0, 161, 0, DIP_RGB_LCE, BIT_ULL(31)),
+	DIP_BLOCK(NR3D, 0xa48, DIP_CQ_SLOT_NR3D, 1, DIP_YUV_NR3D, BIT_ULL(34)),
 };
 
 /*
@@ -326,6 +342,7 @@ dip_block_info[MT6797_DIP_BLK_NUM] = {
 	DIP_BLOCK_INFO(BOK),
 	DIP_BLOCK_INFO(PCA),
 	DIP_BLOCK_INFO(SEEE),
+	DIP_BLOCK_INFO(NR3D),
 	[MT6797_DIP_BLK_LCE] = { .size = sizeof(struct mt6797_dip_lce_block) },
 };
 
@@ -428,6 +445,13 @@ struct mt6797_dip {
 	/* Used by the work function only. */
 	unsigned long blk_en;		/* the enabled parameter blocks */
 	struct v4l2_rect lce;		/* the input in the LCE picture's size */
+	struct {			/* the last and the next NR3D frame */
+		void *cookie[2];
+		dma_addr_t dma[2];
+		size_t size;
+		unsigned int last;
+		bool valid;
+	} ref;
 	struct mt6797_dip_tile_cfg tile_cfg;
 	struct mt6797_dip_tile_info tiles[DIP_MAX_TILES];
 };
@@ -705,6 +729,7 @@ static void dip_fill_tile_cfg(struct mt6797_dip *dip, const struct dip_job *job)
 	c->nbc2_en = yuv & DIP_YUV_NBC2;
 	c->pca_en = yuv & DIP_YUV_PCA;
 	c->seee_en = yuv & DIP_YUV_SEEE;
+	c->nr3d_en = yuv & DIP_YUV_NR3D;
 
 	/* iHDR and zHDR */
 	if (c->rmg2_en)
@@ -752,6 +777,39 @@ static u32 dip_stride_yuyv(u32 bpl)
 	return bpl | FIELD_PREP(DIP_STRIDE_BUS_SIZE, 1) |
 	       FIELD_PREP(DIP_STRIDE_FORMAT, 1) | DIP_STRIDE_FORMAT_EN |
 	       DIP_STRIDE_BUS_SIZE_EN;
+}
+
+static void dip_free_refs(struct mt6797_dip *dip)
+{
+	unsigned int i;
+
+	for (i = 0; i < ARRAY_SIZE(dip->ref.cookie); i++)
+		if (dip->ref.cookie[i])
+			dma_free_attrs(dip->dev, dip->ref.size,
+				       dip->ref.cookie[i], dip->ref.dma[i],
+				       DMA_ATTR_NO_KERNEL_MAPPING);
+	memset(&dip->ref, 0, sizeof(dip->ref));
+}
+
+/* The input size is fixed while it streams, and with it that of the frames. */
+static int dip_alloc_refs(struct mt6797_dip *dip, size_t size)
+{
+	unsigned int i;
+
+	if (dip->ref.size)
+		return 0;
+	dip->ref.size = size;
+	for (i = 0; i < ARRAY_SIZE(dip->ref.cookie); i++) {
+		dip->ref.cookie[i] = dma_alloc_attrs(dip->dev, size,
+						     &dip->ref.dma[i], GFP_KERNEL,
+						     DMA_ATTR_NO_KERNEL_MAPPING);
+		if (!dip->ref.cookie[i] ||
+		    upper_32_bits(dip->ref.dma[i] + size)) {
+			dip_free_refs(dip);
+			return -ENOMEM;
+		}
+	}
+	return 0;
 }
 
 /* Build the register image of a job in the shadow; returns the DMA_EN. */
@@ -830,9 +888,30 @@ static int dip_setup(struct mt6797_dip *dip, const struct dip_job *job)
 		dip_dma_set(dip, DIP_IMG2O, out_addr, out->width * 2,
 			    out->height, dip_stride_yuyv(out->bytesperline));
 		dip_set(dip, DIP_IMG2O + DIP_DMA_CROP, 0);
+
+		if (yuv & DIP_YUV_NR3D &&
+		    dip_alloc_refs(dip, in->width * 2 * in->height))
+			yuv &= ~DIP_YUV_NR3D;
+		if (yuv & DIP_YUV_NR3D) {
+			u32 bpl = in->width * 2;
+
+			/* Without a last frame it only writes the next one. */
+			dip_set(dip, DIP_NR3D, DIP_NR3D_CTL_VAL |
+				(dip->ref.valid ? DIP_NR3D_CTL_ON : 0));
+			dip_set(dip, DIP_NR3D_ON_OFST, 0);
+			dip_set(dip, DIP_NR3D_ON_SIZE,
+				in->width | in->height << 16);
+			dma |= DIP_DMA_VIPI | DIP_DMA_IMG3O;
+			dip_dma_set(dip, DIP_VIPI, dip->ref.dma[dip->ref.last],
+				    bpl, in->height, dip_stride_yuyv(bpl));
+			dip_dma_set(dip, DIP_IMG3O, dip->ref.dma[!dip->ref.last],
+				    bpl, in->height, dip_stride_yuyv(bpl));
+			dip_set(dip, DIP_IMG3O + DIP_DMA_CROP, 0);
+		}
 	} else {
 		if (out->width != in->width || out->height != in->height)
 			return -EINVAL;
+		yuv &= ~DIP_YUV_NR3D;
 		dma |= DIP_DMA_IMG3O;
 		fmt |= FIELD_PREP(DIP_FMT_IMG3O, job->out_node->fmt->hw);
 		dip_dma_set(dip, DIP_IMG3O, out_addr, out->width * 2,
@@ -860,6 +939,8 @@ static u64 dip_tdr_en(struct mt6797_dip *dip)
 
 	if (dma & DIP_DMA_LCEI)
 		en |= DIP_TDR_EN_LCEI;
+	if (dma & DIP_DMA_VIPI)
+		en |= DIP_TDR_EN_VIPI;
 	if (dma & DIP_DMA_IMG2O)
 		en |= DIP_TDR_EN_IMG2O;
 	if (dma & DIP_DMA_IMG3O)
@@ -867,7 +948,8 @@ static u64 dip_tdr_en(struct mt6797_dip *dip)
 	if (*dip_shadow(dip, DIP_YUV_EN) & DIP_YUV_CRZ)
 		en |= DIP_TDR_EN_CRZ;
 	for_each_set_bit(n, &dip->blk_en, MT6797_DIP_BLK_NUM)
-		en |= dip_blocks[n].tdr_en;
+		if (n != MT6797_DIP_BLK_NR3D || dma & DIP_DMA_VIPI)
+			en |= dip_blocks[n].tdr_en;
 	for (n = 0; n < ARRAY_SIZE(dip_sl2_copies); n++)
 		if (*dip_shadow(dip, DIP_YUV_EN) & dip_sl2_copies[n].en)
 			en |= dip_sl2_copies[n].tdr_en;
@@ -891,6 +973,8 @@ static void dip_load(struct mt6797_dip *dip)
 	for_each_set_bit(i, &blocks, MT6797_DIP_BLK_NUM) {
 		const struct dip_block *b = &dip_blocks[i];
 
+		if (i == MT6797_DIP_BLK_NR3D)
+			continue;
 		dip_load_block(dip, b->slot, b->offset, b->words);
 	}
 	for (i = 0; i < ARRAY_SIZE(dip_sl2_copies); i++)
@@ -901,6 +985,11 @@ static void dip_load(struct mt6797_dip *dip)
 		dip_load_block(dip, DIP_CQ_SLOT_CRZ, DIP_CRZ, DIP_CRZ_WORDS);
 
 	dip_load_block(dip, DIP_CQ_SLOT_IMGI, DIP_IMGI, 7);
+	if (dma & DIP_DMA_VIPI) {
+		dip_load_block(dip, DIP_CQ_SLOT_VIPI, DIP_VIPI, 7);
+		dip_load_block(dip, DIP_CQ_SLOT_NR3D, DIP_NR3D,
+			       DIP_NR3D_LOAD_WORDS);
+	}
 	if (dma & DIP_DMA_LCEI)
 		dip_load_block(dip, DIP_CQ_SLOT_LCEI, DIP_LCEI, 7);
 	if (dma & DIP_DMA_IMG2O) {
@@ -994,6 +1083,10 @@ static int dip_run_job(struct mt6797_dip *dip, const struct dip_job *job)
 			break;
 		}
 	}
+
+	dip->ref.valid = !ret && *dip_shadow(dip, DIP_YUV_EN) & DIP_YUV_NR3D;
+	if (dip->ref.valid)
+		dip->ref.last ^= 1;
 
 	dev_dbg(dip->dev, "frame %u: %u tiles, %u words\n", dip->sequence,
 		ntiles, nwords);
@@ -1300,6 +1393,8 @@ static void dip_stop_streaming(struct vb2_queue *q)
 
 	/* A job holding this node's buffers runs to its end or timeout. */
 	flush_work(&dip->work);
+	if (node->id == DIP_NODE_IMGI)
+		dip_free_refs(dip);
 	dip_return_buffers(node, VB2_BUF_STATE_ERROR);
 }
 
