@@ -750,13 +750,15 @@ static const char *spm_names(char *buf, size_t size, unsigned long bits,
 
 /*
  * INFRACFG_AO clock gates that the programs leave in a state of their own: they
- * stop GCE and AUXADC, and start I2C_APPM and stop it again.
+ * stop GCE and AUXADC, and start I2C_APPM and stop it again. The SCP clock is
+ * on while a program runs, see mt6797_spm_kick().
  */
+#define INFRA_SCP_CG			BIT(4)
 static const struct {
 	u16 set, clr, sta;
 	u32 mask;
 } spm_prog_cg[SPM_STATUS_CG_REGS] = {
-	{ 0x080, 0x084, 0x090, BIT(9) },	/* GCE */
+	{ 0x080, 0x084, 0x090, BIT(9) | INFRA_SCP_CG },	/* GCE, SCP */
 	{ 0x088, 0x08c, 0x094, BIT(10) },	/* AUXADC */
 	{ 0x0a8, 0x0ac, 0x0b0, BIT(1) },	/* I2C_APPM */
 };
@@ -775,6 +777,11 @@ int mt6797_spm_kick(struct mt6797_spm *spm, const struct mt6797_spm_prog *prog,
 
 	for (i = 0; i < ARRAY_SIZE(spm_prog_cg); i++)
 		regmap_read(spm->infracfg, spm_prog_cg[i].sta, &w->cg[i]);
+	/*
+	 * The programs write to the clock control of the SCP (0x100a4034).
+	 * Without its clock the next access of the PCM to the bus never ends.
+	 */
+	regmap_write(spm->infracfg, spm_prog_cg[0].clr, INFRA_SCP_CG);
 
 	regmap_read(map, SPM_POWERON_CONFIG_EN, &val);
 	if (!(val & SPM_BCLK_CG_EN))
