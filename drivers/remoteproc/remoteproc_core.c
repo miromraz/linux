@@ -33,6 +33,7 @@
 #include <linux/rculist.h>
 #include <linux/remoteproc.h>
 #include <linux/slab.h>
+#include <linux/suspend.h>
 #include <linux/string.h>
 #include <linux/virtio_ring.h>
 
@@ -1871,7 +1872,7 @@ static void rproc_crash_handler_work(struct work_struct *work)
 	if (rproc->state == RPROC_CRASHED) {
 		/* handle only the first crash detected */
 		mutex_unlock(&rproc->lock);
-		return;
+		goto out;
 	}
 
 	if (rproc->state == RPROC_OFFLINE) {
@@ -2738,6 +2739,11 @@ void rproc_report_crash(struct rproc *rproc, enum rproc_crash_type type)
 
 	/* Prevent suspend while the remoteproc is being recovered */
 	pm_stay_awake(rproc->dev.parent);
+	/*
+	 * That holds only if user space uses wakeup_count. The recovery cannot
+	 * run before the tasks are thawed: end a suspend that is on its way.
+	 */
+	pm_system_wakeup();
 	queue_work(rproc_recovery_wq, &rproc->crash_handler);
 	spin_unlock_irqrestore(&rproc->crash_handler_lock, flags);
 

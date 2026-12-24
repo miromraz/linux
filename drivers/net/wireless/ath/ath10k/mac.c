@@ -8101,6 +8101,22 @@ static int ath10k_mac_op_set_frag_threshold(struct ieee80211_hw *hw,
 	return -EOPNOTSUPP;
 }
 
+/* Management frames that went to the firmware by reference over WMI */
+static bool ath10k_mac_mgmt_tx_empty(struct ath10k *ar)
+{
+	bool empty;
+
+	if (!test_bit(ATH10K_FW_FEATURE_MGMT_TX_BY_REF,
+		      ar->running_fw->fw_file.fw_features))
+		return true;
+
+	spin_lock_bh(&ar->data_lock);
+	empty = idr_is_empty(&ar->wmi.mgmt_pending_tx);
+	spin_unlock_bh(&ar->data_lock);
+
+	return empty;
+}
+
 void ath10k_mac_wait_tx_complete(struct ath10k *ar)
 {
 	bool skip;
@@ -8119,6 +8135,8 @@ void ath10k_mac_wait_tx_complete(struct ath10k *ar)
 			spin_lock_bh(&ar->htt.tx_lock);
 			empty = (ar->htt.num_pending_tx == 0);
 			spin_unlock_bh(&ar->htt.tx_lock);
+
+			empty = empty && ath10k_mac_mgmt_tx_empty(ar);
 
 			skip = (ar->state == ATH10K_STATE_WEDGED) ||
 			       test_bit(ATH10K_FLAG_CRASH_FLUSH,
@@ -8151,6 +8169,9 @@ static void ath10k_flush(struct ieee80211_hw *hw, struct ieee80211_vif *vif,
 		}
 		return;
 	}
+
+	/* Not under conf_mutex: other works on the same ordered queue take it */
+	flush_work(&ar->wmi_mgmt_tx_work);
 
 	mutex_lock(&ar->conf_mutex);
 	ath10k_mac_wait_tx_complete(ar);
