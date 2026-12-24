@@ -62,6 +62,7 @@ static const struct v4l2_frmsize_discrete icp_m2m_sizes[] = {
 /* The VFE halves only even DS4 and DS16 images. */
 static const struct v4l2_frmsize_discrete icp_m2m_video_sizes[] = {
 	{ 1280, 960 }, { 1440, 1080 }, { 1920, 1080 }, { 1920, 1440 },
+	{ 2016, 1136 }, { 2016, 1512 },
 };
 
 struct icp_ipe_m2m {

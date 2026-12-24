@@ -1108,8 +1108,9 @@ struct icp_ipe_video_layout icp_ipe_video_layout(u32 width, u32 height)
 	for (i = 0; i < ARRAY_SIZE(layout.meta); i++)
 		layout.meta[i] = ALIGN(tiles * ALIGN(DIV_ROUND_UP(height >> i, 4), 16), SZ_4K);
 	for (i = 0; i < ARRAY_SIZE(layout.ds); i++) {
-		width = DIV_ROUND_UP(width, 4);
-		height = DIV_ROUND_UP(height, 4);
+		/* whole 2x2 blocks: stock has 86 rows for 1352 / 16 */
+		width = ALIGN(DIV_ROUND_UP(width, 4), 2);
+		height = ALIGN(DIV_ROUND_UP(height, 4), 2);
 		layout.ds[i].width = width;
 		layout.ds[i].height = height;
 		layout.ds[i].stride = roundup(width * 4, 192);
