@@ -375,7 +375,8 @@ MODULE_PARM_DESC(titan170_cpu_latency_us,
 #define		DS_CROP_ROUNDING		0x18
 /* Stock 4:1 filter taps 125/91/144 (9-bit fields at 0, 10, 20) */
 #define VFE_DS_COEFF_STOCK		0x09016c7d
-#define		ZOOM_EN_DS			(GENMASK(15, 10) | GENMASK(8, 5))
+/* The stock value with one IFE. Two IFEs side by side also crop before DS16. */
+#define		ZOOM_EN_DS			(GENMASK(15, 10) | BIT(8))
 #define		PACKER_FMT_PLAIN_128		0x0
 #define VFE_PIX_COMP_GRP		0
 #define VFE_STATS_COMP_GRP	1
@@ -965,14 +966,15 @@ static void vfe_pix_wm_config(struct vfe_device *vfe, u8 wm, u32 width,
 }
 
 /*
- * Stock IFE DS4/DS16 pyramid (stock dual-IFE preview registers, recombined
- * for one IFE): two 4:1 stages after the video scaler, packed PD10 by R2PD.
+ * Stock IFE DS4/DS16 pyramid (stock registers of streams on one IFE): two 4:1
+ * stages after the video scaler, packed PD10 by R2PD.
  * PD10 is 8 bytes per 2x2 block, so a write-master line holds two image
  * rows: width = pixels * 4 bytes, height = rows / 2, as cam_vfe_bus_ver2.c.
  * Strides and slice heights are stock IPE_RT's (1536x136, 384x36 at
  * 1440x1080; 1920x180, 576x48 at 1920x1440): bytes rounded up to a
  * multiple of 192, lines to 4. A quarter with an odd number of rows gets one
- * more, as stock has it: 1352 rows make 338 and 86, 720 make 180 and 46.
+ * more, as stock has it: 3024 rows make 756 and 190, 720 make 180 and 46. The
+ * scaler flushes it, unless there is a crop in front of it.
  */
 struct vfe_pix_ds {
 	u32 w, h, bytes, stride, lines;
@@ -1034,8 +1036,11 @@ static void vfe_pix_ds_config(struct vfe_device *vfe, u32 ow, u32 oh,
 		writel_relaxed(pace[n], vfe->base + VFE_DS_4TO1_CFG(n) + 12);
 		for (c = 0; c < 2; c++) {
 			base = VFE_DS_CROP(n, c);
-			writel_relaxed((in_h[n] >> c) - 1, vfe->base + base + DS_CROP_PRE_LINE);
-			writel_relaxed(in_w[n] - 1, vfe->base + base + DS_CROP_PRE_PIXEL);
+			if (!n) {
+				writel_relaxed((in_h[n] >> c) - 1,
+					       vfe->base + base + DS_CROP_PRE_LINE);
+				writel_relaxed(in_w[n] - 1, vfe->base + base + DS_CROP_PRE_PIXEL);
+			}
 			writel_relaxed(OUT_CROP_EN | OUT_ROUND_EN | OUT_CLAMP_EN,
 				       vfe->base + base + DS_CROP_RND_CLAMP);
 			writel_relaxed((ds[n].h >> c) - 1, vfe->base + base + DS_CROP_LINE);
