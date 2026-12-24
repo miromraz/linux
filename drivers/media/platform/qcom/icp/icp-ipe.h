@@ -4,6 +4,7 @@
 
 #include <linux/build_bug.h>
 #include <linux/stddef.h>
+#include <linux/mm.h>
 #include <linux/types.h>
 #include <linux/qcom-icp-ipe.h>
 #include "icp-ipe-stripe.h"
@@ -57,9 +58,9 @@ struct icp_ipe_config {
 	 */
 	const struct icp_ipe_still *still;
 	/*
-	 * Non-NULL: the stock preview/video topology, 1440x1080 only: DS4 and
-	 * DS16 inputs, ANR and TF over three levels, ICA2, UBWC TP10 reference
-	 * pyramid. tf_enable is true.
+	 * Non-NULL: the stock preview/video topology, in the size of the template:
+	 * DS4 and DS16 inputs, ANR and TF over three levels, ICA2, UBWC TP10
+	 * reference pyramid. tf_enable is true.
 	 */
 	const struct icp_ipe_video *video;
 };
@@ -91,37 +92,62 @@ struct icp_ipe_still {
 	u8 stripes[ICP_IPE_STILL_STRIPE_BYTES];
 };
 
-#define ICP_IPE_VIDEO_MAGIC		0x31565049	/* "IPV1" */
-#define ICP_IPE_VIDEO_WIDTH		1440
-#define ICP_IPE_VIDEO_HEIGHT		1080
-/* Stock output layout: the chroma plane starts after 1088 lines of 1536 bytes. */
-#define ICP_IPE_VIDEO_OUT_STRIDE	1536
-#define ICP_IPE_VIDEO_OUT_HEIGHT	1088
-#define ICP_IPE_VIDEO_STRIPES		9
-#define ICP_IPE_VIDEO_STRIPE_BYTES	(ICP_IPE_STILL_STRIPE_HEADER + \
-	ICP_IPE_VIDEO_STRIPES * ICP_IPE_STILL_STRIPE_SIZE)
-#define ICP_IPE_VIDEO_DS4_SIZE		(1536 * 136)
-#define ICP_IPE_VIDEO_DS16_SIZE		(384 * 36)
-/* One reference pyramid: UBWC TP10 full (meta Y, Y, meta C, C), DS4, DS16. */
-#define ICP_IPE_VIDEO_REF_META_Y	0
-#define ICP_IPE_VIDEO_REF_Y		0x5000
-#define ICP_IPE_VIDEO_REF_META_C	0x225000
-#define ICP_IPE_VIDEO_REF_C		0x228000
-#define ICP_IPE_VIDEO_REF_DS4		0x338000
-#define ICP_IPE_VIDEO_REF_DS16		(ICP_IPE_VIDEO_REF_DS4 + ICP_IPE_VIDEO_DS4_SIZE)
-#define ICP_IPE_VIDEO_REF_SIZE		(ICP_IPE_VIDEO_REF_DS16 + ICP_IPE_VIDEO_DS16_SIZE)
-/* ICA2: the perspective LUT (per frame) and two constant grid tables. */
+/* Strides and sizes of the video topology for one image size. */
+struct icp_ipe_video_layout {
+	struct {
+		u32 width, height, stride, lines, size;
+	} ds[2];			/* DS4, DS16: PD10, as the VFE writes it */
+	/* One reference pyramid: UBWC TP10 full (meta Y, Y, meta C, C), DS4, DS16. */
+	u32 stride, lines, meta[2];
+	u32 y, meta_c, c, ref_ds[2], size;
+};
+
+struct icp_ipe_video_layout icp_ipe_video_layout(u32 width, u32 height);
+
+/*
+ * The VFE writes all images of a frame into one buffer: DS4 and DS16 at the
+ * next pages after the nv12 bytes. Returns the bytes in use.
+ */
+static inline size_t icp_ipe_video_packed(const struct icp_ipe_video_layout *layout,
+					  size_t nv12, size_t offset[2])
+{
+	offset[0] = PAGE_ALIGN(nv12);
+	offset[1] = PAGE_ALIGN(offset[0] + layout->ds[0].size);
+	return offset[1] + layout->ds[1].size;
+}
+
+/* ICA2: the perspective LUT (per frame) and two grid tables, unused and zero. */
 #define ICP_IPE_ICA2_LUT_WORDS		72
 #define ICP_IPE_ICA2_GRID_WORDS		832
-/* Private stock template file, as struct icp_ipe_still. */
+
+/*
+ * Private stock template file as struct icp_ipe_still, one per image size, with
+ * the stripes of a frame with history and of the first one. Stripes are made for
+ * certain settings, and the firmware hangs if a frame has others: word lists
+ * them, as words of the IQ settings. Unused entries repeat word 0, the width.
+ * The radial geometry of the noise filter follows the gain, so the driver puts it
+ * in: noise is the column where a stripe starts it, plus its pass (0 full, 1 DS4,
+ * 2 DS16) in the high half.
+ */
+#define ICP_IPE_VIDEO_MAGIC		0x32565049	/* "IPV2" */
+#define ICP_IPE_VIDEO_STRIPES		11
+#define ICP_IPE_VIDEO_WORDS		96
+#define ICP_IPE_VIDEO_STRIPE_BYTES	(ICP_IPE_STILL_STRIPE_HEADER + \
+	ICP_IPE_VIDEO_STRIPES * ICP_IPE_STILL_STRIPE_SIZE)
 struct icp_ipe_video {
 	__le32 magic;
 	__le32 cylpf_base;
+	__le32 width;
+	__le32 height;
 	__le32 iq[646];
-	/* Steady state, and the first frame (no history): same seed base. */
-	u8 stripes[ICP_IPE_VIDEO_STRIPE_BYTES];
-	u8 first_stripes[ICP_IPE_VIDEO_STRIPE_BYTES];
-	__le32 ica2_grid[2][ICP_IPE_ICA2_GRID_WORDS];
+	struct icp_ipe_video_stripes {
+		__le32 count;
+		struct {
+			__le32 index, value;
+		} word[ICP_IPE_VIDEO_WORDS];
+		__le32 noise[ICP_IPE_VIDEO_STRIPES];
+		u8 data[ICP_IPE_VIDEO_STRIPE_BYTES];
+	} later, first;
 };
 
 /* Firmware returns these separately for each CONFIG_IO transaction. */

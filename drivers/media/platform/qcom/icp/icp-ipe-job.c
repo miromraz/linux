@@ -133,12 +133,6 @@ static int icp_ipe_job_layout(const struct icp_ipe_config *config,
 		if (total > ICP_IPE_JOB_WORK_LIMIT)
 			return -E2BIG;
 	}
-	if (config->video) {
-		sizes->luma = ICP_IPE_VIDEO_WIDTH * ICP_IPE_VIDEO_HEIGHT;
-		sizes->chroma = sizes->luma / 2;
-		sizes->image = sizes->luma + sizes->chroma;
-		return 0;
-	}
 	if (check_mul_overflow((size_t)config->stride, (size_t)config->height,
 			       &sizes->luma))
 		return -EOVERFLOW;
@@ -363,11 +357,9 @@ int icp_ipe_job_prepare_cached(struct device *dma_dev,
 	static const size_t ds_bytes[ICP_IPE_NUM_DS] = {
 		ICP_IPE_STILL_DS4_SIZE, ICP_IPE_STILL_DS16_SIZE, ICP_IPE_STILL_DS64_SIZE,
 	};
-	static const size_t video_ds_bytes[] = {
-		ICP_IPE_VIDEO_DS4_SIZE, ICP_IPE_VIDEO_DS16_SIZE,
-	};
+	struct icp_ipe_video_layout layout;
+	size_t input_size, packed[2];
 	unsigned int num_images = 2, num_ds = ICP_IPE_NUM_DS;
-	size_t out_luma, out_image;
 	struct icp_ipe_job_sizes sizes;
 	struct icp_ipe_buffer *buffer;
 	struct icp_ipe_job *job;
@@ -380,10 +372,12 @@ int icp_ipe_job_prepare_cached(struct device *dma_dev,
 	if (!dma_dev || !config || !out || IS_ERR_OR_NULL(input) || IS_ERR_OR_NULL(output) ||
 	    input == output)
 		return -EINVAL;
-	if (!!(config->still || config->video) != !!ds)
+	/* Video without ds: DS4 and DS16 are in the input buffer. */
+	if (config->still ? !ds : ds && !config->video)
 		return -EINVAL;
+	layout = icp_ipe_video_layout(config->width, config->height);
 	if (config->video)
-		num_ds = 2;
+		num_ds = ARRAY_SIZE(layout.ds);
 	if (ds) {
 		for (i = 0; i < num_ds; i++) {
 			if (IS_ERR_OR_NULL(ds[i]))
@@ -410,16 +404,16 @@ int icp_ipe_job_prepare_cached(struct device *dma_dev,
 		kfree(job);
 		return ret;
 	}
-	out_luma = config->video ? ICP_IPE_VIDEO_OUT_STRIDE * ICP_IPE_VIDEO_OUT_HEIGHT :
-				   sizes.luma;
-	out_image = config->video ? out_luma * 3 / 2 : sizes.image;
 	job->dma_dev = get_device(dma_dev);
 	job->work_borrowed = work;
 	deadline = jiffies + msecs_to_jiffies(1000);
+	input_size = sizes.image;
+	if (config->video && !ds)
+		input_size = icp_ipe_video_packed(&layout, sizes.image, packed);
 	for (i = 0; i < num_images; i++) {
 		enum dma_data_direction direction = i == 1 ? DMA_FROM_DEVICE : DMA_TO_DEVICE;
-		size_t minimum = i == 0 ? sizes.image : i == 1 ? out_image :
-				 config->video ? video_ds_bytes[i - 2] : ds_bytes[i - 2];
+		size_t minimum = !i ? input_size : i == 1 ? sizes.image :
+				 config->video ? layout.ds[i - 2].size : ds_bytes[i - 2];
 		unsigned int kind = i == 1 ? ICP_IPE_KEEP_OUTPUT :
 				    i ? ICP_IPE_KEEP_DS : ICP_IPE_KEEP_INPUT;
 
@@ -476,11 +470,14 @@ int icp_ipe_job_prepare_cached(struct device *dma_dev,
 		}
 	}
 	for (i = 0; config->video && i < num_ds; i++) {
+		job->buffers.ds[i].iova = ds ? job->image[2 + i].iova :
+					       job->image[0].iova + packed[i];
+		job->buffers.ds[i].size = layout.ds[i].size;
+		if (!ds)
+			continue;
 		ret = icp_ipe_job_add_region(job, job->image[2 + i].iova, job->image[2 + i].size);
 		if (ret)
 			goto fail;
-		job->buffers.ds[i].iova = job->image[2 + i].iova;
-		job->buffers.ds[i].size = video_ds_bytes[i];
 	}
 	for (i = 0; i < 2; i++) {
 		struct icp_ipe_buffer *planes = i ? job->buffers.output : job->buffers.input;
@@ -489,7 +486,7 @@ int icp_ipe_job_prepare_cached(struct device *dma_dev,
 		if (ret)
 			goto fail;
 		planes[0].iova = job->image[i].iova;
-		planes[0].size = i ? out_luma : sizes.luma;
+		planes[0].size = sizes.luma;
 		planes[1].iova = planes[0].iova + planes[0].size;
 		planes[1].size = planes[0].size / 2;
 	}
@@ -504,7 +501,7 @@ int icp_ipe_job_prepare_cached(struct device *dma_dev,
 
 		job->buffers.tf_first = !reference_input;
 		for (i = 0; i < 2; i++) {
-			if (ref[i]->size < ICP_IPE_VIDEO_REF_SIZE) {
+			if (ref[i]->size < layout.size) {
 				ret = -ENOSPC;
 				goto fail;
 			}
