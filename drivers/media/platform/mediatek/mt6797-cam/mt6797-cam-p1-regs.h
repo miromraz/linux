@@ -31,6 +31,7 @@
 #define CAM_CTL_EN_LCS			BIT(21)
 #define CAM_CTL_EN_DBS			BIT(28)
 #define CAM_CTL_DMA_EN			0x008
+#define CAM_CTL_DMA_EN_LSCI		BIT(8)
 #define CAM_CTL_FMT_SEL			0x00c
 #define CAM_FMT_SEL_PIX_ID		GENMASK(1, 0)
 /* The output formats; the values are those for RAW10. */
