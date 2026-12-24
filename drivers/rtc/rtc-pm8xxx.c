@@ -487,6 +487,8 @@ static irqreturn_t pm8xxx_alarm_trigger(int irq, void *dev_id)
 	const struct pm8xxx_rtc_regs *regs = rtc_dd->regs;
 	int rc;
 
+	/* Abort a suspend in progress, the alarm is not going to fire again */
+	pm_wakeup_hard_event(rtc_dd->dev);
 	rtc_update_irq(rtc_dd->rtc, 1, RTC_IRQF | RTC_AF);
 
 	/* Disable alarm */

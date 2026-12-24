@@ -273,14 +273,17 @@ extern int pm_test_level;
 #define pm_test_level	(TEST_NONE)
 #endif
 
+/* kernel/power/process.c */
+int __freeze_processes(void);
+
 #ifdef CONFIG_SUSPEND_FREEZER
 static inline int suspend_freeze_processes(void)
 {
 	int error;
 
-	error = freeze_processes();
+	error = __freeze_processes();
 	/*
-	 * freeze_processes() automatically thaws every task if freezing
+	 * __freeze_processes() automatically thaws every task if freezing
 	 * fails. So we need not do anything extra upon error.
 	 */
 	if (error)
