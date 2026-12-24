@@ -24,6 +24,39 @@ static struct icp_m2m_ctx *ipe_m2m_ctx(struct kunit *test)
 	return ctx;
 }
 
+/*
+ * The control framework does not call s_ctrl for a control that is set to the
+ * value it already has. So what the controls report has to be what the job
+ * uses, from the start and after every control was written with its value.
+ */
+static void ipe_m2m_ctrls_are_the_job(struct kunit *test)
+{
+	struct icp_m2m_ctx *ctx = ipe_m2m_ctx(test);
+	struct icp_ipe_iq *want = kunit_kzalloc(test, sizeof(*want), GFP_KERNEL);
+	struct v4l2_ctrl *c;
+	unsigned int n = 0;
+
+	KUNIT_ASSERT_NOT_NULL(test, want);
+	list_for_each_entry(c, &ctx->ctrls.ctrls, node)
+		icp_m2m_ctrl_to_iq(want, c, c->p_cur);
+	KUNIT_EXPECT_TRUE(test, want->ccm_enable);
+	KUNIT_EXPECT_EQ(test, memcmp(&ctx->iq, want, sizeof(*want)), 0);
+
+	list_for_each_entry(c, &ctx->ctrls.ctrls, node) {
+		if (c->type == V4L2_CTRL_TYPE_BUTTON || c->type == V4L2_CTRL_TYPE_CTRL_CLASS)
+			continue;
+		if (c->is_ptr)
+			KUNIT_EXPECT_EQ_MSG(test, v4l2_ctrl_s_ctrl_compound(c, c->type, c->p_cur.p),
+					    0, "%s", c->name);
+		else
+			KUNIT_EXPECT_EQ(test, v4l2_ctrl_s_ctrl(c, *c->p_cur.p_s32), 0);
+		n++;
+	}
+	KUNIT_EXPECT_EQ(test, n, ARRAY_SIZE(icp_m2m_ctrls) - 1);
+	KUNIT_EXPECT_EQ(test, memcmp(&ctx->iq, want, sizeof(*want)), 0);
+	v4l2_ctrl_handler_free(&ctx->ctrls);
+}
+
 static void ipe_m2m_asf_defaults(struct kunit *test)
 {
 	struct icp_m2m_ctx *ctx = ipe_m2m_ctx(test);
@@ -740,6 +773,7 @@ static struct kunit_case ipe_m2m_test_cases[] = {
 	KUNIT_CASE(ipe_m2m_video_stock),
 	KUNIT_CASE(ipe_m2m_stock),
 	KUNIT_CASE(ipe_m2m_format_sizes),
+	KUNIT_CASE(ipe_m2m_ctrls_are_the_job),
 	KUNIT_CASE(ipe_m2m_asf_defaults),
 	KUNIT_CASE(ipe_m2m_asf_payloads),
 	KUNIT_CASE(ipe_m2m_ltm_payloads),

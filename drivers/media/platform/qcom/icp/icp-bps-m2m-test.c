@@ -101,6 +101,40 @@ static void bps_m2m_ctrl_defaults(struct kunit *test)
 	v4l2_ctrl_handler_free(&ctx->ctrls);
 }
 
+/*
+ * The control framework does not call s_ctrl for a control that is set to the
+ * value it already has. So what the controls report has to be what the job
+ * uses, from the start and after every control was written with its default.
+ */
+static void bps_m2m_ctrls_are_the_job(struct kunit *test)
+{
+	struct icp_bps_ctx *ctx = bps_m2m_ctx(test);
+	struct icp_bps_params *want = kunit_kzalloc(test, sizeof(*want), GFP_KERNEL);
+	struct qcom_icp_bps_gic_scale other = { .pnr_scale = { 0, 1, 2, 3 } };
+	unsigned int i, j;
+
+	KUNIT_ASSERT_NOT_NULL(test, want);
+	for (i = 0; i < ARRAY_SIZE(icp_bps_ctrls); i++)
+		for (j = 0; j < icp_bps_ctrls[i].size; j += sizeof(u16))
+			*(u16 *)((u8 *)want + icp_bps_ctrls[i].offset + j) = icp_bps_ctrls[i].def;
+	KUNIT_EXPECT_EQ(test, want->wb.r, 1024);
+	KUNIT_EXPECT_EQ(test, want->gic_scale.pnr_scale[3], 64);
+	KUNIT_EXPECT_EQ(test, memcmp(&ctx->params, want, sizeof(*want)), 0);
+
+	for (i = 0; i < ARRAY_SIZE(icp_bps_ctrls); i++)
+		KUNIT_EXPECT_EQ(test, bps_m2m_set(ctx, icp_bps_ctrls[i].id,
+						  (u8 *)want + icp_bps_ctrls[i].offset), 0);
+	KUNIT_EXPECT_EQ(test, memcmp(&ctx->params, want, sizeof(*want)), 0);
+
+	/* There and back: the default is a value like any other. */
+	KUNIT_EXPECT_EQ(test, bps_m2m_set(ctx, V4L2_CID_QCOM_ICP_BPS_GIC_SCALE, &other), 0);
+	KUNIT_EXPECT_MEMEQ(test, &ctx->params.gic_scale, &other, sizeof(other));
+	KUNIT_EXPECT_EQ(test, bps_m2m_set(ctx, V4L2_CID_QCOM_ICP_BPS_GIC_SCALE,
+					  &want->gic_scale), 0);
+	KUNIT_EXPECT_EQ(test, memcmp(&ctx->params, want, sizeof(*want)), 0);
+	v4l2_ctrl_handler_free(&ctx->ctrls);
+}
+
 /* A block with fields wider than the U16 carrier. */
 static void bps_m2m_ctrl_wide(struct kunit *test)
 {
@@ -200,6 +234,7 @@ static void bps_m2m_replies(struct kunit *test)
 static struct kunit_case bps_m2m_cases[] = {
 	KUNIT_CASE(bps_m2m_formats),
 	KUNIT_CASE(bps_m2m_ctrl_defaults),
+	KUNIT_CASE(bps_m2m_ctrls_are_the_job),
 	KUNIT_CASE(bps_m2m_ctrl_old_abi),
 	KUNIT_CASE(bps_m2m_ctrl_values),
 	KUNIT_CASE(bps_m2m_ctrl_wide),
