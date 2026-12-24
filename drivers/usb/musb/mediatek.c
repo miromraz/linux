@@ -57,6 +57,8 @@ struct mtk_glue {
 	struct platform_device *musb_pdev;
 	struct platform_device *usb_phy;
 	struct phy *phy;
+	bool phy_on;
+	bool clocks_on;
 	struct usb_phy *xceiv;
 	enum phy_mode phy_mode;
 	struct clk_bulk_data clks[MTK_MUSB_CLKS_NUM];
@@ -92,8 +94,6 @@ static int mtk_otg_switch_set(struct mtk_glue *glue, enum usb_role role)
 		musb->xceiv->otg->state = OTG_STATE_A_WAIT_VRISE;
 		glue->phy_mode = PHY_MODE_USB_HOST;
 		new_role = USB_ROLE_HOST;
-		if (glue->role == USB_ROLE_NONE)
-			phy_power_on(glue->phy);
 
 		devctl |= MUSB_DEVCTL_SESSION;
 		musb_writeb(musb->mregs, MUSB_DEVCTL, devctl);
@@ -105,8 +105,6 @@ static int mtk_otg_switch_set(struct mtk_glue *glue, enum usb_role role)
 		new_role = USB_ROLE_DEVICE;
 		devctl &= ~MUSB_DEVCTL_SESSION;
 		musb_writeb(musb->mregs, MUSB_DEVCTL, devctl);
-		if (glue->role == USB_ROLE_NONE)
-			phy_power_on(glue->phy);
 
 		MUSB_DEV_MODE(musb);
 		break;
@@ -115,8 +113,6 @@ static int mtk_otg_switch_set(struct mtk_glue *glue, enum usb_role role)
 		new_role = USB_ROLE_NONE;
 		devctl &= ~MUSB_DEVCTL_SESSION;
 		musb_writeb(musb->mregs, MUSB_DEVCTL, devctl);
-		if (glue->role != USB_ROLE_NONE)
-			phy_power_off(glue->phy);
 
 		break;
 	default:
@@ -273,7 +269,13 @@ static int mtk_musb_init(struct musb *musb)
 	struct mtk_glue *glue = dev_get_drvdata(dev->parent);
 	int ret;
 
-	glue->musb = musb;
+	if (!glue->clocks_on)
+		return -EIO;
+
+	if (musb->port_mode == MUSB_OTG) {
+		glue->role = USB_ROLE_NONE;
+		glue->phy_mode = PHY_MODE_USB_OTG;
+	}
 	musb->phy = glue->phy;
 	musb->xceiv = glue->xceiv;
 	musb->is_host = false;
@@ -283,31 +285,34 @@ static int mtk_musb_init(struct musb *musb)
 	musb_writew(musb->mregs, MUSB_TXTOGEN, MTK_TOGGLE_EN);
 	musb_writew(musb->mregs, MUSB_RXTOGEN, MTK_TOGGLE_EN);
 
-	if (musb->port_mode == MUSB_OTG) {
-		ret = mtk_otg_switch_init(glue);
-		if (ret)
-			return ret;
-	}
-
 	ret = phy_init(glue->phy);
 	if (ret)
-		goto err_phy_init;
+		return ret;
 
 	ret = phy_power_on(glue->phy);
 	if (ret)
 		goto err_phy_power_on;
 
+	/* Keep one PHY reference for the controller, including OTG idle. */
+	glue->phy_on = true;
 	phy_set_mode(glue->phy, glue->phy_mode);
+	glue->musb = musb;
+	if (musb->port_mode == MUSB_OTG) {
+		ret = mtk_otg_switch_init(glue);
+		if (ret)
+			goto err_role;
+	}
 
 	musb_writel(musb->mregs, USB_L1INTM, TX_INT_STATUS | RX_INT_STATUS |
 		    USBCOM_INT_STATUS);
 	return 0;
 
+err_role:
+	glue->musb = NULL;
+	phy_power_off(glue->phy);
+	glue->phy_on = false;
 err_phy_power_on:
 	phy_exit(glue->phy);
-err_phy_init:
-	if (musb->port_mode == MUSB_OTG)
-		mtk_otg_switch_exit(glue);
 	return ret;
 }
 
@@ -348,7 +353,10 @@ static int mtk_musb_exit(struct musb *musb)
 	struct mtk_glue *glue = dev_get_drvdata(dev->parent);
 
 	mtk_otg_switch_exit(glue);
-	phy_power_off(glue->phy);
+	glue->musb = NULL;
+	if (glue->phy_on)
+		phy_power_off(glue->phy);
+	glue->phy_on = false;
 	phy_exit(glue->phy);
 	return 0;
 }
@@ -555,6 +563,7 @@ static int mtk_musb_probe(struct platform_device *pdev)
 	if (ret)
 		goto err_enable_clk;
 
+	glue->clocks_on = true;
 	pinfo = mtk_dev_info;
 	pinfo.parent = dev;
 	pinfo.res = pdev->resource;
@@ -590,7 +599,8 @@ static void mtk_musb_remove(struct platform_device *pdev)
 	struct platform_device *usb_phy = glue->usb_phy;
 
 	platform_device_unregister(glue->musb_pdev);
-	clk_bulk_disable_unprepare(glue->data->num_clocks, glue->clks);
+	if (glue->clocks_on)
+		clk_bulk_disable_unprepare(glue->data->num_clocks, glue->clks);
 	pm_runtime_put_sync(&pdev->dev);
 	pm_runtime_disable(&pdev->dev);
 	usb_phy_generic_unregister(usb_phy);
@@ -600,10 +610,17 @@ static void mtk_musb_remove(struct platform_device *pdev)
 static int mtk_musb_suspend(struct device *dev)
 {
 	struct mtk_glue *glue = dev_get_drvdata(dev);
+	int ret;
 
-	if (glue->role != USB_ROLE_NONE)
-		phy_power_off(glue->phy);
-	clk_bulk_disable_unprepare(glue->data->num_clocks, glue->clks);
+	if (glue->phy_on) {
+		ret = phy_power_off(glue->phy);
+		if (ret)
+			return ret;
+		glue->phy_on = false;
+	}
+	if (glue->clocks_on)
+		clk_bulk_disable_unprepare(glue->data->num_clocks, glue->clks);
+	glue->clocks_on = false;
 
 	return 0;
 }
@@ -616,8 +633,12 @@ static int mtk_musb_resume(struct device *dev)
 	ret = clk_bulk_prepare_enable(glue->data->num_clocks, glue->clks);
 	if (ret)
 		return ret;
-	if (glue->role != USB_ROLE_NONE) {
-		phy_power_on(glue->phy);
+	glue->clocks_on = true;
+	if (glue->musb) {
+		ret = phy_power_on(glue->phy);
+		if (ret)
+			return ret;
+		glue->phy_on = true;
 		phy_set_mode(glue->phy, glue->phy_mode);
 	}
 
