@@ -521,6 +521,9 @@ static int rt5514p_dsp_enable(struct rt5514_priv *rt5514)
 
 static void rt5514p_dsp_disable(struct rt5514_priv *rt5514)
 {
+	struct snd_soc_dapm_context *dapm =
+		snd_soc_component_to_dapm(rt5514->component);
+
 	/* A DSP that ran wild also blocks the registers */
 	if (rt5514->reset) {
 		gpiod_set_value_cansleep(rt5514->reset, 1);
@@ -532,6 +535,9 @@ static void rt5514p_dsp_disable(struct rt5514_priv *rt5514)
 			       ARRAY_SIZE(rt5514p_i2c_patch));
 	regcache_mark_dirty(rt5514->regmap);
 	regcache_sync(rt5514->regmap);
+
+	snd_soc_dapm_disable_pin(dapm, "DSP Mic");
+	snd_soc_dapm_sync(dapm);
 
 	rt5514->dsp_enabled = 0;
 }
@@ -557,6 +563,10 @@ static int rt5514p_dsp_voice_wake_up_put(struct snd_soc_component *component,
 	if (snd_soc_component_active(component) ||
 	    snd_soc_dapm_get_bias_level(dapm) != SND_SOC_BIAS_OFF)
 		return -EBUSY;
+
+	/* The board routes what the microphones need to this pin */
+	snd_soc_dapm_force_enable_pin(dapm, "DSP Mic");
+	snd_soc_dapm_sync(dapm);
 
 	ret = rt5514p_dsp_enable(rt5514);
 	if (ret) {
@@ -823,6 +833,9 @@ static const struct snd_soc_dapm_widget rt5514_dapm_widgets[] = {
 	SND_SOC_DAPM_INPUT("DMIC1R"),
 	SND_SOC_DAPM_INPUT("DMIC2L"),
 	SND_SOC_DAPM_INPUT("DMIC2R"),
+
+	/* RT5514P: on while the DSP listens, without a recording */
+	SND_SOC_DAPM_INPUT("DSP Mic"),
 
 	SND_SOC_DAPM_INPUT("AMICL"),
 	SND_SOC_DAPM_INPUT("AMICR"),
