@@ -72,9 +72,12 @@
 #define V4L2_CID_QCOM_ICP_BPS_GIC_SCALE	(V4L2_CID_QCOM_ICP_BPS_BASE + 15)
 #define V4L2_CID_QCOM_ICP_BPS_GIC_RADIUS	(V4L2_CID_QCOM_ICP_BPS_BASE + 16)
 /*
- * Bitmask of blocks to switch off, whatever BLOCKS and the template say: LIN, GTM
- * and HNR. Two jobs do not follow it: BPS_PYR_REG never runs HNR, and MF_MERGED
- * runs HNR and nothing else. Without HNR a BPS_PYR job fails.
+ * Bitmask of blocks to switch off, whatever BLOCKS and the template say: LIN, GTM,
+ * HNR and GIC_SCALE. The last one is the noise filter in the green imbalance block
+ * ("PNR"); its settings may stay as they are. A photo of 3264x2448 or 2576x1932
+ * without it fails, the stock camera always has it on there. Two jobs do not follow
+ * the mask: BPS_PYR_REG never runs HNR, and MF_MERGED runs HNR and nothing else.
+ * Without HNR a BPS_PYR job fails.
  */
 #define V4L2_CID_QCOM_ICP_BPS_MODULES_OFF	(V4L2_CID_QCOM_ICP_BPS_BASE + 17)
 

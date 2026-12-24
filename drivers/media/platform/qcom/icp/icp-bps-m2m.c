@@ -108,7 +108,7 @@ struct icp_bps_ctx {
 	const struct icp_still_mode *mode;
 	struct icp_bps_color color;
 	struct icp_ipe_session *session;
-	struct icp_bps_template *tmpl;	/* of mode; NULL until the first job */
+	struct icp_bps_template *tmpl;	/* for mode and the last job; NULL until the first */
 	u32 sequence;
 	/* Control state (under the handler lock) and the copy for one job. */
 	struct icp_bps_params params;
@@ -355,23 +355,34 @@ static struct dma_buf *icp_bps_dmabuf(struct vb2_buffer *vb, unsigned int plane)
 	return buf->exported[plane];
 }
 
-/* The template is stock-derived and so is loaded at run time. */
+/*
+ * The template is stock-derived and so is loaded at run time. A session reads it
+ * from the same place for every job, and none runs now.
+ */
 static int icp_bps_load_template(struct icp_bps_ctx *ctx)
 {
+	const struct icp_still_mode *mode = ctx->mode;
+	u32 off = ctx->job_params.off;
 	const struct firmware *fw;
+	const char *name;
 	int ret;
 
-	if (ctx->tmpl)
+	if (ctx->tmpl && icp_bps_template_fits(mode, ctx->tmpl, off))
 		return 0;
-	ret = request_firmware(&fw, ctx->mode->bps_fw, ctx->m2m->provider);
+	name = off & ICP_BPS_SET_GIC_SCALE && !mode->merged ? mode->bps_fw_no_pnr : mode->bps_fw;
+	if (!name)
+		return -EINVAL;
+	ret = request_firmware(&fw, name, ctx->m2m->provider);
 	if (ret)
 		return ret;
-	ret = icp_bps_template_check(ctx->mode, fw->data, fw->size);
-	if (!ret) {
-		ctx->tmpl = kmemdup(fw->data, fw->size, GFP_KERNEL);
+	ret = icp_bps_template_check(mode, fw->data, fw->size);
+	if (!ret && !ctx->tmpl) {
+		ctx->tmpl = kmalloc_obj(*ctx->tmpl);
 		if (!ctx->tmpl)
 			ret = -ENOMEM;
 	}
+	if (!ret)
+		memcpy(ctx->tmpl, fw->data, sizeof(*ctx->tmpl));
 	release_firmware(fw);
 	return ret;
 }
@@ -385,7 +396,7 @@ static void icp_bps_work(struct work_struct *work)
 	struct dma_buf *images[ICP_BPS_MAX_IMAGES] = {};
 	struct vb2_v4l2_buffer *src, *dst;
 	unsigned int i;
-	int ret = 0;
+	int ret;
 
 	src = v4l2_m2m_next_src_buf(ctx->fh.m2m_ctx);
 	dst = v4l2_m2m_next_dst_buf(ctx->fh.m2m_ctx);
@@ -394,12 +405,9 @@ static void icp_bps_work(struct work_struct *work)
 	ctx->job_params = ctx->params;
 	mutex_unlock(ctx->ctrls.lock);
 
-	if (!ctx->session) {
-		ret = icp_bps_load_template(ctx);
-		if (!ret)
-			ret = icp_bps_session_create(m2m->provider, ctx->mode, ctx->tmpl,
-						     &ctx->session);
-	}
+	ret = icp_bps_load_template(ctx);
+	if (!ret && !ctx->session)
+		ret = icp_bps_session_create(m2m->provider, ctx->mode, ctx->tmpl, &ctx->session);
 	images[0] = icp_bps_dmabuf(&src->vb2_buf, 0);
 	for (i = 0; i < dst->vb2_buf.num_planes; i++)
 		images[1 + i] = icp_bps_dmabuf(&dst->vb2_buf, i);

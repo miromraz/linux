@@ -16,7 +16,7 @@
 
 /* One captured stock job: what went in and every byte that must come out. */
 struct icp_bps_golden {
-	struct icp_bps_template tmpl;
+	struct icp_bps_template tmpl;	/* not used: the test loads the installed file */
 	u8 addrs[offsetof(struct icp_bps_addrs, reg)];
 	u8 params[offsetof(struct icp_bps_params, off)];
 	__le32 config_io[ICP_BPS_CONFIG_IO_WORDS];
@@ -56,7 +56,7 @@ static struct icp_bps_buffers icp_bps_t_buffers(struct kunit *test)
 static struct icp_bps_template *icp_bps_t_template(struct kunit *test,
 						   const struct icp_still_mode *mode, u32 first)
 {
-	static const u16 on[] = { BPS_IQ_LIN, BPS_IQ_GTM, BPS_IQ_HNR };
+	static const u16 on[] = { BPS_IQ_LIN, BPS_IQ_GTM, BPS_IQ_HNR, BPS_IQ_PNR };
 	struct icp_bps_template *t = kunit_kzalloc(test, sizeof(*t), GFP_KERNEL);
 	unsigned int i;
 
@@ -486,6 +486,51 @@ static void icp_bps_merge_modes_test(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, icp_bps_build(still, photo, p, &a, &b), -EINVAL);
 }
 
+/*
+ * The noise filter of the green balance: the template decides, and a job that wants
+ * the other state is refused instead of being run with the wrong one. Its settings
+ * stay, as in stock's photo of the ultra-wide camera.
+ */
+static void icp_bps_pnr_test(struct kunit *test)
+{
+	const struct icp_still_mode *mode = icp_still_mode_find(4000, 3000);
+	struct icp_bps_template *t = icp_bps_t_template(test, mode, 0x1000);
+	struct icp_bps_params *p = kunit_kzalloc(test, sizeof(*p), GFP_KERNEL);
+	struct icp_bps_buffers b = icp_bps_t_buffers(test);
+	struct icp_bps_addrs a = icp_bps_t_addrs();
+	u8 *iq = b.fw + ICP_BPS_IQ_AT;
+	const __le32 *cdm = b.cdm;
+	unsigned int i;
+
+	KUNIT_ASSERT_NOT_NULL(test, p);
+	p->valid = ICP_BPS_SET_GIC_SCALE;
+	for (i = 0; i < 4; i++)
+		p->gic_scale.pnr_scale[i] = 80 + i;
+	KUNIT_EXPECT_TRUE(test, icp_bps_template_fits(mode, t, 0));
+	KUNIT_ASSERT_EQ(test, icp_bps_build(mode, t, p, &a, &b), 0);
+	KUNIT_EXPECT_EQ(test, get_unaligned_le32(iq + BPS_IQ_PNR), 1);
+	p->off = ICP_BPS_SET_GIC_SCALE;
+	KUNIT_EXPECT_FALSE(test, icp_bps_template_fits(mode, t, p->off));
+	KUNIT_EXPECT_EQ(test, icp_bps_build(mode, t, p, &a, &b), -EINVAL);
+
+	put_unaligned_le32(0, t->iq + BPS_IQ_PNR);
+	memset(b.cdm, 0, ICP_BPS_CDM_SIZE);
+	KUNIT_ASSERT_EQ(test, icp_bps_build(mode, t, p, &a, &b), 0);
+	KUNIT_EXPECT_EQ(test, get_unaligned_le32(iq + BPS_IQ_PNR), 0);
+	for (i = 0; i < ICP_BPS_PROGRAM_BYTES / 4 && le32_to_cpu(cdm[i]) != 80; i++)
+		;
+	KUNIT_ASSERT_LT(test, i + 3, ICP_BPS_PROGRAM_BYTES / 4);
+	KUNIT_EXPECT_EQ(test, le32_to_cpu(cdm[i + 3]), 83);
+	p->off = 0;
+	KUNIT_EXPECT_EQ(test, icp_bps_build(mode, t, p, &a, &b), -EINVAL);
+
+	/* A merged picture has no green balance: either is good. */
+	t = icp_bps_t_template(test, &icp_bps_mode_merged, 0x1000);
+	KUNIT_EXPECT_EQ(test, icp_bps_build(&icp_bps_mode_merged, t, p, &a, &b), 0);
+	p->off = ICP_BPS_SET_GIC_SCALE;
+	KUNIT_EXPECT_EQ(test, icp_bps_build(&icp_bps_mode_merged, t, p, &a, &b), 0);
+}
+
 /* What stock leaves out for front (no linearization) and macro (no GTM either). */
 static void icp_bps_modules_off_test(struct kunit *test)
 {
@@ -536,6 +581,23 @@ static void icp_bps_modules_off_test(struct kunit *test)
 	}
 }
 
+/* The template as it is installed, not the recording's own: what the node would load. */
+static int icp_bps_t_installed(struct device *dev, const struct icp_still_mode *mode, u32 off,
+			       struct icp_bps_template *t)
+{
+	const char *name = off & ICP_BPS_SET_GIC_SCALE ? mode->bps_fw_no_pnr : mode->bps_fw;
+	const struct firmware *fw;
+	int ret = name ? firmware_request_nowarn(&fw, name, dev) : -EINVAL;
+
+	if (ret)
+		return ret;
+	ret = icp_bps_template_check(mode, fw->data, fw->size);
+	if (!ret)
+		memcpy(t, fw->data, sizeof(*t));
+	release_firmware(fw);
+	return ret;
+}
+
 static void icp_bps_t_stock(struct kunit *test, const char *name, bool merge)
 {
 	const struct icp_bps_golden *g;
@@ -572,11 +634,11 @@ static void icp_bps_t_stock(struct kunit *test, const char *name, bool merge)
 	for (i = 0; i < n; i++, g++) {
 		const struct icp_still_mode *mode;
 
-		memcpy(t, &g->tmpl, sizeof(*t));
 		memcpy(&addrs, g->addrs, sizeof(g->addrs));
 		memcpy(p, g->params, sizeof(g->params));
-		mode = icp_still_mode_find(get_unaligned_le32(t->iq + BPS_IQ_SIZE),
-					   get_unaligned_le32(t->iq + BPS_IQ_SIZE + 4));
+		mode = icp_still_mode_find(get_unaligned_le32(g->iq + BPS_IQ_SIZE),
+					   get_unaligned_le32(g->iq + BPS_IQ_SIZE + 4));
+		p->off = 0;
 		if (merge) {
 			/* The blob has the frames, then the merged picture. */
 			mode = i < n - 1 ? &icp_bps_mode_frame : &icp_bps_mode_merged;
@@ -587,8 +649,11 @@ static void icp_bps_t_stock(struct kunit *test, const char *name, bool merge)
 			KUNIT_FAIL(test, "job %u: unknown picture size", i);
 			break;
 		}
+		/* Stock had the noise filter of the green balance off (ultra-wide). */
+		if (!mode->merged && !get_unaligned_le32(g->iq + BPS_IQ_PNR))
+			p->off |= ICP_BPS_SET_GIC_SCALE;
+		KUNIT_EXPECT_EQ(test, icp_bps_t_installed(dev, mode, p->off, t), 0);
 		icp_bps_config_io(mode, cfg);
-		KUNIT_EXPECT_EQ(test, icp_bps_template_check(mode, t, sizeof(*t)), 0);
 		/* Front and macro run without linearization, macro without GTM. */
 		if (!merge)
 			KUNIT_EXPECT_EQ(test, p->valid | ICP_BPS_SET_LIN | ICP_BPS_SET_GTM,
@@ -645,6 +710,7 @@ static struct kunit_case icp_bps_job_cases[] = {
 	KUNIT_CASE(icp_bps_modes_test),
 	KUNIT_CASE(icp_bps_merge_modes_test),
 	KUNIT_CASE(icp_bps_modules_off_test),
+	KUNIT_CASE(icp_bps_pnr_test),
 	KUNIT_CASE(icp_bps_reject_test),
 	KUNIT_CASE(icp_bps_pdpc_ratio_test),
 	KUNIT_CASE(icp_bps_gic_scale_test),
