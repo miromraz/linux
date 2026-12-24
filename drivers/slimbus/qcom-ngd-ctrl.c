@@ -853,7 +853,7 @@ static int qcom_slim_ngd_xfer_msg(struct slim_controller *sctrl,
 	}
 
 	mutex_lock(&ctrl->tx_lock);
-	/* Runtime resume hides a failed power up, the queues are not set up then */
+	/* No queues after a failed power up and while the DSP is down */
 	if (!ctrl->dma_tx_channel) {
 		ret = -ENODEV;
 		goto unlock;
@@ -1288,15 +1288,21 @@ static int qcom_slim_ngd_exit_dma(struct qcom_slim_ngd_ctrl *ctrl)
 	return 0;
 }
 
-static void qcom_slim_ngd_setup(struct qcom_slim_ngd_ctrl *ctrl)
+static int qcom_slim_ngd_setup(struct qcom_slim_ngd_ctrl *ctrl)
 {
 	u32 cfg = readl_relaxed(ctrl->ngd->base);
+	int ret;
 
 	if (ctrl->state == QCOM_SLIM_NGD_CTRL_DOWN ||
 	    ctrl->state == QCOM_SLIM_NGD_CTRL_ASLEEP) {
+		/* Left over if the last attempt failed while the DSP was down */
+		qcom_slim_ngd_exit_dma(ctrl);
+
 		mutex_lock(&ctrl->tx_lock);
-		qcom_slim_ngd_init_dma(ctrl);
+		ret = qcom_slim_ngd_init_dma(ctrl);
 		mutex_unlock(&ctrl->tx_lock);
+		if (ret)
+			return ret;
 	}
 
 	/* By default enable message queues */
@@ -1308,6 +1314,8 @@ static void qcom_slim_ngd_setup(struct qcom_slim_ngd_ctrl *ctrl)
 		cfg |= NGD_CFG_ENABLE;
 
 	writel_relaxed(cfg, ctrl->ngd->base);
+
+	return 0;
 }
 
 static int qcom_slim_ngd_power_up(struct qcom_slim_ngd_ctrl *ctrl)
@@ -1351,8 +1359,7 @@ static int qcom_slim_ngd_power_up(struct qcom_slim_ngd_ctrl *ctrl)
 			dev_info(ctrl->dev, "Subsys restart: ADSP active framer\n");
 			return 0;
 		}
-		qcom_slim_ngd_setup(ctrl);
-		return 0;
+		return qcom_slim_ngd_setup(ctrl);
 	}
 
 	/*
@@ -1365,7 +1372,9 @@ static int qcom_slim_ngd_power_up(struct qcom_slim_ngd_ctrl *ctrl)
 
 	writel_relaxed(rx_msgq|SLIM_RX_MSGQ_TIMEOUT_VAL,
 				ngd->base + NGD_RX_MSGQ_CFG);
-	qcom_slim_ngd_setup(ctrl);
+	ret = qcom_slim_ngd_setup(ctrl);
+	if (ret)
+		return ret;
 
 	time_left = wait_for_completion_timeout(&ctrl->reconf, HZ);
 	if (!time_left) {
@@ -1461,10 +1470,16 @@ static int qcom_slim_ngd_runtime_resume(struct device *dev)
 		ret = qcom_slim_ngd_power_up(ctrl);
 	if (ret) {
 		/* Did SSR cause this power up failure */
-		if (ctrl->state != QCOM_SLIM_NGD_CTRL_DOWN)
-			ctrl->state = QCOM_SLIM_NGD_CTRL_ASLEEP;
-		else
-			dev_err(ctrl->dev, "HW wakeup attempt during SSR\n");
+		if (ctrl->state != QCOM_SLIM_NGD_CTRL_DOWN) {
+			/* No suspend follows, leave nothing to the next resume */
+			qcom_slim_ngd_exit_dma(ctrl);
+			/* The DSP may have gone down meanwhile */
+			if (ctrl->qmi.handle)
+				qcom_slim_qmi_power_request(ctrl, false);
+			return ret;
+		}
+		/* Stay resumed, the capability message may still come */
+		dev_err(ctrl->dev, "HW wakeup attempt during SSR\n");
 	} else {
 		ctrl->state = QCOM_SLIM_NGD_CTRL_AWAKE;
 	}
