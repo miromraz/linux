@@ -4,6 +4,7 @@
 #include <linux/unaligned.h>
 #include <linux/align.h>
 #include <linux/array_size.h>
+#include <linux/bitfield.h>
 #include <linux/errno.h>
 #include <linux/limits.h>
 #include <linux/minmax.h>
@@ -577,6 +578,9 @@ static u32 icp_ipe_reseed(u32 seed, u32 from, u32 to, unsigned int bits)
 #define ICP_IPE_STRIPE_NOISE_X		380
 #define ICP_IPE_STRIPE_NOISE_Y		396
 #define ICP_IPE_STRIPE_HEADER_NOISE_Y(pass)	(964 - 416 * (pass))
+/* The same of the temporal filter, only in a stripe. */
+#define ICP_IPE_STRIPE_TF_X		444
+#define ICP_IPE_STRIPE_TF_Y		448
 
 int icp_ipe_stripe_build(const struct icp_ipe_config *config, const struct icp_ipe_iq *iq,
 			 void *data, size_t capacity, bool tf_first,
@@ -595,7 +599,11 @@ int icp_ipe_stripe_build(const struct icp_ipe_config *config, const struct icp_i
 		const u32 *geometry[] = {
 			&iq->anr.params[5], &iq->anr_dc[0].params[5], &iq->anr_dc[1].params[5],
 		};
-		u32 count = le32_to_cpu(stripes->count), pass, x;
+		/* the first radius at the left, at the top, the step */
+		const u32 *tf[] = {
+			&iq->tf.params[38], &iq->tf_dc[0].params[38], &iq->tf_dc[1].params[38],
+		};
+		u32 count = le32_to_cpu(stripes->count), column, pass, x;
 
 		memset(info, 0, sizeof(*info));
 		if (le32_to_cpu(video->magic) != ICP_IPE_VIDEO_MAGIC ||
@@ -620,16 +628,21 @@ int icp_ipe_stripe_build(const struct icp_ipe_config *config, const struct icp_i
 			put_unaligned_le32(icp_ipe_reseed(get_unaligned_le32(stripe + 400),
 							  le32_to_cpu(video->cylpf_base),
 							  iq->anr.params[13], 30), stripe + 400);
-			x = le32_to_cpu(stripes->noise[i]);
-			pass = x >> 16;
+			column = le32_to_cpu(stripes->column[i]);
+			pass = FIELD_GET(ICP_IPE_VIDEO_COLUMN_PASS, column);
 			if (pass >= ARRAY_SIZE(geometry))
 				return -EINVAL;
-			x = geometry[pass][0] + (x & U16_MAX) * geometry[pass][1];
+			x = geometry[pass][0] +
+			    FIELD_GET(ICP_IPE_VIDEO_COLUMN_NOISE, column) * geometry[pass][1];
 			put_unaligned_le32(x, stripe + ICP_IPE_STRIPE_NOISE_AXIS);
 			put_unaligned_le32(x, stripe + ICP_IPE_STRIPE_NOISE_X);
 			put_unaligned_le32(geometry[pass][2], stripe + ICP_IPE_STRIPE_NOISE_Y);
 			put_unaligned_le32(geometry[pass][2],
 					   (u8 *)data + ICP_IPE_STRIPE_HEADER_NOISE_Y(pass));
+			x = tf[pass][0] +
+			    FIELD_GET(ICP_IPE_VIDEO_COLUMN_TF, column) * tf[pass][2];
+			put_unaligned_le32(x, stripe + ICP_IPE_STRIPE_TF_X);
+			put_unaligned_le32(tf[pass][1], stripe + ICP_IPE_STRIPE_TF_Y);
 		}
 		return 0;
 	}
