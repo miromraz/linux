@@ -128,6 +128,15 @@
 #define  WDT_LENGTH_KEY			0x8
 #define WDT_RST				0x08
 #define  WDT_RST_RELOAD			0x1971
+/*
+ * What the reset requests of other blocks do, wd_spmwdt_mode_config() in the
+ * stock kernel: bit 1 is the SPM, its interrupt bit has to be clear for a reset.
+ */
+#define WDT_REQ_MODE			0x30
+#define  WDT_REQ_MODE_KEY		0x33000000
+#define WDT_REQ_IRQ_EN			0x34
+#define  WDT_REQ_IRQ_EN_KEY		0x44000000
+#define  WDT_REQ_SPM			BIT(1)
 /* The TOPRGU maximum; WDT_LENGTH counts 1/64 s in bits [15:5]. */
 #define MT6797_SPM_GUARD_SEC		31
 
@@ -467,8 +476,11 @@ static void spm_pwrap_suspend(struct spm_sleep *sl, u32 vsram, u32 lq,
 	sl->pwrap_prepared = true;
 }
 
-static void spm_guard_arm(struct spm_sleep *sl)
+/* Neither watchdog may be in doubt when the system goes to sleep. */
+static int spm_guard_arm(struct spm_sleep *sl)
 {
+	u32 mode, req, irq;
+
 	sl->wdt_mode = readl(sl->wdt + WDT_MODE);
 	sl->wdt_length = readl(sl->wdt + WDT_LENGTH);
 	writel(((MT6797_SPM_GUARD_SEC * 64) << 5) | WDT_LENGTH_KEY,
@@ -476,6 +488,22 @@ static void spm_guard_arm(struct spm_sleep *sl)
 	writel(WDT_RST_RELOAD, sl->wdt + WDT_RST);
 	writel((sl->wdt_mode & ~(WDT_MODE_IRQ_EN | WDT_MODE_DUAL_EN)) |
 	       WDT_MODE_EN | WDT_MODE_KEY, sl->wdt + WDT_MODE);
+
+	/* The PCM watchdog resets through the TOPRGU, mt_spm_sleep.c:868 */
+	writel(readl(sl->wdt + WDT_REQ_MODE) | WDT_REQ_SPM | WDT_REQ_MODE_KEY,
+	       sl->wdt + WDT_REQ_MODE);
+	writel((readl(sl->wdt + WDT_REQ_IRQ_EN) & ~WDT_REQ_SPM) | WDT_REQ_IRQ_EN_KEY,
+	       sl->wdt + WDT_REQ_IRQ_EN);
+
+	mode = readl(sl->wdt + WDT_MODE);
+	req = readl(sl->wdt + WDT_REQ_MODE);
+	irq = readl(sl->wdt + WDT_REQ_IRQ_EN);
+	if ((mode & WDT_MODE_EN) && (req & WDT_REQ_SPM) && !(irq & WDT_REQ_SPM))
+		return 0;
+
+	dev_err(sl->spm->dev, "no watchdog for the sleep: mode %#x, requests %#x, irq %#x\n",
+		mode, req, irq);
+	return -EIO;
 }
 
 static void spm_guard_kick(struct spm_sleep *sl)
@@ -595,10 +623,9 @@ static int spm_suspend_prepare(void)
 	sl->suspend_flags = pcm_flags ?: sl->base_flags &
 			    ~(cpu_pdn ? SPM_FLAG_DIS_CPU_PDN : 0);
 
-	spm_guard_arm(sl);
 	sl->guard_armed = true;
 
-	return 0;
+	return spm_guard_arm(sl);
 }
 
 static void spm_suspend_finish(void)
