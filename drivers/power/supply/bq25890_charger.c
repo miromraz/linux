@@ -136,6 +136,7 @@ struct bq25890_device {
 	bool read_back_init_data;
 	bool force_hiz;
 	bool ship_mode;	/* disconnect the battery at the next power-off */
+	ktime_t cut_armed;	/* cut_power_in_suspend: when, 0 if not */
 	u32 pump_express_vbus_max;
 	u32 iinlim_percentage;
 	u8 iinlim;	/* BQ25896: IINLIM register value last written */
@@ -146,6 +147,11 @@ struct bq25890_device {
 
 	struct mutex lock; /* protect state data */
 };
+
+static bool cut_power_in_suspend;
+module_param(cut_power_in_suspend, bool, 0600);
+MODULE_PARM_DESC(cut_power_in_suspend,
+		 "Test aid: disconnect the battery 10 to 15 s into the next suspend, unless it ends before (BQ25896 without charger only)");
 
 static DEFINE_IDR(bq25890_id);
 static DEFINE_MUTEX(bq25890_id_mutex);
@@ -1866,14 +1872,14 @@ static void bq25890_remove(struct i2c_client *client)
  * pin, where a board uses it). With BATFET_DLY the chip waits for 10 to 15
  * seconds, in which the system powers off in the regular way.
  */
-static void bq25890_enter_ship_mode(struct bq25890_device *bq)
+static int bq25890_enter_ship_mode(struct bq25890_device *bq)
 {
 	int ret;
 
 	ret = bq25890_field_read(bq, F_PG_STAT);
 	if (ret > 0) {
 		dev_warn(bq->dev, "Charger connected, not entering ship mode\n");
-		return;
+		return -EBUSY;
 	}
 
 	if (!ret)
@@ -1884,6 +1890,8 @@ static void bq25890_enter_ship_mode(struct bq25890_device *bq)
 		dev_err(bq->dev, "Cannot enter ship mode: %d\n", ret);
 	else
 		dev_info(bq->dev, "Disconnecting the battery, connect a charger to start\n");
+
+	return ret;
 }
 
 static void bq25890_shutdown(struct i2c_client *client)
@@ -1949,10 +1957,76 @@ unlock:
 
 	return ret;
 }
+
+/* BATFET_DLY stays set: clearing it first would cut the power at once. */
+static int bq25890_keep_battery(struct bq25890_device *bq)
+{
+	int tries = 5;
+	int ret;
+
+	do {
+		ret = bq25890_field_write(bq, F_BATFET_DIS, 0);
+		if (!ret)
+			ret = bq25890_field_read(bq, F_BATFET_DIS);
+	} while (ret && --tries);
+
+	if (ret)
+		dev_emerg(bq->dev, "Cannot keep the battery connected: %d\n", ret);
+
+	return ret;
+}
+
+/*
+ * A way out for tests of a system sleep that may never end: let the charger
+ * chip cut the power on its own, and take that back first thing in the resume.
+ * The late and early phases keep the time between the two short, and are the
+ * closest to the sleep in which I2C still works.
+ */
+static int bq25890_suspend_late(struct device *dev)
+{
+	struct bq25890_device *bq = dev_get_drvdata(dev);
+	int ret;
+
+	if (!cut_power_in_suspend)
+		return 0;
+	cut_power_in_suspend = false;
+
+	if (bq->chip_version != BQ25896)
+		return -EOPNOTSUPP;
+
+	bq->cut_armed = ktime_get_boottime();
+	ret = bq25890_enter_ship_mode(bq);
+	if (!ret && bq25890_field_read(bq, F_BATFET_DIS) == 1)
+		return 0;
+
+	/* There is no resume call after an error. */
+	bq->cut_armed = 0;
+	bq25890_keep_battery(bq);
+
+	return ret ?: -EIO;
+}
+
+static int bq25890_resume_early(struct device *dev)
+{
+	struct bq25890_device *bq = dev_get_drvdata(dev);
+	int ret;
+
+	if (!bq->cut_armed)
+		return 0;
+
+	ret = bq25890_keep_battery(bq);
+	if (!ret)
+		dev_info(dev, "Battery stays connected, cut was armed for %lld ms\n",
+			 ktime_ms_delta(ktime_get_boottime(), bq->cut_armed));
+	bq->cut_armed = 0;
+
+	return ret;
+}
 #endif
 
 static const struct dev_pm_ops bq25890_pm = {
 	SET_SYSTEM_SLEEP_PM_OPS(bq25890_suspend, bq25890_resume)
+	SET_LATE_SYSTEM_SLEEP_PM_OPS(bq25890_suspend_late, bq25890_resume_early)
 };
 
 static const struct i2c_device_id bq25890_i2c_ids[] = {
