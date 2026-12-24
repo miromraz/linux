@@ -18,6 +18,10 @@ bool vfe170_baf_live = true;
 module_param_named(titan170_baf_live, vfe170_baf_live, bool, 0444);
 MODULE_PARM_DESC(titan170_baf_live,
 		 "Accept a new BF filter, coring and gamma while streaming (default: 1)");
+bool vfe170_baf_window = true;
+module_param_named(titan170_baf_window, vfe170_baf_window, bool, 0444);
+MODULE_PARM_DESC(titan170_baf_window,
+		 "With titan170_baf_live accept a new BF window, too (default: 1)");
 
 /* Offsets and fields: original camxifebfstats24.cpp and titan170_ife.h. */
 #define VFE_BAF_H1_IIR_EN		BIT(9)
@@ -34,11 +38,16 @@ MODULE_PARM_DESC(titan170_baf_live,
 #define VFE_DMI_BAF_ROI(bank)		(0x40 + (bank))
 #define VFE_DMI_BAF_GAMMA(bank)		(0x42 + (bank))
 
-#define VFE_BAF_MIN_LEFT		304
-#define VFE_BAF_MIN_TOP			72
-#define VFE_BAF_MIN_WIDTH		23
-#define VFE_BAF_MIN_HEIGHT		9
-#define VFE_BAF_RIGHT_MARGIN		48
+/*
+ * What the stock HAL keeps to when the 2:1 scaler is off, as it is here
+ * (IFEBFStats24::ValidateAndAdjustROIBoundary, camera.sm6150.so 0x2778ec). With
+ * the scaler its horizontal limits and the top are twice that. Sizes less one.
+ */
+#define VFE_BAF_MIN_LEFT		152
+#define VFE_BAF_MIN_TOP			36
+#define VFE_BAF_MIN_WIDTH		11
+#define VFE_BAF_MIN_HEIGHT		7
+#define VFE_BAF_RIGHT_MARGIN		24
 #define VFE_BAF_BOTTOM_MARGIN		4
 #define VFE_BAF_ACTIVE_X_MARGIN		128
 #define VFE_BAF_ACTIVE_Y_MARGIN		32
@@ -280,10 +289,13 @@ int vfe_baf_serialize(struct camss_stats_baf *dst, const void *raw,
 	dst->header.size = sizeof(*dst);
 	dst->mbus_code = mbus_code;
 	dst->frame_tag = get_unaligned_le64(p);
-	dst->left = config->left;
-	dst->top = config->top;
-	dst->width = config->width;
-	dst->height = config->height;
+	/* The hardware does not tell the window, and this is the first one. */
+	if (dst->frame_tag == config->frame_tag || !vfe170_baf_window) {
+		dst->left = config->left;
+		dst->top = config->top;
+		dst->width = config->width;
+		dst->height = config->height;
+	}
 	dst->region = q0 >> 63;
 	dst->region_id = (q1 >> 54) & 0xff;
 	dst->h_num = (q0 >> 39) & 0x7fffff;

@@ -129,6 +129,7 @@ struct vfe_params {
 	u64 generation;
 	u64 serial;
 	struct vfe_pix_params active, staged;
+	u32 width, height;	/* of the running stream */
 	enum vfe_params_phase phase;
 	unsigned long deadline;
 	u32 expected_sequence;
