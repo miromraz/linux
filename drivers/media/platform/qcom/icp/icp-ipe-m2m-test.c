@@ -220,9 +220,9 @@ static void ipe_m2m_format_sizes(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, pix.sizeimage, 4624 * 3468 * 3 / 2);
 
 	icp_m2m_prepare_format(&video, &pix);
-	KUNIT_EXPECT_EQ(test, pix.width, 1920);
-	KUNIT_EXPECT_EQ(test, pix.height, 1440);
-	KUNIT_EXPECT_EQ(test, pix.bytesperline, 1920);
+	KUNIT_EXPECT_EQ(test, pix.width, 2016);
+	KUNIT_EXPECT_EQ(test, pix.height, 1512);
+	KUNIT_EXPECT_EQ(test, pix.bytesperline, 2048);
 }
 
 static void ipe_m2m_tf_payloads(struct kunit *test)
@@ -797,6 +797,18 @@ static void ipe_m2m_video_layout(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, l.ds[0].stride, 1920);
 	KUNIT_EXPECT_EQ(test, l.ds[1].stride, 576);
 	KUNIT_EXPECT_EQ(test, l.ds[1].height, 68);
+	/* DS4 and DS16 of the stock 1080p recording and of a 12 MP photo */
+	l = icp_ipe_video_layout(2400, 1352);
+	KUNIT_EXPECT_EQ(test, l.ds[0].width, 600);
+	KUNIT_EXPECT_EQ(test, l.ds[0].height, 338);
+	KUNIT_EXPECT_EQ(test, l.ds[0].size, 2496 * 172);
+	KUNIT_EXPECT_EQ(test, l.ds[1].width, 150);
+	KUNIT_EXPECT_EQ(test, l.ds[1].height, 86);
+	KUNIT_EXPECT_EQ(test, l.ds[1].size, 768 * 44);
+	l = icp_ipe_video_layout(4032, 3024);
+	KUNIT_EXPECT_EQ(test, l.ds[0].size, 4032 * 380);
+	KUNIT_EXPECT_EQ(test, l.ds[1].height, 190);
+	KUNIT_EXPECT_EQ(test, l.ds[1].size, 1152 * 96);
 }
 
 static struct kunit_case ipe_m2m_test_cases[] = {
