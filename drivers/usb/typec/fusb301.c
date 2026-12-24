@@ -528,12 +528,12 @@ static int fusb301_update_status(struct fusb301 *fusb)
 		fusb301_set_sink_current(fusb, 0);
 	}
 
-	typec_set_orientation(fusb->port, fusb301_orientation(status));
 	fusb->partner_type = partner_type;
 
-	/* last, so that the USB controller is told its role before */
+	/* Set the USB role first. The orientation switch can sample VBUS. */
 	if (vbus_on)
 		vbus_ret = fusb301_vbus_set(fusb, true);
+	typec_set_orientation(fusb->port, fusb301_orientation(status));
 
 out:
 	/* a VBUS supply that failed to switch gets another try */
