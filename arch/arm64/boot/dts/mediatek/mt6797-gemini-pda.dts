@@ -1291,17 +1291,15 @@
 			 * the last A72 offline can hang the SoC; this board never
 			 * offlines it, and actually preventing a CPU_OFF is a separate
 			 * concern left to the follow-up PSCI patches, not relied on
-			 * here.) The minimum is the lowest OPP voltage of all speed
-			 * bins, 0.80 V; the SRAM LDO at 1.10 V may be at most 0.30 V
-			 * above. U-Boot sets 1.00 V before it powers the cluster, so
-			 * a reset at a low voltage does no harm. The maximum is the
-			 * vendor Vproc ceiling, 1.20 V. Above 1.09 V the cluster's SRAM
+			 * here.) The minimum is the bootloader value (1.00 V, the
+			 * floor the cluster boots at); the maximum is the vendor
+			 * Vproc ceiling, 1.20 V. Above 1.09 V the cluster's SRAM
 			 * LDO (cpu_big_sram) is raised with it. The ramp delay matches the
 			 * DA9214 buck A rail.
 			 */
 			da9214_buckb: BUCKB {
 				regulator-name = "vproc-big";
-				regulator-min-microvolt = <800000>;
+				regulator-min-microvolt = <1000000>;
 				regulator-max-microvolt = <1200000>;
 				regulator-ramp-delay = <2000>;
 				regulator-allowed-modes = <DA9211_BUCK_MODE_SYNC
