@@ -14,6 +14,7 @@
 #define ICP_BPS_BW_IDLE		40000
 
 struct icp_bps_mem {
+	const struct icp_still_mode *mode;
 	const struct icp_bps_template *tmpl;
 	/* Coherent firmware/engine work memory, kept for the session. */
 	struct {
@@ -30,11 +31,6 @@ struct icp_bps_mem {
 
 static const size_t icp_bps_work_size[3] = {
 	ICP_BPS_FW_SIZE, ICP_BPS_CDM_SIZE, ICP_BPS_LUT_SIZE,
-};
-
-static const size_t icp_bps_image_size[ICP_BPS_NUM_IMAGES] = {
-	ICP_BPS_RAW_SIZE, ICP_BPS_FULL_SIZE, ICP_BPS_DS4_SIZE,
-	ICP_BPS_DS16_SIZE, ICP_BPS_DS64_SIZE,
 };
 
 /* Core 1 is BPS; its core clock is the last of its four. */
@@ -125,7 +121,7 @@ static void icp_bps_release(struct icp_ipe_session *session)
 	session->bps = NULL;
 }
 
-static int icp_bps_alloc(struct icp_ipe_session *session,
+static int icp_bps_alloc(struct icp_ipe_session *session, const struct icp_still_mode *mode,
 			 const struct icp_bps_template *tmpl)
 {
 	struct device *dev = &session->icp->context->dev;
@@ -135,6 +131,7 @@ static int icp_bps_alloc(struct icp_ipe_session *session,
 	bps = kzalloc_obj(*bps);
 	if (!bps)
 		return -ENOMEM;
+	bps->mode = mode;
 	bps->tmpl = tmpl;
 	session->bps = bps;
 	for (i = 0; i < ARRAY_SIZE(bps->work); i++) {
@@ -154,7 +151,7 @@ static int icp_bps_alloc(struct icp_ipe_session *session,
 }
 
 /* CONFIG_IO and the work memory maps of a freshly created session. */
-static int icp_bps_configure(struct icp_ipe_session *session,
+static int icp_bps_configure(struct icp_ipe_session *session, const struct icp_still_mode *mode,
 			     const struct icp_bps_template *tmpl)
 {
 	struct icp_a5 *icp = session->icp;
@@ -174,14 +171,14 @@ static int icp_bps_configure(struct icp_ipe_session *session,
 	if (ret)
 		goto unlock;
 	/* What this leaves allocated, destroy() releases. */
-	ret = icp_bps_alloc(session, tmpl);
+	ret = icp_bps_alloc(session, mode, tmpl);
 	if (ret)
 		goto unlock;
 	bps = session->bps;
 	ret = icp->buffer_ops->alloc(icp, &session->config);
 	if (ret)
 		goto unlock;
-	icp_bps_config_io(session->config.cpu);
+	icp_bps_config_io(mode, session->config.cpu);
 	dma_wmb();
 	ret = icp_session_map(session, true);
 	if (ret)
@@ -211,20 +208,20 @@ unlock:
 	return ret;
 }
 
-int icp_bps_session_create(struct device *provider,
+int icp_bps_session_create(struct device *provider, const struct icp_still_mode *mode,
 			   const struct icp_bps_template *tmpl,
 			   struct icp_ipe_session **out)
 {
 	struct icp_ipe_session *session;
 	int ret;
 
-	if (!tmpl || !out)
+	if (!mode || !tmpl || !out)
 		return -EINVAL;
 	*out = NULL;
 	ret = icp_session_create(provider, NULL, ICP_HFI_HANDLE_BPS, &session);
 	if (ret)
 		return ret;
-	ret = icp_bps_configure(session, tmpl);
+	ret = icp_bps_configure(session, mode, tmpl);
 	if (ret) {
 		icp_ipe_session_destroy(session);
 		return ret;
@@ -292,7 +289,8 @@ int icp_bps_session_process(struct icp_ipe_session *session,
 	for (i = 0; i < ICP_BPS_NUM_IMAGES; i++) {
 		ret = icp_ipe_job_import_map(&icp->context->dev, images[i],
 					     i ? DMA_FROM_DEVICE : DMA_TO_DEVICE,
-					     icp_bps_image_size[i], deadline, &bps->image[i]);
+					     icp_still_size(bps->mode, i), deadline,
+					     &bps->image[i]);
 		if (ret)
 			goto release;
 	}
@@ -306,7 +304,7 @@ int icp_bps_session_process(struct icp_ipe_session *session,
 	buffers = (struct icp_bps_buffers){
 		.fw = bps->work[0].cpu, .cdm = bps->work[1].cpu, .lut = bps->work[2].cpu,
 	};
-	ret = icp_bps_build(bps->tmpl, params, &addrs, &buffers);
+	ret = icp_bps_build(bps->mode, bps->tmpl, params, &addrs, &buffers);
 	if (ret)
 		goto release;
 	for (i = 0; i < ICP_BPS_NUM_IMAGES; i++) {

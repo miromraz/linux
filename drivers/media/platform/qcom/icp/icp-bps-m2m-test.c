@@ -34,7 +34,7 @@ static void bps_m2m_formats(struct kunit *test)
 	f->type = V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE;
 	f->fmt.pix_mp.width = 640;
 	f->fmt.pix_mp.plane_fmt[0].bytesperline = 9999;
-	icp_bps_fill_format(&color, f);
+	icp_bps_fill_format(&icp_still_modes[0], &color, f);
 	KUNIT_EXPECT_EQ(test, f->fmt.pix_mp.width, 4624);
 	KUNIT_EXPECT_EQ(test, f->fmt.pix_mp.height, 3468);
 	KUNIT_EXPECT_EQ(test, f->fmt.pix_mp.pixelformat, V4L2_PIX_FMT_SGRBG10P);
@@ -42,7 +42,7 @@ static void bps_m2m_formats(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, f->fmt.pix_mp.plane_fmt[0].bytesperline, 5792);
 	KUNIT_EXPECT_EQ(test, f->fmt.pix_mp.plane_fmt[0].sizeimage, 5792 * 3468);
 	f->type = V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE;
-	icp_bps_fill_format(&color, f);
+	icp_bps_fill_format(&icp_still_modes[0], &color, f);
 	KUNIT_EXPECT_EQ(test, f->fmt.pix_mp.pixelformat, V4L2_PIX_FMT_QCOM_BPS_PYR);
 	KUNIT_ASSERT_EQ(test, f->fmt.pix_mp.num_planes, 4);
 	for (i = 0; i < 4; i++)
@@ -54,6 +54,74 @@ static void bps_m2m_formats(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, icp_bps_try_fmt_out(NULL, NULL, f), 0);
 	KUNIT_EXPECT_EQ(test, f->fmt.pix_mp.colorspace, V4L2_COLORSPACE_RAW);
 	KUNIT_EXPECT_EQ(test, f->fmt.pix_mp.xfer_func, V4L2_XFER_FUNC_DEFAULT);
+}
+
+/*
+ * TRY_FMT gives the nearest size of the sensor with that colour order, and the
+ * buffers of both queues are what the engine writes and reads in that size.
+ */
+static void bps_m2m_sizes(struct kunit *test)
+{
+	static const struct {
+		u32 code, width, height, got_code, got_width, got_height, raw, planes[4];
+	} want[] = {
+		{ V4L2_PIX_FMT_SGRBG10P, 4624, 3468, V4L2_PIX_FMT_SGRBG10P, 4624, 3468,
+		  20086656, { 24054048, 2092800, 150528, 10752 } },
+		{ V4L2_PIX_FMT_SGRBG10P, 4000, 3000, V4L2_PIX_FMT_SGRBG10P, 4000, 3000,
+		  15024000, { 18000000, 1516032, 110592, 9216 } },
+		{ V4L2_PIX_FMT_SRGGB10P, 3264, 2448, V4L2_PIX_FMT_SRGGB10P, 3264, 2448,
+		  9987840, { 11985408, 1005312, 76800, 7680 } },
+		{ V4L2_PIX_FMT_SGRBG10P, 2576, 1932, V4L2_PIX_FMT_SGRBG10P, 2576, 1932,
+		  6244224, { 7465248, 655872, 49152, 3072 } },
+		/* The front sensor is the only RGGB one, the others never get its size. */
+		{ V4L2_PIX_FMT_SRGGB10P, 4624, 3468, V4L2_PIX_FMT_SRGGB10P, 3264, 2448,
+		  9987840, { 11985408, 1005312, 76800, 7680 } },
+		{ V4L2_PIX_FMT_SGRBG10P, 3264, 2448, V4L2_PIX_FMT_SGRBG10P, 2576, 1932,
+		  6244224, { 7465248, 655872, 49152, 3072 } },
+		{ V4L2_PIX_FMT_SGRBG10P, U32_MAX, U32_MAX, V4L2_PIX_FMT_SGRBG10P, 4624, 3468,
+		  20086656, { 24054048, 2092800, 150528, 10752 } },
+		{ V4L2_PIX_FMT_NV12, 0, 0, V4L2_PIX_FMT_SGRBG10P, 2576, 1932,
+		  6244224, { 7465248, 655872, 49152, 3072 } },
+	};
+	struct v4l2_format *f = kunit_kzalloc(test, sizeof(*f), GFP_KERNEL);
+	struct icp_bps_ctx *ctx = kunit_kzalloc(test, sizeof(*ctx), GFP_KERNEL);
+	struct vb2_queue *vq = kunit_kzalloc(test, sizeof(*vq), GFP_KERNEL);
+	unsigned int i, j;
+
+	KUNIT_ASSERT_NOT_NULL(test, f);
+	KUNIT_ASSERT_NOT_NULL(test, ctx);
+	KUNIT_ASSERT_NOT_NULL(test, vq);
+	vq->drv_priv = ctx;
+	for (i = 0; i < ARRAY_SIZE(want); i++) {
+		unsigned int buffers = 1, planes = 0, sizes[VIDEO_MAX_PLANES] = {};
+
+		memset(f, 0, sizeof(*f));
+		f->type = V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE;
+		f->fmt.pix_mp.pixelformat = want[i].code;
+		f->fmt.pix_mp.width = want[i].width;
+		f->fmt.pix_mp.height = want[i].height;
+		ctx->mode = icp_bps_mode(&f->fmt.pix_mp);
+		KUNIT_EXPECT_EQ(test, icp_bps_try_fmt_out(NULL, NULL, f), 0);
+		KUNIT_EXPECT_EQ(test, f->fmt.pix_mp.pixelformat, want[i].got_code);
+		KUNIT_EXPECT_EQ(test, f->fmt.pix_mp.width, want[i].got_width);
+		KUNIT_EXPECT_EQ(test, f->fmt.pix_mp.height, want[i].got_height);
+		KUNIT_EXPECT_EQ(test, f->fmt.pix_mp.plane_fmt[0].sizeimage, want[i].raw);
+
+		vq->type = V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE;
+		KUNIT_EXPECT_EQ(test, icp_bps_queue_setup(vq, &buffers, &planes, sizes, NULL), 0);
+		KUNIT_EXPECT_EQ(test, planes, 1);
+		KUNIT_EXPECT_EQ(test, sizes[0], want[i].raw);
+		vq->type = V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE;
+		planes = 0;
+		KUNIT_EXPECT_EQ(test, icp_bps_queue_setup(vq, &buffers, &planes, sizes, NULL), 0);
+		KUNIT_EXPECT_EQ(test, planes, 4);
+		for (j = 0; j < 4; j++)
+			KUNIT_EXPECT_EQ(test, sizes[j], want[i].planes[j]);
+		/* CREATE_BUFS with one byte less than the engine writes. */
+		sizes[3]--;
+		KUNIT_EXPECT_EQ(test, icp_bps_queue_setup(vq, &buffers, &planes, sizes, NULL),
+				-EINVAL);
+	}
 }
 
 /* The controls of libcamera a52q11 and older keep their sizes and offsets. */
@@ -233,6 +301,7 @@ static void bps_m2m_replies(struct kunit *test)
 
 static struct kunit_case bps_m2m_cases[] = {
 	KUNIT_CASE(bps_m2m_formats),
+	KUNIT_CASE(bps_m2m_sizes),
 	KUNIT_CASE(bps_m2m_ctrl_defaults),
 	KUNIT_CASE(bps_m2m_ctrls_are_the_job),
 	KUNIT_CASE(bps_m2m_ctrl_old_abi),

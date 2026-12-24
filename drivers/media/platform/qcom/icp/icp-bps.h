@@ -5,9 +5,6 @@
 #include "icp-bps-job.h"
 #include "icp.h"
 
-/* RAW, full NV12, DS4, DS16, DS64 */
-#define ICP_BPS_NUM_IMAGES	5
-
 struct device;
 struct dma_buf;
 struct icp_bps_m2m;
@@ -15,10 +12,10 @@ struct icp_bps_m2m;
 /*
  * A BPS session is an ICP session: the same ownership, teardown and
  * quarantine rules apply (icp.h), and icp_ipe_session_destroy() ends it.
- * create() also configures the fixed still mode. tmpl must stay valid until
- * the session is destroyed.
+ * create() also configures the picture size. tmpl must stay valid until the
+ * session is destroyed. images are in the order of enum icp_still_image.
  */
-int icp_bps_session_create(struct device *provider,
+int icp_bps_session_create(struct device *provider, const struct icp_still_mode *mode,
 			   const struct icp_bps_template *tmpl,
 			   struct icp_ipe_session **session);
 int icp_bps_session_process(struct icp_ipe_session *session,

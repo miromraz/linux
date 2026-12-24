@@ -14,6 +14,7 @@
 
 #include <asm/byteorder.h>
 
+#include "icp-bps-job.h"
 #include "icp-ipe.h"
 #include "icp-ipe-stripe.h"
 
@@ -545,7 +546,7 @@ int icp_ipe_stripe_build(const struct icp_ipe_config *config, const struct icp_i
 {
 	const struct icp_ipe_still *still = config->still;
 	struct icp_ipe_stripe_params params;
-	unsigned int i;
+	unsigned int i, stripes;
 
 	icp_ipe_iq_stripe_params(iq, &params);
 	if (config->video) {
@@ -599,27 +600,31 @@ int icp_ipe_stripe_build(const struct icp_ipe_config *config, const struct icp_i
 	for (i = 0; i < ICP_IPE_NUM_DS; i++)
 		if (!iq->anr_dc[i].params[0])
 			return -EINVAL;
+	stripes = get_unaligned_le16(still->stripes + ICP_IPE_STILL_HEADER_STRIPES);
+	if (!stripes || stripes > ICP_IPE_STILL_STRIPES)
+		return -EINVAL;
 	/* Room as the one-pass generator leaves it: 41 stripes of 632 bytes. */
-	info->stripes = ICP_IPE_STILL_STRIPES;
+	info->stripes = stripes;
 	info->bytes = ICP_IPE_STILL_STRIPE_HEADER + 4 + 41 * 632;
-	info->used_bytes = ICP_IPE_STILL_STRIPE_BYTES;
+	info->used_bytes = ICP_IPE_STILL_STRIPE_HEADER + stripes * ICP_IPE_STILL_STRIPE_SIZE;
 	info->cdm_bytes = 12608 + 41 * 12064;
-	info->work_pixels = 21584068;
+	info->work_pixels = get_unaligned_le32(still->stripes + ICP_IPE_STILL_HEADER_WORK);
 	if (!data || capacity < info->bytes)
 		return -ENOSPC;
 	memset(data, 0, info->bytes);
-	memcpy(data, still->stripes, sizeof(still->stripes));
-	for (i = 0; i < ICP_IPE_STILL_STRIPES; i++) {
+	memcpy(data, still->stripes, info->used_bytes);
+	for (i = 0; i < stripes; i++) {
 		u8 *stripe = (u8 *)data + ICP_IPE_STILL_STRIPE_HEADER +
 			     i * ICP_IPE_STILL_STRIPE_SIZE;
 
-		/* ANR CYLPF seed at 400, grain seed at 564. */
+		/* ANR CYLPF seed at 400, grain seed at 564 (stock: 0 without grain). */
 		put_unaligned_le32(icp_ipe_reseed(get_unaligned_le32(stripe + 400),
 						  le32_to_cpu(still->cylpf_base),
 						  iq->anr.params[13], 30), stripe + 400);
 		put_unaligned_le32(icp_ipe_reseed(get_unaligned_le32(stripe + 564),
 						  le32_to_cpu(still->grain_base),
-						  iq->gra.frame_seed, 28), stripe + 564);
+						  iq->gra_enable ? iq->gra.frame_seed : 0, 28),
+				   stripe + 564);
 	}
 	return 0;
 }
@@ -1036,9 +1041,11 @@ static int icp_ipe_config_validate(const struct icp_ipe_config *config)
 	    config->stride < config->width || config->stride > ALIGN(config->width, 64) ||
 	    !IS_ALIGNED(config->stride, 16))
 		return -EINVAL;
-	if (config->still && (config->width != ICP_IPE_STILL_WIDTH ||
-			      config->height != ICP_IPE_STILL_HEIGHT ||
-			      config->stride != ICP_IPE_STILL_WIDTH || config->tf_enable))
+	/* The template must be that of the size: its IQ words start with it. */
+	if (config->still && (!icp_still_mode_find(config->width, config->height) ||
+			      le32_to_cpu(config->still->iq[0]) != config->width ||
+			      le32_to_cpu(config->still->iq[1]) != config->height ||
+			      config->stride != config->width || config->tf_enable))
 		return -EINVAL;
 	if (config->video && (config->still || config->width != ICP_IPE_VIDEO_WIDTH ||
 			      config->height != ICP_IPE_VIDEO_HEIGHT ||
@@ -1120,9 +1127,8 @@ int icp_ipe_config_build(struct icp_ipe_config_io *dst,
 	if (config->video) {
 		icp_ipe_video_config(dst);
 	} else if (config->still) {
-		static const u16 ds[ICP_IPE_NUM_DS][4] = {
-			{ 1156, 868, 4800, 436 }, { 290, 218, 1344, 112 }, { 74, 56, 384, 28 },
-		};
+		const struct icp_still_plane *ds =
+			&icp_still_mode_find(config->width, config->height)->image[ICP_STILL_DS4];
 		const struct icp_ipe_config display = {
 			.width = ICP_IPE_STILL_DISPLAY_WIDTH,
 			.height = ICP_IPE_STILL_DISPLAY_HEIGHT,
@@ -1135,10 +1141,10 @@ int icp_ipe_config_build(struct icp_ipe_config_io *dst,
 				&dst->data.image[ICP_IPE_INPUT_DS4 + i];
 
 			image->info.format = cpu_to_le32(ICP_IPE_FORMAT_PD10);
-			image->info.width = cpu_to_le32(ds[i][0]);
-			image->info.height = cpu_to_le32(ds[i][1]);
-			image->plane[0].stride = cpu_to_le32(ds[i][2]);
-			image->plane[0].height = cpu_to_le32(ds[i][3]);
+			image->info.width = cpu_to_le32(ds[i].width);
+			image->info.height = cpu_to_le32(ds[i].height);
+			image->plane[0].stride = cpu_to_le32(ds[i].stride);
+			image->plane[0].height = cpu_to_le32(ds[i].rows);
 		}
 		icp_ipe_image_init(&dst->data.image[ICP_IPE_OUTPUT_DISPLAY], &display);
 		icp_ipe_image_init(&dst->data.image[ICP_IPE_OUTPUT_VIDEO], config);
@@ -1368,8 +1374,11 @@ static int icp_ipe_frame_preflight(const struct icp_ipe_config *config,
 			&buffers->ds[0], &buffers->ds[1], &buffers->ds[2],
 			&buffers->display[0], &buffers->display[1],
 		};
-		static const u32 bytes[] = {
-			ICP_IPE_STILL_DS4_SIZE, ICP_IPE_STILL_DS16_SIZE, ICP_IPE_STILL_DS64_SIZE,
+		const struct icp_still_mode *mode =
+			icp_still_mode_find(config->width, config->height);
+		const u32 bytes[] = {
+			icp_still_size(mode, ICP_STILL_DS4), icp_still_size(mode, ICP_STILL_DS16),
+			icp_still_size(mode, ICP_STILL_DS64),
 			ICP_IPE_STILL_DISPLAY_WIDTH * ICP_IPE_STILL_DISPLAY_HEIGHT,
 			ICP_IPE_STILL_DISPLAY_WIDTH * ICP_IPE_STILL_DISPLAY_HEIGHT / 2,
 		};

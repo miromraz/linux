@@ -15,6 +15,7 @@
 #include <linux/overflow.h>
 #include <linux/slab.h>
 
+#include "icp-bps-job.h"
 #include "icp-hfi.h"
 #include "icp-ipe.h"
 #include "icp-ipe-job.h"
@@ -339,12 +340,7 @@ int icp_ipe_job_prepare_cached(struct device *dma_dev,
 			       u32 request_id, u64 user_arg, struct icp_ipe_job **out)
 {
 	struct dma_buf *images[2 + ICP_IPE_NUM_DS] = { input, output };
-	static const size_t ds_bytes[ICP_IPE_NUM_DS] = {
-		ICP_IPE_STILL_DS4_SIZE, ICP_IPE_STILL_DS16_SIZE, ICP_IPE_STILL_DS64_SIZE,
-	};
-	static const size_t video_ds_bytes[] = {
-		ICP_IPE_VIDEO_DS4_SIZE, ICP_IPE_VIDEO_DS16_SIZE,
-	};
+	size_t ds_bytes[ICP_IPE_NUM_DS] = { ICP_IPE_VIDEO_DS4_SIZE, ICP_IPE_VIDEO_DS16_SIZE };
 	unsigned int num_images = 2, num_ds = ICP_IPE_NUM_DS;
 	size_t out_luma, out_image;
 	struct icp_ipe_job_sizes sizes;
@@ -362,6 +358,15 @@ int icp_ipe_job_prepare_cached(struct device *dma_dev,
 		return -EINVAL;
 	if (config->video)
 		num_ds = 2;
+	if (config->still) {
+		const struct icp_still_mode *mode =
+			icp_still_mode_find(config->width, config->height);
+
+		if (!mode)
+			return -EINVAL;
+		for (i = 0; i < num_ds; i++)
+			ds_bytes[i] = icp_still_size(mode, ICP_STILL_DS4 + i);
+	}
 	if (ds) {
 		for (i = 0; i < num_ds; i++) {
 			if (IS_ERR_OR_NULL(ds[i]))
@@ -395,8 +400,7 @@ int icp_ipe_job_prepare_cached(struct device *dma_dev,
 	deadline = jiffies + msecs_to_jiffies(1000);
 	for (i = 0; i < num_images; i++) {
 		enum dma_data_direction direction = i == 1 ? DMA_FROM_DEVICE : DMA_TO_DEVICE;
-		size_t minimum = i == 0 ? sizes.image : i == 1 ? out_image :
-				 config->video ? video_ds_bytes[i - 2] : ds_bytes[i - 2];
+		size_t minimum = i == 0 ? sizes.image : i == 1 ? out_image : ds_bytes[i - 2];
 		unsigned int kind = i == 1 ? ICP_IPE_KEEP_OUTPUT :
 				    i ? ICP_IPE_KEEP_DS : ICP_IPE_KEEP_INPUT;
 
@@ -446,7 +450,7 @@ int icp_ipe_job_prepare_cached(struct device *dma_dev,
 		if (ret)
 			goto fail;
 		job->buffers.ds[i].iova = job->image[2 + i].iova;
-		job->buffers.ds[i].size = video_ds_bytes[i];
+		job->buffers.ds[i].size = ds_bytes[i];
 	}
 	for (i = 0; i < 2; i++) {
 		struct icp_ipe_buffer *planes = i ? job->buffers.output : job->buffers.input;
