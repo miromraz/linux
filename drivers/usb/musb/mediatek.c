@@ -350,10 +350,6 @@ static int mtk_musb_exit(struct musb *musb)
 	mtk_otg_switch_exit(glue);
 	phy_power_off(glue->phy);
 	phy_exit(glue->phy);
-	clk_bulk_disable_unprepare(glue->data->num_clocks, glue->clks);
-
-	pm_runtime_put_sync(dev);
-	pm_runtime_disable(dev);
 	return 0;
 }
 
@@ -551,7 +547,9 @@ static int mtk_musb_probe(struct platform_device *pdev)
 
 	platform_set_drvdata(pdev, glue);
 	pm_runtime_enable(dev);
-	pm_runtime_get_sync(dev);
+	ret = pm_runtime_resume_and_get(dev);
+	if (ret < 0)
+		goto err_disable_pm;
 
 	ret = clk_bulk_prepare_enable(glue->data->num_clocks, glue->clks);
 	if (ret)
@@ -579,6 +577,7 @@ err_device_register:
 	clk_bulk_disable_unprepare(glue->data->num_clocks, glue->clks);
 err_enable_clk:
 	pm_runtime_put_sync(dev);
+err_disable_pm:
 	pm_runtime_disable(dev);
 err_unregister_usb_phy:
 	usb_phy_generic_unregister(glue->usb_phy);
@@ -591,6 +590,9 @@ static void mtk_musb_remove(struct platform_device *pdev)
 	struct platform_device *usb_phy = glue->usb_phy;
 
 	platform_device_unregister(glue->musb_pdev);
+	clk_bulk_disable_unprepare(glue->data->num_clocks, glue->clks);
+	pm_runtime_put_sync(&pdev->dev);
+	pm_runtime_disable(&pdev->dev);
 	usb_phy_generic_unregister(usb_phy);
 }
 
