@@ -453,13 +453,14 @@ EXPORT_SYMBOL_GPL(rt5514_spi_burst_read);
  * @len: Data length, it must be a multiple of 8.
  *
  *
- * Returns true for success.
+ * Returns 0 for success or a negative error code.
  */
 int rt5514_spi_burst_write(u32 addr, const u8 *txbuf, size_t len)
 {
 	u8 spi_cmd = RT5514_SPI_CMD_BURST_WRITE;
 	u8 *write_buf;
 	unsigned int i, end, offset = 0;
+	int ret = 0;
 
 	write_buf = kmalloc(RT5514_SPI_BUF_LEN + 6, GFP_KERNEL);
 
@@ -491,14 +492,16 @@ int rt5514_spi_burst_write(u32 addr, const u8 *txbuf, size_t len)
 
 		write_buf[end + 5] = spi_cmd;
 
-		spi_write(rt5514_spi, write_buf, end + 6);
+		ret = spi_write(rt5514_spi, write_buf, end + 6);
+		if (ret)
+			break;
 
 		offset += RT5514_SPI_BUF_LEN;
 	}
 
 	kfree(write_buf);
 
-	return 0;
+	return ret;
 }
 EXPORT_SYMBOL_GPL(rt5514_spi_burst_write);
 
