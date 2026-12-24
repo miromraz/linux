@@ -51,7 +51,6 @@
 #define QG_PPM_PER_PERCENT		10000
 
 /* SRAM offsets */
-#define QG_SDAM_OCV_OFFSET		0x4c /* 4-byte 0x4c-0x4f */
 #define QG_SDAM_LEARNED_CAPACITY_OFFSET	0x68 /* 2-byte 0x68-0x69 */
 
 struct qcom_qg_chip {
@@ -75,6 +74,7 @@ struct qcom_qg_chip {
 	struct delayed_work charge_work;
 	int charge_ppm;
 	unsigned int ocv_ms;
+	int ocv_uv;
 	ktime_t updated;
 	int capacity;
 };
@@ -254,6 +254,7 @@ static int qcom_qg_update_charge(struct qcom_qg_chip *chip)
 					  36LL * info->charge_full_design_uah);
 	}
 	chip->updated = now;
+	chip->ocv_uv = ocv;
 
 	seen = qcom_qg_ocv_to_ppm(chip, ocv, temp);
 	qcom_qg_correct_charge(chip, seen, current_ua, ms);
@@ -381,8 +382,11 @@ static int qcom_qg_get_property(struct power_supply *psy,
 			return ret;
 		break;
 	case POWER_SUPPLY_PROP_VOLTAGE_OCV:
-		ret = nvmem_device_read(chip->sdam, QG_SDAM_OCV_OFFSET, 4, &val->intval);
-		if (ret < 0)
+		scoped_guard(mutex, &chip->charge_lock) {
+			ret = qcom_qg_update_charge(chip);
+			val->intval = chip->ocv_uv;
+		}
+		if (ret)
 			return ret;
 		break;
 	case POWER_SUPPLY_PROP_CURRENT_NOW:
@@ -400,11 +404,15 @@ static int qcom_qg_get_property(struct power_supply *psy,
 		val->intval = chip->batt_info->charge_full_design_uah;
 		break;
 	case POWER_SUPPLY_PROP_CHARGE_FULL:
+		val->intval = 0;
 		ret = nvmem_device_read(chip->sdam,
 				QG_SDAM_LEARNED_CAPACITY_OFFSET, 2, &val->intval);
 		if (ret < 0)
 			return ret;
 		val->intval *= 1000; /* mAh to uAh */
+		/* Nothing learned, or the memory lost its supply */
+		if (!val->intval)
+			val->intval = chip->batt_info->charge_full_design_uah;
 		break;
 	case POWER_SUPPLY_PROP_CAPACITY:
 		ret = qcom_qg_get_capacity(chip, &val->intval);
