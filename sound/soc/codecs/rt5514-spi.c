@@ -533,7 +533,11 @@ static int rt5514_spi_probe(struct spi_device *spi)
 
 static int rt5514_suspend(struct device *dev)
 {
+	struct rt5514_dsp *rt5514_dsp = dev_get_drvdata(dev);
 	int irq = to_spi_device(dev)->irq;
+
+	if (rt5514_dsp)
+		cancel_delayed_work_sync(&rt5514_dsp->copy_work);
 
 	if (device_may_wakeup(dev))
 		enable_irq_wake(irq);
@@ -549,9 +553,14 @@ static int rt5514_resume(struct device *dev)
 	if (device_may_wakeup(dev))
 		disable_irq_wake(irq);
 
-	if (rt5514_dsp && rt5514_dsp->substream &&
-	    rt5514_spi_triggered(rt5514_dsp))
-		rt5514_schedule_copy(rt5514_dsp);
+	if (rt5514_dsp && rt5514_dsp->substream) {
+		if (rt5514_spi_triggered(rt5514_dsp))
+			rt5514_schedule_copy(rt5514_dsp);
+
+		/* Go on where rt5514_suspend() stopped */
+		if (rt5514_dsp->streaming)
+			schedule_delayed_work(&rt5514_dsp->copy_work, 0);
+	}
 
 	return 0;
 }
