@@ -23,6 +23,7 @@
 #include <linux/bits.h>
 #include <linux/clk.h>
 #include <linux/cpu.h>
+#include <linux/cpufreq.h>
 #include <linux/cpuhotplug.h>
 #include <linux/delay.h>
 #include <linux/errno.h>
@@ -313,6 +314,40 @@ MODULE_PARM_DESC(s2idle_hotplug,
 
 static bool s2idle_frozen;
 
+/* One for each Cortex-A53 cluster. They share a supply. */
+static struct a53_limit {
+	struct cpufreq_policy *policy;
+	struct freq_qos_request req;
+} a53_limits[MT6797_A72_CLUSTER];
+
+/* Without this the sleep only needs more power, so errors do not matter. */
+static void a53_limit_freq(unsigned int cpu)
+{
+	struct a53_limit *limit =
+		&a53_limits[MPIDR_AFFINITY_LEVEL(cpu_logical_map(cpu), 1)];
+	struct cpufreq_policy *policy = cpufreq_cpu_get(cpu);
+
+	if (!policy)
+		return;
+	if (freq_qos_add_request(&policy->constraints, &limit->req, FREQ_QOS_MAX,
+				 policy->cpuinfo.min_freq) < 0) {
+		cpufreq_cpu_put(policy);
+		return;
+	}
+	limit->policy = policy;
+	/* The new limit takes effect in this work. */
+	flush_work(&policy->update);
+}
+
+static void a53_unlimit_freq(struct a53_limit *limit)
+{
+	if (!limit->policy)
+		return;
+	freq_qos_remove_request(&limit->req);
+	cpufreq_cpu_put(limit->policy);
+	limit->policy = NULL;
+}
+
 /*
  * Runs before the devices suspend: the last Cortex-A72 can only go offline
  * while the I2C bus of its regulator still works. The PM core calls .end in any
@@ -321,6 +356,7 @@ static bool s2idle_frozen;
 static int mt6797_s2idle_begin(void)
 {
 	unsigned int cpu;
+	int ret;
 
 	if (!s2idle_hotplug)
 		return 0;
@@ -336,17 +372,33 @@ static int mt6797_s2idle_begin(void)
 		break;
 	}
 
+	/* An offline cluster keeps the voltage request of its last frequency. */
+	for_each_online_cpu(cpu) {
+		if (MPIDR_AFFINITY_LEVEL(cpu_logical_map(cpu), 1) == 1) {
+			a53_limit_freq(cpu);
+			break;
+		}
+	}
+
 	/* This has to be undone also when it fails or stops half way. */
 	s2idle_frozen = true;
+	ret = freeze_secondary_cpus(0);
+	if (ret)
+		return ret;
 
-	return freeze_secondary_cpus(0);
+	/* Not earlier, CPU0 does the work above. */
+	a53_limit_freq(0);
+
+	return 0;
 }
 
 static void mt6797_s2idle_end(void)
 {
+	a53_unlimit_freq(&a53_limits[0]);
 	if (s2idle_frozen)
 		thaw_secondary_cpus();
 	s2idle_frozen = false;
+	a53_unlimit_freq(&a53_limits[1]);
 }
 
 static const struct platform_s2idle_ops mt6797_s2idle_ops = {
