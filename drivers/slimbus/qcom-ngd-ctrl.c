@@ -169,6 +169,7 @@ struct qcom_slim_ngd_ctrl {
 	struct completion qmi_up;
 	spinlock_t tx_buf_lock;
 	struct mutex tx_lock;
+	bool rx_stop;
 	struct completion tx_done;
 	int tx_err;
 	struct mutex ssr_lock;
@@ -653,6 +654,9 @@ static void qcom_slim_ngd_rx_msgq_cb(void *args)
 	struct qcom_slim_ngd_dma_desc *desc = args;
 	struct qcom_slim_ngd_ctrl *ctrl = desc->ctrl;
 
+	if (READ_ONCE(ctrl->rx_stop))
+		return;
+
 	qcom_slim_ngd_rx(ctrl, (u8 *)desc->base);
 	/* Add descriptor back to the queue */
 	desc->desc = dmaengine_prep_slave_single(ctrl->dma_rx_channel,
@@ -675,6 +679,7 @@ static int qcom_slim_ngd_post_rx_msgq(struct qcom_slim_ngd_ctrl *ctrl)
 	struct qcom_slim_ngd_dma_desc *desc;
 	int i;
 
+	WRITE_ONCE(ctrl->rx_stop, false);
 	for (i = 0; i < QCOM_SLIM_NGD_DESC_NUM; i++) {
 		desc = &ctrl->rx_desc[i];
 		desc->phys = ctrl->rx_phys_base + i * SLIM_MSGQ_BUF_LEN;
@@ -1265,6 +1270,12 @@ static int qcom_slim_ngd_exit_dma(struct qcom_slim_ngd_ctrl *ctrl)
 	mutex_lock(&ctrl->tx_lock);
 
 	if (ctrl->dma_rx_channel) {
+		/*
+		 * The callback posts its buffer again. The first call waits
+		 * for one that runs, the second takes back what it has posted.
+		 */
+		WRITE_ONCE(ctrl->rx_stop, true);
+		dmaengine_terminate_sync(ctrl->dma_rx_channel);
 		dmaengine_terminate_sync(ctrl->dma_rx_channel);
 		dma_free_coherent(ctrl->dev,
 				  QCOM_SLIM_NGD_DESC_NUM * SLIM_MSGQ_BUF_LEN,
@@ -1423,11 +1434,12 @@ static void qcom_slim_ngd_master_worker(struct work_struct *work)
 	txn.msg = &msg;
 	txn.msg->wbuf = wbuf;
 	txn.msg->num_bytes = 4;
-	txn.rl = 8;
 
 	dev_info(ctrl->dev, "SLIM SAT: Rcvd master capability\n");
 
 capability_retry:
+	/* The transfer counts it down */
+	txn.rl = 8;
 	ret = qcom_slim_ngd_xfer_msg(&ctrl->ctrl, &txn);
 	if (!ret) {
 		if (ctrl->state >= QCOM_SLIM_NGD_CTRL_ASLEEP)
