@@ -187,6 +187,79 @@ static void params_test_reject_proposal_ids(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, params_test_parse(t), 0);
 }
 
+/* The area of the histogram: even, inside the frame, kept by later updates. */
+static void params_test_bhist_area(struct kunit *test)
+{
+	struct params_test *t = test->priv;
+	struct {
+		u32 version, size;
+		struct camss_params_bhist area;
+	} input = { .version = 1, .size = sizeof(struct camss_params_bhist) };
+	static const struct {
+		u16 area[4];
+		int parse, check;
+	} rows[] = {
+		{ { 1008, 756, 2016, 1512 }, 0, 0 },
+		{ { 0, 0, 4032, 3024 }, 0, 0 },
+		{ { 3904, 2928, 128, 96 }, 0, 0 },
+		{ { 1008, 756, 126, 96 }, -EINVAL },
+		{ { 1008, 756, 128, 94 }, -EINVAL },
+		{ { 1007, 756, 2016, 1512 }, -EINVAL },
+		{ { 1008, 756, 2016, 1511 }, -EINVAL },
+		{ { 1008, 756, 2016, 0 }, -EINVAL },
+		{ { 2018, 756, 2016, 1512 }, 0, -ERANGE },
+		{ { 1008, 1514, 2016, 1512 }, 0, -ERANGE },
+		{ { 65534, 756, 65534, 1512 }, 0, -ERANGE },
+	};
+	const bool bhist = vfe170_bhist, live = vfe170_bhist_live;
+	unsigned int i;
+
+	KUNIT_EXPECT_EQ(test, sizeof(input.area), (size_t)16);
+	vfe170_bhist = true;
+	for (i = 0; i < ARRAY_SIZE(rows); i++) {
+		input.area = (struct camss_params_bhist) {
+			.header = { .type = CAMSS_PARAMS_BHIST_EXPERIMENTAL, .flags = 2,
+				    .size = sizeof(input.area) },
+			.left = rows[i].area[0], .top = rows[i].area[1],
+			.width = rows[i].area[2], .height = rows[i].area[3],
+		};
+		KUNIT_ASSERT_EQ_MSG(test, vfe_params_parse(&t->result, &input, sizeof(input)),
+				    rows[i].parse, "row %u", i);
+		if (rows[i].parse)
+			continue;
+		KUNIT_EXPECT_EQ(test, t->result.mask, (u32)VFE_PARAMS_BHIST);
+		KUNIT_EXPECT_MEMEQ(test, t->result.bhist, rows[i].area, sizeof(rows[i].area));
+		KUNIT_EXPECT_EQ_MSG(test, params_check_size(&t->result, 4032, 3024),
+				    rows[i].check, "row %u", i);
+	}
+	input.area.left = 1008;
+	input.area.width = 2016;
+	input.area.header.flags = 1;
+	KUNIT_EXPECT_EQ(test, vfe_params_parse(&t->result, &input, sizeof(input)), -EINVAL);
+	input.area.header.flags = 2;
+	KUNIT_ASSERT_EQ(test, vfe_params_parse(&t->result, &input, sizeof(input)), 0);
+
+	vfe170_bhist_live = false;
+	KUNIT_EXPECT_EQ(test, params_check_size(&t->result, 4032, 3024), -EINVAL);
+	vfe170_bhist_live = true;
+	vfe170_3a = true;
+	KUNIT_EXPECT_EQ(test, params_check_size(&t->result, 4032, 3024), -EINVAL);
+	vfe170_3a = false;
+	vfe170_bhist = false;
+	KUNIT_EXPECT_EQ(test, params_check_size(&t->result, 4032, 3024), -EINVAL);
+	vfe170_bhist = bhist;
+	vfe170_bhist_live = live;
+
+	vfe_params_defaults(&t->second.config);
+	t->second.config.mask = VFE_PARAMS_WB;
+	params_merge(&t->result, &t->second.config);
+	KUNIT_EXPECT_EQ(test, t->result.bhist[0], 1008);
+	t->second.config.mask = VFE_PARAMS_BHIST;
+	t->second.config.bhist[0] = 2;
+	params_merge(&t->result, &t->second.config);
+	KUNIT_EXPECT_EQ(test, t->result.bhist[0], 2);
+}
+
 /* BAF is optional: only a startup BAF block needs titan170_baf and bhist. */
 static void params_test_baf_optional(struct kunit *test)
 {
@@ -644,7 +717,7 @@ static void params_test_bls_fields(struct kunit *test)
 	unsigned int i;
 
 	KUNIT_EXPECT_EQ(test, sizeof(input), (size_t)40);
-	KUNIT_EXPECT_EQ(test, VFE_PARAMS_SIZE, (size_t)9352);
+	KUNIT_EXPECT_EQ(test, VFE_PARAMS_SIZE, (size_t)9368);
 	KUNIT_ASSERT_EQ(test, vfe_params_parse(&t->result, &input, sizeof(input)), 0);
 	KUNIT_EXPECT_EQ(test, t->result.mask, VFE_PARAMS_BLS);
 	KUNIT_EXPECT_TRUE(test, t->result.bls_enabled);
@@ -767,7 +840,7 @@ static void params_test_abf_fields_and_merge(struct kunit *test)
 		p->noise_delta[i] = i;
 	}
 	KUNIT_EXPECT_EQ(test, sizeof(*p), (size_t)344);
-	KUNIT_EXPECT_EQ(test, VFE_PARAMS_SIZE, (size_t)9352);
+	KUNIT_EXPECT_EQ(test, VFE_PARAMS_SIZE, (size_t)9368);
 	KUNIT_ASSERT_EQ(test, vfe_params_parse(&t->result, &input, size), 0);
 	KUNIT_EXPECT_EQ(test, t->result.mask, (u32)VFE_PARAMS_ABF);
 	KUNIT_EXPECT_EQ(test, t->result.abf[0], 0x06363005u);
@@ -1138,7 +1211,7 @@ static void params_test_lsc_fields_and_coverage(struct kunit *test)
 
 	KUNIT_ASSERT_NOT_NULL(test, input);
 	KUNIT_EXPECT_EQ(test, sizeof(input->lsc), 1792u);
-	KUNIT_EXPECT_EQ(test, VFE_PARAMS_SIZE, 9352u);
+	KUNIT_EXPECT_EQ(test, VFE_PARAMS_SIZE, 9368u);
 	input->version = 1;
 	input->size = sizeof(input->lsc);
 	p = &input->lsc;
@@ -1610,6 +1683,7 @@ static struct kunit_case params_tests[] = {
 	KUNIT_CASE(params_test_bls_merge_and_duplicate),
 	KUNIT_CASE(params_test_layout_and_channels),
 	KUNIT_CASE(params_test_reject_proposal_ids),
+	KUNIT_CASE(params_test_bhist_area),
 	KUNIT_CASE(params_test_baf_optional),
 	KUNIT_CASE(params_test_baf_live),
 	KUNIT_CASE(params_test_lengths),

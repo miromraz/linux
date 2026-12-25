@@ -2291,6 +2291,58 @@ static void pix_test_bhist_order(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, t->bad_handoff, 0);
 }
 
+/* The area moves with the update that names it and stays for the others. */
+static void pix_test_bhist_area(struct kunit *test)
+{
+	struct pix_test *t = test->priv;
+	struct vfe_line *line = pix_line(t);
+	struct vfe_pix_params *config = kunit_kzalloc(test, sizeof(*config), GFP_KERNEL);
+	struct vfe_params_buffer *buf = kunit_kzalloc(test, sizeof(*buf), GFP_KERNEL);
+	static const u16 area[4] = { 1008, 756, 2016, 1512 };
+
+	KUNIT_ASSERT_NOT_NULL(test, config);
+	KUNIT_ASSERT_NOT_NULL(test, buf);
+	t->ack_reset = true;
+	vfe170_bhist = true;
+	KUNIT_ASSERT_EQ(test, pix_start(t, line), 0);
+	KUNIT_EXPECT_EQ(test, pix_reg(t, VFE_BHIST_OFFSET), 0);
+
+	line->output.pix.sof_sequence = 1;
+	writel(1, t->vfe.base + VFE_DIAG_SENSOR_FRM_CNT_STATUS);
+	vfe_params_defaults(config);
+	config->mask = VFE_PARAMS_BHIST;
+	memcpy(config->bhist, area, sizeof(area));
+	KUNIT_ASSERT_EQ(test, vfe170_params_commit(line, config, 0), 0);
+	KUNIT_EXPECT_EQ(test, pix_reg(t, VFE_BHIST_OFFSET), 1008u | 756u << 16);
+	KUNIT_EXPECT_EQ(test, pix_reg(t, VFE_BHIST_COUNT), 1007u | 755u << 16);
+	config->mask = VFE_PARAMS_WB;
+	config->bhist[0] = 0;
+	KUNIT_ASSERT_EQ(test, vfe170_params_commit(line, config, 0), 0);
+	KUNIT_EXPECT_EQ(test, pix_reg(t, VFE_BHIST_OFFSET), 1008u | 756u << 16);
+	KUNIT_EXPECT_EQ(test, pix_stop(t, line), 0);
+
+	/* The next stream starts with the whole frame, or with its own area. */
+	KUNIT_ASSERT_EQ(test, pix_start(t, line), 0);
+	KUNIT_EXPECT_EQ(test, pix_reg(t, VFE_BHIST_OFFSET), 0);
+	KUNIT_EXPECT_EQ(test, pix_reg(t, VFE_BHIST_COUNT), 999u | 563u << 16);
+	KUNIT_EXPECT_EQ(test, pix_stop(t, line), 0);
+
+	vfe_params_defaults(&buf->config);
+	buf->config.mask = VFE_PARAMS_BHIST;
+	memcpy(buf->config.bhist, (u16[]){ 500, 282, 1000, 564 }, sizeof(buf->config.bhist));
+	INIT_LIST_HEAD(&line->params.pending);
+	INIT_LIST_HEAD(&line->params.applied);
+	list_add_tail(&buf->list, &line->params.pending);
+	line->params.registered = true;
+	line->params.streaming = true;
+	KUNIT_EXPECT_EQ(test, pix_start(t, line), 0);
+	line->params.registered = false;
+	line->params.streaming = false;
+	KUNIT_EXPECT_EQ(test, pix_reg(t, VFE_BHIST_OFFSET), 500u | 282u << 16);
+	KUNIT_EXPECT_EQ(test, pix_reg(t, VFE_BHIST_COUNT), 499u | 281u << 16);
+	KUNIT_EXPECT_EQ(test, pix_stop(t, line), 0);
+}
+
 static void pix_test_bhist_missing_done(struct kunit *test)
 {
 	struct pix_test *t = test->priv;
@@ -4152,6 +4204,7 @@ static struct kunit_case pix_test_cases[] = {
 	KUNIT_CASE(pix_test_bg_serialization),
 	KUNIT_CASE(pix_test_bhist_serialization),
 	KUNIT_CASE(pix_test_bhist_order),
+	KUNIT_CASE(pix_test_bhist_area),
 	KUNIT_CASE(pix_test_bhist_missing_done),
 	KUNIT_CASE(pix_test_bhist_duplicate_done),
 	KUNIT_CASE(pix_test_bhist_alloc_unwind),
