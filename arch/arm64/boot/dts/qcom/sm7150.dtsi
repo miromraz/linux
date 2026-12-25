@@ -2936,6 +2936,9 @@
 					     "mx",
 					     "mss";
 
+			interconnects = <&mc_virt MASTER_LLCC QCOM_ICC_TAG_ALWAYS
+					 &mc_virt SLAVE_EBI_CH0 QCOM_ICC_TAG_ALWAYS>;
+
 			memory-region = <&mpss_mem>;
 
 			qcom,qmp = <&aoss_qmp>;
