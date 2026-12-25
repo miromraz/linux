@@ -216,6 +216,19 @@ struct camss_params_gtm {
 	__s32 slope[64];
 } __attribute__((aligned(8)));
 
+/* Private Titan170 BHIST area, ENABLE only: the part of the frame that the
+ * Bayer histogram counts, in pixels, all even, at least 4x4. A stream starts
+ * with the whole frame; a block may move the area live, and it stays until
+ * the next one. The bins of a frame sum to a quarter of its area. Refused
+ * without the titan170_bhist_live module parameter and with the fixed stock
+ * profile (titan170_3a).
+ */
+#define CAMSS_PARAMS_BHIST_EXPERIMENTAL 0x800b
+struct camss_params_bhist {
+	struct v4l2_isp_params_block_header header;
+	__u16 left, top, width, height;
+} __attribute__((aligned(8)));
+
 /* Private experimental QCIS block, NOT an upstream-assigned statistics ID.
  * Keep separate from proposal IDs until the shared BG extension is settled.
  * Native-endian fields, row-major cells, semantic R/B/Gr/Gb channel order.
