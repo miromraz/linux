@@ -2693,6 +2693,10 @@ static int vfe_enable(struct vfe_line *line)
 	 * VFE. An RDI that lost its registers that way still gets data from the
 	 * CSID, a violation that would end the new stream as well: refuse until
 	 * all of them have stopped.
+	 *
+	 * PIX has to start first. The first line starts the CSID paths of all
+	 * linked lines, so vfe_pix_enable() would program the VFE while pixels
+	 * already arrive, which now and then ends in a violation, too.
 	 */
 	if (vfe_line_is_pix(&vfe->line[VFE_LINE_PIX])) {
 		if (READ_ONCE(vfe->wedged)) {
@@ -2706,9 +2710,9 @@ static int vfe_enable(struct vfe_line *line)
 	if (!vfe->stream_count) {
 		vfe->rdi_lost = false;
 		vfe_enable_irq_common(vfe);
-	} else if (vfe->rdi_lost) {
+	} else if (vfe->rdi_lost || vfe_line_is_pix(line)) {
 		mutex_unlock(&vfe->stream_lock);
-		dev_dbg(vfe->camss->dev, "VFE%u: stop the RDI that the PIX stop has reset\n",
+		dev_dbg(vfe->camss->dev, "VFE%u: stop the running RDI first\n",
 			vfe->id);
 		return -EBUSY;
 	}
