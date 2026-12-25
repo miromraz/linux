@@ -270,6 +270,8 @@ static u32 params_block_mask(u16 type)
 		return VFE_PARAMS_GTM;
 	case CAMSS_PARAMS_BAF_EXPERIMENTAL:
 		return VFE_PARAMS_BAF;
+	case CAMSS_PARAMS_BHIST_EXPERIMENTAL:
+		return VFE_PARAMS_BHIST;
 	default:
 		return 0;
 	}
@@ -577,6 +579,20 @@ static int params_parse_into(struct vfe_pix_params *parsed, const void *data, si
 				return ret;
 			break;
 		}
+		case CAMSS_PARAMS_BHIST_EXPERIMENTAL: {
+			const struct camss_params_bhist *p = (const void *)h;
+
+			if (!enable || h->size != sizeof(*p) ||
+			    (p->left | p->top | p->width | p->height) % 2 ||
+			    p->width < CAMSS_BHIST_MIN_WIDTH ||
+			    p->height < CAMSS_BHIST_MIN_HEIGHT)
+				return -EINVAL;
+			parsed->bhist[0] = p->left;
+			parsed->bhist[1] = p->top;
+			parsed->bhist[2] = p->width;
+			parsed->bhist[3] = p->height;
+			break;
+		}
 		default:
 			return -EINVAL;
 		}
@@ -610,6 +626,13 @@ static int params_check_size(const struct vfe_pix_params *config, u32 w, u32 h)
 	if (config->lsc_enabled && (!w || !h || w % 2 || h % 2 ||
 	    w > config->lsc_extent[0] || h > config->lsc_extent[1]))
 		return -ERANGE;
+	if (config->mask & VFE_PARAMS_BHIST) {
+		if (!vfe170_bhist_live || !vfe170_bhist || vfe170_3a)
+			return -EINVAL;
+		if (config->bhist[0] + config->bhist[2] > w ||
+		    config->bhist[1] + config->bhist[3] > h)
+			return -ERANGE;
+	}
 	/* BAF is optional per stream; a BAF block needs titan170_baf and bhist. */
 	if (config->mask & VFE_PARAMS_BAF) {
 		if (!vfe170_baf || !vfe170_bhist)
@@ -687,6 +710,8 @@ static void params_merge(struct vfe_pix_params *dst,
 		memcpy(dst->gamma, update->gamma, sizeof(dst->gamma));
 	if (update->mask & VFE_PARAMS_BAF)
 		dst->baf = update->baf;
+	if (update->mask & VFE_PARAMS_BHIST)
+		memcpy(dst->bhist, update->bhist, sizeof(dst->bhist));
 	if (update->mask & VFE_PARAMS_IQ)
 		dst->iq = update->iq;
 	dst->mask = update->mask;

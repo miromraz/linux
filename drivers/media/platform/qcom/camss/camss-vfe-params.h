@@ -16,7 +16,7 @@
 	sizeof(struct camss_params_linearization) + sizeof(struct camss_params_lsc) + \
 	VFE_IQ_BLOCK_MAX + sizeof(struct camss_params_demux) + sizeof(struct camss_params_bpc) + \
 	sizeof(struct camss_params_abf) + sizeof(struct camss_params_gtm) + \
-	sizeof(struct camss_params_baf))
+	sizeof(struct camss_params_baf) + sizeof(struct camss_params_bhist))
 #define VFE_IQ_BLOCK_MAX (sizeof(struct camss_params_iq_replay) + \
 	CAMSS_IQ_REPLAY_MAX_REGS * sizeof(struct camss_iq_reg) + \
 	CAMSS_IQ_REPLAY_MAX_LUTS * sizeof(struct camss_iq_lut) + \
@@ -35,6 +35,7 @@
 #define VFE_PARAMS_ABF BIT(16)
 #define VFE_PARAMS_GTM BIT(17)
 #define VFE_PARAMS_BAF BIT(18)
+#define VFE_PARAMS_BHIST BIT(19)
 #define VFE_PARAMS_DMI (VFE_PARAMS_GAMMA | VFE_PARAMS_LINEARIZATION | \
 	VFE_PARAMS_LSC | VFE_PARAMS_ABF | VFE_PARAMS_GTM)
 
@@ -93,6 +94,7 @@ struct vfe_pix_params {
 	bool gtm_enabled;
 	struct vfe_iq_replay iq;
 	struct vfe_baf_config baf;
+	u16 bhist[4]; /* left, top, width, height in pixels */
 };
 
 struct vfe_params_buffer {
