@@ -11,7 +11,7 @@
  * (a52q, SM7125): on that module init succeeds, the servo drives the
  * hall/gyro registers, and clearing the control register stops it. Only
  * the "normal camera open" path is implemented (init, centering,
- * still/movie mode, servo off); there is no flash/bootloader/calibration
+ * still/movie/video-stabiliser mode, servo off); there is no flash/bootloader/calibration
  * write support.
  *
  * The MCU is powered and initialised through runtime PM. It has no state
@@ -34,6 +34,7 @@
 #include <linux/of.h>
 #include <linux/pm_runtime.h>
 #include <linux/regulator/consumer.h>
+#include <linux/samsung-ois-mcu.h>
 
 #include <media/samsung-ois-mcu.h>
 
@@ -41,7 +42,7 @@
  * within a multi-byte field). Only what cam_ois_init()/set_ois_mode() touch.
  */
 #define OIS_REG_CTRL		0x0000	/* servo on/off: write 0x01/0x00 */
-#define OIS_REG_MODE		0x0002	/* 0 still, 1 movie, 5 centering */
+#define OIS_REG_MODE		0x0002	/* 0 still, 1 movie, 5 centering, 0x14 VDIS */
 #define OIS_REG_STATUS		0x0001	/* poll for 0x01 or 0x13 = idle/ready */
 #define OIS_REG_ERROR		0x0004
 #define OIS_REG_AF_INIT_X	0x003A
@@ -55,11 +56,13 @@
 #define OIS_REG_TELE_POLE	0x0552	/* 2 bytes: Tx pole, Ty pole (unused, always 0) */
 #define OIS_REG_ANGLE_COMP_1	0x0348	/* 4-byte float, 0.834 for this module */
 #define OIS_REG_ANGLE_COMP_2	0x03D8	/* same value, second copy */
+#define OIS_REG_VDIS_GAIN	0x005E	/* 1 byte, percent; used in mode 0x14 */
 #define OIS_REG_MODULE_SEL	0x00BE	/* init setting: 1 = select wide module */
 
 #define OIS_MODE_STILL		0x00
 #define OIS_MODE_MOVIE		0x01
 #define OIS_MODE_CENTERING	0x05
+#define OIS_MODE_VDIS		0x14
 
 #define OIS_STATUS_IDLE_A	0x01
 #define OIS_STATUS_IDLE_B	0x13
@@ -90,6 +93,7 @@ struct ois_mcu {
 	struct device_link *sensor_link;
 	struct mutex lock;	/* mode, AF position and servo_on vs. runtime PM */
 	u8 mode;		/* OIS_REG_MODE value applied after init */
+	u8 vdis_gain;		/* OIS_REG_VDIS_GAIN value in OIS_MODE_VDIS */
 	u8 af_position;		/* OIS_REG_AF_INIT_X value after the next servo start */
 	bool servo_on;		/* set by ois_set_mode(): the MCU runs and takes writes */
 	struct dentry *debugfs_mode;
@@ -311,13 +315,25 @@ static int ois_android_init(struct ois_mcu *ois)
 
 static int ois_set_mode(struct ois_mcu *ois, u8 mode)
 {
-	int ret = ois_write8(ois, OIS_REG_MODE, mode);
+	int ret;
 
+	/* Stock enters this mode with the lens held and sets the gain after it */
+	if (mode == OIS_MODE_VDIS) {
+		ret = ois_write8(ois, OIS_REG_VDIS_GAIN, 0);
+		if (ret)
+			return ret;
+	}
+
+	ret = ois_write8(ois, OIS_REG_MODE, mode);
 	if (ret)
 		return ret;
 	ret = ois_write8(ois, OIS_REG_CTRL, 0x01); /* servo on */
-	if (!ret)
-		ois->servo_on = true;
+	if (ret)
+		return ret;
+	ois->servo_on = true;
+
+	if (mode == OIS_MODE_VDIS && ois->vdis_gain)
+		ret = ois_write8(ois, OIS_REG_VDIS_GAIN, ois->vdis_gain);
 	return ret;
 }
 
@@ -384,8 +400,19 @@ int samsung_ois_mcu_set_mode(struct i2c_client *client, u8 mode)
 	if (!client)
 		return -ENODEV;
 
-	if (mode != OIS_MODE_STILL && mode != OIS_MODE_MOVIE)
+	switch (mode) {
+	case SAMSUNG_OIS_MODE_STILL:
+		mode = OIS_MODE_STILL;
+		break;
+	case SAMSUNG_OIS_MODE_MOVIE:
+		mode = OIS_MODE_MOVIE;
+		break;
+	case SAMSUNG_OIS_MODE_VDIS:
+		mode = OIS_MODE_VDIS;
+		break;
+	default:
 		return -EINVAL;
+	}
 
 	/* As above, against unbind */
 	device_lock(&client->dev);
@@ -396,6 +423,35 @@ int samsung_ois_mcu_set_mode(struct i2c_client *client, u8 mode)
 	return ret;
 }
 EXPORT_SYMBOL_GPL(samsung_ois_mcu_set_mode);
+
+/* How much of the shake the lens takes in OIS_MODE_VDIS, in percent */
+int samsung_ois_mcu_set_vdis_gain(struct i2c_client *client, u8 gain)
+{
+	struct ois_mcu *ois;
+	int ret = -ENODEV;
+
+	if (!client)
+		return -ENODEV;
+
+	if (gain > 100)
+		return -EINVAL;
+
+	/* As above, against unbind */
+	device_lock(&client->dev);
+	ois = i2c_get_clientdata(client);
+	if (ois) {
+		mutex_lock(&ois->lock);
+		ret = 0;
+		if (ois->servo_on && ois->mode == OIS_MODE_VDIS)
+			ret = ois_write8(ois, OIS_REG_VDIS_GAIN, gain);
+		if (!ret)
+			ois->vdis_gain = gain;
+		mutex_unlock(&ois->lock);
+	}
+	device_unlock(&client->dev);
+	return ret;
+}
+EXPORT_SYMBOL_GPL(samsung_ois_mcu_set_vdis_gain);
 
 static int ois_runtime_resume(struct device *dev)
 {
