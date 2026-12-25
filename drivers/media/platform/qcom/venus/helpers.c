@@ -972,13 +972,12 @@ static u32 get_framesize_raw_nv12(u32 width, u32 height)
 	return ALIGN(size, SZ_4K);
 }
 
-static u32 get_framesize_raw_nv12_ubwc(u32 width, u32 height)
+static u32 get_planes_nv12_ubwc(u32 width, u32 height)
 {
 	u32 y_meta_stride, y_meta_plane;
 	u32 y_stride, y_plane;
 	u32 uv_meta_stride, uv_meta_plane;
 	u32 uv_stride, uv_plane;
-	u32 extradata = SZ_16K;
 
 	y_meta_stride = ALIGN(DIV_ROUND_UP(width, 32), 64);
 	y_meta_plane = y_meta_stride * ALIGN(DIV_ROUND_UP(height, 8), 16);
@@ -994,8 +993,19 @@ static u32 get_framesize_raw_nv12_ubwc(u32 width, u32 height)
 	uv_stride = ALIGN(width, 128);
 	uv_plane = ALIGN(uv_stride * ALIGN(height / 2, 32), SZ_4K);
 
-	return ALIGN(y_meta_plane + y_plane + uv_meta_plane + uv_plane +
-		     max(extradata, y_stride * 48), SZ_4K);
+	return y_meta_plane + y_plane + uv_meta_plane + uv_plane;
+}
+
+static u32 get_framesize_raw_nv12_ubwc(u32 width, u32 height)
+{
+	u32 extradata = max(SZ_16K, ALIGN(width, 128) * 48);
+	u32 frame, fields;
+
+	frame = ALIGN(get_planes_nv12_ubwc(width, height) + extradata, SZ_4K);
+	/* interlaced content is stored as two fields, each with its own planes */
+	fields = 2 * get_planes_nv12_ubwc(width, ALIGN(height, 32) / 2);
+
+	return max(frame, fields);
 }
 
 static u32 get_framesize_raw_p010(u32 width, u32 height)
