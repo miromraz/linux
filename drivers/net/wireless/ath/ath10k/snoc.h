@@ -84,6 +84,7 @@ struct ath10k_snoc {
 	struct ath10k_qmi *qmi;
 	struct notifier_block nb;
 	void *notifier;
+	struct completion modem_offline;
 	unsigned long flags;
 	bool xo_cal_supported;
 	u32 xo_cal_data;
