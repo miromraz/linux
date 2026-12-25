@@ -905,15 +905,26 @@ static void ath10k_qmi_event_server_exit(struct ath10k_qmi *qmi)
 {
 	struct ath10k *ar = qmi->ar;
 	struct ath10k_snoc *ar_snoc = ath10k_snoc_priv(ar);
+	bool stopped = test_bit(ATH10K_SNOC_FLAG_MODEM_STOPPED, &ar_snoc->flags);
+
+	ath10k_dbg(ar, ATH10K_DBG_QMI, "wifi fw qmi service disconnected\n");
+	ath10k_snoc_fw_indication(ar, ATH10K_QMI_EVENT_FW_DOWN_IND);
+	ath10k_core_free_board_files(ar);
+
+	/*
+	 * If the modem is being shut down, the service goes away first and the
+	 * firmware may still run. Leave it its memory until the modem is off,
+	 * an access to memory it no longer owns is a security violation.
+	 */
+	if (!wait_for_completion_timeout(&ar_snoc->modem_offline,
+					 ATH10K_QMI_TIMEOUT * HZ)) {
+		ath10k_err(ar, "modem did not stop, it keeps the msa memory\n");
+		return;
+	}
 
 	ath10k_qmi_remove_msa_permission(qmi);
-	ath10k_core_free_board_files(ar);
-	if (!test_bit(ATH10K_SNOC_FLAG_UNREGISTERING, &ar_snoc->flags) &&
-	    !test_bit(ATH10K_SNOC_FLAG_MODEM_STOPPED, &ar_snoc->flags))
+	if (!test_bit(ATH10K_SNOC_FLAG_UNREGISTERING, &ar_snoc->flags) && !stopped)
 		ath10k_snoc_fw_crashed_dump(ar);
-
-	ath10k_snoc_fw_indication(ar, ATH10K_QMI_EVENT_FW_DOWN_IND);
-	ath10k_dbg(ar, ATH10K_DBG_QMI, "wifi fw qmi service disconnected\n");
 }
 
 static void ath10k_qmi_event_msa_ready(struct ath10k_qmi *qmi)
