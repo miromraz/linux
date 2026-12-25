@@ -565,7 +565,8 @@ static const void *icp_m2m_template(struct icp_m2m_ctx *ctx)
 	if (!icp_m2m_mplane(m2m))
 		return NULL;
 	if (m2m->still) {
-		size = sizeof(struct icp_ipe_still);
+		size = sizeof(struct icp_ipe_still) +
+		       ctx->mode->ipe_more * ICP_IPE_STILL_STRIPE_SIZE;
 		i = ctx->mode - icp_still_modes;
 		name = ctx->mode->ipe_fw;
 		/* Stock's settings of a merged photo, and only those, switch the DS64 pass off. */
@@ -1474,6 +1475,8 @@ MODULE_FIRMWARE("qcom/sm7125/a52q-ipe-still.bin");
 MODULE_FIRMWARE("qcom/sm7125/a52q-ipe-still-4000x3000.bin");
 MODULE_FIRMWARE("qcom/sm7125/a52q-ipe-still-3264x2448.bin");
 MODULE_FIRMWARE("qcom/sm7125/a52q-ipe-still-2576x1932.bin");
+MODULE_FIRMWARE("qcom/sm7125/a52q-ipe-still-9248x6936.bin");
+MODULE_FIRMWARE("qcom/sm7125/a52q-ipe-still-6528x4896.bin");
 MODULE_FIRMWARE(ICP_M2M_VIDEO_FW);
 MODULE_FIRMWARE(ICP_M2M_MFNR_FW);
 MODULE_FIRMWARE(ICP_M2M_FINAL_FW);

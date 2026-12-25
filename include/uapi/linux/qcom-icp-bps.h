@@ -214,8 +214,8 @@ struct qcom_icp_bps_abf {
 struct qcom_icp_bps_pdpc {		/* named by tuning value index */
 	__u16 v0, v1;		/* 8 bit */
 	__u16 v4, v5, v6, v7, v8, v11;	/* 14 bit */
-	__u16 cross;		/* 0 or 1 */
-	__u16 reserved;
+	__u16 cross;		/* value 10: 0 or 1 */
+	__u16 v9;		/* 0 or 1 */
 	/* Per shot, not tuning: AEC exposure-gain ratio and AWB ratios */
 	__u16 exp_ratio;		/* Q10, not 0; 1024 for one exposure */
 	__u16 exp_recip;		/* Q8, not 0 */
