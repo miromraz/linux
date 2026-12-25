@@ -7,8 +7,9 @@ static const struct cci_test_case s5kgw1p_test_cases[] = {
 	{ 1, "s5kgw1p-2", 0xcb954618 },
 	{ 2, "s5kgw1p-5", 0xb1a45c18 },
 	{ 3, "s5kgw1p-4", 0x68e8b757 },
-	{ 4, "s5kgw1p-0", 0xf116c1ed },
+	{ 4, "s5kgw1p-0", 0xf116c1ed, true },
 	{ 5, "s5kgw1p-6", 0x2df4166c },
+	{ 6, "s5kgw1p-2", 0x34956d18, true },		/* through the link frequency */
 };
 
 KUNIT_ARRAY_PARAM(s5kgw1p_test, s5kgw1p_test_cases, cci_test_case_desc);
@@ -21,7 +22,9 @@ static void s5kgw1p_test_free_ctrls(void *handler)
 static void s5kgw1p_test_mode(struct kunit *test)
 {
 	const struct cci_test_case *c = test->param_value;
-	const struct s5kgw1p_mode *mode = &s5kgw1p_modes[c->index];
+	const bool listed = c->index < ARRAY_SIZE(s5kgw1p_modes);
+	const struct s5kgw1p_mode *mode = listed ? &s5kgw1p_modes[c->index] :
+						   &s5kgw1p_mode_240fps;
 	struct v4l2_subdev_format fmt = {
 		.which = V4L2_SUBDEV_FORMAT_ACTIVE,
 		.format = { .width = mode->width, .height = mode->height },
@@ -44,7 +47,15 @@ static void s5kgw1p_test_mode(struct kunit *test)
 	KUNIT_ASSERT_EQ(test, kunit_add_action_or_reset(test, s5kgw1p_test_free_ctrls,
 							&s->ctrls), 0);
 	KUNIT_ASSERT_EQ(test, s5kgw1p_set_fmt(&s->sd, NULL, NULL, &fmt), 0);
+	/* another link frequency is refused, unless this size has it */
+	KUNIT_EXPECT_EQ(test, v4l2_ctrl_s_ctrl(s->link_freq, mode->link_freq_index ? 0 : 1),
+			listed ? -EINVAL : 0);
+	KUNIT_EXPECT_EQ(test, v4l2_ctrl_s_ctrl(s->link_freq, 3), mode->width == 2000 ? 0 : -EINVAL);
+	if (listed)
+		KUNIT_ASSERT_EQ(test, s5kgw1p_set_fmt(&s->sd, NULL, NULL, &fmt), 0);
 	KUNIT_ASSERT_PTR_EQ(test, s->mode, mode);
+	KUNIT_EXPECT_EQ(test, cci_test_raw_only(s->pixel_rate->p_cur.p_s64[0], mode->width,
+						mode->llp), c->raw_only);
 
 	cci_test_resume(test, t);
 	mutex_lock(&s->lock);

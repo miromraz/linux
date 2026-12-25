@@ -5,7 +5,7 @@
 static const struct cci_test_case imx616_test_cases[] = {
 	{ 0, "imx616-2", 0x35a83864 },
 	{ 1, "imx616-3", 0x5d303cb5 },
-	{ 2, "imx616-0", 0x9cf43150 },
+	{ 2, "imx616-0", 0x9cf43150, true },
 	{ 3, "imx616-7", 0x8358155f },
 };
 
@@ -64,6 +64,8 @@ static void imx616_test_mode(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, s->hblank->val, mode->llp - mode->width);
 	KUNIT_EXPECT_EQ(test, s->vblank->val, mode->fll_def - mode->height);
 	KUNIT_EXPECT_EQ(test, s->pixel_rate->p_cur.p_s64[0], mode->pixel_rate);
+	KUNIT_EXPECT_EQ(test, cci_test_raw_only(mode->pixel_rate, mode->width, mode->llp),
+			c->raw_only);
 	/* 24 MHz / 3 per lane bit clock, two bits per cycle of the link */
 	KUNIT_EXPECT_EQ(test, imx616_link_freq_menu[s->link_freq->val],
 			4000000ULL * cci_test_reg(t, 0, 0x030e));

@@ -44,6 +44,7 @@ struct cci_test_case {
 	unsigned int index;
 	const char *stock;	/* its file, NULL when stock has no such mode */
 	u32 crc;		/* all writes of a start with default controls */
+	bool raw_only;		/* more than one VFE can process */
 };
 
 static int cci_test_write(void *context, const void *data, size_t count)
@@ -180,6 +181,15 @@ static void cci_test_expect_stock(struct kunit *test, const struct cci_test *t,
 		KUNIT_ASSERT_EQ_MSG(test, w->len, stock->regs[i].len, "write %u", i);
 		KUNIT_ASSERT_EQ_MSG(test, w->val, val, "write %u, 0x%04x", i, w->reg);
 	}
+}
+
+/*
+ * One Titan 170 VFE takes one pixel per clock of the active part of a line, at
+ * most 600 MHz, and camss wants 5 % margin (vfe_pix_clock()).
+ */
+static bool cci_test_raw_only(u64 pixel_rate, u32 width, u32 llp)
+{
+	return div_u64(pixel_rate * width * 105, llp * 100) > 600000000;
 }
 
 static void cci_test_case_desc(const struct cci_test_case *c, char *desc)

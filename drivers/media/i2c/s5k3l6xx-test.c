@@ -56,6 +56,8 @@ static void s5k3l6xx_test_mode(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, cci_test_reg(t, 0, 0x0340), mode->fll_def);
 	KUNIT_EXPECT_EQ(test, s->hblank->val, S5K3L6XX_LLP - mode->width);
 	KUNIT_EXPECT_EQ(test, s->vblank->val, mode->fll_def - mode->height);
+	KUNIT_EXPECT_EQ(test, cci_test_raw_only(S5K3L6XX_PIXEL_RATE, mode->width, S5K3L6XX_LLP),
+			c->raw_only);
 	link = v4l2_ctrl_find(&s->ctrls, V4L2_CID_LINK_FREQ);
 	KUNIT_ASSERT_NOT_NULL(test, link);
 	KUNIT_EXPECT_EQ(test, s5k3l6xx_link_freq_menu[link->val],
