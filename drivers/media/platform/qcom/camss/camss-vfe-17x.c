@@ -1666,6 +1666,14 @@ static void vfe_pix_signal_fault(struct vfe_line *line)
 	vfe_params_error(line);
 }
 
+/* Fail the vb2 queue of an RDI that a reset has stopped. A KUnit static stub point. */
+static void vfe_rdi_signal_lost(struct vfe_line *line)
+{
+	KUNIT_STATIC_STUB_REDIRECT(vfe_rdi_signal_lost, line);
+
+	vb2_queue_error(&line->video_out.vb2_q);
+}
+
 /* vb2 completion, a KUnit static stub point */
 static void vfe_pix_return_buf(struct camss_buffer *buf, enum vb2_buffer_state state)
 {
@@ -2681,8 +2689,10 @@ static int vfe_enable(struct vfe_line *line)
 	/*
 	 * With the pixel path enabled, RDI lines stream beside PIX, as stock
 	 * runs the phase-detect RDI next to the pixel path of one IFE. An RDI
-	 * stops alone (vfe_rdi_disable_shared()); a PIX stop still resets the
-	 * whole VFE.
+	 * stops alone (vfe_rdi_disable_shared()); a PIX stop resets the whole
+	 * VFE. An RDI that lost its registers that way still gets data from the
+	 * CSID, a violation that would end the new stream as well: refuse until
+	 * all of them have stopped.
 	 */
 	if (vfe_line_is_pix(&vfe->line[VFE_LINE_PIX])) {
 		if (READ_ONCE(vfe->wedged)) {
@@ -2693,12 +2703,15 @@ static int vfe_enable(struct vfe_line *line)
 		}
 	}
 
-	/*
-	 * Also beside a running RDI: the reset of a PIX stop clears the masks.
-	 * Beside PIX they are set, or off on purpose after a fault.
-	 */
-	if (!vfe->pix_active)
+	if (!vfe->stream_count) {
+		vfe->rdi_lost = false;
 		vfe_enable_irq_common(vfe);
+	} else if (vfe->rdi_lost) {
+		mutex_unlock(&vfe->stream_lock);
+		dev_dbg(vfe->camss->dev, "VFE%u: stop the RDI that the PIX stop has reset\n",
+			vfe->id);
+		return -EBUSY;
+	}
 
 	if (vfe_line_is_pix(line))
 		vfe->pix_active = true;
@@ -2983,7 +2996,12 @@ static int vfe_pix_disable(struct vfe_line *line)
 	mutex_lock(&vfe->stream_lock);
 	vfe->pix_active = false;
 	vfe->stream_count--;
+	vfe->rdi_lost = !ret && vfe->stream_count;
 	mutex_unlock(&vfe->stream_lock);
+
+	for (i = VFE_LINE_RDI0; i < VFE_LINE_PIX; i++)
+		if (vfe->line[i].output.state == VFE_OUTPUT_ON)
+			vfe_rdi_signal_lost(&vfe->line[i]);
 
 	if (ret)
 		dev_crit(vfe->camss->dev,
@@ -3059,8 +3077,8 @@ static int vfe_rdi_disable_shared(struct vfe_line *line)
 /*
  * The video nodes stop one at a time (camss-video.c), so stream_count cannot
  * change between the test and the stop. ponytail: a PIX stop resets the VFE
- * and with it a still running RDI, which then delivers nothing until its own
- * stop; stop the RDI first (libcamera does).
+ * and with it a still running RDI, whose queue then reports an error; stop the
+ * RDI first (libcamera does). Its write master is off already.
  */
 static int vfe_disable_170(struct vfe_line *line)
 {
@@ -3071,7 +3089,7 @@ static int vfe_disable_170(struct vfe_line *line)
 		return vfe_pix_disable(line);
 
 	mutex_lock(&vfe->stream_lock);
-	shared = vfe->stream_count > 1;
+	shared = vfe->stream_count > 1 && !vfe->rdi_lost;
 	mutex_unlock(&vfe->stream_lock);
 
 	return shared ? vfe_rdi_disable_shared(line) : vfe_disable(line);
