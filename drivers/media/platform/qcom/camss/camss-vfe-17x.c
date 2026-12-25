@@ -1386,7 +1386,7 @@ static int vfe_bhist_copy(struct vfe_device *vfe, struct vfe_pix_ring *ring,
 		rs->header.size = rs_size;
 		rs->columns = VFE_RS_COLS;
 		rs->rows = vfe_stats_has_rs(stock) ? vfe_stats_rs_rows(stats->height) : 0;
-		rs->region_width = VFE_RS_REGION_WIDTH;
+		rs->region_width = stats->width / VFE_RS_COLS;
 		rs->region_height = vfe_stats_rs_region_height(stats->height);
 		for (i = 0; i < rs->rows * VFE_RS_COLS; i++)
 			rs->sums[i] = get_unaligned_le16(raw + 2 * i);
@@ -1453,10 +1453,11 @@ static void vfe_bf_config(struct vfe_device *vfe, u32 w, u32 h)
 	unsigned int i;
 
 	for (i = 0; i < VFE_BF_REGIONS; i++)
-		rois[i] = vfe_stats_pack_bf_roi(i, h);
+		rois[i] = vfe_stats_pack_bf_roi(i, w, h);
 	vfe_bf_lut(vfe, rois, 0);
 	for (i = 0; i < ARRAY_SIZE(vfe_bf_stock); i++)
 		writel_relaxed(vfe_bf_stock[i].val, vfe->base + vfe_bf_stock[i].off);
+	writel_relaxed((w / 2 - 1) | (w / 4 - 1) << 16, vfe->base + 0xb94);
 	writel_relaxed(w / 2 - 1, vfe->base + 0xba4);
 	writel_relaxed((w - 128) | (h - 32) << 16, vfe->base + 0xca8);
 	vfe_pix_wm_config(vfe, VFE_BF_WM, 0, 0, VFE_BF_DMA_SIZE);
@@ -1465,12 +1466,12 @@ static void vfe_bf_config(struct vfe_device *vfe, u32 w, u32 h)
 		       vfe->base + VFE_BUS_WM_FRAME_INC(VFE_BF_WM));
 }
 
-static void vfe_rs_config(struct vfe_device *vfe, u32 h)
+static void vfe_rs_config(struct vfe_device *vfe, u32 w, u32 h)
 {
 	u32 grid[3];
 
 	vfe_stats_pack_grid(0, 0, VFE_RS_COLS, vfe_stats_rs_rows(h),
-			    VFE_RS_REGION_WIDTH, vfe_stats_rs_region_height(h), grid);
+			    w / VFE_RS_COLS, vfe_stats_rs_region_height(h), grid);
 	writel_relaxed(grid[0], vfe->base + 0xbec);
 	writel_relaxed(grid[1], vfe->base + 0xbf0);
 	writel_relaxed(grid[2], vfe->base + 0xbf4);
@@ -1588,7 +1589,7 @@ static void vfe_bhist_config(struct vfe_device *vfe, u32 w, u32 h,
 	if (vfe_stats_has_bf(stock))
 		vfe_bf_config(vfe, w, h);
 	if (vfe_stats_has_rs(stock))
-		vfe_rs_config(vfe, h);
+		vfe_rs_config(vfe, w, h);
 }
 
 /*

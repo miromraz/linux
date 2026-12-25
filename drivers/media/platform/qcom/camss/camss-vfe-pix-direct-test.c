@@ -278,8 +278,11 @@ static void pix_stats_dma_fit(struct kunit *test)
 	KUNIT_ASSERT_NOT_NULL(test, (void __force *)vfe->base);
 
 	/* one 16-bit sum per region; the copy reads them as packed __le16 */
-	for (i = 0; i < ARRAY_SIZE(pix_3a_heights); i++) {
-		vfe_rs_config(vfe, pix_3a_heights[i]);
+	for (i = 0; i <= ARRAY_SIZE(pix_3a_heights); i++) {
+		if (i < ARRAY_SIZE(pix_3a_heights))
+			vfe_rs_config(vfe, 4624, pix_3a_heights[i]);
+		else
+			vfe_rs_config(vfe, 3328, 1872);
 		regions = readl(vfe->base + 0xbf0);
 		regions = ((regions & 0xffff) + 1) * ((regions >> 16) + 1);
 		KUNIT_EXPECT_EQ(test, pix_packer_bytes(vfe, VFE_RS_WM), sizeof(__le16));
@@ -576,8 +579,11 @@ static void pix_stats_modes(struct kunit *test)
 	static const struct { u16 width, height; u32 code, cell, stats_en; } modes[] = {
 		{ 4624, 3468, MEDIA_BUS_FMT_SGRBG10_1X10, 0x00470047, 0x13f },
 		{ 4624, 2604, MEDIA_BUS_FMT_SGRBG10_1X10, 0x00350047, 0x13f },
+		{ 3328, 1872, MEDIA_BUS_FMT_SGRBG10_1X10, 0x00250033, 0x13f },
 		{ 4000, 3000, MEDIA_BUS_FMT_SGRBG10_1X10, 0x003d003d, 0x11b },
+		{ 4000, 2256, MEDIA_BUS_FMT_SGRBG10_1X10, 0x002d003d, 0x11b },
 		{ 3264, 2448, MEDIA_BUS_FMT_SRGGB10_1X10, 0x00310031, 0x11b },
+		{ 3264, 1836, MEDIA_BUS_FMT_SRGGB10_1X10, 0x00250031, 0x11b },
 		{ 2576, 1932, MEDIA_BUS_FMT_SGRBG10_1X10, 0x00270027, 0x11b },
 	};
 
@@ -617,8 +623,11 @@ static void pix_dma_bounds(struct kunit *test)
 {
 	static const struct { u16 width, height; u32 code; } sensors[] = {
 		{ 4624, 3468, MEDIA_BUS_FMT_SGRBG10_1X10 },
+		{ 3328, 1872, MEDIA_BUS_FMT_SGRBG10_1X10 },
 		{ 4000, 3000, MEDIA_BUS_FMT_SGRBG10_1X10 },
+		{ 4000, 2256, MEDIA_BUS_FMT_SGRBG10_1X10 },
 		{ 3264, 2448, MEDIA_BUS_FMT_SRGGB10_1X10 },
+		{ 3264, 1836, MEDIA_BUS_FMT_SRGGB10_1X10 },
 		{ 2576, 1932, MEDIA_BUS_FMT_SGRBG10_1X10 },
 	};
 	static const struct { u16 width, height; u32 size; } outputs[] = {
@@ -639,7 +648,7 @@ static void pix_dma_bounds(struct kunit *test)
 		{ VFE_HDR_BHIST_WM, VFE_PIX_RING_STATS, 256 * 3 * 4 },
 		{ VFE_TL_BG_WM, VFE_PIX_RING_STATS, 32 * 24 * 24 },
 		{ VFE_BF_WM, VFE_PIX_RING_STATS, 8 + 25 * 32 },
-		{ VFE_RS_WM, VFE_PIX_RING_STATS, 16 * 868 * 2 },
+		{ VFE_RS_WM, VFE_PIX_RING_STATS, 16 * 936 * 2 },
 	};
 	struct vfe_device *vfe = pix_test_vfe(test);
 	struct vfe_line *line = &vfe->line[VFE_LINE_PIX];
@@ -703,6 +712,15 @@ static void pix_dma_bounds(struct kunit *test)
 			grid = readl(vfe->base + 0xbb4);
 			KUNIT_EXPECT_LE(test, 32 * ((grid & 0xffff) + 1), sink->width);
 			KUNIT_EXPECT_LE(test, 24 * ((grid >> 16) + 1), sink->height);
+			if (line->stats.stock->af) {
+				u32 count = readl(vfe->base + 0xbf0);
+
+				grid = readl(vfe->base + 0xbf4);
+				KUNIT_EXPECT_LE(test, ((count & 0xffff) + 1) * ((grid & 0xffff) + 1),
+						sink->width);
+				KUNIT_EXPECT_LE(test, ((count >> 16) + 1) * ((grid >> 16) + 1),
+						sink->height);
+			}
 
 			vfe_pix_image_stop(vfe, &st->ring[VFE_PIX_RING_IMAGE]);
 			vfe_bhist_stop(vfe, &st->ring[VFE_PIX_RING_STATS]);
