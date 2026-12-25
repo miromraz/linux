@@ -30,6 +30,9 @@
 bool vfe170_bhist;
 module_param_named(titan170_bhist, vfe170_bhist, bool, 0444);
 MODULE_PARM_DESC(titan170_bhist, "Enable experimental Titan170 PIX BHIST statistics");
+bool vfe170_bhist_live = true;
+module_param_named(titan170_bhist_live, vfe170_bhist_live, bool, 0444);
+MODULE_PARM_DESC(titan170_bhist_live, "Let parameters move the BHIST area of a stream");
 
 bool vfe170_awbbg;
 module_param_named(titan170_awbbg, vfe170_awbbg, bool, 0444);
@@ -1356,6 +1359,14 @@ static const struct vfe_pix_ring_ops vfe_bhist_ops = {
 	.copy = vfe_bhist_copy,
 };
 
+/* The offset counts pixels, the size 2x2 quads minus one, as in the stock HAL. */
+static void vfe_bhist_area(struct vfe_device *vfe, u32 left, u32 top, u32 w, u32 h)
+{
+	writel_relaxed(left | top << 16, vfe->base + VFE_BHIST_OFFSET);
+	writel_relaxed((w / 2 - 1) | (h / 2 - 1) << 16,
+		       vfe->base + VFE_BHIST_COUNT);
+}
+
 static void vfe_bhist_config(struct vfe_device *vfe, u32 w, u32 h)
 {
 	unsigned int i, sel;
@@ -1380,9 +1391,7 @@ static void vfe_bhist_config(struct vfe_device *vfe, u32 w, u32 h)
 	/* Stock profile preserves nonuniform BHIST and the shared colour path. */
 	writel_relaxed(vfe170_3a ? VFE_STOCK_STATS_CFG : BIT(4),
 		       vfe->base + VFE_STATS_CFG);
-	writel_relaxed(0, vfe->base + VFE_BHIST_OFFSET);
-	writel_relaxed((w / 2 - 1) | (h / 2 - 1) << 16,
-		       vfe->base + VFE_BHIST_COUNT);
+	vfe_bhist_area(vfe, 0, 0, w, h);
 	vfe_pix_wm_config(vfe, VFE_STATS_WM, 0, 0, VFE_STATS_DMA_SIZE);
 	writel_relaxed(0xa, vfe->base + VFE_BUS_WM_PACKER_CFG(VFE_STATS_WM));
 	writel_relaxed(VFE_STATS_DMA_SIZE,
@@ -2003,6 +2012,9 @@ static int vfe_pix_enable(struct vfe_line *line)
 		line->stats.baf = params->baf;
 		line->stats.baf_on = params->mask & VFE_PARAMS_BAF;
 		vfe_bhist_config(vfe, w, h);
+		if (params->mask & VFE_PARAMS_BHIST)
+			vfe_bhist_area(vfe, params->bhist[0], params->bhist[1],
+				       params->bhist[2], params->bhist[3]);
 		if (line->stats.baf_on) {
 			vfe_baf_frame(vfe, w, h);
 			vfe_baf_registers(vfe, &line->stats.baf, 0);
@@ -2253,6 +2265,9 @@ int vfe170_params_commit(struct vfe_line *line, const struct vfe_pix_params *con
 		writel_relaxed(bank & 1 ? 7 : 0, vfe->base + VFE_RGB_LUT_CFG);
 	if (config->mask & VFE_PARAMS_BAF)
 		vfe_baf_registers(vfe, &config->baf, (bank >> VFE_BANK_BAF) & 1);
+	if (config->mask & VFE_PARAMS_BHIST)
+		vfe_bhist_area(vfe, config->bhist[0], config->bhist[1],
+			       config->bhist[2], config->bhist[3]);
 	if (config->mask & VFE_PARAMS_IQ)
 		vfe_pix_iq_registers(vfe, &config->iq);
 	vfe_reg_update(vfe, line->id);
