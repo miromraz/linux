@@ -289,6 +289,7 @@ static void ipe_m2m_tf_payloads(struct kunit *test)
 #define IPE_T_MAGIC	0x32455049
 #define IPE_T_NATIVE	"qcom-icp-test/ipe-native-golden.bin"
 #define IPE_T_FULL	"qcom-icp-test/ipe-full-golden.bin"
+#define IPE_T_TWICE	"qcom-icp-test/ipe-twice-golden.bin"
 #define IPE_T_NATIVE_MAGIC	0x33455049
 #define IPE_T_WIDTH	4624
 #define IPE_T_HEIGHT	3468
@@ -432,7 +433,7 @@ static int ipe_t_frame(struct kunit *test, struct icp_m2m_ctx *ctx,
 	const struct icp_ipe_config config = {
 		.width = width, .stride = width,
 		.height = still ? le32_to_cpu(still->iq[1]) : IPE_T_HEIGHT,
-		.tf_enable = ctx->iq.tf_enable && !still, .still = still,
+		.tf_enable = ctx->iq.tf_enable && !still, .still = still, .twice = ctx->twice,
 	};
 	const struct icp_ipe_requirements requirements = {
 		.scratch_bytes = SZ_1M, .cdm_bytes = SZ_64K,
@@ -655,7 +656,7 @@ static const u8 *ipe_t_load(struct kunit *test, const char *name, u32 magic, con
 }
 
 /* As above, with a template per photo: @shots of them. */
-static void ipe_t_stock_sizes(struct kunit *test, const char *name, unsigned int shots)
+static void ipe_t_stock_sizes(struct kunit *test, const char *name, unsigned int shots, bool twice)
 {
 	struct icp_ipe_frame_buffers *b = ipe_t_buffers(test);
 	struct ipe_t_emitted *e = kunit_kzalloc(test, sizeof(*e), GFP_KERNEL);
@@ -673,14 +674,16 @@ static void ipe_t_stock_sizes(struct kunit *test, const char *name, unsigned int
 		struct icp_m2m_ctx *ctx = ipe_m2m_ctx(test);
 		struct icp_ipe_config config = {
 			.width = get_unaligned_le32(p), .height = get_unaligned_le32(p + 4),
-			.stride = get_unaligned_le32(p),
+			.stride = get_unaligned_le32(p), .twice = twice,
 		};
 		const struct icp_still_mode *mode =
 			icp_still_mode_find(config.width, config.height);
 		size_t size;
 
 		KUNIT_ASSERT_NOT_NULL(test, mode);
-		size = sizeof(*tmpl) + mode->ipe_more * ICP_IPE_STILL_STRIPE_SIZE;
+		size = sizeof(*tmpl) + ICP_IPE_STILL_STRIPE_SIZE *
+		       (twice ? mode->ipe_twice_more : mode->ipe_more);
+		ctx->twice = twice;
 		KUNIT_ASSERT_LE(test, size, end - p - 8);
 		tmpl = kunit_kzalloc(test, size, GFP_KERNEL);
 		KUNIT_ASSERT_NOT_NULL(test, tmpl);
@@ -690,7 +693,11 @@ static void ipe_t_stock_sizes(struct kunit *test, const char *name, unsigned int
 		ipe_t_build(test, ctx, b, tmpl, e);
 		KUNIT_ASSERT_EQ(test, icp_ipe_config_build(io, &config, 0), 0);
 		p = ipe_t_compare(test, b, e, io, still, p, end);
-		/* the stripes are those of a 1/4 pass that bypasses nothing */
+		/* the stripes are those of one picture size */
+		ctx->twice = !twice;
+		KUNIT_EXPECT_EQ(test, ipe_t_frame(test, ctx, b, tmpl), -EINVAL);
+		ctx->twice = twice;
+		/* of a 1/4 pass that bypasses nothing */
 		ctx->iq.anr_dc[0].params[1] = 1;
 		ctx->iq.anr_dc[0].params[2] = 1;
 		ctx->iq.anr_dc[0].params[3] = 1;
@@ -711,13 +718,22 @@ static void ipe_t_stock_sizes(struct kunit *test, const char *name, unsigned int
 /* One photo each of the ultra-wide, the front and the macro camera. */
 static void ipe_m2m_stock_native(struct kunit *test)
 {
-	ipe_t_stock_sizes(test, IPE_T_NATIVE, 3);
+	ipe_t_stock_sizes(test, IPE_T_NATIVE, 3, false);
 }
 
 /* Main and front camera in full resolution: as for the BPS, not recorded. */
 static void ipe_m2m_stock_full(struct kunit *test)
 {
-	ipe_t_stock_sizes(test, IPE_T_FULL, 5);
+	ipe_t_stock_sizes(test, IPE_T_FULL, 5, false);
+}
+
+/*
+ * The normal photos of the main and the front camera, and the merged ones, enlarged
+ * to the full resolution: the recorded photos with stock's stripes for that.
+ */
+static void ipe_m2m_stock_twice(struct kunit *test)
+{
+	ipe_t_stock_sizes(test, IPE_T_TWICE, 9, true);
 }
 
 /*
@@ -726,7 +742,7 @@ static void ipe_m2m_stock_full(struct kunit *test)
  */
 static void ipe_m2m_stock_mf_final(struct kunit *test)
 {
-	ipe_t_stock_sizes(test, "qcom-icp-test/ipe-final-golden.bin", 4);
+	ipe_t_stock_sizes(test, "qcom-icp-test/ipe-final-golden.bin", 4, false);
 }
 
 static int ipe_t_mf_frame(struct kunit *test, const struct icp_ipe_config *config,
@@ -946,6 +962,70 @@ static void ipe_m2m_still_sizes(struct kunit *test)
 }
 
 /*
+ * Twice the size is a choice of the capture queue where stock has it, and the output
+ * queue ends it.
+ */
+static void ipe_m2m_twice_formats(struct kunit *test)
+{
+	static const struct {
+		u32 out[2], cap[2], want[2], size;
+	} t[] = {
+		{ { 4624, 3468 }, { 9248, 6936 }, { 9248, 6936 }, 96216192 },
+		{ { 3264, 2448 }, { 6528, 4896 }, { 6528, 4896 }, 47941632 },
+		{ { 4624, 3468 }, { 4624, 3468 }, { 4624, 3468 }, 24054048 },
+		/* nothing between, not the size of the other camera, and no width alone */
+		{ { 4624, 3468 }, { 9246, 6936 }, { 4624, 3468 }, 24054048 },
+		{ { 4624, 3468 }, { 6528, 4896 }, { 4624, 3468 }, 24054048 },
+		{ { 3264, 2448 }, { 6528, 2448 }, { 3264, 2448 }, 11985408 },
+		/* stock enlarges no photo of these */
+		{ { 4000, 3000 }, { 8000, 6000 }, { 4000, 3000 }, 18000000 },
+		{ { 2576, 1932 }, { 5152, 3864 }, { 2576, 1932 }, 7465248 },
+		{ { 9248, 6936 }, { 18496, 13872 }, { 9248, 6936 }, 96216192 },
+	};
+	struct v4l2_format *f = kunit_kzalloc(test, sizeof(*f), GFP_KERNEL);
+	struct icp_m2m_ctx *ctx = kunit_kzalloc(test, sizeof(*ctx), GFP_KERNEL);
+	struct vb2_queue *vq = kunit_kzalloc(test, sizeof(*vq), GFP_KERNEL);
+	unsigned int i;
+
+	KUNIT_ASSERT_NOT_NULL(test, f);
+	KUNIT_ASSERT_NOT_NULL(test, ctx);
+	KUNIT_ASSERT_NOT_NULL(test, vq);
+	ctx->m2m = kunit_kzalloc(test, sizeof(*ctx->m2m), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, ctx->m2m);
+	ctx->m2m->still = true;
+	vq->drv_priv = ctx;
+	for (i = 0; i < ARRAY_SIZE(t); i++) {
+		unsigned int buffers = 1, planes = 0, sizes[VIDEO_MAX_PLANES] = {};
+		const struct v4l2_pix_format_mplane *pix = &f->fmt.pix_mp;
+
+		icp_m2m_set_still_mode(ctx, icp_still_mode_find(t[i].out[0], t[i].out[1]));
+		KUNIT_EXPECT_FALSE(test, ctx->twice);
+		f->type = V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE;
+		f->fmt.pix_mp.width = t[i].cap[0];
+		f->fmt.pix_mp.height = t[i].cap[1];
+		ctx->twice = icp_m2m_still_twice(ctx, f);
+		icp_m2m_fill_picture_fmt(ctx, ctx->twice, f);
+		KUNIT_EXPECT_EQ(test, pix->width, t[i].want[0]);
+		KUNIT_EXPECT_EQ(test, pix->height, t[i].want[1]);
+		KUNIT_EXPECT_EQ(test, pix->num_planes, 1);
+		KUNIT_EXPECT_EQ(test, pix->plane_fmt[0].bytesperline, t[i].want[0]);
+		KUNIT_EXPECT_EQ(test, pix->plane_fmt[0].sizeimage, t[i].size);
+		vq->type = V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE;
+		KUNIT_EXPECT_EQ(test, icp_m2m_queue_setup(vq, &buffers, &planes, sizes, NULL), 0);
+		KUNIT_EXPECT_EQ(test, sizes[0], t[i].size);
+		/* a buffer of one byte less, as after REQBUFS for the small size */
+		sizes[0]--;
+		KUNIT_EXPECT_EQ(test, icp_m2m_queue_setup(vq, &buffers, &planes, sizes, NULL),
+				-EINVAL);
+		/* what goes in keeps its size */
+		vq->type = V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE;
+		planes = 0;
+		KUNIT_EXPECT_EQ(test, icp_m2m_queue_setup(vq, &buffers, &planes, sizes, NULL), 0);
+		KUNIT_EXPECT_EQ(test, sizes[0], icp_still_size(ctx->mode, ICP_STILL_NV12));
+	}
+}
+
+/*
  * The jobs of the MFNR node through its format calls: the output format sets the
  * job, the capture format makes a merge the last one, and nothing else is taken.
  */
@@ -1049,6 +1129,16 @@ static void ipe_m2m_templates(struct kunit *test)
 		ctx->job_iq.anr_dc[2].params[0] = 0;
 		KUNIT_EXPECT_PTR_EQ(test, icp_m2m_template(ctx),
 				    m2m->tmpl[i ? i : ICP_STILL_NUM_MODES]);
+		if (!ctx->mode->ipe_twice_fw)
+			continue;
+		ctx->twice = true;
+		KUNIT_EXPECT_PTR_EQ(test, icp_m2m_template(ctx),
+				    m2m->tmpl[ICP_STILL_NUM_MODES + 1 +
+					      (i ? i : ICP_STILL_NUM_MODES)]);
+		ctx->job_iq.anr_dc[2].params[0] = 1;
+		KUNIT_EXPECT_PTR_EQ(test, icp_m2m_template(ctx),
+				    m2m->tmpl[ICP_STILL_NUM_MODES + 1 + i]);
+		ctx->twice = false;
 	}
 }
 
@@ -1216,9 +1306,11 @@ static struct kunit_case ipe_m2m_test_cases[] = {
 	KUNIT_CASE(ipe_m2m_stock),
 	KUNIT_CASE(ipe_m2m_stock_native),
 	KUNIT_CASE(ipe_m2m_stock_full),
+	KUNIT_CASE(ipe_m2m_stock_twice),
 	KUNIT_CASE(ipe_m2m_stock_mf_final),
 	KUNIT_CASE(ipe_m2m_stock_mf),
 	KUNIT_CASE(ipe_m2m_still_sizes),
+	KUNIT_CASE(ipe_m2m_twice_formats),
 	KUNIT_CASE(ipe_m2m_mf_formats),
 	KUNIT_CASE(ipe_m2m_templates),
 	KUNIT_CASE(ipe_m2m_format_sizes),

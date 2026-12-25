@@ -38,7 +38,7 @@ struct icp_still_mode {
 	bool merged;			/* the input is a merged picture, PD10 */
 	const char *bps_fw, *ipe_fw;
 	const char *bps_fw_no_pnr;	/* bps_fw for ICP_BPS_SET_GIC_SCALE off; NULL: never off */
-	/* A size with more tiles than the template structures hold: what follows them in the files. */
+	/* More tiles than the template structures hold: what follows them in the files */
 	u16 bps_more;			/* bytes of BPS striping */
 	u8 ipe_more;			/* IPE stripes */
 	/* The IPE's file for a picture of twice the width and height; NULL: no such picture. */
