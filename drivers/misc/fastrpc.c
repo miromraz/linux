@@ -360,6 +360,7 @@ struct fastrpc_channel_ctx {
 	/* Flag if audio PD init mem was allocated */
 	bool audio_init_mem;
 	u32 exp_opens;
+	dma_addr_t exp_last_mem;
 	/* Audio PD reserved remote heap region */
 	phys_addr_t remote_heap_addr;
 	u64 remote_heap_size;
@@ -1867,6 +1868,10 @@ static int fastrpc_init_create_process(struct fastrpc_user *fl,
 		goto err_alloc;
 
 	fl->init_mem = imem;
+	if (imem->dma_addr != fl->cctx->exp_last_mem) {
+		fl->cctx->exp_last_mem = imem->dma_addr;
+		dev_info(fl->sctx->dev, "process memory at %#llx\n", (u64)imem->dma_addr);
+	}
 	args[0].ptr = (u64)(uintptr_t)&inbuf;
 	args[0].length = sizeof(inbuf);
 	args[0].fd = -1;
