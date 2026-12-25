@@ -41,6 +41,9 @@ struct icp_still_mode {
 	/* A size with more tiles than the template structures hold: what follows them in the files. */
 	u16 bps_more;			/* bytes of BPS striping */
 	u8 ipe_more;			/* IPE stripes */
+	/* The IPE's file for a picture of twice the width and height; NULL: no such picture. */
+	const char *ipe_twice_fw;
+	u8 ipe_twice_more;		/* its stripes, as above */
 };
 
 #define ICP_STILL_NUM_MODES	6

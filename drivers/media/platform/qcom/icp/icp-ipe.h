@@ -57,6 +57,7 @@ struct icp_ipe_config {
 	 * with its own template; tf_enable stays false.
 	 */
 	const struct icp_ipe_still *still;
+	bool twice;	/* still: a picture of twice the width and height comes out */
 	/*
 	 * Non-NULL: the stock preview/video topology, 1440x1080 only: DS4 and
 	 * DS16 inputs, ANR and TF over three levels, ICA2, UBWC TP10 reference
@@ -84,7 +85,7 @@ struct icp_ipe_config {
  * rescaled from cylpf_base and grain_base to those of the frame, and the lens
  * noise reduction words follow the ANR parameters. The striping has room for 24
  * stripes; its header holds their number. The other stripes of a larger size
- * (icp_still_mode.ipe_more) follow the structure.
+ * (icp_still_mode.ipe_more, ipe_twice_more) follow the structure.
  */
 #define ICP_IPE_STILL_MAGIC		0x31455049	/* "IPE1" */
 #define ICP_IPE_STILL_DISPLAY_WIDTH	1280
@@ -100,6 +101,7 @@ struct icp_ipe_config {
 #define ICP_IPE_STILL_HEADER_ROOM	18	/* __le16: how many the stock code reserves */
 #define ICP_IPE_STILL_HEADER_PASSES	20
 #define ICP_IPE_STILL_HEADER_WORK	1688
+#define ICP_IPE_STILL_HEADER_ENLARGE	2224	/* __le32: the enlarger runs */
 struct icp_ipe_still {
 	__le32 magic;
 	__le32 cylpf_base;

@@ -294,6 +294,7 @@ const struct icp_still_mode icp_still_modes[ICP_STILL_NUM_MODES] = {
 		},
 		.bps_fw = ICP_STILL_FW("bps", ""), .ipe_fw = ICP_STILL_FW("ipe", ""),
 		.bps_fw_no_pnr = ICP_STILL_FW("bps", "-nopnr"),
+		.ipe_twice_fw = ICP_STILL_FW("ipe", "-4624x3468-9248x6936"), .ipe_twice_more = 10,
 	}, {	/* ultra-wide */
 		.image = {
 			{ 4000, 3000, 5008, 3000 }, { 4000, 3000, 4000, 3000 },
@@ -310,6 +311,7 @@ const struct icp_still_mode icp_still_modes[ICP_STILL_NUM_MODES] = {
 		.rggb = true,
 		.bps_fw = ICP_STILL_FW("bps", "-3264x2448"),
 		.ipe_fw = ICP_STILL_FW("ipe", "-3264x2448"),
+		.ipe_twice_fw = ICP_STILL_FW("ipe", "-3264x2448-6528x4896"), .ipe_twice_more = 2,
 	}, {	/* macro and depth */
 		.image = {
 			{ 2576, 1932, 3232, 1932 }, { 2576, 1932, 2576, 1932 },

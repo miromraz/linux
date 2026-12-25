@@ -786,6 +786,7 @@ int icp_ipe_stripe_build(const struct icp_ipe_config *config, const struct icp_i
 	memset(info, 0, sizeof(*info));
 	mode = icp_still_mode_find(config->width, config->height);
 	if (!mode || le32_to_cpu(still->magic) != ICP_IPE_STILL_MAGIC ||
+	    get_unaligned_le32(still->stripes + ICP_IPE_STILL_HEADER_ENLARGE) != config->twice ||
 	    !(le32_to_cpu(still->cylpf_base) & 1) || !(le32_to_cpu(still->grain_base) & 1) ||
 	    !iq || params.flags != ICP_IPE_STILL_FLAGS)
 		return -EINVAL;
@@ -803,7 +804,8 @@ int icp_ipe_stripe_build(const struct icp_ipe_config *config, const struct icp_i
 	if (iq->anr_dc[0].params[1])
 		return -EINVAL;
 	ret = icp_ipe_stripe_copy(data, capacity, still->stripes,
-				  ICP_IPE_STILL_STRIPES + mode->ipe_more, info);
+				  ICP_IPE_STILL_STRIPES +
+				  (config->twice ? mode->ipe_twice_more : mode->ipe_more), info);
 	if (ret)
 		return ret;
 	for (i = 0; i < info->stripes; i++) {
@@ -1227,6 +1229,8 @@ static void icp_ipe_program_set(struct icp_ipe_program_array *array, u32 type,
 
 static int icp_ipe_config_validate(const struct icp_ipe_config *config)
 {
+	const struct icp_still_mode *mode = NULL;
+
 	/* The sizes of stills are those of icp_still_modes. */
 	if (!config || config->width < 2 || config->height < 2 ||
 	    (!config->still && (config->width > 4624 || config->height > 4096)) ||
@@ -1235,10 +1239,14 @@ static int icp_ipe_config_validate(const struct icp_ipe_config *config)
 	    !IS_ALIGNED(config->stride, 16))
 		return -EINVAL;
 	/* The template must be that of the size: its IQ words start with it. */
-	if (config->still && (!icp_still_mode_find(config->width, config->height) ||
+	if (config->still)
+		mode = icp_still_mode_find(config->width, config->height);
+	if (config->still && (!mode || (config->twice && !mode->ipe_twice_fw) ||
 			      le32_to_cpu(config->still->iq[0]) != config->width ||
 			      le32_to_cpu(config->still->iq[1]) != config->height ||
 			      config->stride != config->width || config->tf_enable))
+		return -EINVAL;
+	if (config->twice && !config->still)
 		return -EINVAL;
 	if (config->video && (config->still || config->width != ICP_IPE_VIDEO_WIDTH ||
 			      config->height != ICP_IPE_VIDEO_HEIGHT ||
@@ -1359,6 +1367,11 @@ int icp_ipe_config_build(struct icp_ipe_config_io *dst,
 			.height = ICP_IPE_STILL_DISPLAY_HEIGHT,
 			.stride = ICP_IPE_STILL_DISPLAY_WIDTH,
 		};
+		const struct icp_ipe_config picture = {
+			.width = config->width << config->twice,
+			.height = config->height << config->twice,
+			.stride = config->stride << config->twice,
+		};
 		unsigned int i;
 
 		for (i = 0; i < ICP_IPE_NUM_DS; i++) {
@@ -1372,7 +1385,7 @@ int icp_ipe_config_build(struct icp_ipe_config_io *dst,
 			image->plane[0].height = cpu_to_le32(ds[i].rows);
 		}
 		icp_ipe_image_init(&dst->data.image[ICP_IPE_OUTPUT_DISPLAY], &display);
-		icp_ipe_image_init(&dst->data.image[ICP_IPE_OUTPUT_VIDEO], config);
+		icp_ipe_image_init(&dst->data.image[ICP_IPE_OUTPUT_VIDEO], &picture);
 	} else {
 		icp_ipe_image_init(&dst->data.image[ICP_IPE_OUTPUT_DISPLAY], config);
 	}
@@ -1629,6 +1642,8 @@ static int icp_ipe_frame_preflight(const struct icp_ipe_config *config,
 				minimum = luma;
 			else
 				minimum = chroma;
+			if (i == 7 || i == 8)
+				minimum <<= 2 * config->twice;
 			break;
 		}
 		ret = icp_ipe_buffer_validate(all[i], minimum, alignment, i < 3 || i == 9);
