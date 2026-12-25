@@ -862,19 +862,21 @@ static void pix_test_rdi_stop_unacknowledged(struct kunit *test)
 	pix_assert_released(test, t);
 }
 
-/* RDI first (stream_count as left by vfe_enable()): PIX starts beside it */
+/* RDI first (stream_count as left by vfe_enable()): PIX is refused, no trace left */
 static void pix_test_rdi_then_pix(struct kunit *test)
 {
 	struct pix_test *t = test->priv;
 
 	t->ack_reset = true;
 	t->vfe.stream_count = 1;
-	KUNIT_ASSERT_EQ(test, pix_start(t, pix_line(t)), 0);
-	KUNIT_EXPECT_EQ(test, t->vfe.stream_count, 2);
-	KUNIT_EXPECT_TRUE(test, t->vfe.pix_active);
-	KUNIT_EXPECT_EQ(test, pix_stop(t, pix_line(t)), 0);
+	KUNIT_EXPECT_EQ(test, pix_start(t, pix_line(t)), -EBUSY);
 	KUNIT_EXPECT_EQ(test, t->vfe.stream_count, 1);
+	KUNIT_EXPECT_FALSE(test, t->vfe.pix_active);
+	KUNIT_EXPECT_EQ(test, t->allocs, 0);
+
 	t->vfe.stream_count = 0;
+	KUNIT_ASSERT_EQ(test, pix_start(t, pix_line(t)), 0);
+	KUNIT_EXPECT_EQ(test, pix_stop(t, pix_line(t)), 0);
 	pix_assert_released(test, t);
 	KUNIT_EXPECT_EQ(test, t->frees, t->allocs);
 }
