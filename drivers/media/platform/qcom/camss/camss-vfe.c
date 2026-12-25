@@ -1123,7 +1123,8 @@ static int vfe_set_clock_rates(struct vfe_device *vfe)
 
 			if (j == clock->nfreqs) {
 				dev_err(dev,
-					"Pixel clock is too high for VFE");
+					"Pixel clock is too high for VFE%u: needs %llu Hz, has %u Hz\n",
+					vfe->id, min_rate, clock->freq[j - 1]);
 				return -EINVAL;
 			}
 
