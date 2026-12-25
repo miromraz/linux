@@ -2024,6 +2024,11 @@ static int gc5035_probe(struct i2c_client *client)
 	}
 
 	ret = gc5035_check_sensor_id(gc5035, client);
+	/* QCOM CCI resets the bus before returning a queue timeout. */
+	if (ret == -ETIMEDOUT) {
+		dev_dbg(dev, "retrying sensor ID after timeout\n");
+		ret = gc5035_check_sensor_id(gc5035, client);
+	}
 	if (ret) {
 		dev_err_probe(dev, ret, "Sensor ID check failed\n");
 		goto err_power_off;
