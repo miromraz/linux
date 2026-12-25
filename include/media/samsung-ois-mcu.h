@@ -11,5 +11,6 @@ int samsung_ois_mcu_set_af_position(struct i2c_client *client, u16 position);
 
 /* SAMSUNG_OIS_MODE_STILL or _MOVIE, now if the MCU runs and at each start. */
 int samsung_ois_mcu_set_mode(struct i2c_client *client, u8 mode);
+int samsung_ois_mcu_set_vdis_gain(struct i2c_client *client, u8 gain);
 
 #endif

@@ -153,6 +153,9 @@ static int ak7375_set_ctrl(struct v4l2_ctrl *ctrl)
 	if (ctrl->id == V4L2_CID_SAMSUNG_OIS_MODE)
 		return samsung_ois_mcu_set_mode(dev_vcm->ois, ctrl->val);
 
+	if (ctrl->id == V4L2_CID_SAMSUNG_OIS_VDIS_GAIN)
+		return samsung_ois_mcu_set_vdis_gain(dev_vcm->ois, ctrl->val);
+
 	return -EINVAL;
 }
 
@@ -163,6 +166,7 @@ static const struct v4l2_ctrl_ops ak7375_vcm_ctrl_ops = {
 static const char * const ak7375_ois_modes[] = {
 	[SAMSUNG_OIS_MODE_STILL] = "Still",
 	[SAMSUNG_OIS_MODE_MOVIE] = "Movie",
+	[SAMSUNG_OIS_MODE_VDIS] = "VDIS",
 };
 
 static const struct v4l2_ctrl_config ak7375_ois_mode = {
@@ -172,9 +176,19 @@ static const struct v4l2_ctrl_config ak7375_ois_mode = {
 	.type = V4L2_CTRL_TYPE_MENU,
 	/* The MCU keeps the mode only while it is bound. */
 	.flags = V4L2_CTRL_FLAG_EXECUTE_ON_WRITE,
-	.max = SAMSUNG_OIS_MODE_MOVIE,
+	.max = SAMSUNG_OIS_MODE_VDIS,
 	.def = SAMSUNG_OIS_MODE_STILL,
 	.qmenu = ak7375_ois_modes,
+};
+
+static const struct v4l2_ctrl_config ak7375_ois_vdis_gain = {
+	.ops = &ak7375_vcm_ctrl_ops,
+	.id = V4L2_CID_SAMSUNG_OIS_VDIS_GAIN,
+	.name = "OIS VDIS Gain",
+	.type = V4L2_CTRL_TYPE_INTEGER,
+	.flags = V4L2_CTRL_FLAG_EXECUTE_ON_WRITE,
+	.max = 100,
+	.step = 1,
 };
 
 static int ak7375_open(struct v4l2_subdev *sd, struct v4l2_subdev_fh *fh)
@@ -236,13 +250,15 @@ static int ak7375_init_controls(struct ak7375_device *dev_vcm)
 	const struct v4l2_ctrl_ops *ops = &ak7375_vcm_ctrl_ops;
 	const struct ak73xx_chipdef *cdef = dev_vcm->cdef;
 
-	v4l2_ctrl_handler_init(hdl, 2);
+	v4l2_ctrl_handler_init(hdl, 3);
 
 	dev_vcm->focus = v4l2_ctrl_new_std(hdl, ops, V4L2_CID_FOCUS_ABSOLUTE,
 		0, cdef->focus_pos_max, cdef->focus_steps, 0);
 	if (cdef == &ak7374_cdef &&
-	    of_property_present(dev_vcm->sd.dev->of_node, "samsung,ois-mcu"))
+	    of_property_present(dev_vcm->sd.dev->of_node, "samsung,ois-mcu")) {
 		v4l2_ctrl_new_custom(hdl, &ak7375_ois_mode, NULL);
+		v4l2_ctrl_new_custom(hdl, &ak7375_ois_vdis_gain, NULL);
+	}
 
 	if (hdl->error)
 		dev_err(dev_vcm->sd.dev, "%s fail error: 0x%x\n",
