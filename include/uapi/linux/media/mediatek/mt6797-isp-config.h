@@ -189,8 +189,9 @@ struct mt6797_isp_awb_win {
  * @awb: the AWB means of each window
  * @y: the AE luminance of each window, 8 bits
  * @y_lsb: the 4 low bits of a 12-bit luminance, two windows per byte: window
- *	2i in bits 3:0, window 2i + 1 in bits 7:4. The 12-bit value is
- *	y << 4 | nibble.
+ *	2i in bits 3:0, window 2i + 1 in bits 7:4. The ISP rounds @y to the
+ *	nearest, so the 12-bit value is y * 16 + nibble, minus 16 when the
+ *	nibble is 8 or more. The AWB means work the same way.
  * @overexposed: count of overexposed samples per window. The AE block takes one
  *	sample from every 4 x 2 pixels.
  * @awb_lsb: the 4 low bits of 12-bit AWB means: red in bits 3:0 and green in
