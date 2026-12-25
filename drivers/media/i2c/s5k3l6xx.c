@@ -571,7 +571,7 @@ static int s5k3l6xx_probe(struct i2c_client *c)
 {
 	struct device *dev = &c->dev;
 	struct s5k3l6xx *s;
-	u64 id;
+	u64 id = 0;
 	unsigned int i;
 	int ret;
 
@@ -603,6 +603,12 @@ static int s5k3l6xx_probe(struct i2c_client *c)
 		return ret;
 
 	cci_read(s->regmap, S5K3L6XX_REG_CHIP_ID, &id, &ret);
+	/* QCOM CCI resets the bus before returning a queue timeout. */
+	if (ret == -ETIMEDOUT) {
+		dev_dbg(dev, "retrying sensor ID after timeout\n");
+		ret = 0;
+		cci_read(s->regmap, S5K3L6XX_REG_CHIP_ID, &id, &ret);
+	}
 	if (ret || id != S5K3L6XX_CHIP_ID) {
 		dev_err(dev, "chip id 0x%04llx (expected 0x%04x) ret %d\n",
 			id, S5K3L6XX_CHIP_ID, ret);
