@@ -36,9 +36,6 @@
 
 /* Line length in pixel clocks (0x0342) */
 #define IMX363_PPL_DEFAULT		8832
-/* Stock's 4032x2272 mode for 1080p30: 836 MHz, 30.02 fps */
-#define IMX363_PPL_WIDE			5880
-#define IMX363_VTS_WIDE_30FPS		4736
 /* Stock sensor mode 2 (2016x1136, 120 fps) */
 #define IMX363_PPL_HFR			3144
 #define IMX363_VTS_HFR_MIN		1228
@@ -572,7 +569,8 @@ static const struct cci_reg_sequence mode_2016x1136_240fps_regs[] = {
 /*
  * 16:9 full-width readout, 4032x2272, for 4K recording: the window of the stock
  * 4032x2272 sensor modes (Y_ADD_STA 376, Y_ADD_END 2647) with the PLL and line
- * length of the full-resolution list above, 23.9 ms from the first to the last row.
+ * length of the full-resolution list above. Stock's 30 fps mode (4) reads the
+ * window faster, over a 993 MHz link the board does not list.
  */
 static const struct cci_reg_sequence mode_4032x2272_regs[] = {
 	{CCI_REG8(0x0112), 0x0A},
@@ -654,90 +652,6 @@ static const struct cci_reg_sequence mode_4032x2272_regs[] = {
 };
 
 /*
- * The same readout in 16.0 ms, for 1080p30: stock sensor mode 4, as the stock
- * camera wrote it when it recorded 1080p30, with its PLLs (836 MHz pixel rate,
- * 993 MHz link).
- */
-static const struct cci_reg_sequence mode_4032x2272_fast_regs[] = {
-	{CCI_REG8(0x0112), 0x0A},
-	{CCI_REG8(0x0113), 0x0A},
-	{CCI_REG8(0x0114), 0x03},
-	{CCI_REG8(0x0220), 0x00},
-	{CCI_REG8(0x0221), 0x11},
-	{CCI_REG8(0x0340), 0x12},
-	{CCI_REG8(0x0341), 0x80},
-	{CCI_REG8(0x0342), 0x16},
-	{CCI_REG8(0x0343), 0xF8},
-	{CCI_REG8(0x0381), 0x01},
-	{CCI_REG8(0x0383), 0x01},
-	{CCI_REG8(0x0385), 0x01},
-	{CCI_REG8(0x0387), 0x01},
-	{CCI_REG8(0x0900), 0x00},
-	{CCI_REG8(0x0901), 0x11},
-	{CCI_REG8(0x30F4), 0x01},
-	{CCI_REG8(0x30F5), 0xF4},
-	{CCI_REG8(0x30F6), 0x00},
-	{CCI_REG8(0x30F7), 0x14},
-	{CCI_REG8(0x31A0), 0x00},
-	{CCI_REG8(0x31A5), 0x00},
-	{CCI_REG8(0x31A6), 0x00},
-	{CCI_REG8(0x560F), 0x64},
-	{CCI_REG8(0x5856), 0x08},
-	{CCI_REG8(0x58D0), 0x10},
-	{CCI_REG8(0x734A), 0x01},
-	{CCI_REG8(0x734F), 0x2B},
-	{CCI_REG8(0x7441), 0x55},
-	{CCI_REG8(0x7914), 0x03},
-	{CCI_REG8(0x7928), 0x04},
-	{CCI_REG8(0x7929), 0x04},
-	{CCI_REG8(0x793F), 0x03},
-	{CCI_REG8(0xBC7B), 0x18},
-	{CCI_REG8(0x0344), 0x00},
-	{CCI_REG8(0x0345), 0x00},
-	{CCI_REG8(0x0346), 0x01},
-	{CCI_REG8(0x0347), 0x78},
-	{CCI_REG8(0x0348), 0x0F},
-	{CCI_REG8(0x0349), 0xBF},
-	{CCI_REG8(0x034A), 0x0A},
-	{CCI_REG8(0x034B), 0x57},
-	{CCI_REG8(0x034C), 0x0F},
-	{CCI_REG8(0x034D), 0xC0},
-	{CCI_REG8(0x034E), 0x08},
-	{CCI_REG8(0x034F), 0xE0},
-	{CCI_REG8(0x0408), 0x00},
-	{CCI_REG8(0x0409), 0x00},
-	{CCI_REG8(0x040A), 0x00},
-	{CCI_REG8(0x040B), 0x00},
-	{CCI_REG8(0x040C), 0x0F},
-	{CCI_REG8(0x040D), 0xC0},
-	{CCI_REG8(0x040E), 0x08},
-	{CCI_REG8(0x040F), 0xE0},
-	{CCI_REG8(0x0301), 0x03},
-	{CCI_REG8(0x0303), 0x02},
-	{CCI_REG8(0x0305), 0x04},
-	{CCI_REG8(0x0306), 0x00},
-	{CCI_REG8(0x0307), 0xD1},
-	{CCI_REG8(0x0309), 0x0A},
-	{CCI_REG8(0x030B), 0x01},
-	{CCI_REG8(0x030D), 0x04},
-	{CCI_REG8(0x030E), 0x01},
-	{CCI_REG8(0x030F), 0x4B},
-	{CCI_REG8(0x0310), 0x01},
-	{CCI_REG8(0x0202), 0x09},
-	{CCI_REG8(0x0203), 0x30},
-	{CCI_REG8(0x0224), 0x01},
-	{CCI_REG8(0x0225), 0xF4},
-	{CCI_REG8(0x0204), 0x00},
-	{CCI_REG8(0x0205), 0x00},
-	{CCI_REG8(0x0216), 0x00},
-	{CCI_REG8(0x0217), 0x00},
-	{CCI_REG8(0x020E), 0x01},
-	{CCI_REG8(0x020F), 0x00},
-	{CCI_REG8(0x0226), 0x01},
-	{CCI_REG8(0x0227), 0x00},
-};
-
-/*
  * The supported formats.
  * This table MUST contain 4 entries per format, to cover the various flip
  * combinations in the order
@@ -774,7 +688,6 @@ static const char * const imx363_supply_name[] = {
 
 enum {
 	IMX363_LINK_FREQ_669MHZ,
-	IMX363_LINK_FREQ_993MHZ,
 	IMX363_LINK_FREQ_918MHZ,
 };
 
@@ -785,13 +698,9 @@ enum {
  * The independent output PLL runs at multiplier 223 and produces a
  * 669 MHz DDR link on four lanes. FIFO buffering decouples these clocks.
  */
-/*
- * Menu items for LINK_FREQ V4L2 control, for a 24 MHz external clock. Userspace
- * takes the last one for 240 fps, so the later 993 MHz stands before it.
- */
+/* Menu items for LINK_FREQ V4L2 control, for a 24 MHz external clock */
 static const s64 link_freq_menu_items_24[] = {
 	669000000ULL,
-	993000000ULL,
 	918000000ULL,
 };
 
@@ -799,9 +708,6 @@ static const s64 link_freq_menu_items_24[] = {
 
 static const struct imx363_link_freq_config link_freq_configs_24[] = {
 	[IMX363_LINK_FREQ_669MHZ] = {
-		.reg_list = REGS(mode_4lane_24mhz_init_regs),
-	},
-	[IMX363_LINK_FREQ_993MHZ] = {
 		.reg_list = REGS(mode_4lane_24mhz_init_regs),
 	},
 	[IMX363_LINK_FREQ_918MHZ] = {
@@ -913,22 +819,6 @@ static const struct imx363_mode fast_modes[] = {
 			.height = 2272,
 		},
 		.no_pd = true,
-	},
-	{
-		.width = 4032,
-		.height = 2272,
-		.pixel_rate = 836000000,
-		.ppl = IMX363_PPL_WIDE,
-		.vts_def = IMX363_VTS_WIDE_30FPS,
-		.vts_min = IMX363_VTS_WIDE_30FPS,
-		.reg_list = REGS(mode_4032x2272_fast_regs),
-		.link_freq_index = IMX363_LINK_FREQ_993MHZ,
-		.crop = {
-			.left = IMX363_PIXEL_ARRAY_LEFT,
-			.top = IMX363_PIXEL_ARRAY_TOP + 376,
-			.width = IMX363_PIXEL_ARRAY_WIDTH,
-			.height = 2272,
-		},
 	},
 };
 
@@ -1671,12 +1561,8 @@ static int imx363_init_controls(struct imx363 *imx363)
 				__ffs(imx363->link_freq_bitmap),
 				imx363->link_freq_menu_items);
 
-	if (imx363->link_freq) {
-		/* Only the links of the board */
-		imx363->link_freq->menu_skip_mask = ~(u64)imx363->link_freq_bitmap;
-		if (hweight_long(imx363->link_freq_bitmap) == 1)
-			imx363->link_freq->flags |= V4L2_CTRL_FLAG_READ_ONLY;
-	}
+	if (imx363->link_freq && hweight_long(imx363->link_freq_bitmap) == 1)
+		imx363->link_freq->flags |= V4L2_CTRL_FLAG_READ_ONLY;
 
 	imx363->hflip = v4l2_ctrl_new_std(ctrl_hdlr, &imx363_ctrl_ops,
 					  V4L2_CID_HFLIP, 0, 1, 1, 0);
