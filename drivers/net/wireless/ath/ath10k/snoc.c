@@ -1534,10 +1534,12 @@ static int ath10k_snoc_modem_notify(struct notifier_block *nb, unsigned long act
 			   notify_data->crashed ? "crashed" : "stopping");
 		assign_bit(ATH10K_SNOC_FLAG_MODEM_STOPPED, &ar_snoc->flags,
 			   !notify_data->crashed);
+		reinit_completion(&ar_snoc->modem_offline);
 		break;
 
 	case QCOM_SSR_AFTER_SHUTDOWN:
 		ath10k_dbg(ar, ATH10K_DBG_SNOC, "received modem offline event\n");
+		complete_all(&ar_snoc->modem_offline);
 		break;
 
 	default:
@@ -1857,6 +1859,10 @@ static int ath10k_snoc_probe(struct platform_device *pdev)
 		ath10k_err(ar, "failed to initialize firmware: %d\n", ret);
 		goto err_free_irq;
 	}
+
+	/* Only incomplete while the modem is being shut down */
+	init_completion(&ar_snoc->modem_offline);
+	complete_all(&ar_snoc->modem_offline);
 
 	ret = ath10k_qmi_init(ar, msa_size);
 	if (ret) {
