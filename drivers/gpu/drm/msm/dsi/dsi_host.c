@@ -2453,15 +2453,6 @@ int msm_dsi_host_enable(struct mipi_dsi_host *host)
 	dsi_op_mode_config(msm_host,
 		!!(msm_host->mode_flags & MIPI_DSI_MODE_VIDEO), true);
 
-	/* TODO: clock should be turned off for command mode,
-	 * and only turned on before MDP START.
-	 * This part of code should be enabled once mdp driver support it.
-	 */
-	/* if (msm_panel->mode == MSM_DSI_CMD_MODE) {
-	 *	dsi_link_clk_disable(msm_host);
-	 *	pm_runtime_put(&msm_host->pdev->dev);
-	 * }
-	 */
 	msm_host->enabled = true;
 	return 0;
 }
@@ -2481,6 +2472,31 @@ int msm_dsi_host_disable(struct mipi_dsi_host *host)
 	dsi_sw_reset(msm_host);
 
 	return 0;
+}
+
+/* Let go of what msm_dsi_host_power_on() holds, or take it again */
+int msm_dsi_host_set_idle(struct mipi_dsi_host *host, bool idle)
+{
+	struct msm_dsi_host *msm_host = to_msm_dsi_host(host);
+	const struct msm_dsi_cfg_handler *cfg_hnd = msm_host->cfg_hnd;
+	int ret;
+
+	if (idle) {
+		cfg_hnd->ops->link_clk_disable(msm_host);
+		pm_runtime_put(&msm_host->pdev->dev);
+		return 0;
+	}
+
+	ret = pm_runtime_resume_and_get(&msm_host->pdev->dev);
+	if (ret)
+		return ret;
+
+	/* The rates are still those of msm_dsi_host_power_on() */
+	ret = cfg_hnd->ops->link_clk_enable(msm_host);
+	if (ret)
+		pm_runtime_put(&msm_host->pdev->dev);
+
+	return ret;
 }
 
 static void msm_dsi_sfpb_config(struct msm_dsi_host *msm_host, bool enable)
