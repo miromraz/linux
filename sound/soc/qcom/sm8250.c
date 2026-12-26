@@ -57,6 +57,14 @@ static int sm8250_snd_init(struct snd_soc_pcm_runtime *rtd)
 	struct sm8250_snd_data *data = snd_soc_card_get_drvdata(rtd->card);
 	struct snd_soc_dai *cpu_dai = snd_soc_rtd_to_cpu(rtd, 0);
 
+	/* Not above the gains the stock speaker protection is used with */
+	if (data->is_sunfish && cpu_dai->id == SECONDARY_TDM_RX_0) {
+		snd_soc_limit_volume(rtd->card, "EAR Digital PCM Volume", 817);
+		snd_soc_limit_volume(rtd->card, "SPK Digital PCM Volume", 817);
+		snd_soc_limit_volume(rtd->card, "EAR Analog PCM Volume", 17);
+		snd_soc_limit_volume(rtd->card, "SPK Analog PCM Volume", 17);
+	}
+
 	switch (cpu_dai->id) {
 	case DISPLAY_PORT_RX:
 		return qcom_snd_dp_jack_setup(rtd, &data->dp_jack, 0);
