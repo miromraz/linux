@@ -495,6 +495,8 @@ struct tcpm_port {
 
 	bool attached;
 	bool connected;
+	/* Serialize shutdown with IRQs, timers and work that queues more work. */
+	raw_spinlock_t queue_lock;
 	bool registered;
 	bool pd_supported;
 	enum typec_port_type port_type;
@@ -1743,34 +1745,53 @@ send_cap:
 	return tcpm_pd_transmit(port, TCPC_TX_SOP, &msg);
 }
 
+/*
+ * A TCPC may call back into TCPM from the final reset. Check and queue
+ * under the same lock, so unregister can drain the worker before reset.
+ */
+static bool tcpm_queue_work(struct tcpm_port *port, struct kthread_work *work)
+{
+	guard(raw_spinlock_irqsave)(&port->queue_lock);
+
+	return port->registered && kthread_queue_work(port->wq, work);
+}
+
+static void tcpm_start_timer(struct tcpm_port *port, struct hrtimer *timer,
+			     unsigned int delay_ms)
+{
+	guard(raw_spinlock_irqsave)(&port->queue_lock);
+
+	if (port->registered)
+		hrtimer_start(timer, ms_to_ktime(delay_ms), HRTIMER_MODE_REL);
+}
+
 static void mod_tcpm_delayed_work(struct tcpm_port *port, unsigned int delay_ms)
 {
 	if (delay_ms) {
-		hrtimer_start(&port->state_machine_timer, ms_to_ktime(delay_ms), HRTIMER_MODE_REL);
+		tcpm_start_timer(port, &port->state_machine_timer, delay_ms);
 	} else {
 		hrtimer_cancel(&port->state_machine_timer);
-		kthread_queue_work(port->wq, &port->state_machine);
+		tcpm_queue_work(port, &port->state_machine);
 	}
 }
 
 static void mod_vdm_delayed_work(struct tcpm_port *port, unsigned int delay_ms)
 {
 	if (delay_ms) {
-		hrtimer_start(&port->vdm_state_machine_timer, ms_to_ktime(delay_ms),
-			      HRTIMER_MODE_REL);
+		tcpm_start_timer(port, &port->vdm_state_machine_timer, delay_ms);
 	} else {
 		hrtimer_cancel(&port->vdm_state_machine_timer);
-		kthread_queue_work(port->wq, &port->vdm_state_machine);
+		tcpm_queue_work(port, &port->vdm_state_machine);
 	}
 }
 
 static void mod_enable_frs_delayed_work(struct tcpm_port *port, unsigned int delay_ms)
 {
 	if (delay_ms) {
-		hrtimer_start(&port->enable_frs_timer, ms_to_ktime(delay_ms), HRTIMER_MODE_REL);
+		tcpm_start_timer(port, &port->enable_frs_timer, delay_ms);
 	} else {
 		hrtimer_cancel(&port->enable_frs_timer);
-		kthread_queue_work(port->wq, &port->enable_frs);
+		tcpm_queue_work(port, &port->enable_frs);
 	}
 }
 
@@ -1789,10 +1810,10 @@ static void mod_vdm_discovery_delayed_work(struct tcpm_port *port, unsigned int 
 	port->vdm_discovery_armed = true;
 
 	if (delay_ms) {
-		hrtimer_start(&port->vdm_discovery_timer, ms_to_ktime(delay_ms), HRTIMER_MODE_REL);
+		tcpm_start_timer(port, &port->vdm_discovery_timer, delay_ms);
 	} else {
 		hrtimer_cancel(&port->vdm_discovery_timer);
-		kthread_queue_work(port->wq, &port->vdm_discovery_work);
+		tcpm_queue_work(port, &port->vdm_discovery_work);
 	}
 }
 
@@ -2056,7 +2077,7 @@ static int tcpm_queue_vdm_unlocked(struct tcpm_port *port, const u32 header,
 	memcpy(event->data, data, sizeof(u32) * cnt);
 	event->tx_sop_type = tx_sop_type;
 
-	ret = kthread_queue_work(port->wq, &event->work);
+	ret = tcpm_queue_work(port, &event->work);
 	if (!ret) {
 		ret = -EBUSY;
 		goto err_data;
@@ -4277,7 +4298,8 @@ void tcpm_pd_receive(struct tcpm_port *port, const struct pd_message *msg,
 	event->port = port;
 	event->rx_sop_type = rx_sop_type;
 	memcpy(&event->msg, msg, sizeof(*msg));
-	kthread_queue_work(port->wq, &event->work);
+	if (!tcpm_queue_work(port, &event->work))
+		kfree(event);
 }
 EXPORT_SYMBOL_GPL(tcpm_pd_receive);
 
@@ -7220,7 +7242,7 @@ void tcpm_cc_change(struct tcpm_port *port)
 	spin_lock(&port->pd_event_lock);
 	port->pd_events |= TCPM_CC_EVENT;
 	spin_unlock(&port->pd_event_lock);
-	kthread_queue_work(port->wq, &port->event_work);
+	tcpm_queue_work(port, &port->event_work);
 }
 EXPORT_SYMBOL_GPL(tcpm_cc_change);
 
@@ -7229,7 +7251,7 @@ void tcpm_vbus_change(struct tcpm_port *port)
 	spin_lock(&port->pd_event_lock);
 	port->pd_events |= TCPM_VBUS_EVENT;
 	spin_unlock(&port->pd_event_lock);
-	kthread_queue_work(port->wq, &port->event_work);
+	tcpm_queue_work(port, &port->event_work);
 }
 EXPORT_SYMBOL_GPL(tcpm_vbus_change);
 
@@ -7238,7 +7260,7 @@ void tcpm_pd_hard_reset(struct tcpm_port *port)
 	spin_lock(&port->pd_event_lock);
 	port->pd_events = TCPM_RESET_EVENT;
 	spin_unlock(&port->pd_event_lock);
-	kthread_queue_work(port->wq, &port->event_work);
+	tcpm_queue_work(port, &port->event_work);
 }
 EXPORT_SYMBOL_GPL(tcpm_pd_hard_reset);
 
@@ -7247,7 +7269,7 @@ void tcpm_sink_frs(struct tcpm_port *port)
 	spin_lock(&port->pd_event_lock);
 	port->pd_events |= TCPM_FRS_EVENT;
 	spin_unlock(&port->pd_event_lock);
-	kthread_queue_work(port->wq, &port->event_work);
+	tcpm_queue_work(port, &port->event_work);
 }
 EXPORT_SYMBOL_GPL(tcpm_sink_frs);
 
@@ -7256,7 +7278,7 @@ void tcpm_sourcing_vbus(struct tcpm_port *port)
 	spin_lock(&port->pd_event_lock);
 	port->pd_events |= TCPM_SOURCING_VBUS;
 	spin_unlock(&port->pd_event_lock);
-	kthread_queue_work(port->wq, &port->event_work);
+	tcpm_queue_work(port, &port->event_work);
 }
 EXPORT_SYMBOL_GPL(tcpm_sourcing_vbus);
 
@@ -7265,7 +7287,7 @@ void tcpm_port_clean(struct tcpm_port *port)
 	spin_lock(&port->pd_event_lock);
 	port->pd_events |= TCPM_PORT_CLEAN;
 	spin_unlock(&port->pd_event_lock);
-	kthread_queue_work(port->wq, &port->event_work);
+	tcpm_queue_work(port, &port->event_work);
 }
 EXPORT_SYMBOL_GPL(tcpm_port_clean);
 
@@ -7280,7 +7302,7 @@ void tcpm_port_error_recovery(struct tcpm_port *port)
 	spin_lock(&port->pd_event_lock);
 	port->pd_events |= TCPM_PORT_ERROR;
 	spin_unlock(&port->pd_event_lock);
-	kthread_queue_work(port->wq, &port->event_work);
+	tcpm_queue_work(port, &port->event_work);
 }
 EXPORT_SYMBOL_GPL(tcpm_port_error_recovery);
 
@@ -8867,8 +8889,7 @@ static enum hrtimer_restart state_machine_timer_handler(struct hrtimer *timer)
 {
 	struct tcpm_port *port = container_of(timer, struct tcpm_port, state_machine_timer);
 
-	if (port->registered)
-		kthread_queue_work(port->wq, &port->state_machine);
+	tcpm_queue_work(port, &port->state_machine);
 	return HRTIMER_NORESTART;
 }
 
@@ -8876,8 +8897,7 @@ static enum hrtimer_restart vdm_state_machine_timer_handler(struct hrtimer *time
 {
 	struct tcpm_port *port = container_of(timer, struct tcpm_port, vdm_state_machine_timer);
 
-	if (port->registered)
-		kthread_queue_work(port->wq, &port->vdm_state_machine);
+	tcpm_queue_work(port, &port->vdm_state_machine);
 	return HRTIMER_NORESTART;
 }
 
@@ -8885,8 +8905,7 @@ static enum hrtimer_restart enable_frs_timer_handler(struct hrtimer *timer)
 {
 	struct tcpm_port *port = container_of(timer, struct tcpm_port, enable_frs_timer);
 
-	if (port->registered)
-		kthread_queue_work(port->wq, &port->enable_frs);
+	tcpm_queue_work(port, &port->enable_frs);
 	return HRTIMER_NORESTART;
 }
 
@@ -8894,8 +8913,7 @@ static enum hrtimer_restart vdm_discovery_timer_handler(struct hrtimer *timer)
 {
 	struct tcpm_port *port = container_of(timer, struct tcpm_port, vdm_discovery_timer);
 
-	if (port->registered)
-		kthread_queue_work(port->wq, &port->vdm_discovery_work);
+	tcpm_queue_work(port, &port->vdm_discovery_work);
 	return HRTIMER_NORESTART;
 }
 
@@ -8939,6 +8957,7 @@ struct tcpm_port *tcpm_register_port(struct device *dev, struct tcpc_dev *tcpc)
 	hrtimer_setup(&port->vdm_discovery_timer, vdm_discovery_timer_handler, CLOCK_MONOTONIC,
 		      HRTIMER_MODE_REL);
 
+	raw_spin_lock_init(&port->queue_lock);
 	spin_lock_init(&port->pd_event_lock);
 
 	init_completion(&port->tx_complete);
@@ -9004,7 +9023,8 @@ struct tcpm_port *tcpm_register_port(struct device *dev, struct tcpc_dev *tcpc)
 				     port->port_altmode, ALTMODE_DISCOVERY_MAX);
 	typec_port_register_cable_ops(port->port_altmode, ARRAY_SIZE(port->port_altmode),
 				      &tcpm_cable_ops);
-	port->registered = true;
+	scoped_guard(raw_spinlock_irqsave, &port->queue_lock)
+		port->registered = true;
 
 	mutex_lock(&port->lock);
 	tcpm_init(port);
@@ -9028,21 +9048,19 @@ void tcpm_unregister_port(struct tcpm_port *port)
 {
 	int i;
 
-	port->registered = false;
-
-	/* The worker still runs and may use the port */
-	mutex_lock(&port->lock);
-	tcpm_reset_port(port);
-	mutex_unlock(&port->lock);
-
-	kthread_destroy_worker(port->wq);
-	port->wq = NULL;
+	/* No more submissions, including rearming timers from queued work. */
+	scoped_guard(raw_spinlock_irqsave, &port->queue_lock)
+		port->registered = false;
 
 	hrtimer_cancel(&port->vdm_discovery_timer);
 	hrtimer_cancel(&port->enable_frs_timer);
 	hrtimer_cancel(&port->vdm_state_machine_timer);
 	hrtimer_cancel(&port->state_machine_timer);
+	kthread_destroy_worker(port->wq);
+	port->wq = NULL;
 
+	scoped_guard(mutex, &port->lock)
+		tcpm_reset_port(port);
 	power_supply_put_system_batteries(port->fixed_batt, port->fixed_batt_cnt);
 
 	tcpm_port_unregister_pd(port);
