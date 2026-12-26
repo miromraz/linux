@@ -893,6 +893,15 @@ static void _dpu_encoder_resource_disable(struct drm_encoder *drm_enc)
 	pm_runtime_put_sync(&dpu_kms->pdev->dev);
 }
 
+static void _dpu_encoder_set_link_idle(struct dpu_encoder_virt *dpu_enc, bool idle)
+{
+	struct msm_drm_private *priv = dpu_enc->base.dev->dev_private;
+	int index = dpu_enc->disp_info.h_tile_instance[0];
+
+	if (dpu_enc->disp_info.intf_type == INTF_DSI)
+		msm_dsi_set_idle(priv->kms->dsi[index], idle);
+}
+
 static int dpu_encoder_resource_control(struct drm_encoder *drm_enc,
 		u32 sw_event)
 {
@@ -947,10 +956,12 @@ static int dpu_encoder_resource_control(struct drm_encoder *drm_enc,
 			return -EINVAL;
 		}
 
-		if (is_vid_mode && dpu_enc->rc_state == DPU_ENC_RC_STATE_IDLE)
+		if (is_vid_mode && dpu_enc->rc_state == DPU_ENC_RC_STATE_IDLE) {
 			_dpu_encoder_irq_enable(drm_enc);
-		else
+		} else {
+			_dpu_encoder_set_link_idle(dpu_enc, false);
 			_dpu_encoder_resource_enable(drm_enc);
+		}
 
 		dpu_enc->rc_state = DPU_ENC_RC_STATE_ON;
 
@@ -1077,10 +1088,12 @@ static int dpu_encoder_resource_control(struct drm_encoder *drm_enc,
 			return 0;
 		}
 
-		if (is_vid_mode)
+		if (is_vid_mode) {
 			_dpu_encoder_irq_disable(drm_enc);
-		else
+		} else {
 			_dpu_encoder_resource_disable(drm_enc);
+			_dpu_encoder_set_link_idle(dpu_enc, true);
+		}
 
 		dpu_enc->rc_state = DPU_ENC_RC_STATE_IDLE;
 

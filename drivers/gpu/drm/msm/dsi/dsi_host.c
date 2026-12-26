@@ -1700,7 +1700,8 @@ static irqreturn_t dsi_host_irq(int irq, void *ptr)
 
 	DBG("isr=0x%x, id=%d", isr, msm_host->id);
 
-	if (isr & DSI_IRQ_ERROR)
+	/* The status is latched even while the interrupt is masked */
+	if ((isr & DSI_IRQ_ERROR) && (isr & DSI_IRQ_MASK_ERROR))
 		dsi_error(msm_host);
 
 	if (isr & DSI_IRQ_VIDEO_DONE)
@@ -2453,15 +2454,6 @@ int msm_dsi_host_enable(struct mipi_dsi_host *host)
 	dsi_op_mode_config(msm_host,
 		!!(msm_host->mode_flags & MIPI_DSI_MODE_VIDEO), true);
 
-	/* TODO: clock should be turned off for command mode,
-	 * and only turned on before MDP START.
-	 * This part of code should be enabled once mdp driver support it.
-	 */
-	/* if (msm_panel->mode == MSM_DSI_CMD_MODE) {
-	 *	dsi_link_clk_disable(msm_host);
-	 *	pm_runtime_put(&msm_host->pdev->dev);
-	 * }
-	 */
 	msm_host->enabled = true;
 	return 0;
 }
@@ -2479,6 +2471,52 @@ int msm_dsi_host_disable(struct mipi_dsi_host *host)
 	 * Reset to disable video engine so that we can send off cmd.
 	 */
 	dsi_sw_reset(msm_host);
+
+	return 0;
+}
+
+/* Let go of what msm_dsi_host_power_on() holds, or take it again */
+int msm_dsi_host_set_idle(struct mipi_dsi_host *host, bool idle)
+{
+	struct msm_dsi_host *msm_host = to_msm_dsi_host(host);
+	const struct msm_dsi_cfg_handler *cfg_hnd = msm_host->cfg_hnd;
+	int ret;
+
+	/* dsi_intr_ctrl() would acknowledge the end of a running command */
+	guard(mutex)(&msm_host->cmd_mutex);
+
+	if (idle) {
+		/*
+		 * Neither the error interrupt nor its worker may touch a
+		 * register without clocks. The interrupt itself stays on, DSI
+		 * commands need it while the link is idle.
+		 */
+		disable_irq(msm_host->irq);
+		flush_work(&msm_host->err_work);
+		dsi_intr_ctrl(msm_host, DSI_IRQ_MASK_ERROR, 0);
+		enable_irq(msm_host->irq);
+
+		cfg_hnd->ops->link_clk_disable(msm_host);
+		pm_runtime_put(&msm_host->pdev->dev);
+		return 0;
+	}
+
+	ret = pm_runtime_resume_and_get(&msm_host->pdev->dev);
+	if (ret)
+		return ret;
+
+	/* The rates are still those of msm_dsi_host_power_on() */
+	ret = cfg_hnd->ops->link_clk_enable(msm_host);
+	if (ret) {
+		pm_runtime_put(&msm_host->pdev->dev);
+		return ret;
+	}
+
+	/* The PLL was stopped on purpose, that is not an error to report */
+	dsi_clk_status(msm_host);
+	msm_host->err_work_state &= ~DSI_ERR_STATE_PLL_UNLOCKED;
+	/* This also clears an interrupt that is latched already */
+	dsi_intr_ctrl(msm_host, DSI_IRQ_MASK_ERROR, 1);
 
 	return 0;
 }
