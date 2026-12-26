@@ -1803,10 +1803,9 @@
 			compatible = "mediatek,mt6797-cpu-sram";
 			regulator-name = "vsram-cpu";
 			/*
-			 * Floor is the board Vproc minimum (DA9214 buck A,
-			 * 1.04 V) plus the vendor 100 mV Vsram/Vproc offset,
-			 * rounded up to the 25 mV grid, keeping Vsram >= Vproc
-			 * at the lowest OPPs.
+			 * Cover the 1.04 V boot vote plus the vendor 100 mV
+			 * offset, rounded up to the 25 mV grid. Keep this
+			 * floor even when the shared buck later reaches 1 V.
 			 */
 			regulator-min-microvolt = <1150000>;
 			regulator-max-microvolt = <1200000>;
