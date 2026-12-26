@@ -2526,7 +2526,19 @@ static int svs_bank_resource_setup(struct svs_platform *svsp)
 		INIT_DELAYED_WORK(&svsb->poll_work, svs_poll_work);
 
 		if (svsb->mode_support & SVSB_MODE_INIT01) {
-			svsb->buck = regulator_get_optional(svsb->opp_dev, bdata->buck_name);
+			struct device *consumer = svsb->opp_dev;
+			const char *id = bdata->buck_name;
+
+			/* The OPP device already has a consumer of this name. */
+			if (svsp->init01 == svs_mt6797_init01) {
+				ret = devm_regulator_register_supply_alias(svsp->dev, svsb->name,
+									   consumer, id);
+				if (ret)
+					return ret;
+				consumer = svsp->dev;
+				id = svsb->name;
+			}
+			svsb->buck = regulator_get_optional(consumer, id);
 			if (IS_ERR(svsb->buck)) {
 				dev_err(svsb->dev, "cannot get \"%s-supply\"\n",
 					bdata->buck_name);
