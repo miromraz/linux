@@ -397,7 +397,7 @@ static struct msm_routing_data *routing_data;
 int q6routing_stream_open(int fedai_id, int perf_mode,
 			   int stream_id, int stream_type)
 {
-	int j, topology, num_copps = 0;
+	int j, topology, num_copps = 0, ret;
 	struct route_payload payload;
 	struct q6copp *copp;
 	int copp_idx;
@@ -450,8 +450,17 @@ int q6routing_stream_open(int fedai_id, int perf_mode,
 	if (num_copps) {
 		payload.num_copps = num_copps;
 		payload.session_id = stream_id;
-		q6adm_matrix_map(routing_data->dev, session->path_type,
-				 payload, perf_mode);
+		ret = q6adm_matrix_map(routing_data->dev, session->path_type,
+				       payload, perf_mode);
+		if (ret < 0) {
+			clear_bit(copp_idx, &session->copp_map);
+			session->copps[copp_idx] = NULL;
+			q6adm_close(routing_data->dev, copp);
+			if (!session->copp_map)
+				session->fedai_id = -1;
+			mutex_unlock(&routing_data->lock);
+			return ret;
+		}
 	}
 	mutex_unlock(&routing_data->lock);
 
