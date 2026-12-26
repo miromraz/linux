@@ -441,8 +441,10 @@ static int smb_apsd_get_charger_type(struct smb_chip *chip, int *val)
 
 	if (stat & CDP_CHARGER_BIT)
 		*val = POWER_SUPPLY_USB_TYPE_CDP;
-	else if (stat & (DCP_CHARGER_BIT | OCP_CHARGER_BIT | FLOAT_CHARGER_BIT))
+	else if (stat & (DCP_CHARGER_BIT | OCP_CHARGER_BIT))
 		*val = POWER_SUPPLY_USB_TYPE_DCP;
+	else if (stat & FLOAT_CHARGER_BIT)
+		*val = POWER_SUPPLY_USB_TYPE_UNKNOWN;
 	else /* SDP_CHARGER_BIT (or others) */
 		*val = POWER_SUPPLY_USB_TYPE_SDP;
 
@@ -1099,6 +1101,7 @@ restore_allow:
 
 static void smb_status_change_work(struct work_struct *work)
 {
+	union power_supply_propval typec_max;
 	unsigned int charger_type, current_ua;
 	int usb_online = 0;
 	int count, rc;
@@ -1154,6 +1157,17 @@ static void smb_status_change_work(struct work_struct *work)
 		current_ua = chip->batt_info->constant_charge_current_max_ua > 0 ?
 			chip->batt_info->constant_charge_current_max_ua :
 			DCP_CURRENT_UA;
+		break;
+	case POWER_SUPPLY_USB_TYPE_UNKNOWN:
+		/*
+		 * Floating data lines: nobody promised more than a USB port
+		 * gives, unless the Type-C source did, by Rp or by contract.
+		 */
+		current_ua = SDP_CURRENT_UA;
+		if (!power_supply_get_property_from_supplier(chip->chg_psy,
+				POWER_SUPPLY_PROP_CURRENT_MAX, &typec_max))
+			current_ua = clamp(typec_max.intval, SDP_CURRENT_UA,
+					   DCP_CURRENT_UA);
 		break;
 	case POWER_SUPPLY_USB_TYPE_SDP:
 	default:
