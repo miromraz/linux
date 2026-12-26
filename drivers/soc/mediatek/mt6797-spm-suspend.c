@@ -1083,9 +1083,20 @@ static int spm_sleep_once(struct spm_sleep *sl, u32 flags, u32 timer,
 		goto woken;
 	}
 	if (!(flags & SPM_FLAG_DIS_CPU_PDN)) {
-		w->pdn_ret = psci_cpu_suspend_enter(MT6797_PSCI_CLUSTER_PDN);
-		if (w->pdn_ret)
-			goto woken;
+		/*
+		 * A wake during the kick can let the program finish before
+		 * the CPU reaches WFI. In that case stay on and let the PCM
+		 * finish, as in the spinning test. Do not enter PSCI once
+		 * there is no longer a program to turn the CPU back on.
+		 */
+		if ((mt6797_spm_read(spm, SPM_WAKEUP_STA) & sl->prog.wake_src) ||
+		    (mt6797_spm_read(spm, SPM_IRQ_STA) & ISRS_PCM_RETURN)) {
+			w->pdn_ret = -EBUSY;
+		} else {
+			w->pdn_ret = psci_cpu_suspend_enter(MT6797_PSCI_CLUSTER_PDN);
+			if (w->pdn_ret)
+				goto woken;
+		}
 
 		/* The program still runs for a moment after it powers the CPU on. */
 		w->wait_ret = read_poll_timeout_atomic(mt6797_spm_read, val,
@@ -1150,6 +1161,11 @@ static int spm_suspend_enter(suspend_state_t state)
 		return -EIO;
 	}
 	if (w.pdn_ret) {
+		if (w.pdn_ret == -EBUSY) {
+			dev_info(sl->spm->dev, "wake during PCM start: r12 %#x raw %#x\n",
+				 w.r12, w.raw_sta);
+			return w.wait_ret ?: -EBUSY;
+		}
 		dev_err(sl->spm->dev, "CPU_SUSPEND %#x refused (%d)\n",
 			MT6797_PSCI_CLUSTER_PDN, w.pdn_ret);
 		return w.pdn_ret;
