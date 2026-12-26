@@ -1109,22 +1109,26 @@ static u64 vfe_link_clock(s64 link_freq, unsigned int lanes, unsigned int bpp,
 	return div_u64(burst * (width - VFE_PIX_MAX_LAG), width);
 }
 
+/* The bits per pixel are those of the CSID, the PIX formats name only its output. */
 static u64 vfe_line_link_clock(struct vfe_line *line)
 {
-	const struct v4l2_mbus_framefmt *fmt = &line->fmt[MSM_VFE_PAD_SINK];
 	struct media_pad *pad = media_pad_remote_pad_first(&line->pads[MSM_VFE_PAD_SINK]);
+	const struct csid_formats *formats;
 	struct csid_device *csid;
-	u8 bpp;
+	u32 bpp;
 
 	if (!pad || !is_media_entity_v4l2_subdev(pad->entity))
 		return 0;
 
 	csid = v4l2_get_subdevdata(media_entity_to_v4l2_subdev(pad->entity));
-	bpp = camss_format_get_bpp(line->formats, line->nformats, fmt->code);
+	formats = csid->res->formats;
+	bpp = csid_get_fmt_entry(formats->formats, formats->nformats,
+				 csid->fmt[MSM_CSID_PAD_SINK].code)->bpp;
 
 	return vfe_link_clock(camss_get_link_freq(&line->subdev.entity, bpp,
 						  csid->phy.lane_cnt),
-			      csid->phy.lane_cnt, bpp, fmt->width);
+			      csid->phy.lane_cnt, bpp,
+			      line->fmt[MSM_VFE_PAD_SINK].width);
 }
 
 /*
