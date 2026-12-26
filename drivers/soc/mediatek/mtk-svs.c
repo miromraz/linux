@@ -2137,7 +2137,9 @@ static int svs_mt6797_init01(struct svs_platform *svsp)
 			svsb->buck_mode = ret;
 
 		ret = -ERANGE;
-		if (svsb->buck_mode && svs_at_vboot(svsp, svsb)) {
+		if (svsb->buck_mode &&
+		    regulator_get_mode(svsb->buck) == REGULATOR_MODE_FAST &&
+		    svs_at_vboot(svsp, svsb)) {
 			svs_lock_banks(svsp, &flags);
 			svs_set_bank_phase(svsp, idx, SVSB_PHASE_INIT01);
 			svs_unlock_banks(svsp, &flags);

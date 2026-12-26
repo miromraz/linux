@@ -56,6 +56,10 @@ static const struct regmap_range_cfg da9211_regmap_range[] = {
 static bool da9211_volatile_reg(struct device *dev, unsigned int reg)
 {
 	switch (reg) {
+	/* Read PWM back from the chip during detector calibration. */
+	case DA9211_REG_BUCKA_CONF:
+	case DA9211_REG_BUCKB_CONF:
+		return of_machine_is_compatible("planet,gemini-pda");
 	case DA9211_REG_STATUS_A:
 	case DA9211_REG_STATUS_B:
 	case DA9211_REG_EVENT_A:
@@ -236,13 +240,30 @@ static int da9211_get_current_limit(struct regulator_dev *rdev)
 	return current_limits[data];
 }
 
+static int da9211_set_voltage_sel(struct regulator_dev *rdev, unsigned int sel)
+{
+	unsigned int reg = rdev->desc->vsel_reg;
+	int ret;
+
+	ret = regulator_set_voltage_sel_regmap(rdev, sel);
+	/*
+	 * A failed transfer usually drops the cached byte. A page selection
+	 * error can return before that point. Force the next read to the chip
+	 * on error only: the A72 park check needs the cache in suspend.
+	 */
+	if (ret)
+		regcache_drop_region(rdev->regmap, reg, reg);
+
+	return ret;
+}
+
 static const struct regulator_ops da9211_buck_ops = {
 	.get_mode = da9211_buck_get_mode,
 	.set_mode = da9211_buck_set_mode,
 	.enable = regulator_enable_regmap,
 	.disable = regulator_disable_regmap,
 	.is_enabled = regulator_is_enabled_regmap,
-	.set_voltage_sel = regulator_set_voltage_sel_regmap,
+	.set_voltage_sel = da9211_set_voltage_sel,
 	.get_voltage_sel = regulator_get_voltage_sel_regmap,
 	.list_voltage = regulator_list_voltage_linear,
 	.set_current_limit = da9211_set_current_limit,
