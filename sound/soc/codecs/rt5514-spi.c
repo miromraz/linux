@@ -275,7 +275,9 @@ static int rt5514_spi_pcm_open(struct snd_soc_component *component,
 {
 	snd_soc_set_runtime_hwparams(substream, &rt5514_spi_pcm_hardware);
 
-	return 0;
+	/* The DSP sends words of 8 bytes */
+	return snd_pcm_hw_constraint_step(substream->runtime, 0,
+					  SNDRV_PCM_HW_PARAM_PERIOD_BYTES, 8);
 }
 
 static int rt5514_spi_hw_params(struct snd_soc_component *component,
