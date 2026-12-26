@@ -1687,10 +1687,12 @@ static void vdec_buf_done(struct venus_inst *inst, unsigned int buf_type,
 			  u32 tag, u32 bytesused, u32 data_offset, u32 flags,
 			  u32 hfi_flags, u64 timestamp_us)
 {
+	static const struct v4l2_event eos = { .type = V4L2_EVENT_EOS };
 	enum vb2_buffer_state state = VB2_BUF_STATE_DONE;
 	struct vb2_v4l2_buffer *vbuf;
 	struct vb2_buffer *vb;
 	unsigned int type;
+	bool last = false;
 
 	vdec_pm_touch(inst);
 
@@ -1716,9 +1718,7 @@ static void vdec_buf_done(struct venus_inst *inst, unsigned int buf_type,
 		vbuf->sequence = inst->sequence_cap++;
 
 		if (vbuf->flags & V4L2_BUF_FLAG_LAST) {
-			const struct v4l2_event ev = { .type = V4L2_EVENT_EOS };
-
-			v4l2_event_queue_fh(&inst->fh, &ev);
+			last = true;
 
 			if (inst->codec_state == VENUS_DEC_STATE_DRAIN) {
 				inst->drain_active = false;
@@ -1773,6 +1773,10 @@ static void vdec_buf_done(struct venus_inst *inst, unsigned int buf_type,
 	}
 
 	v4l2_m2m_buf_done(vbuf, state);
+
+	/* Only now can the application dequeue the last buffer */
+	if (last)
+		v4l2_event_queue_fh(&inst->fh, &eos);
 }
 
 static void vdec_event_change(struct venus_inst *inst,
