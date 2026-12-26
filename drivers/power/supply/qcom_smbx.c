@@ -725,14 +725,22 @@ static int smb_update_charging(struct smb_chip *chip)
 /* The input stays off as long as the user or the last cooling state wants it */
 static int smb_update_input(struct smb_chip *chip)
 {
-	bool off = chip->input_off ||
-		   chip->cooling_state == SMB_COOLING_MAX_STATE;
+	bool changed, off = chip->input_off ||
+			    chip->cooling_state == SMB_COOLING_MAX_STATE;
+	int rc;
 
 	lockdep_assert_held(&chip->fcc_lock);
 
-	return regmap_update_bits(chip->regmap, chip->base + USBIN_CMD_IL,
-				  USBIN_SUSPEND_BIT,
-				  off ? USBIN_SUSPEND_BIT : 0);
+	rc = regmap_update_bits_check(chip->regmap, chip->base + USBIN_CMD_IL,
+				      USBIN_SUSPEND_BIT,
+				      off ? USBIN_SUSPEND_BIT : 0, &changed);
+
+	/* No plug event comes with this, but the input limit may be low by now */
+	if (!rc && changed && !off)
+		schedule_delayed_work(&chip->status_change_work,
+				      msecs_to_jiffies(1500));
+
+	return rc;
 }
 
 static int smb_set_fast_charge_current(struct smb_chip *chip, unsigned int val)
@@ -1117,9 +1125,13 @@ static void smb_status_change_work(struct work_struct *work)
 		return;
 	}
 
-	smb_get_prop_usb_online(chip, &usb_online);
-	if (!usb_online)
+	rc = smb_get_prop_usb_online(chip, &usb_online);
+	if (!usb_online) {
+		/* The next source may promise no more than a USB port gives */
+		if (!rc)
+			smb_set_current_limit(chip, SDP_CURRENT_UA);
 		return;
+	}
 
 	for (count = 0; count < 3; count++) {
 		dev_dbg(chip->dev, "get charger type retry %d\n", count);
