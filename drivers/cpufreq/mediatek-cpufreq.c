@@ -16,6 +16,7 @@
 #include <linux/platform_device.h>
 #include <linux/pm_opp.h>
 #include <linux/regulator/consumer.h>
+#include <linux/soc/mediatek/mt6797-cci.h>
 #include <linux/suspend.h>
 #include <linux/units.h>
 
@@ -70,6 +71,7 @@ struct mtk_cpu_dvfs_info {
 	struct list_head list_head;
 	int intermediate_voltage;
 	bool need_voltage_tracking;
+	bool shared_rails;
 	int vproc_on_boot;
 	int pre_vproc;
 	/* Avoid race condition for regulators between notify and policy */
@@ -97,6 +99,86 @@ static struct mtk_cpu_dvfs_info *mtk_cpu_dvfs_info_lookup(int cpu)
 	}
 
 	return NULL;
+}
+
+/*
+ * The CCI continues to run even when its devfreq module is gone. Keep its
+ * votes with cpufreq, whose lifetime covers every A53 voltage change.
+ * Both regulators are always on. Only devfreq changes the CCI vote after
+ * probe, under its reg_lock.
+ */
+static struct {
+	struct regulator *proc;
+	struct regulator *sram;
+	int voltage;
+	bool ready;
+} mt6797_cci;
+
+/*
+ * Buck A (1.00..1.20 V) and shared SRAM (1.15..1.20 V) stay within the
+ * 300 mV spread in one step. Order writes by our own vote: the aggregate
+ * may include another user's high vote, which can disappear at any time.
+ * Leave a higher SRAM vote in place on error. Round buck A to its 10 mV
+ * selector before adding the vendor 100 mV offset.
+ */
+static int mt6797_shared_voltage(struct regulator *proc, struct regulator *sram,
+				 int *previous, int uv)
+{
+	int vsram, ret;
+
+	if (uv <= 0 || uv > 1200000)
+		return -EINVAL;
+
+	vsram = min(roundup(uv, 10000) + 100000, 1200000);
+	if (!*previous || uv > *previous) {
+		ret = regulator_set_voltage(sram, *previous ? vsram : 1200000, 1200000);
+		if (ret)
+			goto out;
+	}
+
+	ret = regulator_set_voltage(proc, uv, 1200000);
+	if (!ret && (!*previous || uv < *previous))
+		ret = regulator_set_voltage(sram, vsram, 1200000);
+out:
+	*previous = ret ? 0 : uv;
+	return ret;
+}
+
+int mt6797_cci_set_voltage(int uv)
+{
+	/* Pairs with the publication of all three votes at cpufreq probe. */
+	if (!smp_load_acquire(&mt6797_cci.ready))
+		return -EPROBE_DEFER;
+
+	return mt6797_shared_voltage(mt6797_cci.proc, mt6797_cci.sram,
+				     &mt6797_cci.voltage, uv);
+}
+EXPORT_SYMBOL_GPL(mt6797_cci_set_voltage);
+
+static int mt6797_cci_hold_boot(struct device *dev)
+{
+	struct device_node *np __free(device_node) =
+		of_find_compatible_node(NULL, NULL, "mediatek,mt6797-cci");
+	int uv;
+
+	if (!np)
+		return -ENODEV;
+
+	mt6797_cci.proc = devm_of_regulator_get_optional(dev, np, "proc");
+	if (IS_ERR(mt6797_cci.proc))
+		return PTR_ERR(mt6797_cci.proc);
+	mt6797_cci.sram = devm_of_regulator_get_optional(dev, np, "sram");
+	if (IS_ERR(mt6797_cci.sram))
+		return PTR_ERR(mt6797_cci.sram);
+
+	uv = regulator_get_voltage(mt6797_cci.proc);
+	if (uv < 0)
+		return uv;
+
+	/* Cover the boot L and CCI clocks through both policy probes. */
+	mt6797_cci.voltage = 0;
+	return mt6797_shared_voltage(mt6797_cci.proc, mt6797_cci.sram,
+				     &mt6797_cci.voltage, max(uv, 1040000));
 }
 
 static int mtk_cpufreq_voltage_tracking(struct mtk_cpu_dvfs_info *info,
@@ -187,6 +269,10 @@ static int mtk_cpufreq_set_voltage(struct mtk_cpu_dvfs_info *info, int vproc)
 {
 	const struct mtk_cpufreq_platform_data *soc_data = info->soc_data;
 	int ret;
+
+	if (info->shared_rails)
+		return mt6797_shared_voltage(info->proc_reg, info->sram_reg,
+					     &info->pre_vproc, vproc);
 
 	if (info->need_voltage_tracking)
 		ret = mtk_cpufreq_voltage_tracking(info, vproc);
@@ -908,12 +994,19 @@ static int mtk_cpufreq_probe(struct platform_device *pdev)
 {
 	const struct mtk_cpufreq_platform_data *data;
 	struct mtk_cpu_dvfs_info *info, *tmp;
-	int cpu, ret;
+	bool gemini = of_machine_is_compatible("planet,gemini-pda");
+	int cpu, ret, shared = 0;
 
 	data = dev_get_platdata(&pdev->dev);
 	if (!data)
 		return dev_err_probe(&pdev->dev, -ENODEV,
 				     "failed to get mtk cpufreq platform data\n");
+
+	if (gemini) {
+		ret = mt6797_cci_hold_boot(&pdev->dev);
+		if (ret)
+			return dev_err_probe(&pdev->dev, ret, "cannot hold CCI voltage\n");
+	}
 
 	for_each_present_cpu(cpu) {
 		struct device *cpu_dev;
@@ -963,6 +1056,20 @@ static int mtk_cpufreq_probe(struct platform_device *pdev)
 			goto release_dvfs_info_list;
 
 		list_add(&info->list_head, &dvfs_info_list);
+
+		if (gemini && regulator_is_equal(info->proc_reg, mt6797_cci.proc)) {
+			if (!info->sram_reg ||
+			    !regulator_is_equal(info->sram_reg, mt6797_cci.sram)) {
+				ret = -EINVAL;
+				goto release_dvfs_info_list;
+			}
+			info->shared_rails = true;
+			/* A cluster can start offline or fail policy creation. */
+			ret = mtk_cpufreq_set_voltage(info, mt6797_cci.voltage);
+			if (ret)
+				goto release_dvfs_info_list;
+			shared++;
+		}
 	}
 
 	if (data->firmware_pll) {
@@ -975,6 +1082,15 @@ static int mtk_cpufreq_probe(struct platform_device *pdev)
 	if (ret) {
 		dev_err_probe(&pdev->dev, ret, "failed to register mtk cpufreq driver\n");
 		goto release_dvfs_info_list;
+	}
+
+	/* Do not let the CCI vote drop while either A53 vote is missing. */
+	if (gemini) {
+		__module_get(THIS_MODULE);
+		if (shared == 2) {
+			/* Publish the boot votes to mt6797_cci_set_voltage(). */
+			smp_store_release(&mt6797_cci.ready, true);
+		}
 	}
 
 	return 0;
@@ -1100,6 +1216,9 @@ static int __init mtk_cpufreq_driver_init(void)
 		pr_debug("Machine is not compatible with mtk-cpufreq\n");
 		return -ENODEV;
 	}
+
+	if (of_machine_is_compatible("planet,gemini-pda"))
+		mtk_cpufreq_platdrv.driver.suppress_bind_attrs = true;
 
 	err = platform_driver_register(&mtk_cpufreq_platdrv);
 	if (err)

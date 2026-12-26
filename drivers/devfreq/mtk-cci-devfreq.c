@@ -12,6 +12,7 @@
 #include <linux/platform_device.h>
 #include <linux/pm_opp.h>
 #include <linux/regulator/consumer.h>
+#include <linux/soc/mediatek/mt6797-cci.h>
 
 struct mtk_ccifreq_platform_data {
 	int min_volt_shift;
@@ -36,6 +37,7 @@ struct mtk_ccifreq_drv {
 	const struct mtk_ccifreq_platform_data *soc_data;
 	int vtrack_max;
 	int opp_token;
+	bool shared_rails;
 };
 
 /*
@@ -76,6 +78,9 @@ static int mtk_ccifreq_set_voltage(struct mtk_ccifreq_drv *drv, int new_voltage)
 	struct device *dev = drv->dev;
 	int pre_voltage, pre_vsram, new_vsram, vsram, voltage, ret;
 	int retry_max = drv->vtrack_max;
+
+	if (drv->shared_rails)
+		return mt6797_cci_set_voltage(new_voltage);
 
 	if (!drv->sram_reg) {
 		ret = regulator_set_voltage(drv->proc_reg, new_voltage,
@@ -192,6 +197,10 @@ static int mtk_ccifreq_target(struct device *dev, unsigned long *freq,
 
 	inter_voltage = drv->inter_voltage;
 	cci_pll = clk_get_parent(drv->cci_clk);
+	if (drv->shared_rails && (!cci_pll || clk_is_match(cci_pll, drv->inter_clk))) {
+		ret = -EIO;
+		goto out_unlock;
+	}
 
 	opp_rate = *freq;
 	opp = devfreq_recommended_opp(dev, &opp_rate, 1);
@@ -258,7 +267,19 @@ static int mtk_ccifreq_target(struct device *dev, unsigned long *freq,
 	ret = clk_set_parent(drv->cci_clk, cci_pll);
 	if (ret) {
 		dev_err(dev, "failed to re-parent cci clock\n");
-		mtk_ccifreq_set_voltage(drv, inter_voltage);
+		if (drv->shared_rails)
+			drv->pre_freq = 0;
+		else
+			mtk_ccifreq_set_voltage(drv, inter_voltage);
+		goto out_unlock;
+	}
+
+	/* All MT6797 CCI rates are exact multiples of 13 MHz. */
+	if (drv->shared_rails && clk_get_rate(drv->cci_clk) != *freq) {
+		/* Keep the vote covering both rates until a verified switch. */
+		drv->pre_freq = 0;
+		ret = -EIO;
+		dev_err(dev, "CCI rate change did not take effect\n");
 		goto out_unlock;
 	}
 
@@ -328,6 +349,8 @@ static int mtk_ccifreq_probe(struct platform_device *pdev)
 		return -ENOMEM;
 
 	drv->dev = dev;
+	drv->shared_rails = of_machine_is_compatible("planet,gemini-pda") &&
+			    of_device_is_compatible(dev->of_node, "mediatek,mt6797-cci");
 	drv->soc_data = (const struct mtk_ccifreq_platform_data *)
 				of_device_get_match_data(&pdev->dev);
 	mutex_init(&drv->reg_lock);
@@ -421,8 +444,8 @@ static int mtk_ccifreq_probe(struct platform_device *pdev)
 	dev_pm_opp_put(opp);
 	ret = mtk_ccifreq_set_voltage(drv, opp_volt);
 	if (ret) {
-		dev_err(dev, "failed to scale to highest voltage %lu in proc_reg\n",
-			opp_volt);
+		dev_err_probe(dev, ret, "failed to scale to highest voltage %lu in proc_reg\n",
+			      opp_volt);
 		goto out_remove_opp_table;
 	}
 
@@ -447,6 +470,7 @@ static int mtk_ccifreq_probe(struct platform_device *pdev)
 	ret = dev_pm_opp_register_notifier(dev, &drv->opp_nb);
 	if (ret) {
 		dev_err(dev, "failed to register opp notifier: %d\n", ret);
+		devm_devfreq_remove_device(dev, drv->devfreq);
 		goto out_remove_opp_table;
 	}
 	return 0;
@@ -477,6 +501,8 @@ static void mtk_ccifreq_remove(struct platform_device *pdev)
 
 	drv = platform_get_drvdata(pdev);
 
+	/* Drain passive cpufreq callbacks before dropping the OPP table. */
+	devm_devfreq_remove_device(dev, drv->devfreq);
 	dev_pm_opp_unregister_notifier(dev, &drv->opp_nb);
 	dev_pm_opp_of_remove_table(dev);
 	dev_pm_opp_clear_config(drv->opp_token);
