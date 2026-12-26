@@ -18,6 +18,9 @@ struct vdec_test {
 	unsigned int frames;
 	unsigned int eos;
 	int eos_err;
+	struct video_device vdev;
+	struct v4l2_prio_state prio;
+	int events_at_done;
 };
 
 static struct vdec_test *to_vdec_test(struct venus_inst *inst)
@@ -96,6 +99,11 @@ static int vdec_test_init(struct kunit *test)
 	init_completion(&inst->done);
 	inst->eos_va = t;
 	inst->eos_da = 0xe05000;
+
+	t->vdev.prio = &t->prio;
+	v4l2_prio_init(&t->prio);
+	spin_lock_init(&t->vdev.fh_lock);
+	INIT_LIST_HEAD(&t->vdev.fh_list);
 
 	vdec_test_queue(&t->m2m, &t->m2m.cap_q_ctx,
 			V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE, &t->cap.vbuf.vb);
@@ -193,11 +201,55 @@ static void vdec_test_release_no_power(struct kunit *test)
 	pm_runtime_put_noidle(dev);
 }
 
+/* vb2 is about to complete the buffer */
+static void vdec_test_finish(void *buf_priv)
+{
+	struct vdec_test *t = buf_priv;
+
+	t->events_at_done = v4l2_event_pending(&t->inst.fh);
+}
+
+static const struct vb2_mem_ops vdec_test_mem_ops = {
+	.finish = vdec_test_finish,
+};
+
+/* Who sees the end of the stream must find the last buffer */
+static void vdec_test_eos_after_last_buffer(struct kunit *test)
+{
+	static const struct v4l2_event_subscription eos = {
+		.type = V4L2_EVENT_EOS,
+	};
+	struct vdec_test *t = test->priv;
+	struct venus_inst *inst = &t->inst;
+	struct vb2_buffer *vb = &t->cap.vbuf.vb.vb2_buf;
+	struct device *dev = kunit_device_register(test, "venus-dec-test");
+
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, dev);
+	t->core.dev_dec = dev;
+	t->m2m.cap_q_ctx.q.mem_ops = &vdec_test_mem_ops;
+	vb->num_planes = 1;
+	vb->planes[0].mem_priv = t;
+	vb->synced = 1;
+	t->events_at_done = -1;
+	inst->codec_state = VENUS_DEC_STATE_DRAIN;
+	v4l2_fh_init(&inst->fh, &t->vdev);
+	KUNIT_ASSERT_EQ(test, v4l2_event_subscribe(&inst->fh, &eos, 1, NULL), 0);
+
+	vdec_buf_done(inst, HFI_BUFFER_OUTPUT, 0, 0, 0, V4L2_BUF_FLAG_LAST, 0, 0);
+	KUNIT_EXPECT_EQ(test, t->events_at_done, 0);
+	KUNIT_EXPECT_EQ(test, vb->state, VB2_BUF_STATE_DONE);
+	KUNIT_EXPECT_EQ(test, v4l2_event_pending(&inst->fh), 1);
+	KUNIT_EXPECT_EQ(test, inst->codec_state, VENUS_DEC_STATE_STOPPED);
+
+	v4l2_fh_exit(&inst->fh);
+}
+
 static struct kunit_case vdec_test_cases[] = {
 	KUNIT_CASE(vdec_test_stop_capture_in_drain),
 	KUNIT_CASE(vdec_test_stop_capture_after_drain),
 	KUNIT_CASE(vdec_test_held_eos),
 	KUNIT_CASE(vdec_test_release_no_power),
+	KUNIT_CASE(vdec_test_eos_after_last_buffer),
 	{}
 };
 
