@@ -66,6 +66,7 @@ struct rt5514_dsp {
 	unsigned int buf_base, buf_limit, buf_rp;
 	size_t buf_size, get_size, dma_offset;
 	bool streaming;
+	bool sleeping;
 	int irq;
 };
 
@@ -125,6 +126,10 @@ static void rt5514_spi_copy_work(struct work_struct *work)
 		dev_err(rt5514_dsp->dev, "No pcm substream\n");
 		return;
 	}
+
+	/* hw_params() was called again after the last hotword */
+	if (!rt5514_dsp->streaming)
+		return;
 
 	runtime = rt5514_dsp->substream->runtime;
 	period_bytes = snd_pcm_lib_period_bytes(rt5514_dsp->substream);
@@ -208,6 +213,7 @@ static void rt5514_schedule_copy(struct rt5514_dsp *rt5514_dsp)
 
 	/* 0 is no address in the buffer but a failed read */
 	if (!rt5514_dsp->buf_base ||
+	    rt5514_dsp->buf_base >= rt5514_dsp->buf_limit ||
 	    rt5514_dsp->buf_rp < rt5514_dsp->buf_base ||
 	    rt5514_dsp->buf_rp > rt5514_dsp->buf_limit)
 		return;
@@ -248,6 +254,12 @@ static irqreturn_t rt5514_spi_irq(int irq, void *data)
 
 	/* Do not fall asleep over the hotword. The wake-up is armed late. */
 	pm_wakeup_hard_event(rt5514_dsp->dev);
+
+	guard(mutex)(&rt5514_dsp->dma_lock);
+
+	/* rt5514_resume() looks at the flag, too */
+	if (rt5514_dsp->sleeping)
+		return IRQ_HANDLED;
 
 	/* Without a reader leave the flag set, hw_params() looks at it. */
 	if (!rt5514_dsp->data->flag ||
@@ -545,8 +557,12 @@ static int rt5514_suspend(struct device *dev)
 	struct rt5514_dsp *rt5514_dsp = dev_get_drvdata(dev);
 	int irq = to_spi_device(dev)->irq;
 
-	if (rt5514_dsp)
+	if (rt5514_dsp) {
+		scoped_guard(mutex, &rt5514_dsp->dma_lock)
+			rt5514_dsp->sleeping = true;
+
 		cancel_delayed_work_sync(&rt5514_dsp->copy_work);
+	}
 
 	if (device_may_wakeup(dev))
 		enable_irq_wake(irq);
@@ -562,7 +578,13 @@ static int rt5514_resume(struct device *dev)
 	if (device_may_wakeup(dev))
 		disable_irq_wake(irq);
 
-	if (rt5514_dsp && rt5514_dsp->substream) {
+	if (!rt5514_dsp)
+		return 0;
+
+	guard(mutex)(&rt5514_dsp->dma_lock);
+	rt5514_dsp->sleeping = false;
+
+	if (rt5514_dsp->substream) {
 		if (rt5514_spi_triggered(rt5514_dsp))
 			rt5514_schedule_copy(rt5514_dsp);
 
