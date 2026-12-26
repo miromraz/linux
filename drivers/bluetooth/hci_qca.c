@@ -1224,6 +1224,7 @@ static int qca_recv_event(struct hci_dev *hdev, struct sk_buff *skb)
 
 	if (test_bit(QCA_DROP_VENDOR_EVENT, &qca->flags)) {
 		struct hci_event_hdr *hdr = (void *)skb->data;
+		struct hci_ev_cmd_complete *cc = (void *)(hdr + 1);
 
 		/* For the WCN3990 the vendor command for a baudrate change
 		 * isn't sent as synchronous HCI command, because the
@@ -1236,14 +1237,18 @@ static int qca_recv_event(struct hci_dev *hdev, struct sk_buff *skb)
 		 */
 
 		/* Newer SoCs answer the baudrate change with a Command Complete
-		 * instead of a vendor event. Drop it too.
+		 * instead of a vendor event. Drop it too, but no other one: the
+		 * Command Complete of the version request can still be on its
+		 * way, and the HCI core waits for it.
 		 */
-		if (hdr->evt == HCI_EV_VENDOR || hdr->evt == HCI_EV_CMD_COMPLETE)
+		if (hdr->evt == HCI_EV_VENDOR ||
+		    (hdr->evt == HCI_EV_CMD_COMPLETE &&
+		     hdr->plen >= sizeof(*cc) &&
+		     le16_to_cpu(cc->opcode) == QCA_SET_BAUDRATE_CMD)) {
 			complete(&qca->drop_ev_comp);
-
-		kfree_skb(skb);
-
-		return 0;
+			kfree_skb(skb);
+			return 0;
+		}
 	}
 	/* We receive chip memory dump as an event packet, With a dedicated
 	 * handler followed by a hardware error event. When this event is
