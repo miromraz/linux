@@ -100,11 +100,44 @@ static void vfe_clock_test_camnoc_max(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, vfe_camnoc_max(&camss), 0UL);
 }
 
+/* Which IFE step do the modes of imx363 get? Measured on the phone. */
+static void vfe_clock_test_link(struct kunit *test)
+{
+	static const struct {
+		s64 link_freq;
+		u32 width;
+		u64 step;
+	} modes[] = {
+		{ 669000000, 4032, 510000000 },	/* full size */
+		{ 669000000, 2016, 510000000 },	/* binned */
+		{ 918000000, 2016, 637000000 },	/* 240 fps */
+		{ 993000000, 4032, 760000000 },	/* 4032x2272 in 16 ms, overflows at 637 */
+	};
+	static const u64 steps[] = { 380000000, 510000000, 637000000, 760000000 };
+	unsigned int i, j;
+
+	for (i = 0; i < ARRAY_SIZE(modes); i++) {
+		u64 rate = vfe_link_clock(modes[i].link_freq, 4, 10, modes[i].width);
+
+		camss_add_clock_margin(&rate);
+		for (j = 0; j < ARRAY_SIZE(steps) - 1; j++)
+			if (rate < steps[j])
+				break;
+		KUNIT_EXPECT_EQ_MSG(test, steps[j], modes[i].step, "mode %u", i);
+	}
+
+	/* no link frequency, no format, a line that fits: nothing to add */
+	KUNIT_EXPECT_EQ(test, vfe_link_clock(-EINVAL, 4, 10, 4032), 0ULL);
+	KUNIT_EXPECT_EQ(test, vfe_link_clock(669000000, 4, 0, 4032), 0ULL);
+	KUNIT_EXPECT_EQ(test, vfe_link_clock(669000000, 4, 10, 400), 0ULL);
+}
+
 static struct kunit_case vfe_clock_test_cases[] = {
 	KUNIT_CASE(vfe_clock_test_front_pix),
 	KUNIT_CASE(vfe_clock_test_rear_pix),
 	KUNIT_CASE(vfe_clock_test_source_is_scoped_to_pix),
 	KUNIT_CASE(vfe_clock_test_camnoc_max),
+	KUNIT_CASE(vfe_clock_test_link),
 	{}
 };
 

@@ -1079,14 +1079,68 @@ static bool vfe_check_clock_levels(struct camss_clock *clock)
 }
 
 /*
+ * Pixels that the PIX line may fall behind the CSID within one line. The stock
+ * driver of the Pixel 4a asks 480.66 MHz for one IFE when the sensor sends
+ * lines of 4032 pixels over a link that carries 535.2 million a second: 411.
+ */
+#define VFE_PIX_MAX_LAG		400
+
+/*
+ * vfe_link_clock - Clock needed to keep up with the link within a line
+ * @link_freq: link frequency
+ * @lanes: number of D-PHY lanes
+ * @bpp: bits per pixel on the link
+ * @width: pixels per line
+ *
+ * The CSID hands a line over as fast as the link brings it. A sensor that
+ * sends its lines in short bursts needs more than its average pixel rate:
+ * 4032 pixels at 993 MHz overflow at 637 MHz and pass at 760 MHz.
+ */
+static u64 vfe_link_clock(s64 link_freq, unsigned int lanes, unsigned int bpp,
+			  u32 width)
+{
+	u64 burst;
+
+	if (link_freq <= 0 || !bpp || width <= VFE_PIX_MAX_LAG)
+		return 0;
+
+	burst = div_u64(2 * link_freq * lanes, bpp);
+
+	return div_u64(burst * (width - VFE_PIX_MAX_LAG), width);
+}
+
+/* The bits per pixel are those of the CSID, the PIX formats name only its output. */
+static u64 vfe_line_link_clock(struct vfe_line *line)
+{
+	struct media_pad *pad = media_pad_remote_pad_first(&line->pads[MSM_VFE_PAD_SINK]);
+	const struct csid_formats *formats;
+	struct csid_device *csid;
+	u32 bpp;
+
+	if (!pad || !is_media_entity_v4l2_subdev(pad->entity))
+		return 0;
+
+	csid = v4l2_get_subdevdata(media_entity_to_v4l2_subdev(pad->entity));
+	formats = csid->res->formats;
+	bpp = csid_get_fmt_entry(formats->formats, formats->nformats,
+				 csid->fmt[MSM_CSID_PAD_SINK].code)->bpp;
+
+	return vfe_link_clock(camss_get_link_freq(&line->subdev.entity, bpp,
+						  csid->phy.lane_cnt),
+			      csid->phy.lane_cnt, bpp,
+			      line->fmt[MSM_VFE_PAD_SINK].width);
+}
+
+/*
  * vfe_pix_clock - Clock needed by the Titan 170 PIX line
  * @line: VFE PIX line
  * @pixel_clock: sensor V4L2_CID_PIXEL_RATE
  *
  * The pipeline takes one pixel per clock. Only the active part of each line
  * has to keep up with the sensor, so scale the VT pixel rate by the active
- * share of the line length when the sensor reports its horizontal blanking.
- * Without HBLANK fall back to the full pixel rate.
+ * share of the line length when the sensor reports its horizontal blanking,
+ * and keep up with the link within the line. Without HBLANK fall back to the
+ * full pixel rate.
  */
 static u64 vfe_pix_clock(struct vfe_line *line, u64 pixel_clock)
 {
@@ -1109,7 +1163,8 @@ static u64 vfe_pix_clock(struct vfe_line *line, u64 pixel_clock)
 	if (hblank <= 0)
 		return pixel_clock;
 
-	return div_u64(pixel_clock * width, width + hblank);
+	return max(div_u64(pixel_clock * width, width + hblank),
+		   vfe_line_link_clock(line));
 }
 
 /*
