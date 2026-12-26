@@ -290,7 +290,9 @@ properties:
       parallel once the Type-C connection state machine reaches the "potential
       connect as sink" state. In TCPCs where this causes delays to respond to
       the incoming PD messages, sink-bc12-completion-time-ms is used to delay
-      PD negotiation till BC1.2 detection completes.
+      PD negotiation till BC1.2 detection completes. The USB data role is given
+      out after the same time, because the pull-up of a USB device controller
+      on D+ would disturb the detection.
     default: 0
 
   pd-revision:
