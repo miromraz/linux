@@ -196,6 +196,7 @@ struct mt6797_spm_prog {
 	u8 replace;
 	bool wdt;
 	bool check_wake_src;
+	struct spm_sleep *guard;	/* TOPRGU counter to pause during a long sleep */
 };
 
 struct mt6797_spm_wake {

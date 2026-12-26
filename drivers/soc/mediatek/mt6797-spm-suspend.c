@@ -140,6 +140,11 @@
 #define  WDT_REQ_SPM			BIT(1)
 /* The TOPRGU maximum; WDT_LENGTH counts 1/64 s in bits [15:5]. */
 #define MT6797_SPM_GUARD_SEC		31
+#define SPM_SHORT_SLEEP_SEC		(MT6797_SPM_GUARD_SEC - 6)
+/* Vendor _spm_get_wake_period(), spm_v2/mt_spm_internal.c:1472. */
+#define SPM_MAX_SLEEP_SEC		(36 * 3600)
+
+static_assert(SPM_MAX_SLEEP_SEC * 32768U <= PCM_TIMER_MAX);
 
 /* MT6351 registers, mt-plat/mt6797/include/mach/upmu_hw.h */
 #define MT6351_STRUP_CON4		0x008
@@ -396,7 +401,8 @@ MODULE_PARM_DESC(suspend_mem,
 
 static unsigned int suspend_timer = 20;
 module_param(suspend_timer, uint, 0644);
-MODULE_PARM_DESC(suspend_timer, "PCM timer wake-up in seconds, 1-25 (default 20)");
+MODULE_PARM_DESC(suspend_timer,
+		 "PCM wake time in seconds, 1-129600 (up to 25 with CPU on, default 20)");
 
 static bool cpu_pdn;
 module_param(cpu_pdn, bool, 0644);
@@ -415,7 +421,7 @@ MODULE_PARM_DESC(pcm_flags, "SPM_SW_FLAG override, 0 = default (plain WFI, no VC
 static unsigned int pcm_wdt;
 module_param(pcm_wdt, uint, 0644);
 MODULE_PARM_DESC(pcm_wdt,
-		 "When the program has not returned 2 s after its timer: 1 = reset by the PCM watchdog, which latches the program state in PCM_WDT_LATCH_*, 2 = wake up; 3 = reset 5 s into any sleep, to test the reset (for debugging, default 0 = the guard resets)");
+		 "When the program has not returned 2 s after its timer: 1 = reset by the PCM watchdog, which latches the program state in PCM_WDT_LATCH_*, 2 = wake up; 3 = reset 5 s into any sleep, to test the reset (for debugging, default 0 = 30 s PCM reset margin)");
 
 static unsigned int suspend_test;
 module_param(suspend_test, uint, 0644);
@@ -521,6 +527,31 @@ static int spm_guard_arm(struct spm_sleep *sl)
 static void spm_guard_kick(struct spm_sleep *sl)
 {
 	writel(WDT_RST_RELOAD, sl->wdt + WDT_RST);
+}
+
+/*
+ * Stock disables the AP counter but leaves the PCM reset request enabled
+ * across sleep (mt_spm_sleep.c:868 and mtk_wd_suspend()). Its 31 s limit
+ * does not apply to the PCM watchdog. Never overwrite the saved mode here.
+ */
+static int spm_guard_count(struct spm_sleep *sl, bool enable)
+{
+	u32 mode = readl(sl->wdt + WDT_MODE);
+
+	if (enable) {
+		spm_guard_kick(sl);
+		mode |= WDT_MODE_EN;
+	} else {
+		mode &= ~WDT_MODE_EN;
+	}
+	writel(mode | WDT_MODE_KEY, sl->wdt + WDT_MODE);
+	if (!!(readl(sl->wdt + WDT_MODE) & WDT_MODE_EN) == enable &&
+	    (readl(sl->wdt + WDT_REQ_MODE) & WDT_REQ_SPM) &&
+	    !(readl(sl->wdt + WDT_REQ_IRQ_EN) & WDT_REQ_SPM))
+		return 0;
+
+	dev_err(sl->spm->dev, "TOPRGU counter or PCM reset route not as requested\n");
+	return -EIO;
 }
 
 static void spm_guard_disarm(struct spm_sleep *sl)
@@ -920,6 +951,22 @@ int mt6797_spm_kick(struct mt6797_spm *spm, const struct mt6797_spm_prog *prog,
 	regmap_set_bits(map, SPM_CLK_CON, SPM_LOCK_INFRA_DCM);
 
 	/*
+	 * The PCM timer and reset watchdog have both been read back.
+	 * Before the AP counter stops, check that the wake sources,
+	 * including the timer, are actually enabled.
+	 */
+	if (prog->guard) {
+		ret = regmap_read(map, SPM_WAKEUP_EVENT_MASK, &val);
+		if (ret || (val & prog->wake_src)) {
+			mt6797_spm_collect(spm, w);
+			return ret ?: -EIO;
+		}
+		ret = spm_guard_count(prog->guard, false);
+		if (ret)
+			goto abort;
+	}
+
+	/*
 	 * The earlier check could only see sources enabled by the last
 	 * program. Check again with the suspend mask in effect.
 	 */
@@ -929,7 +976,8 @@ int mt6797_spm_kick(struct mt6797_spm *spm, const struct mt6797_spm_prog *prog,
 			if (!ret)
 				dev_info(spm->dev, "wake event pending before PCM start: %#x\n",
 					 val & prog->wake_src);
-			return mt6797_spm_collect(spm, w) ?: ret ?: -EBUSY;
+			ret = ret ?: -EBUSY;
+			goto abort;
 		}
 	}
 	regmap_write(map, SPM_PCM_PWR_IO_EN, PCM_PWRIO_EN_R0 | PCM_PWRIO_EN_R7);
@@ -940,6 +988,11 @@ int mt6797_spm_kick(struct mt6797_spm *spm, const struct mt6797_spm_prog *prog,
 	regmap_write(map, SPM_PCM_CON0, SPM_REGWR_CFG_KEY | val | PCM_CK_EN);
 
 	return 0;
+
+abort:
+	if (prog->guard && spm_guard_count(prog->guard, true))
+		ret = -EIO;
+	return mt6797_spm_collect(spm, w) ?: ret;
 }
 
 /* Read out why the program ended, and leave the SPM as at boot */
@@ -1024,10 +1077,8 @@ int mt6797_spm_collect(struct mt6797_spm *spm, struct mt6797_spm_wake *w)
  * - No SYS_CIRQ, UART sleep handshake, AFC DAC, BSI or PMIC clock power-down
  *   and no thermal ADC flag: nothing here uses them. The VCORE DVFS program is
  *   stopped and started again by its own driver.
- * - A TOPRGU guard from .prepare to .finish, so the PCM timer is capped
- *   below it. There is one sleep per suspend, and the guard starts anew only
- *   right before and right after it. Not known: whether the guard and the
- *   PCM watchdog count while the program has 26 MHz off.
+ * - A TOPRGU guard around entry and exit. During a long sleep the PCM
+ *   watchdog alone guards the sleep. There is one sleep per suspend.
  */
 static int spm_sleep_once(struct spm_sleep *sl, u32 flags, u32 timer,
 			  struct mt6797_spm_wake *w)
@@ -1035,7 +1086,7 @@ static int spm_sleep_once(struct spm_sleep *sl, u32 flags, u32 timer,
 	struct mt6797_spm *spm = sl->spm;
 	u64 t0;
 	u32 val;
-	int ret;
+	int ret, restart = 0;
 
 	/* __spm_check_md_pdn_power_control(), mt_spm_internal.c:1044-1050 */
 	if (spm_md_conn_off(spm->regmap))
@@ -1051,6 +1102,15 @@ static int spm_sleep_once(struct spm_sleep *sl, u32 flags, u32 timer,
 	 * With a wake-up already pending the program neither powers the CPU off
 	 * nor on again, and the CPU would stay in the firmware for good.
 	 */
+	sl->prog.guard = NULL;
+	if (timer > SPM_SHORT_SLEEP_SEC * 32768U) {
+		/* Do not trade a missing timer wake for a reset or an endless wait. */
+		if (!(sl->prog.wake_src & WAKE_SRC_PCM_TIMER) || pcm_wdt == 2 ||
+		    (flags & (SPM_FLAG_DIS_CPU_PDN | SPM_FLAG_DIS_INFRA_PDN)) !=
+		    SPM_FLAG_DIS_INFRA_PDN)
+			return -EINVAL;
+		sl->prog.guard = sl;
+	}
 	sl->prog.check_wake_src = !(flags & SPM_FLAG_DIS_CPU_PDN);
 	if (sl->prog.check_wake_src &&
 	    (mt6797_spm_read(spm, SPM_WAKEUP_STA) & sl->prog.wake_src))
@@ -1118,13 +1178,15 @@ static int spm_sleep_once(struct spm_sleep *sl, u32 flags, u32 timer,
 	writel(readl(spm->mcucfg + MP2_AXI_CONFIG) & ~(ACINACTM | BIT(0)),
 	       spm->mcucfg + MP2_AXI_CONFIG);
 woken:
+	if (sl->prog.guard)
+		restart = spm_guard_count(sl, true);
 	w->ticks = __arch_counter_get_cntvct() - t0;
 	if (w->wait_ret)
 		dev_err(spm->dev, "the program did not end: irq %#x pc %#x\n",
 			mt6797_spm_read(spm, SPM_IRQ_STA),
 			mt6797_spm_read(spm, SPM_PCM_REG15_DATA));
 
-	ret = mt6797_spm_collect(spm, w);
+	ret = mt6797_spm_collect(spm, w) ?: restart;
 out:
 	regmap_write(spm->regmap, SPM_SRC_REQ, SUSPEND_SRC_REQ);
 
@@ -1134,7 +1196,7 @@ out:
 static int spm_suspend_enter(suspend_state_t state)
 {
 	struct spm_sleep *sl = spm_sleep;
-	u32 timer = clamp_val(suspend_timer, 1, MT6797_SPM_GUARD_SEC - 6) * 32768;
+	u32 seconds = clamp_val(suspend_timer, 1, SPM_MAX_SLEEP_SEC);
 	struct mt6797_spm_wake w;
 	char names[192];
 	int ret;
@@ -1143,14 +1205,18 @@ static int spm_suspend_enter(suspend_state_t state)
 	if (smp_processor_id() >= 4)
 		return -EINVAL;
 
+	/* Keep the short guard and bounded poll for CPU-on trials. */
+	if ((sl->suspend_flags & SPM_FLAG_DIS_CPU_PDN) || suspend_test == 1)
+		seconds = min_t(u32, seconds, SPM_SHORT_SLEEP_SEC);
+
 	/* for debugfs: what is still on when all devices are suspended */
 	mt6797_spm_read_status(sl->spm, sl->spm->sleep_status);
 	sl->spm->slept = true;
 
 	mt6797_spm_gic_mask(sl->spm);
-	/* A full guard period for the sleep, and nothing feeds it meanwhile */
+	/* Start with a full period for PCM setup. */
 	spm_guard_kick(sl);
-	ret = spm_sleep_once(sl, sl->suspend_flags, timer, &w);
+	ret = spm_sleep_once(sl, sl->suspend_flags, seconds * 32768U, &w);
 	mt6797_spm_gic_restore(sl->spm);
 	/* A full guard period for the CPU hotplug and noirq resume phases. */
 	spm_guard_kick(sl);
