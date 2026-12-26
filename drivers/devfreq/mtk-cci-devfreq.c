@@ -313,6 +313,7 @@ static int mtk_ccifreq_opp_notifier(struct notifier_block *nb,
 	struct dev_pm_opp *opp = data;
 	struct mtk_ccifreq_drv *drv;
 	unsigned long freq, volt;
+	int ret, i;
 
 	drv = container_of(nb, struct mtk_ccifreq_drv, opp_nb);
 
@@ -323,7 +324,15 @@ static int mtk_ccifreq_opp_notifier(struct notifier_block *nb,
 		/* current opp item is changed */
 		if (freq == drv->pre_freq) {
 			volt = dev_pm_opp_get_voltage(opp);
-			mtk_ccifreq_set_voltage(drv, volt);
+			/* Nobody repeats a raise that got lost */
+			for (i = 0; i < 3; i++) {
+				ret = mtk_ccifreq_set_voltage(drv, volt);
+				if (!ret)
+					break;
+			}
+			if (ret)
+				dev_err(drv->dev,
+					"failed to scale voltage: %d\n", ret);
 		}
 		mutex_unlock(&drv->reg_lock);
 	}

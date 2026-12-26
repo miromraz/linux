@@ -485,7 +485,7 @@ static int mtk_cpufreq_opp_notifier(struct notifier_block *nb,
 	struct dev_pm_opp *new_opp;
 	struct mtk_cpu_dvfs_info *info;
 	unsigned long freq, volt;
-	int ret = 0;
+	int ret = 0, i;
 
 	info = container_of(nb, struct mtk_cpu_dvfs_info, opp_nb);
 
@@ -495,7 +495,15 @@ static int mtk_cpufreq_opp_notifier(struct notifier_block *nb,
 		mutex_lock(&info->reg_lock);
 		if (info->current_freq == freq) {
 			volt = dev_pm_opp_get_voltage(opp);
-			ret = mtk_cpufreq_set_voltage(info, volt);
+			/*
+			 * The OPP core already has this voltage and will not
+			 * notify again if a transient I2C error loses a raise.
+			 */
+			for (i = 0; i < 3; i++) {
+				ret = mtk_cpufreq_set_voltage(info, volt);
+				if (!ret)
+					break;
+			}
 			if (ret)
 				dev_err(info->cpu_dev,
 					"failed to scale voltage: %d\n", ret);
