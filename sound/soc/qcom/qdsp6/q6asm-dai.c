@@ -291,19 +291,25 @@ static int q6asm_dai_prepare(struct snd_soc_component *component,
 							   runtime->rate,
 							   runtime->channels,
 							   prtd->bits_per_sample);
-
-		/* Queue the buffers */
-		for (i = 0; i < runtime->periods; i++)
-			q6asm_read(prtd->audio_client, prtd->stream_id);
-
 	}
-	if (ret < 0)
-		dev_info(dev, "%s: CMD Format block failed\n", __func__);
-	else
-		prtd->state = Q6ASM_STREAM_RUNNING;
+	if (ret < 0) {
+		dev_err(dev, "%s: CMD Format block failed: %d\n", __func__, ret);
+		goto format_err;
+	}
 
-	return ret;
+	if (substream->stream == SNDRV_PCM_STREAM_CAPTURE) {
+		for (i = 0; i < runtime->periods; i++) {
+			ret = q6asm_read(prtd->audio_client, prtd->stream_id);
+			if (ret < 0)
+				goto format_err;
+		}
+	}
 
+	prtd->state = Q6ASM_STREAM_RUNNING;
+	return 0;
+
+format_err:
+	q6routing_stream_close(soc_prtd->dai_link->id, substream->stream);
 routing_err:
 	q6asm_cmd(prtd->audio_client, prtd->stream_id,  CMD_CLOSE);
 open_err:
