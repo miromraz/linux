@@ -156,6 +156,7 @@ static void ipe_main_sizes(struct kunit *test)
 	const u32 dimensions[][2] = {
 		{ 1920, 1080 }, { 2016, 1136 }, { 2016, 1512 }, { 3264, 2448 }, { 4032, 3024 },
 		{ 1280, 960 }, { 1440, 1080 }, { 4624, 3468 }, { 3840, 2160 }, { 4032, 2272 },
+		{ 2400, 1352 },
 	};
 	unsigned int i;
 
@@ -394,7 +395,7 @@ static void ipe_ccm_striping_unchanged(struct kunit *test)
 	static const u32 dimensions[][2] = {
 		{ 128, 96 }, { 1920, 1080 }, { 2016, 1136 }, { 2016, 1512 },
 		{ 3264, 2448 }, { 4032, 3024 }, { 1280, 960 }, { 1440, 1080 }, { 4624, 3468 },
-		{ 3840, 2160 }, { 4032, 2272 },
+		{ 3840, 2160 }, { 4032, 2272 }, { 2400, 1352 },
 	};
 	struct ipe_test_frame *frame;
 	void *baseline;

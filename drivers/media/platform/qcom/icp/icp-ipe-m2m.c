@@ -56,14 +56,14 @@ static const struct {
 /* The stripe generator has profiles for these geometries only. */
 static const struct v4l2_frmsize_discrete icp_m2m_sizes[] = {
 	{ 128, 96 }, { 1280, 960 }, { 1440, 1080 }, { 1920, 1080 }, { 2016, 1136 },
-	{ 2016, 1512 }, { 3264, 2448 }, { 3840, 2160 }, { 4032, 2272 }, { 4032, 3024 },
-	{ 4624, 3468 },
+	{ 2016, 1512 }, { 2400, 1352 }, { 3264, 2448 }, { 3840, 2160 }, { 4032, 2272 },
+	{ 4032, 3024 }, { 4624, 3468 },
 };
 
 /* The VFE halves only even DS4 and DS16 images. */
 static const struct v4l2_frmsize_discrete icp_m2m_video_sizes[] = {
 	{ 1280, 960 }, { 1440, 1080 }, { 1920, 1080 }, { 1920, 1440 },
-	{ 2016, 1136 }, { 2016, 1512 }, { 3840, 2160 }, { 4032, 2272 },
+	{ 2016, 1136 }, { 2016, 1512 }, { 2400, 1352 }, { 3840, 2160 }, { 4032, 2272 },
 };
 
 struct icp_ipe_m2m {

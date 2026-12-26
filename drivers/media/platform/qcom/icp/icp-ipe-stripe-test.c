@@ -32,6 +32,8 @@ static const struct ipe_native_geometry ipe_native[] = {
 	{ 1280, 960, 11776, 4808, 193568, 1251840, 4, 7, 52 },
 	{ 1440, 1080, 12408, 5436, 205632, 1589760, 5, 7, 41 },
 	{ 4624, 3468, 22520, 11716, 398656, 16424448, 15, 10, 32 },
+	/* Computed too; shift and scale are those of the stock template. */
+	{ 2400, 1352, 14936, 7320, 253888, 3320512, 8, 8, 35 },
 };
 
 static void ipe_stripe_native_sizes(struct kunit *test)
