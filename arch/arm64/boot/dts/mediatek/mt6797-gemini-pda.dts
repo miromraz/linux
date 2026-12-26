@@ -1261,18 +1261,15 @@
 			 * L-bin part needs 1.09 V for the CCI, which on that bin is
 			 * held by the pinned 1.09 V L-bin cluster OPPs rather than
 			 * by CCI devfreq. The
-			 * ramp delay is set so the regulator core waits at least
-			 * the vendor's 25 us settle (MIN_PMIC_SETTLE_TIME) across
-			 * a 50 mV step (50000 uV / 25 us = 2000 uV/us); that is a
-			 * floor, the core scales the wait with the step size;
-			 * regulator-settling-time-up-us is not used
-			 * because the core ignores it once a ramp delay is set.
+			 * vendor waits at least 25 us per change. Use 140 us,
+			 * the former ramp budget for a full 275 mV step, so
+			 * that even a single 10 mV step gets enough time.
 			 */
 			da9214_bucka: BUCKA {
 				regulator-name = "vproc-little";
 				regulator-min-microvolt = <1040000>;
 				regulator-max-microvolt = <1200000>;
-				regulator-ramp-delay = <2000>;
+				regulator-settling-time-us = <140>;
 				regulator-allowed-modes = <DA9211_BUCK_MODE_SYNC
 							   DA9211_BUCK_MODE_AUTO>;
 				regulator-always-on;
@@ -1294,14 +1291,14 @@
 			 * here.) The minimum is the bootloader value (1.00 V, the
 			 * floor the cluster boots at); the maximum is the vendor
 			 * Vproc ceiling, 1.20 V. Above 1.09 V the cluster's SRAM
-			 * LDO (cpu_big_sram) is raised with it. The ramp delay matches the
+			 * LDO (cpu_big_sram) is raised with it. The settling time matches the
 			 * DA9214 buck A rail.
 			 */
 			da9214_buckb: BUCKB {
 				regulator-name = "vproc-big";
 				regulator-min-microvolt = <1000000>;
 				regulator-max-microvolt = <1200000>;
-				regulator-ramp-delay = <2000>;
+				regulator-settling-time-us = <140>;
 				regulator-allowed-modes = <DA9211_BUCK_MODE_SYNC
 							   DA9211_BUCK_MODE_AUTO>;
 				regulator-boot-on;

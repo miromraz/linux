@@ -108,7 +108,27 @@ static int mt6797_cpu_sram_get_voltage_sel(struct regulator_dev *rdev)
 	return code - MT6797_CPULDO_MIN_SEL;
 }
 
+/*
+ * Vendor mt_cpufreq.c, _calc_pmic_settle_time(): wait at least 25 us
+ * after changing either supply. Vproc can have settled already, or
+ * another consumer might be holding it constant.
+ */
+static int mt6797_sram_settle_time(struct regulator_dev *rdev, int old_uv, int new_uv)
+{
+	int slew;
+
+	if (old_uv < 0)
+		slew = (MT6797_CPULDO_N_VOLTAGES - 1) * MT6797_CPULDO_STEP_UV / 3125;
+	else if (new_uv > old_uv)
+		slew = DIV_ROUND_UP(new_uv - old_uv, 12500);
+	else
+		slew = (old_uv - new_uv) / 3125;
+
+	return max(25, slew + 5);
+}
+
 static const struct regulator_ops mt6797_cpu_sram_ops = {
+	.set_voltage_time	= mt6797_sram_settle_time,
 	.list_voltage		= regulator_list_voltage_linear,
 	.map_voltage		= regulator_map_voltage_linear,
 	.set_voltage_sel	= mt6797_cpu_sram_set_voltage_sel,
@@ -126,12 +146,6 @@ static const struct regulator_desc mt6797_cpu_sram_desc = {
 	.n_voltages	= MT6797_CPULDO_N_VOLTAGES,
 	.min_uV		= MT6797_CPULDO_MIN_UV,
 	.uV_step	= MT6797_CPULDO_STEP_UV,
-	/*
-	 * Vendor up-slew: PMIC_VOLT_UP_SETTLE_TIME ~= 1 us per 12.5 mV; the
-	 * regulator core then blocks for the settle after a raise, before the
-	 * consumer (cpufreq/cci) raises Vproc.
-	 */
-	.ramp_delay	= 12500,
 	.enable_reg	= MT6797_CPULDO_CTRL_0,
 	.enable_mask	= MT6797_CPULDO_EN_MASK,
 	.enable_val	= MT6797_CPULDO_EN_MASK,
@@ -201,6 +215,7 @@ static int mt6797_big_sram_get_voltage_sel(struct regulator_dev *rdev)
 }
 
 static const struct regulator_ops mt6797_big_sram_ops = {
+	.set_voltage_time	= mt6797_sram_settle_time,
 	.list_voltage		= regulator_list_voltage_linear,
 	.map_voltage		= regulator_map_voltage_linear,
 	.set_voltage_sel	= mt6797_big_sram_set_voltage_sel,
@@ -215,7 +230,6 @@ static const struct regulator_desc mt6797_big_sram_desc = {
 	.n_voltages	= MT6797_CPULDO_N_VOLTAGES,
 	.min_uV		= MT6797_CPULDO_MIN_UV,
 	.uV_step	= MT6797_CPULDO_STEP_UV,
-	.ramp_delay	= 12500,
 };
 
 static int mt6797_cpu_sram_probe(struct platform_device *pdev)
