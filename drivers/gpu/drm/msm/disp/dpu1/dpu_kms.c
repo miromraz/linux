@@ -947,7 +947,8 @@ static void dpu_kms_mdp_snapshot(struct msm_disp_state *disp_state, struct msm_k
 
 	cat = dpu_kms->catalog;
 
-	pm_runtime_get_sync(&dpu_kms->pdev->dev);
+	if (pm_runtime_resume_and_get(&dpu_kms->pdev->dev))
+		return;
 
 	/* dump CTL sub-blocks HW regs info */
 	for (i = 0; i < cat->ctl_count; i++)
