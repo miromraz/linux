@@ -1220,6 +1220,7 @@ static const struct venus_resources sm7150_res = {
 	 * userspace selects one.
 	 */
 	.enc_no_vbr = true,
+	.broken_h264_field_stride = true,
 	/*
 	 * The firmware advertises MPEG2 but MPEG2 decode sessions fail on
 	 * "14:VIDEO.IR.1.2" (session errors right after initialization).

@@ -102,6 +102,7 @@ static void event_seq_changed(struct venus_core *core, struct venus_inst *inst,
 
 			pic_struct = (struct hfi_pic_struct *)data_ptr;
 			event.pic_struct = pic_struct->progressive_only;
+			event.has_pic_struct = true;
 			size_read = sizeof(struct hfi_pic_struct);
 			break;
 		case HFI_PROPERTY_PARAM_VDEC_COLOUR_SPACE:
