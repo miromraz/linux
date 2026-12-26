@@ -1353,6 +1353,11 @@ static int tcpm_set_roles(struct tcpm_port *port, bool attached, int state,
 		}
 	}
 
+	/* A USB device on D+ would disturb BC1.2, it has to wait for SNK_STARTUP */
+	if (port->state == SNK_ATTACHED && usb_role == USB_ROLE_DEVICE &&
+	    port->timings.snk_bc12_cmpletion_time)
+		usb_role = USB_ROLE_NONE;
+
 	ret = tcpm_mux_set(port, state, usb_role, orientation);
 	if (ret < 0)
 		return ret;
@@ -5812,6 +5817,12 @@ static void run_state_machine(struct tcpm_port *port)
 				       port->timings.snk_bc12_cmpletion_time);
 		break;
 	case SNK_STARTUP:
+		/* BC1.2 is done with the data lines, a USB device may have them */
+		if (port->prev_state == SNK_ATTACHED &&
+		    port->data_role == TYPEC_DEVICE &&
+		    port->timings.snk_bc12_cmpletion_time)
+			usb_role_switch_set_role(port->role_sw, USB_ROLE_DEVICE);
+
 		opmode =  tcpm_get_pwr_opmode(port->polarity ?
 					      port->cc2 : port->cc1);
 		typec_set_pwr_opmode(port->typec_port, opmode);
