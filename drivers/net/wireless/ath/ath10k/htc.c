@@ -559,6 +559,19 @@ static void ath10k_htc_control_rx_complete(struct ath10k *ar,
 	case ATH10K_HTC_MSG_SEND_SUSPEND_COMPLETE:
 		htc->htc_ops.target_send_suspend_complete(ar);
 		break;
+	case ATH10K_HTC_MSG_NACK_SUSPEND:
+		if (READ_ONCE(ar->wow.entering)) {
+			WRITE_ONCE(ar->wow.nacked, true);
+			complete(&ar->target_suspend);
+		}
+		break;
+	case ATH10K_HTC_MSG_WAKEUP_FROM_SUSPEND_ID:
+		/* An initial wake may arrive before suspend_device_irqs().
+		 * It is not the reply to WMI host wakeup.
+		 */
+		if (READ_ONCE(ar->wow.entering))
+			pm_wakeup_hard_event(ar->dev);
+		break;
 	default:
 		ath10k_warn(ar, "ignoring unsolicited htc ep0 event\n");
 		break;
