@@ -766,15 +766,29 @@ static void svs_unpin_freq(struct svs_bank *svsb);
  */
 static int svs_apply_opp_volts(struct svs_bank *svsb)
 {
+	struct clk *clk;
+	long rate;
 	int ret;
+
+	/* The first clock, as in the opp core */
+	clk = clk_get(svsb->opp_dev, NULL);
+	if (IS_ERR(clk))
+		return PTR_ERR(clk);
 
 	ret = pm_runtime_resume_and_get(svsb->opp_dev);
 	if (ret)
-		return ret;
+		goto put_clk;
 
+	rate = clk_round_rate(clk, svsb->opp_dfreq[svsb->opp_count - 1]);
 	ret = svs_pin_freq(svsb, svsb->opp_dfreq[svsb->opp_count - 1]);
+	/* A successful request alone only says the limit was accepted. */
+	if (!ret && (rate <= 0 || clk_get_rate(clk) != rate))
+		ret = -EAGAIN;
 	svs_unpin_freq(svsb);
 	pm_runtime_put(svsb->opp_dev);
+
+put_clk:
+	clk_put(clk);
 
 	return ret;
 }
