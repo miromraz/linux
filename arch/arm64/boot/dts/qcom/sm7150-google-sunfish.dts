@@ -1848,6 +1848,8 @@
 		try-power-role = "sink";
 		data-role = "dual";
 		self-powered;
+		/* The charger knows a computer 1.4 s after VBUS */
+		sink-bc12-completion-time-ms = <1600>;
 
 		source-pdos = <PDO_FIXED(5000, 900, PDO_FIXED_DUAL_ROLE |
 			       PDO_FIXED_SUSPEND | PDO_FIXED_USB_COMM |
