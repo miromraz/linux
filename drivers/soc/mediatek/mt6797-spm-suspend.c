@@ -64,7 +64,8 @@
  * MD1 WDT and CLDMA are how the modem calls, for example for a phone call.
  */
 #define WAKE_SRC_PCM_TIMER		BIT(0)
-#define WAKE_SRC_DEFAULT		(WAKE_SRC_PCM_TIMER | BIT(2) | BIT(6) | \
+#define WAKE_SRC_EINT			BIT(6)
+#define WAKE_SRC_DEFAULT		(WAKE_SRC_PCM_TIMER | BIT(2) | WAKE_SRC_EINT | \
 					 BIT(7) | BIT(8) | BIT(14) | BIT(15) | \
 					 BIT(17) | BIT(24) | BIT(25) | BIT(26))
 
@@ -79,8 +80,9 @@
  */
 #define SUSPEND_AP_STANDBY_CON		(BIT(26) | BIT(21) | BIT(19) | BIT(4) | BIT(0))
 #define SUSPEND_SRC_REQ			BIT(6)
+#define SPM_F26M_REQ			BIT(1)
 /* For suspend_test: 26 MHz, infra and VRF18, as stock when the SCP wants them */
-#define SUSPEND_SRC_REQ_KEEP_ON		(BIT(1) | BIT(3) | BIT(4))
+#define SUSPEND_SRC_REQ_KEEP_ON		(SPM_F26M_REQ | BIT(3) | BIT(4))
 #define SUSPEND_SRC_MASK		0x10aa007e
 #define SUSPEND_SRC2_MASK		0x00f1001f
 
@@ -1116,8 +1118,11 @@ static int spm_sleep_once(struct spm_sleep *sl, u32 flags, u32 timer,
 	    (mt6797_spm_read(spm, SPM_WAKEUP_STA) & sl->prog.wake_src))
 		return -EBUSY;
 
-	sl->prog.src_req = SUSPEND_SRC_REQ |
-			   (suspend_test == 2 ? SUSPEND_SRC_REQ_KEEP_ON : 0);
+	sl->prog.src_req = SUSPEND_SRC_REQ;
+	if (suspend_test == 2)
+		sl->prog.src_req |= SUSPEND_SRC_REQ_KEEP_ON;
+	else if (sl->prog.wake_src & WAKE_SRC_EINT)
+		sl->prog.src_req |= SPM_F26M_REQ;
 
 	ret = mt6797_spm_kick(spm, &sl->prog, flags, timer, w);
 	if (ret)
