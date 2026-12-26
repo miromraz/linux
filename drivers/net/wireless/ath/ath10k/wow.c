@@ -466,6 +466,8 @@ static int ath10k_wow_enable(struct ath10k *ar)
 
 	reinit_completion(&ar->target_suspend);
 
+	WRITE_ONCE(ar->wow.nacked, false);
+	WRITE_ONCE(ar->wow.entering, true);
 	ret = ath10k_wmi_wow_enable(ar);
 	if (ret) {
 		ath10k_warn(ar, "failed to issue wow enable: %d\n", ret);
@@ -478,7 +480,7 @@ static int ath10k_wow_enable(struct ath10k *ar)
 		return -ETIMEDOUT;
 	}
 
-	return 0;
+	return READ_ONCE(ar->wow.nacked) ? -EAGAIN : 0;
 }
 
 static int ath10k_wow_wakeup(struct ath10k *ar)
@@ -537,6 +539,13 @@ int ath10k_wow_op_suspend(struct ieee80211_hw *hw,
 
 	ret = ath10k_wow_enable(ar);
 	if (ret) {
+		WRITE_ONCE(ar->wow.entering, false);
+		if (ret == -EAGAIN && READ_ONCE(ar->wow.nacked)) {
+			ath10k_wow_nlo_cleanup(ar);
+			ath10k_wow_cleanup(ar);
+			mutex_unlock(&ar->conf_mutex);
+			return ret;
+		}
 		ath10k_warn(ar, "failed to start wow: %d\n", ret);
 		goto cleanup;
 	}
@@ -550,6 +559,7 @@ int ath10k_wow_op_suspend(struct ieee80211_hw *hw,
 	goto exit;
 
 wakeup:
+	WRITE_ONCE(ar->wow.entering, false);
 	ath10k_wow_wakeup(ar);
 
 cleanup:
@@ -578,6 +588,7 @@ int ath10k_wow_op_resume(struct ieee80211_hw *hw)
 	int ret;
 
 	mutex_lock(&ar->conf_mutex);
+	WRITE_ONCE(ar->wow.entering, false);
 
 	if (WARN_ON(!test_bit(ATH10K_FW_FEATURE_WOWLAN_SUPPORT,
 			      ar->running_fw->fw_file.fw_features))) {

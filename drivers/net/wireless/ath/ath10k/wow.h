@@ -7,6 +7,8 @@
 
 struct ath10k_wow {
 	u32 max_num_patterns;
+	bool entering;
+	bool nacked;
 	struct completion wakeup_completed;
 	struct wiphy_wowlan_support wowlan_support;
 };
