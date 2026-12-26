@@ -1864,22 +1864,22 @@ static int ath10k_snoc_probe(struct platform_device *pdev)
 	init_completion(&ar_snoc->modem_offline);
 	complete_all(&ar_snoc->modem_offline);
 
+	ret = ath10k_modem_init(ar);
+	if (ret)
+		goto err_fw_deinit;
+
 	ret = ath10k_qmi_init(ar, msa_size);
 	if (ret) {
 		ath10k_warn(ar, "failed to register wlfw qmi client: %d\n", ret);
-		goto err_fw_deinit;
+		goto err_modem_deinit;
 	}
-
-	ret = ath10k_modem_init(ar);
-	if (ret)
-		goto err_qmi_deinit;
 
 	ath10k_dbg(ar, ATH10K_DBG_SNOC, "snoc probe\n");
 
 	return 0;
 
-err_qmi_deinit:
-	ath10k_qmi_deinit(ar);
+err_modem_deinit:
+	ath10k_modem_deinit(ar);
 
 err_fw_deinit:
 	ath10k_fw_deinit(ar);
@@ -1908,8 +1908,8 @@ static int ath10k_snoc_free_resources(struct ath10k *ar)
 	ath10k_fw_deinit(ar);
 	ath10k_snoc_free_irq(ar);
 	ath10k_snoc_release_resource(ar);
-	ath10k_modem_deinit(ar);
 	ath10k_qmi_deinit(ar);
+	ath10k_modem_deinit(ar);
 	ath10k_core_destroy(ar);
 
 	return 0;
