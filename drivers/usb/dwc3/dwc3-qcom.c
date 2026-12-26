@@ -590,8 +590,12 @@ static void dwc3_qcom_run_stop_notifier(struct dwc3 *dwc, bool is_on)
 	 * after removing UDC from userspace, the next UDC write needs
 	 * setting of QSCRATCH VBUS_VALID to "1" to generate a connect
 	 * done event.
+	 *
+	 * Without a cable there is nothing to connect to. The role notifier
+	 * sets VBUS_VALID once the port is a device; until then D+ belongs to
+	 * the BC1.2 detection of the charger.
 	 */
-	if (!is_on)
+	if (!is_on || qcom->current_role == USB_ROLE_NONE)
 		return;
 
 	dwc3_qcom_vbus_override_enable(qcom, true);
