@@ -91,10 +91,11 @@ struct cldma_rxbuf {
 };
 
 /*
- * The queues the CCCI ports use: 0 control, 1 AT, files and RPC, 3 to 5
- * network.  Of the others, 2 carries modem logs and 6 IMS, which have no user.
+ * The modem can send logs on queue 2 and IMS on queue 6 even without
+ * users of those ports. Give both a receive ring so the modem can finish
+ * sending and drop its wake request. The vendor starts RX queues 0 to 6.
  */
-static const u16 cldma_rx_size[CLDMA_QUEUES] = { 16, 32, 0, 128, 128, 64 };
+static const u16 cldma_rx_size[CLDMA_QUEUES] = { 16, 32, 16, 128, 128, 64, 16 };
 static const u16 cldma_tx_size[CLDMA_QUEUES] = { 16, 32, 0, 128, 0, 64 };
 
 static u32 cldma_mask(const u16 *size)
