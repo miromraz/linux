@@ -17,6 +17,7 @@
 #include <linux/usb/of.h>
 #include <linux/reset.h>
 #include <linux/iopoll.h>
+#include <linux/mutex.h>
 #include <linux/usb/hcd.h>
 #include <linux/usb.h>
 #include "core.h"
@@ -84,6 +85,8 @@ struct dwc3_qcom {
 	struct icc_path		*icc_path_ddr;
 	struct icc_path		*icc_path_apps;
 
+	/* Keeps current_role and the VBUS override in step */
+	struct mutex		role_lock;
 	enum usb_role		current_role;
 };
 
@@ -570,15 +573,18 @@ static void dwc3_qcom_set_role_notifier(struct dwc3 *dwc, enum usb_role next_rol
 		return;
 	}
 
+	/*
+	 * Role changes are serialized by dwc->mutex in the mode switch work,
+	 * a gadget is started without it. Resume and suspend stay outside of
+	 * the lock, they start and stop the gadget as well.
+	 */
+	mutex_lock(&qcom->role_lock);
 	dwc3_qcom_vbus_override_enable(qcom, next_role == USB_ROLE_DEVICE);
+	qcom->current_role = next_role;
+	mutex_unlock(&qcom->role_lock);
 
 	pm_runtime_mark_last_busy(qcom->dev);
 	pm_runtime_put_sync(qcom->dev);
-
-	/*
-	 * Role changes are serialized by dwc->mutex in the mode switch work.
-	 */
-	qcom->current_role = next_role;
 }
 
 static void dwc3_qcom_run_stop_notifier(struct dwc3 *dwc, bool is_on)
@@ -595,11 +601,15 @@ static void dwc3_qcom_run_stop_notifier(struct dwc3 *dwc, bool is_on)
 	 * sets VBUS_VALID once the port is a device; until then D+ belongs to
 	 * the BC1.2 detection of the charger.
 	 */
-	if (!is_on || qcom->current_role == USB_ROLE_NONE)
+	if (!is_on)
 		return;
 
-	dwc3_qcom_vbus_override_enable(qcom, true);
-	pm_runtime_mark_last_busy(qcom->dev);
+	mutex_lock(&qcom->role_lock);
+	if (qcom->current_role != USB_ROLE_NONE) {
+		dwc3_qcom_vbus_override_enable(qcom, true);
+		pm_runtime_mark_last_busy(qcom->dev);
+	}
+	mutex_unlock(&qcom->role_lock);
 }
 
 static struct dwc3_glue_ops dwc3_qcom_glue_ops = {
@@ -623,6 +633,7 @@ static int dwc3_qcom_probe(struct platform_device *pdev)
 		return -ENOMEM;
 
 	qcom->dev = &pdev->dev;
+	mutex_init(&qcom->role_lock);
 
 	qcom->resets = devm_reset_control_array_get_optional_exclusive(dev);
 	if (IS_ERR(qcom->resets)) {
