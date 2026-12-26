@@ -9028,8 +9028,10 @@ void tcpm_unregister_port(struct tcpm_port *port)
 
 	port->registered = false;
 
-	power_supply_put_system_batteries(port->fixed_batt, port->fixed_batt_cnt);
+	/* The worker still runs and may use the port */
+	mutex_lock(&port->lock);
 	tcpm_reset_port(port);
+	mutex_unlock(&port->lock);
 
 	kthread_destroy_worker(port->wq);
 	port->wq = NULL;
@@ -9038,6 +9040,8 @@ void tcpm_unregister_port(struct tcpm_port *port)
 	hrtimer_cancel(&port->enable_frs_timer);
 	hrtimer_cancel(&port->vdm_state_machine_timer);
 	hrtimer_cancel(&port->state_machine_timer);
+
+	power_supply_put_system_batteries(port->fixed_batt, port->fixed_batt_cnt);
 
 	tcpm_port_unregister_pd(port);
 
