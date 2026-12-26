@@ -212,11 +212,25 @@ int dpu_core_perf_crtc_check(struct drm_crtc *crtc,
 	return 0;
 }
 
+/**
+ * dpu_core_perf_restore_bus() - vote for the current bandwidth again
+ * @kms: pointer to the dpu_kms
+ *
+ * Runtime suspend drops the votes, but dpu_core_perf_crtc_update() only votes
+ * when the needs of a CRTC change.
+ */
+void dpu_core_perf_restore_bus(struct dpu_kms *kms)
+{
+	int i;
+
+	for (i = 0; i < kms->num_paths; i++)
+		icc_set_bw(kms->path[i], kms->perf.avg_bw, kms->perf.peak_bw);
+}
+
 static int _dpu_core_perf_crtc_update_bus(struct dpu_kms *kms,
 					  struct drm_crtc *crtc)
 {
 	struct dpu_core_perf_params perf = { 0 };
-	int i, ret = 0;
 	u32 avg_bw;
 	u32 peak_bw;
 
@@ -236,12 +250,12 @@ static int _dpu_core_perf_crtc_update_bus(struct dpu_kms *kms,
 		peak_bw = perf.max_per_pipe_ib;
 	}
 
-	avg_bw /= kms->num_paths;
+	kms->perf.avg_bw = avg_bw / kms->num_paths;
+	kms->perf.peak_bw = peak_bw;
 
-	for (i = 0; i < kms->num_paths; i++)
-		icc_set_bw(kms->path[i], avg_bw, peak_bw);
+	dpu_core_perf_restore_bus(kms);
 
-	return ret;
+	return 0;
 }
 
 /**
