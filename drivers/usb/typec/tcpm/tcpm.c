@@ -314,7 +314,7 @@ struct pd_mode_data {
  * @req_max_curr: Requested max current of the port partner
  * @req_out_volt: Requested output voltage to the port partner
  * @req_op_curr: Requested operating current to the port partner
- * @supported: Parter has at least one APDO hence supports PPS
+ * @supported: Both sides have at least one PPS APDO
  * @active: PPS mode is active
  */
 struct pd_pps_data {
@@ -4507,7 +4507,9 @@ static int tcpm_pd_select_pdo(struct tcpm_port *port, int *sink_pdo,
 			break;
 		case PDO_TYPE_APDO:
 			if (pdo_apdo_type(pdo) == APDO_TYPE_PPS) {
-				port->pps_data.supported = true;
+				/* A sink without a PPS capability of its own must not ask for one */
+				port->pps_data.supported =
+					port->sink_caps_ext.modes & SINK_MODE_PPS;
 			} else if (pdo_apdo_type(pdo) == APDO_TYPE_SPR_AVS) {
 				port->spr_avs_data.port_partner_src_status = SPR_AVS_SUPPORTED;
 				port->spr_avs_data.port_partner_src_pdo_index = i;
