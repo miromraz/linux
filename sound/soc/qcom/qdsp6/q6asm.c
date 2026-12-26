@@ -542,18 +542,7 @@ EXPORT_SYMBOL_GPL(q6asm_map_memory_regions);
 
 static void q6asm_audio_client_release(struct kref *ref)
 {
-	struct audio_client *ac;
-	struct q6asm *a;
-	unsigned long flags;
-
-	ac = container_of(ref, struct audio_client, refcount);
-	a = ac->q6asm;
-
-	spin_lock_irqsave(&a->slock, flags);
-	a->session[ac->session] = NULL;
-	spin_unlock_irqrestore(&a->slock, flags);
-
-	kfree(ac);
+	kfree(container_of(ref, struct audio_client, refcount));
 }
 
 /**
@@ -563,6 +552,10 @@ static void q6asm_audio_client_release(struct kref *ref)
  */
 void q6asm_audio_client_free(struct audio_client *ac)
 {
+	/* A callback may still hold a reference, the session is free now */
+	scoped_guard(spinlock_irqsave, &ac->q6asm->slock)
+		ac->q6asm->session[ac->session] = NULL;
+
 	kref_put(&ac->refcount, q6asm_audio_client_release);
 }
 EXPORT_SYMBOL_GPL(q6asm_audio_client_free);
@@ -846,19 +839,13 @@ struct audio_client *q6asm_audio_client_alloc(struct device *dev, q6asm_cb cb,
 	struct audio_client *ac;
 	unsigned long flags;
 
-	ac = q6asm_get_audio_client(a, session_id + 1);
-	if (ac) {
-		dev_err(dev, "Audio Client already active\n");
-		return ac;
-	}
+	if (session_id < 0 || session_id >= MAX_SESSIONS)
+		return ERR_PTR(-EINVAL);
 
 	ac = kzalloc_obj(*ac);
 	if (!ac)
 		return ERR_PTR(-ENOMEM);
 
-	spin_lock_irqsave(&a->slock, flags);
-	a->session[session_id + 1] = ac;
-	spin_unlock_irqrestore(&a->slock, flags);
 	ac->session = session_id + 1;
 	ac->cb = cb;
 	ac->dev = dev;
@@ -872,6 +859,16 @@ struct audio_client *q6asm_audio_client_alloc(struct device *dev, q6asm_cb cb,
 	init_waitqueue_head(&ac->cmd_wait);
 	mutex_init(&ac->cmd_lock);
 	spin_lock_init(&ac->lock);
+
+	/* One callback and private runtime per ASM session. */
+	spin_lock_irqsave(&a->slock, flags);
+	if (a->session[ac->session]) {
+		spin_unlock_irqrestore(&a->slock, flags);
+		kfree(ac);
+		return ERR_PTR(-EBUSY);
+	}
+	a->session[ac->session] = ac;
+	spin_unlock_irqrestore(&a->slock, flags);
 
 	return ac;
 }
