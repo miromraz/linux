@@ -611,6 +611,8 @@ struct svs_bank_pdata {
  * @cold: the low temperature voltage offset is in use
  * @buck_mode: mode of the buck before init01, 0 if it was not changed
  * @vboot_opp: opp that is raised to vboot during init01, or -1
+ * @vboot_clk: clock of a bank sharing VBOOT during init01
+ * @vboot_freq: frequency requested for init01
  * @cpu_qos: requests that hold a CPU bank at one frequency
  * @dev_qos: requests that hold any other bank at one frequency
  *
@@ -666,6 +668,8 @@ struct svs_bank {
 	bool cold;
 	unsigned int buck_mode;
 	int vboot_opp;
+	struct clk *vboot_clk;
+	u32 vboot_freq;
 	struct freq_qos_request cpu_qos[2];
 	struct dev_pm_qos_request dev_qos[2];
 };
@@ -1951,11 +1955,26 @@ static u32 svs_vboot(struct svs_bank *svsb)
 					 svsb->pdata.volt_base);
 }
 
+static bool svs_mt6797_shared_buck(struct svs_bank *bank)
+{
+	return bank->pdata.sw_id == SVSB_SWID_CPU_LITTLE ||
+	       bank->pdata.sw_id == SVSB_SWID_CPU_MID ||
+	       bank->pdata.sw_id == SVSB_SWID_CCI;
+}
+
 /* Ask for the fastest opp that runs at vboot, which also sets the voltage. */
 static int svs_hold_vboot(struct svs_bank *svsb)
 {
 	u32 vboot = svs_vboot(svsb), i;
 	int ret;
+
+	if (svs_mt6797_shared_buck(svsb)) {
+		const char *id = svsb->pdata.sw_id == SVSB_SWID_CCI ? "cci" : "cpu";
+
+		svsb->vboot_clk = clk_get(svsb->opp_dev, id);
+		if (IS_ERR(svsb->vboot_clk))
+			return PTR_ERR(svsb->vboot_clk);
+	}
 
 	for (i = 0; i < svsb->opp_count; i++)
 		if (svsb->opp_dvolt[i] <= vboot)
@@ -1981,12 +2000,38 @@ static int svs_hold_vboot(struct svs_bank *svsb)
 		svsb->vboot_opp = i;
 	}
 
-	return svs_pin_freq(svsb, svsb->opp_dfreq[i]);
+	ret = svs_pin_freq(svsb, svsb->opp_dfreq[i]);
+	if (!ret)
+		svsb->vboot_freq = svsb->opp_dfreq[i];
+
+	return ret;
 }
 
-static bool svs_at_vboot(struct svs_bank *svsb)
+/*
+ * A QoS request can be delayed or limited by another user. With a shared
+ * rail one successful request alone can make the voltage look right.
+ * Check all three muxes before and after each measurement.
+ */
+static bool svs_at_vboot(struct svs_platform *svsp, struct svs_bank *svsb)
 {
-	return regulator_get_voltage(svsb->buck) == svs_vboot(svsb);
+	int i;
+
+	if (regulator_get_voltage(svsb->buck) != svs_vboot(svsb))
+		return false;
+	if (!svs_mt6797_shared_buck(svsb))
+		return true;
+
+	for (i = 0; i < svsp->bank_max; i++) {
+		struct svs_bank *bank = &svsp->banks[i];
+
+		if (!svs_mt6797_shared_buck(bank))
+			continue;
+		if (!bank->vboot_freq ||
+		    clk_get_rate(bank->vboot_clk) != bank->vboot_freq)
+			return false;
+	}
+
+	return true;
 }
 
 static int svs_prepare_init01(struct svs_bank *svsb)
@@ -1995,6 +2040,7 @@ static int svs_prepare_init01(struct svs_bank *svsb)
 
 	svsb->vboot_opp = -1;
 	svsb->buck_mode = 0;
+	svsb->vboot_freq = 0;
 
 	ret = regulator_enable(svsb->buck);
 	if (ret)
@@ -2020,6 +2066,8 @@ static void svs_finish_init01(struct svs_bank *svsb)
 					  svsb->opp_dvolt[i], svsb->opp_dvolt[i],
 					  svsb->opp_dvolt[i]);
 	svs_unpin_freq(svsb);
+	if (!IS_ERR_OR_NULL(svsb->vboot_clk))
+		clk_put(svsb->vboot_clk);
 	if (svsb->buck_mode)
 		regulator_set_mode(svsb->buck, svsb->buck_mode);
 	if (svsb->volt_flags & SVSB_INIT01_PD_REQ)
@@ -2066,7 +2114,7 @@ static int svs_mt6797_init01(struct svs_platform *svsp)
 			continue;
 
 		/* cpufreq handles the requests in a work item */
-		for (i = 0; i < 50 && !svs_at_vboot(svsb); i++)
+		for (i = 0; i < 50 && !svs_at_vboot(svsp, svsb); i++)
 			msleep(20);
 
 		/* No pulse skipping: its ripple disturbs the measurement */
@@ -2075,7 +2123,7 @@ static int svs_mt6797_init01(struct svs_platform *svsp)
 			svsb->buck_mode = ret;
 
 		ret = -ERANGE;
-		if (svsb->buck_mode && svs_at_vboot(svsb)) {
+		if (svsb->buck_mode && svs_at_vboot(svsp, svsb)) {
 			svs_lock_banks(svsp, &flags);
 			svs_set_bank_phase(svsp, idx, SVSB_PHASE_INIT01);
 			svs_unlock_banks(svsp, &flags);
@@ -2083,11 +2131,11 @@ static int svs_mt6797_init01(struct svs_platform *svsp)
 			if (!wait_for_completion_timeout(&svsb->init_completion,
 							 msecs_to_jiffies(1000)))
 				ret = -ETIMEDOUT;
-			else if (svs_at_vboot(svsb))
+			else if (svs_at_vboot(svsp, svsb))
 				ret = 0;
 		}
 		if (ret) {
-			dev_warn(svsb->dev, "no init01, buck at %d uV instead of %u uV%s: %d\n",
+			dev_warn(svsb->dev, "no init01, buck %d uV, target %u uV%s: %d\n",
 				 regulator_get_voltage(svsb->buck), svs_vboot(svsb),
 				 svsb->buck_mode ? "" : ", no PWM mode", ret);
 			svs_bank_disable_and_restore_default_volts(svsp, svsb);
