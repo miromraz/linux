@@ -2136,6 +2136,16 @@ static int svs_mt6797_init01(struct svs_platform *svsp)
 		if (!(svsb->mode_support & SVSB_MODE_INIT01))
 			continue;
 
+		/* Some boards keep the shared rail above VBOOT. */
+		if (svs_mt6797_shared_buck(svsb) &&
+		    regulator_is_supported_voltage(svsb->buck, svs_vboot(svsb),
+						   svs_vboot(svsb)) <= 0) {
+			dev_notice(svsb->dev, "no init01, unsupported VBOOT %u uV\n",
+				   svs_vboot(svsb));
+			svsb->mode_support = SVSB_MODE_ALL_DISABLE;
+			continue;
+		}
+
 		ret = svs_prepare_init01(svsb);
 		if (!ret) {
 			prepared[idx] = true;
@@ -3058,8 +3068,10 @@ static int svs_mt6797_platform_probe(struct svs_platform *svsp)
 	u32 idx;
 	int ret;
 
-	if (svs_mt6797_mode <= 0)
+	if (!svs_mt6797_mode)
 		return -ENODEV;
+	if (svs_mt6797_mode != 1 && svs_mt6797_mode != 2)
+		return -EINVAL;
 
 	dev = svs_add_device_link(svsp, "thermal");
 	if (IS_ERR(dev))
