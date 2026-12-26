@@ -915,10 +915,12 @@ adjust:
 apply:
 	if (svsb->raised) {
 		r = svs_apply_opp_volts(svsb);
-		if (r)
-			dev_err(svsb->dev, "cannot apply the voltages: %d\n", r);
-		else
+		if (r) {
+			dev_err_ratelimited(svsb->dev, "cannot apply the voltages: %d\n", r);
+			ret = ret ?: r;
+		} else {
 			svsb->raised = false;
+		}
 	}
 
 	return ret;
@@ -935,13 +937,14 @@ static void svs_poll_work(struct work_struct *work)
 		schedule_delayed_work(&svsb->poll_work, SVSB_POLL_INTERVAL);
 }
 
-static void svs_bank_disable_and_restore_default_volts(struct svs_platform *svsp,
-						       struct svs_bank *svsb)
+static int svs_bank_disable_and_restore_default_volts(struct svs_platform *svsp,
+						      struct svs_bank *svsb)
 {
 	unsigned long flags;
+	int i, ret;
 
 	if (svsb->mode_support == SVSB_MODE_ALL_DISABLE)
-		return;
+		return 0;
 
 	if (svsb->poll_temp)
 		cancel_delayed_work_sync(&svsb->poll_work);
@@ -954,7 +957,14 @@ static void svs_bank_disable_and_restore_default_volts(struct svs_platform *svsp
 	svs_unlock_banks(svsp, &flags);
 
 	svsb->phase = SVSB_PHASE_ERROR;
-	svs_adjust_pm_opp_volts(svsb);
+	/* On shutdown there may never be another poll to retry a raise. */
+	for (i = 0; i < 3; i++) {
+		ret = svs_adjust_pm_opp_volts(svsb);
+		if (!ret)
+			break;
+	}
+
+	return ret;
 }
 
 #ifdef CONFIG_DEBUG_FS
@@ -1051,7 +1061,9 @@ static ssize_t svs_enable_debug_write(struct file *filp,
 		return -EBUSY;
 
 	if (!enabled) {
-		svs_bank_disable_and_restore_default_volts(svsp, svsb);
+		ret = svs_bank_disable_and_restore_default_volts(svsp, svsb);
+		if (ret)
+			return ret;
 		svsb->mode_support = SVSB_MODE_ALL_DISABLE;
 	}
 
@@ -2289,6 +2301,7 @@ static int svs_big_cpu_offline(unsigned int cpu)
 	struct svs_platform *svsp = svs_cpuhp_svsp;
 	struct svs_bank *svsb = &svsp->banks[svsp->big_bank];
 	unsigned int other;
+	int ret;
 
 	if (svsp->suspended || !cpumask_test_cpu(cpu, &svsp->big_cpus))
 		return 0;
@@ -2297,7 +2310,9 @@ static int svs_big_cpu_offline(unsigned int cpu)
 		if (other != cpu)
 			return 0;
 
-	svs_bank_disable_and_restore_default_volts(svsp, svsb);
+	ret = svs_bank_disable_and_restore_default_volts(svsp, svsb);
+	if (ret)
+		return ret;
 	svsp->big_mode = svsb->mode_support;
 	svsb->mode_support = SVSB_MODE_ALL_DISABLE;
 
@@ -2352,7 +2367,7 @@ static int svs_start(struct svs_platform *svsp)
 static int svs_suspend(struct device *dev)
 {
 	struct svs_platform *svsp = dev_get_drvdata(dev);
-	int ret;
+	int err, ret = 0;
 	u32 idx;
 
 	/* A failed resume already left the clock and interrupt disabled. */
@@ -2365,20 +2380,37 @@ static int svs_suspend(struct device *dev)
 	for (idx = 0; idx < svsp->bank_max; idx++) {
 		struct svs_bank *svsb = &svsp->banks[idx];
 
-		svs_bank_disable_and_restore_default_volts(svsp, svsb);
+		err = svs_bank_disable_and_restore_default_volts(svsp, svsb);
+		if (err) {
+			dev_err(svsb->dev, "cannot restore default voltages: %d\n", err);
+			ret = err;
+		}
 	}
+
+	if (ret)
+		goto abort;
 
 	ret = reset_control_assert(svsp->rst);
 	if (ret) {
 		dev_err(svsp->dev, "cannot assert reset %d\n", ret);
-		enable_irq(svsp->irq);
-		svsp->suspended = false;
-		return ret;
+		goto abort;
 	}
 
 	clk_disable_unprepare(svsp->main_clk);
 
 	return 0;
+
+abort:
+	enable_irq(svsp->irq);
+	svsp->suspended = false;
+	/* Retry pending restores. Stay at defaults until the next resume. */
+	for (idx = 0; idx < svsp->bank_max; idx++) {
+		struct svs_bank *svsb = &svsp->banks[idx];
+
+		if (svsb->mode_support && svsb->poll_temp)
+			schedule_delayed_work(&svsb->poll_work, SVSB_POLL_INTERVAL);
+	}
+	return ret;
 }
 
 static int svs_resume(struct device *dev)
