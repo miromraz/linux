@@ -921,6 +921,16 @@ void msm_dsi_phy_disable(struct msm_dsi_phy *phy)
 	pm_runtime_put(&phy->pdev->dev);
 }
 
+/* The PHY stays set up and powered, only its register clock may stop */
+int msm_dsi_phy_set_idle(struct msm_dsi_phy *phy, bool idle)
+{
+	if (!idle)
+		return pm_runtime_resume_and_get(&phy->pdev->dev);
+
+	pm_runtime_put(&phy->pdev->dev);
+	return 0;
+}
+
 void msm_dsi_phy_set_usecase(struct msm_dsi_phy *phy,
 			     enum msm_dsi_phy_usecase uc)
 {

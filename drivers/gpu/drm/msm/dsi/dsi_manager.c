@@ -5,6 +5,9 @@
 
 #include "drm/drm_bridge_connector.h"
 
+#include <linux/moduleparam.h>
+#include <linux/pm_domain.h>
+
 #include "msm_kms.h"
 #include "dsi.h"
 
@@ -19,6 +22,10 @@
  */
 #define DSI_ENCODER_MASTER	DSI_1
 #define DSI_ENCODER_SLAVE	DSI_0
+
+static bool dsi_idle;
+MODULE_PARM_DESC(dsi_idle, "Stop the link of an idle command mode panel (default: false)");
+module_param(dsi_idle, bool, 0600);
 
 struct msm_dsi_manager {
 	struct msm_dsi *dsi[DSI_MAX];
@@ -356,6 +363,10 @@ static void dsi_mgr_bridge_post_disable(struct drm_bridge *bridge,
 	if (!msm_dsi->phy_enabled)
 		return;
 
+	/* No register can be accessed if this fails */
+	if (msm_dsi_set_idle(msm_dsi, false))
+		return;
+
 	ret = msm_dsi_host_disable(host);
 	if (ret)
 		pr_err("%s: host %d disable failed, %d\n", __func__, id, ret);
@@ -607,6 +618,61 @@ void msm_dsi_manager_unregister(struct msm_dsi *msm_dsi)
 
 	if (msm_dsi->id >= 0)
 		msm_dsim->dsi[msm_dsi->id] = NULL;
+}
+
+/**
+ * msm_dsi_set_idle() - stop or restart the link of a command mode panel
+ * @msm_dsi: the DSI controller
+ * @idle: true after the last frame, false before the next one
+ *
+ * A command mode panel refreshes from its own memory. Between two frames it
+ * needs neither the link clocks nor anything else of the MDSS, so let the
+ * controller and the PHY suspend, and with them the MDSS clocks and bandwidth
+ * votes. The power domain stays on, or both would have to be set up again.
+ *
+ * DSI commands take their own references and work in both states. The caller
+ * makes sure that no frame is in flight. This is not called concurrently: the
+ * encoder is disabled before the bridge is.
+ */
+int msm_dsi_set_idle(struct msm_dsi *msm_dsi, bool idle)
+{
+	struct device *mdss = msm_dsi->pdev->dev.parent;
+	int ret;
+
+	if (msm_dsi->idle == idle)
+		return 0;
+
+	if (idle) {
+		if (!dsi_idle || IS_BONDED_DSI() || !msm_dsi->phy_enabled)
+			return 0;
+
+		ret = dev_pm_genpd_rpm_always_on(mdss, true);
+		if (ret)
+			return ret;
+
+		msm_dsi_host_set_idle(msm_dsi->host, true);
+		msm_dsi_phy_set_idle(msm_dsi->phy, true);
+	} else {
+		ret = msm_dsi_phy_set_idle(msm_dsi->phy, false);
+		if (ret)
+			goto fail;
+
+		ret = msm_dsi_host_set_idle(msm_dsi->host, false);
+		if (ret) {
+			msm_dsi_phy_set_idle(msm_dsi->phy, true);
+			goto fail;
+		}
+
+		dev_pm_genpd_rpm_always_on(mdss, false);
+	}
+
+	msm_dsi->idle = idle;
+
+	return 0;
+
+fail:
+	dev_err(&msm_dsi->pdev->dev, "failed to restart the link: %d\n", ret);
+	return ret;
 }
 
 bool msm_dsi_is_bonded_dsi(struct msm_dsi *msm_dsi)
