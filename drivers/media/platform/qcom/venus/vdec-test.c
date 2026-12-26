@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /*
- * KUnit tests for the end of a drain in the Venus decoder with a faked
- * firmware and buffer queues. Included by vdec.c.
+ * KUnit tests for the end of a drain and of a session in the Venus decoder
+ * with a faked firmware and buffer queues. Included by vdec.c.
  */
 #include <kunit/device.h>
 #include <kunit/test.h>
@@ -20,7 +20,11 @@ struct vdec_test {
 	int eos_err;
 	struct video_device vdev;
 	struct v4l2_prio_state prio;
+	struct file file;
 	int events_at_done;
+	unsigned int stops;
+	unsigned int late_buf;
+	unsigned int late_src;
 };
 
 static struct vdec_test *to_vdec_test(struct venus_inst *inst)
@@ -244,12 +248,99 @@ static void vdec_test_eos_after_last_buffer(struct kunit *test)
 	v4l2_fh_exit(&inst->fh);
 }
 
+/*
+ * vdec_close() stops the queues last. Until then the firmware can give up the
+ * reference to a buffer and return the frame before a held one.
+ */
+static void vdec_test_stop_late(struct vb2_queue *q)
+{
+	struct venus_inst *inst = vb2_get_drv_priv(q);
+	struct vdec_test *t = container_of(inst->core, struct vdec_test, core);
+	struct hfi_event_data data = {
+		.event_type = HFI_EVENT_RELEASE_BUFFER_REFERENCE,
+	};
+
+	t->stops++;
+	/* Neither work can end while the lock is held */
+	mutex_lock(&inst->lock);
+	vdec_event_notify(inst, EVT_SYS_EVENT_CHANGE, &data);
+	t->late_buf = work_busy(&inst->delayed_process_work);
+	/* as in vdec_buf_done() */
+	queue_work(system_freezable_wq, &inst->held_src_work);
+	t->late_src = work_busy(&inst->held_src_work);
+	mutex_unlock(&inst->lock);
+
+	/* Fail in the test and not in freed memory */
+	cancel_work_sync(&inst->delayed_process_work);
+	cancel_work_sync(&inst->held_src_work);
+}
+
+static const struct vb2_ops vdec_test_late_ops = {
+	.queue_setup = vdec_queue_setup,
+	.buf_queue = vdec_vb2_buf_queue,
+	.stop_streaming = vdec_test_stop_late,
+};
+
+static int vdec_test_queue_init(void *priv, struct vb2_queue *src_vq,
+				struct vb2_queue *dst_vq)
+{
+	int ret = m2m_queue_init(priv, src_vq, dst_vq);
+
+	dst_vq->ops = &vdec_test_late_ops;
+	dst_vq->streaming = 1;
+	dst_vq->start_streaming_called = 1;
+
+	return ret;
+}
+
+static void vdec_test_close(struct kunit *test)
+{
+	struct vdec_test *t = test->priv;
+	struct device *dev = kunit_device_register(test, "venus-dec-test");
+	struct venus_inst *inst;
+
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, dev);
+	t->core.dev_dec = dev;
+	mutex_init(&t->core.pm_lock);
+	mutex_init(&t->core.lock);
+	atomic_set(&t->core.insts_count, 1);
+
+	/* As vdec_open() does it, vdec_close() frees it */
+	inst = kzalloc_obj(*inst);
+	KUNIT_ASSERT_NOT_NULL(test, inst);
+	INIT_LIST_HEAD(&inst->dpbbufs);
+	INIT_LIST_HEAD(&inst->registeredbufs);
+	INIT_LIST_HEAD(&inst->internalbufs);
+	INIT_LIST_HEAD(&inst->list);
+	mutex_init(&inst->lock);
+	mutex_init(&inst->ctx_q_lock);
+	inst->core = &t->core;
+	inst->session_type = VIDC_SESSION_TYPE_DEC;
+	INIT_WORK(&inst->held_src_work, vdec_held_src_work);
+	venus_helper_init_instance(inst);
+	ida_init(&inst->dpb_ids);
+	inst->m2m_dev = v4l2_m2m_init(&vdec_m2m_ops);
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, inst->m2m_dev);
+	inst->m2m_ctx = v4l2_m2m_ctx_init(inst->m2m_dev, inst,
+					  vdec_test_queue_init);
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, inst->m2m_ctx);
+	v4l2_fh_init(&inst->fh, &t->vdev);
+	v4l2_fh_add(&inst->fh, &t->file);
+	list_add(&t->cap.vbuf.reg_list, &inst->registeredbufs);
+
+	KUNIT_EXPECT_EQ(test, vdec_close(&t->file), 0);
+	KUNIT_EXPECT_EQ(test, t->stops, 1);
+	KUNIT_EXPECT_EQ(test, t->late_buf, 0);
+	KUNIT_EXPECT_EQ(test, t->late_src, 0);
+}
+
 static struct kunit_case vdec_test_cases[] = {
 	KUNIT_CASE(vdec_test_stop_capture_in_drain),
 	KUNIT_CASE(vdec_test_stop_capture_after_drain),
 	KUNIT_CASE(vdec_test_held_eos),
 	KUNIT_CASE(vdec_test_release_no_power),
 	KUNIT_CASE(vdec_test_eos_after_last_buffer),
+	KUNIT_CASE(vdec_test_close),
 	{}
 };
 

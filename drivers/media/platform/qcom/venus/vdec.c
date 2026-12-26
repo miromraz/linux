@@ -2068,8 +2068,9 @@ static int vdec_close(struct file *file)
 	int pm_ret;
 
 	pm_ret = vdec_pm_get(inst);
-	cancel_work_sync(&inst->delayed_process_work);
-	cancel_work_sync(&inst->held_src_work);
+	/* Until the session is stopped the firmware can still give buffers back */
+	disable_work_sync(&inst->delayed_process_work);
+	disable_work_sync(&inst->held_src_work);
 	venus_close_common(inst, file);
 	ida_destroy(&inst->dpb_ids);
 	if (inst->eos_va)
