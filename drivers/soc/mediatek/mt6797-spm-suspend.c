@@ -918,6 +918,20 @@ int mt6797_spm_kick(struct mt6797_spm *spm, const struct mt6797_spm_prog *prog,
 	w->flags = flags;
 	regmap_write(map, SPM_SW_RSV(0), 0);
 	regmap_set_bits(map, SPM_CLK_CON, SPM_LOCK_INFRA_DCM);
+
+	/*
+	 * The earlier check could only see sources enabled by the last
+	 * program. Check again with the suspend mask in effect.
+	 */
+	if (prog->check_wake_src) {
+		ret = regmap_read(map, SPM_WAKEUP_STA, &val);
+		if (ret || (val & prog->wake_src)) {
+			if (!ret)
+				dev_info(spm->dev, "wake event pending before PCM start: %#x\n",
+					 val & prog->wake_src);
+			return mt6797_spm_collect(spm, w) ?: ret ?: -EBUSY;
+		}
+	}
 	regmap_write(map, SPM_PCM_PWR_IO_EN, PCM_PWRIO_EN_R0 | PCM_PWRIO_EN_R7);
 	regmap_read(map, SPM_PCM_CON0, &val);
 	val &= 0xffff & ~(IM_KICK_L | PCM_KICK_L);
@@ -1037,8 +1051,9 @@ static int spm_sleep_once(struct spm_sleep *sl, u32 flags, u32 timer,
 	 * With a wake-up already pending the program neither powers the CPU off
 	 * nor on again, and the CPU would stay in the firmware for good.
 	 */
-	if (!(flags & SPM_FLAG_DIS_CPU_PDN) &&
-	    mt6797_spm_read(spm, SPM_WAKEUP_STA) & wake_src)
+	sl->prog.check_wake_src = !(flags & SPM_FLAG_DIS_CPU_PDN);
+	if (sl->prog.check_wake_src &&
+	    (mt6797_spm_read(spm, SPM_WAKEUP_STA) & sl->prog.wake_src))
 		return -EBUSY;
 
 	sl->prog.src_req = SUSPEND_SRC_REQ |

@@ -195,6 +195,7 @@ struct mt6797_spm_prog {
 	u16 code_words;
 	u8 replace;
 	bool wdt;
+	bool check_wake_src;
 };
 
 struct mt6797_spm_wake {
