@@ -4,9 +4,11 @@
 // /DA9213/DA9223/DA9214/DA9224/DA9215/DA9225
 // Copyright (C) 2015  Dialog Semiconductor Ltd.
 
+#include <linux/delay.h>
 #include <linux/err.h>
 #include <linux/i2c.h>
 #include <linux/module.h>
+#include <linux/of.h>
 #include <linux/init.h>
 #include <linux/slab.h>
 #include <linux/regulator/driver.h>
@@ -376,6 +378,39 @@ error_i2c:
 	return IRQ_NONE;
 }
 
+/*
+ * The Gemini bootloader leaves buck A at 1 V with L at 1274 MHz and the
+ * CCI at 630 MHz. Both need the next SB point, 1.04 V. Do the old board
+ * floor's one-time raise before publishing either rail, even if cpufreq
+ * never probes. CPU DVFS takes over with a lasting vote for the CCI.
+ */
+static int da9211_gemini_boot_voltage(struct da9211 *chip)
+{
+	unsigned int val, sel = (1040 - DA9211_MIN_MV) / DA9211_STEP_MV;
+	int ret;
+
+	if (!of_machine_is_compatible("planet,gemini-pda") ||
+	    !of_device_is_compatible(chip->dev->of_node, "dlg,da9214"))
+		return 0;
+
+	ret = regmap_read(chip->regmap, DA9211_REG_VBUCKA_A, &val);
+	if (ret || (val & DA9211_VBUCK_MASK) >= sel)
+		return ret;
+
+	ret = regmap_update_bits(chip->regmap, DA9211_REG_VBUCKA_A,
+				 DA9211_VBUCK_MASK, sel);
+	if (ret)
+		return ret;
+
+	/* Vendor mt_cpufreq.c: MIN_PMIC_SETTLE_TIME. */
+	fsleep(25);
+	ret = regmap_read_bypassed(chip->regmap, DA9211_REG_VBUCKA_A, &val);
+	if (ret)
+		return ret;
+
+	return (val & DA9211_VBUCK_MASK) >= sel ? 0 : -EIO;
+}
+
 static int da9211_regulator_init(struct da9211 *chip)
 {
 	struct regulator_config config = { };
@@ -400,6 +435,10 @@ static int da9211_regulator_init(struct da9211 *chip)
 		dev_err(chip->dev, "Configuration is mismatched\n");
 		return -EINVAL;
 	}
+
+	ret = da9211_gemini_boot_voltage(chip);
+	if (ret)
+		return ret;
 
 	for (i = 0; i < chip->num_regulator; i++) {
 		config.init_data = chip->pdata->init_data[i];
