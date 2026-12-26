@@ -744,6 +744,11 @@
 			no-map;
 		};
 
+		aop_xbl_mem: aop-xbl@85f40000 {
+			reg = <0x0 0x85f40000 0x0 0xbf000>;
+			no-map;
+		};
+
 		sec_apps_mem: sec-apps@85fff000 {
 			reg = <0x0 0x85fff000 0x0 0x1000>;
 			no-map;
