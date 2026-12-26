@@ -87,6 +87,7 @@ static void ath10k_wow_convert_8023_to_80211(struct cfg80211_pkt_pattern *new,
 	u8 hdr_80211_bit_mask[WOW_HDR_LEN] = {};
 
 	int total_len = old->pkt_offset + old->pattern_len;
+	int copy_len = min_t(int, old->pattern_len, ETH_HLEN - old->pkt_offset);
 	int hdr_80211_end_offset;
 
 	struct ieee80211_hdr_3addr *new_hdr_pattern =
@@ -104,9 +105,9 @@ static void ath10k_wow_convert_8023_to_80211(struct cfg80211_pkt_pattern *new,
 	int rfc_len = sizeof(*new_rfc_pattern);
 
 	memcpy(hdr_8023_pattern + old->pkt_offset,
-	       old->pattern, ETH_HLEN - old->pkt_offset);
+	       old->pattern, copy_len);
 	memcpy(hdr_8023_bit_mask + old->pkt_offset,
-	       old->mask, ETH_HLEN - old->pkt_offset);
+	       old->mask, copy_len);
 
 	/* Copy destination address */
 	memcpy(new_hdr_pattern->addr1, old_hdr_pattern->h_dest, ETH_ALEN);
