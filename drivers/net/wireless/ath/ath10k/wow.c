@@ -602,9 +602,17 @@ int ath10k_wow_op_resume(struct ieee80211_hw *hw)
 		goto exit;
 	}
 
+	if (ar->state != ATH10K_STATE_ON ||
+	    test_bit(ATH10K_FLAG_CRASH_FLUSH, &ar->dev_flags)) {
+		ret = -EIO;
+		goto exit;
+	}
+
 	ret = ath10k_wow_wakeup(ar);
-	if (ret)
+	if (ret) {
 		ath10k_warn(ar, "failed to wakeup from wow: %d\n", ret);
+		goto exit;
+	}
 
 	ret = ath10k_wow_nlo_cleanup(ar);
 	if (ret)
@@ -614,7 +622,16 @@ exit:
 	if (ret) {
 		switch (ar->state) {
 		case ATH10K_STATE_ON:
+			/* A crashed target must wait for the recovery worker. */
+			if (test_bit(ATH10K_FLAG_CRASH_FLUSH, &ar->dev_flags)) {
+				ret = -EIO;
+				break;
+			}
+			/* mac80211 calls start directly on return 1, without
+			 * stopping the old HIF, NAPI or WMI instance first.
+			 */
 			ar->state = ATH10K_STATE_RESTARTING;
+			ath10k_halt(ar);
 			ret = 1;
 			break;
 		case ATH10K_STATE_OFF:
