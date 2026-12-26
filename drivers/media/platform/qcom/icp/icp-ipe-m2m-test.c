@@ -225,6 +225,25 @@ static void ipe_m2m_format_sizes(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, pix.width, 2016);
 	KUNIT_EXPECT_EQ(test, pix.height, 1512);
 	KUNIT_EXPECT_EQ(test, pix.bytesperline, 2048);
+
+	/* The full width of a 1080p recording, for the video and the plain node */
+	pix.width = 2400;
+	pix.height = 1352;
+	icp_m2m_prepare_format(&video, &pix);
+	KUNIT_EXPECT_EQ(test, pix.width, 2400);
+	KUNIT_EXPECT_EQ(test, pix.height, 1352);
+	icp_m2m_prepare_format(&m2m, &pix);
+	KUNIT_EXPECT_EQ(test, pix.width, 2400);
+	KUNIT_EXPECT_EQ(test, pix.height, 1352);
+
+	/* A video brings its stripes in the template, the plain node needs a profile. */
+	for (unsigned int i = 0; i < ARRAY_SIZE(icp_m2m_sizes); i++) {
+		struct icp_ipe_stripe_info info;
+
+		KUNIT_EXPECT_EQ(test, icp_ipe_stripe_generate(NULL, 0, icp_m2m_sizes[i].width,
+							      icp_m2m_sizes[i].height, 0, &info),
+				-ENOSPC);
+	}
 }
 
 static void ipe_m2m_tf_payloads(struct kunit *test)
