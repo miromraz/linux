@@ -841,21 +841,32 @@ static void pix_test_lite_rdi_stop_uses_addresses(struct kunit *test)
 	t->vfe.res = full;
 }
 
-/* An RDI stop beside PIX that is never acknowledged falls back to the reset */
+/*
+ * An RDI stop beside PIX that is never acknowledged falls back to the reset.
+ * That stops the other lines as well: they report it, and nothing starts until
+ * they have stopped.
+ */
 static void pix_test_rdi_stop_unacknowledged(struct kunit *test)
 {
 	struct pix_test *t = test->priv;
+	struct vfe_output *other = &t->vfe.line[VFE_LINE_RDI0].output;
 	unsigned int resets;
 
 	t->ack_reset = true;
 	KUNIT_ASSERT_EQ(test, pix_start(t, pix_line(t)), 0);
 	KUNIT_ASSERT_EQ(test, pix_rdi_start(t, 1), 0);
+	other->state = VFE_OUTPUT_ON;
+	KUNIT_EXPECT_EQ(test, t->faults, 0);
 
 	resets = t->resets;
 	KUNIT_EXPECT_EQ(test, pix_stop(t, &t->vfe.line[VFE_LINE_RDI1]), 0);
 	KUNIT_EXPECT_EQ(test, t->resets, resets + 1);
 	KUNIT_EXPECT_EQ(test, t->vfe.wm_output_map[VFE_LINE_RDI1], VFE_LINE_NONE);
 	KUNIT_EXPECT_EQ(test, t->vfe.stream_count, 1);
+	KUNIT_EXPECT_EQ(test, t->faults, 1);
+	KUNIT_EXPECT_EQ(test, t->lost, BIT(VFE_LINE_RDI0));
+	KUNIT_EXPECT_EQ(test, pix_start(t, &t->vfe.line[VFE_LINE_RDI1]), -EBUSY);
+	other->state = VFE_OUTPUT_OFF;
 
 	t->ack_reset = true;
 	KUNIT_EXPECT_EQ(test, pix_stop(t, pix_line(t)), 0);
@@ -2207,7 +2218,11 @@ static void pix_test_two_ring_fault_fails_closed(struct kunit *test)
 	pix_done(t);
 	KUNIT_EXPECT_EQ(test, pix_img(t)->nready, 1);
 	KUNIT_EXPECT_EQ(test, pix_ring2(t)->nready, 1);
+	t->vfe.line[VFE_LINE_RDI0].output.state = VFE_OUTPUT_ON;
 	vfe_pix_error(&t->vfe, 0, 0, STATUS0_OVERFLOW);
+	/* it stops all write masters, an RDI beside PIX reports it as well */
+	KUNIT_EXPECT_EQ(test, t->lost, BIT(VFE_LINE_RDI0));
+	t->vfe.line[VFE_LINE_RDI0].output.state = VFE_OUTPUT_OFF;
 	KUNIT_EXPECT_EQ(test, pix_img(t)->nready, 0);
 	KUNIT_EXPECT_EQ(test, pix_ring2(t)->nready, 0);
 	complete(&t->copy_release);

@@ -1683,6 +1683,16 @@ static void vfe_rdi_signal_lost(struct vfe_line *line)
 	vb2_queue_error(&line->video_out.vb2_q);
 }
 
+/* A reset or a fault has stopped every line: tell the RDIs that still stream */
+static void vfe_rdi_signal_all_lost(struct vfe_device *vfe)
+{
+	int i;
+
+	for (i = VFE_LINE_RDI0; i < VFE_LINE_PIX; i++)
+		if (vfe->line[i].output.state == VFE_OUTPUT_ON)
+			vfe_rdi_signal_lost(&vfe->line[i]);
+}
+
 /* vb2 completion, a KUnit static stub point */
 static void vfe_pix_return_buf(struct camss_buffer *buf, enum vb2_buffer_state state)
 {
@@ -2523,8 +2533,10 @@ static void vfe_pix_error(struct vfe_device *vfe, u32 status0, u32 status1,
 	}
 	spin_unlock_irqrestore(&vfe->output_lock, flags);
 
-	if (fault)
+	if (fault) {
 		vfe_pix_signal_fault(line);
+		vfe_rdi_signal_all_lost(vfe);
+	}
 
 	dev_err_ratelimited(vfe->camss->dev,
 			    "VFE%u PIX: %s status0 0x%08x status1 0x%08x bus0 0x%08x\n",
@@ -3018,9 +3030,7 @@ static int vfe_pix_disable(struct vfe_line *line)
 	vfe->rdi_lost = !ret && vfe->stream_count;
 	mutex_unlock(&vfe->stream_lock);
 
-	for (i = VFE_LINE_RDI0; i < VFE_LINE_PIX; i++)
-		if (vfe->line[i].output.state == VFE_OUTPUT_ON)
-			vfe_rdi_signal_lost(&vfe->line[i]);
+	vfe_rdi_signal_all_lost(vfe);
 
 	if (ret)
 		dev_crit(vfe->camss->dev,
@@ -3044,12 +3054,15 @@ static int vfe_pix_disable(struct vfe_line *line)
  * once that is acknowledged, at the RDI's next frame boundary, the master
  * writes no more and the buffers can be returned. If a frame or the
  * acknowledge does not come reset after all: that stops every line, but no
- * DMA reaches a returned buffer.
+ * DMA reaches a returned buffer. The other lines report it, and nothing starts
+ * until they have stopped.
  */
 static int vfe_rdi_disable_shared(struct vfe_line *line)
 {
 	struct vfe_device *vfe = to_vfe(line);
+	struct vfe_line *pix = &vfe->line[VFE_LINE_PIX];
 	struct vfe_output *output = &line->output;
+	bool reset = false, fault = false;
 	unsigned long flags;
 	bool filling;
 	int ret = 0;
@@ -3075,6 +3088,7 @@ static int vfe_rdi_disable_shared(struct vfe_line *line)
 			dev_err(vfe->camss->dev, "VFE%u RDI%u: stop not acknowledged, resetting\n",
 				vfe->id, line->id);
 			ret = vfe_reset(vfe);
+			reset = true;
 			break;
 		}
 	} while (filling);
@@ -3082,13 +3096,22 @@ static int vfe_rdi_disable_shared(struct vfe_line *line)
 	spin_lock_irqsave(&vfe->output_lock, flags);
 	output->wait_reg_update = 0;
 	output->gen2.active_num = 0;
+	if (reset && READ_ONCE(vfe->pix_active))
+		fault = vfe_pix_fault_locked(&pix->output);
 	spin_unlock_irqrestore(&vfe->output_lock, flags);
 
 	vfe_put_output(line);
 
 	mutex_lock(&vfe->stream_lock);
 	vfe->stream_count--;
+	if (reset)
+		vfe->rdi_lost = !ret;
 	mutex_unlock(&vfe->stream_lock);
+
+	if (fault)
+		vfe_pix_signal_fault(pix);
+	if (reset)
+		vfe_rdi_signal_all_lost(vfe);
 
 	return ret;
 }
