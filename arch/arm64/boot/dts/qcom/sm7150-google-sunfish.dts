@@ -1854,14 +1854,12 @@
 			       PDO_FIXED_DATA_SWAP)>;
 
 		/*
-		 * 9 V x 2 A is the 18 W stock charge rate, and it is not
-		 * reachable at 5 V (vSafe5V caps at 3 A = 15 W). 9 V is also
-		 * the ceiling: qcom_smbx only widens the SMB5 adapter
-		 * allowance for a 9 V contract, never higher.
+		 * 5 V only, 9 V has not been measured with these drivers. After a
+		 * 9 V contract qcom_smbx can keep the 9 V input allowance and refuse
+		 * the next 5 V source. The pack is limited to 1.5 A, 5 V is enough.
 		 */
 		sink-pdos = <PDO_FIXED(5000, 3000, PDO_FIXED_DUAL_ROLE |
-			     PDO_FIXED_USB_COMM | PDO_FIXED_DATA_SWAP)
-			     PDO_VAR(5000, 9000, 3000)>;
+			     PDO_FIXED_USB_COMM | PDO_FIXED_DATA_SWAP)>;
 
 		ports {
 			#address-cells = <1>;
