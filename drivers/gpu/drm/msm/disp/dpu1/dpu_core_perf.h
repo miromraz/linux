@@ -42,6 +42,8 @@ struct dpu_core_perf_tune {
  * @fix_core_clk_rate: fixed core clock request in Hz used in mode 2
  * @fix_core_ib_vote: fixed core ib vote in KBps used in mode 2
  * @fix_core_ab_vote: fixed core ab vote in KBps used in mode 2
+ * @avg_bw: average bandwidth last voted for on each path in KBps
+ * @peak_bw: peak bandwidth last voted for on each path in KBps
  */
 struct dpu_core_perf {
 	const struct dpu_perf_cfg *perf_cfg;
@@ -52,6 +54,8 @@ struct dpu_core_perf {
 	u64 fix_core_clk_rate;
 	u32 fix_core_ib_vote;
 	u32 fix_core_ab_vote;
+	u32 avg_bw;
+	u32 peak_bw;
 };
 
 u64 dpu_core_perf_adjusted_mode_clk(u64 clk_rate,
@@ -70,6 +74,8 @@ int dpu_core_perf_init(struct dpu_core_perf *perf,
 		unsigned long max_core_clk_rate);
 
 struct dpu_kms;
+
+void dpu_core_perf_restore_bus(struct dpu_kms *kms);
 
 int dpu_core_perf_debugfs_init(struct dpu_kms *dpu_kms, struct dentry *parent);
 

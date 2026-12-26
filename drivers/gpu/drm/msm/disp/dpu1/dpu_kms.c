@@ -1448,7 +1448,7 @@ static int __maybe_unused dpu_runtime_suspend(struct device *dev)
 
 static int __maybe_unused dpu_runtime_resume(struct device *dev)
 {
-	int rc = -1;
+	int i, rc = -1;
 	struct msm_drm_private *priv = msm_drm_get_priv(dev);
 	struct dpu_kms *dpu_kms = to_dpu_kms(priv->kms);
 	struct drm_encoder *encoder;
@@ -1456,9 +1456,13 @@ static int __maybe_unused dpu_runtime_resume(struct device *dev)
 
 	ddev = dpu_kms->dev;
 
+	dpu_core_perf_restore_bus(dpu_kms);
+
 	rc = clk_bulk_prepare_enable(dpu_kms->num_clocks, dpu_kms->clocks);
 	if (rc) {
 		DPU_ERROR("clock enable failed rc:%d\n", rc);
+		for (i = 0; i < dpu_kms->num_paths; i++)
+			icc_set_bw(dpu_kms->path[i], 0, 0);
 		return rc;
 	}
 
