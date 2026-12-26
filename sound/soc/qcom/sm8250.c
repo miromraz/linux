@@ -153,14 +153,16 @@ static int sm8250_snd_startup(struct snd_pcm_substream *substream)
 		/* sunfish: stereo CS35L41 amps on secondary TDM, 2 slots x 16 bit
 		 * @ 48 kHz (matches the stock sec TDM config: internal sync,
 		 * inverted fsync, 1 bit clock data delay). */
-		int j;
+		int j, ret;
 
 		if (!data->is_sunfish)
 			break;
 
-		snd_soc_dai_set_sysclk(cpu_dai,
+		ret = snd_soc_dai_set_sysclk(cpu_dai,
 			Q6AFE_LPASS_CLK_ID_SEC_TDM_IBIT,
 			SEC_TDM_BCLK_RATE, SNDRV_PCM_STREAM_PLAYBACK);
+		if (ret < 0)
+			return ret;
 
 		for_each_rtd_codec_dais(rtd, j, codec_dai) {
 			unsigned int slot[1];
@@ -186,10 +188,9 @@ static int sm8250_snd_startup(struct snd_pcm_substream *substream)
 		 * 32 bit @ 48 kHz, as stock. */
 		if (!data->is_sunfish)
 			break;
-		snd_soc_dai_set_sysclk(cpu_dai,
+		return snd_soc_dai_set_sysclk(cpu_dai,
 			Q6AFE_LPASS_CLK_ID_TER_TDM_IBIT,
 			TER_TDM_BCLK_RATE, SNDRV_PCM_STREAM_CAPTURE);
-		break;
 	case TERTIARY_MI2S_RX:
 		codec_dai_fmt |= SND_SOC_DAIFMT_NB_NF | SND_SOC_DAIFMT_I2S;
 		snd_soc_dai_set_sysclk(cpu_dai,
