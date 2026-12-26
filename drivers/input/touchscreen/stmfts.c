@@ -662,11 +662,14 @@ static irqreturn_t stmfts_irq_handler(int irq, void *dev)
 	guard(mutex)(&sdata->mutex);
 
 	err = sdata->ops->read_events(sdata);
-	if (unlikely(err))
+	if (unlikely(err)) {
 		dev_err(&sdata->client->dev,
 			"failed to read events: %d\n", err);
-	else
+		/* The end of a contact may be among the lost events */
+		stmfts_release_contacts(sdata);
+	} else {
 		sdata->ops->parse_events(sdata);
+	}
 
 	return IRQ_HANDLED;
 }
