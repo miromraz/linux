@@ -301,15 +301,22 @@ static int qcom_qg_update_charge(struct qcom_qg_chip *chip)
 		chip->updated = now;
 
 		/*
-		 * After a system sleep the last average says nothing about it.
-		 * After a long one start again, the battery may have charged.
+		 * A single S2 current cannot account for a long gap. Give
+		 * the voltage more weight as the old estimate ages, but do
+		 * not forget a settled one, so that a load still counts less,
+		 * and do not trust a young one more than before. An unchanged
+		 * reading may predate the gap.
 		 */
-		if (ms >= QG_OCV_AVG_MS / 2)
-			chip->ocv_ms = 0;
-		else if (ms <= 2 * QG_S2_WINDOW_MS && info->charge_full_design_uah > 0)
+		if (ms > 2 * QG_S2_WINDOW_MS) {
+			ms = min(ms, QG_OCV_AVG_MS - QG_S2_WINDOW_MS);
+			if (ocv == chip->ocv_uv)
+				ms = 0;
+			chip->ocv_ms = min(chip->ocv_ms, QG_OCV_AVG_MS - ms);
+		} else if (info->charge_full_design_uah > 0) {
 			chip->charge_ppm +=
 				div64_s64((s64)current_ua * ms * 10,
 					  36LL * info->charge_full_design_uah);
+		}
 
 		qcom_qg_correct_charge(chip, ocv, temp, current_ua, ms);
 
