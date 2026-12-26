@@ -1041,7 +1041,12 @@ static int stmfts_power_on(struct stmfts_data *sdata)
 	if (sdata->ops->set_sleep)
 		(void)sdata->ops->set_sleep(sdata, true);
 
-	sdata->powered = true;
+	/*
+	 * The interrupt thread completes cmd_done before it looks at powered.
+	 * Let it finish, or it takes this reset for an unexpected one.
+	 */
+	scoped_guard(mutex, &sdata->mutex)
+		sdata->powered = true;
 
 	return 0;
 
