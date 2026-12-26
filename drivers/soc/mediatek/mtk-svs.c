@@ -798,8 +798,11 @@ static int svs_adjust_pm_opp_volts(struct svs_bank *svsb)
 	const struct svs_bank_pdata *bdata = &svsb->pdata;
 	int ret = -EPERM, r, tzone_temp = 0, ltemp = bdata->tzone_ltemp;
 	u32 i, svsb_volt, opp_volt, temp_voffset = 0, opp_start, opp_stop;
+	enum svsb_phase phase = svsb->phase;
 
-	mutex_lock(&svsb->lock);
+	lockdep_assert_held(&svsb->lock);
+	if (phase == SVSB_PHASE_INIT01)
+		return 0;
 
 	/*
 	 * 2-line bank updates its corresponding opp volts.
@@ -817,13 +820,23 @@ static int svs_adjust_pm_opp_volts(struct svs_bank *svsb)
 	}
 
 	/* Get thermal effect */
-	if (!IS_ERR_OR_NULL(svsb->tzd)) {
+	if (phase != SVSB_PHASE_ERROR && !IS_ERR_OR_NULL(svsb->tzd)) {
 		ret = thermal_zone_get_temp(svsb->tzd, &tzone_temp);
-		if (ret || (svsb->temp > SVSB_TEMP_UPPER_BOUND &&
-			    svsb->temp < SVSB_TEMP_LOWER_BOUND)) {
-			dev_err(svsb->dev, "%s: %d (0x%x), run default volts\n",
-				bdata->tzone_name, ret, svsb->temp);
-			svsb->phase = SVSB_PHASE_ERROR;
+		if (ret || tzone_temp == THERMAL_TEMP_INVALID ||
+		    (phase == SVSB_PHASE_MON && svsb->temp > SVSB_TEMP_UPPER_BOUND &&
+		     svsb->temp < SVSB_TEMP_LOWER_BOUND)) {
+			dev_err_ratelimited(svsb->dev, "%s: %d (0x%x), run default volts\n",
+					    bdata->tzone_name, ret, svsb->temp);
+			/*
+			 * Use defaults for this sample. Poll again even if
+			 * the controller never interrupts at a steady load.
+			 * An invalid raw TEMP still needs a fresh MON IRQ.
+			 */
+			phase = SVSB_PHASE_ERROR;
+			if (!svsb->poll_temp)
+				svsb->phase = phase;
+			svsb->cold = true;
+			goto adjust;
 		}
 
 		/* Be early, the temperature is only polled */
@@ -844,15 +857,13 @@ static int svs_adjust_pm_opp_volts(struct svs_bank *svsb)
 		}
 	}
 
+adjust:
 	/* vmin <= svsb_volt (opp_volt) <= default opp voltage */
 	for (i = opp_start; i < opp_stop; i++) {
-		switch (svsb->phase) {
+		switch (phase) {
 		case SVSB_PHASE_ERROR:
 			opp_volt = svsb->opp_dvolt[i];
 			break;
-		case SVSB_PHASE_INIT01:
-			/* do nothing */
-			goto unlock_mutex;
 		case SVSB_PHASE_INIT02:
 		case SVSB_PHASE_MON:
 			svsb_volt = max(svsb->volt[i] + temp_voffset, svsb->vmin);
@@ -863,7 +874,7 @@ static int svs_adjust_pm_opp_volts(struct svs_bank *svsb)
 		default:
 			dev_err(svsb->dev, "unknown phase: %u\n", svsb->phase);
 			ret = -EINVAL;
-			goto unlock_mutex;
+			goto apply;
 		}
 
 		if (svsb->measure_only) {
@@ -893,7 +904,7 @@ static int svs_adjust_pm_opp_volts(struct svs_bank *svsb)
 		if (ret) {
 			dev_err(svsb->dev, "set %uuV fail: %d\n",
 				opp_volt, ret);
-			goto unlock_mutex;
+			goto apply;
 		}
 
 		if (svsb->apply_volts && opp_volt > svsb->opp_avolt[i])
@@ -901,7 +912,7 @@ static int svs_adjust_pm_opp_volts(struct svs_bank *svsb)
 		svsb->opp_avolt[i] = opp_volt;
 	}
 
-unlock_mutex:
+apply:
 	if (svsb->raised) {
 		r = svs_apply_opp_volts(svsb);
 		if (r)
@@ -909,8 +920,6 @@ unlock_mutex:
 		else
 			svsb->raised = false;
 	}
-
-	mutex_unlock(&svsb->lock);
 
 	return ret;
 }
@@ -921,10 +930,9 @@ static void svs_poll_work(struct work_struct *work)
 	struct svs_bank *svsb = container_of(to_delayed_work(work),
 					     struct svs_bank, poll_work);
 
-	if (svsb->phase != SVSB_PHASE_ERROR || svsb->raised)
-		svs_adjust_pm_opp_volts(svsb);
-
-	schedule_delayed_work(&svsb->poll_work, SVSB_POLL_INTERVAL);
+	guard(mutex)(&svsb->lock);
+	if (svs_adjust_pm_opp_volts(svsb) || svsb->phase != SVSB_PHASE_ERROR)
+		schedule_delayed_work(&svsb->poll_work, SVSB_POLL_INTERVAL);
 }
 
 static void svs_bank_disable_and_restore_default_volts(struct svs_platform *svsp,
@@ -938,6 +946,7 @@ static void svs_bank_disable_and_restore_default_volts(struct svs_platform *svsp
 	if (svsb->poll_temp)
 		cancel_delayed_work_sync(&svsb->poll_work);
 
+	guard(mutex)(&svsb->lock);
 	svs_lock_banks(svsp, &flags);
 	svs_switch_bank(svsp, svsb);
 	svs_writel_relaxed(svsp, SVSB_PTPEN_OFF, SVSEN);
@@ -1682,11 +1691,14 @@ static irqreturn_t svs_isr(int irq, void *data)
 		bdata = &svsb->pdata;
 		WARN(!svsb, "%s: svsb(%s) is null", __func__, svsb->name);
 
+		/* Publish phase, voltages and TEMP together to the poller. */
+		mutex_lock(&svsb->lock);
 		svs_lock_banks(svsp, &flags);
 
 		/* Find out which svs bank fires interrupt */
 		if (bdata->int_st & svs_readl_relaxed(svsp, INTST)) {
 			svs_unlock_banks(svsp, &flags);
+			mutex_unlock(&svsb->lock);
 			continue;
 		}
 
@@ -1717,6 +1729,7 @@ static irqreturn_t svs_isr(int irq, void *data)
 		    svsb->phase == SVSB_PHASE_INIT02;
 
 	svs_adjust_pm_opp_volts(svsb);
+	mutex_unlock(&svsb->lock);
 
 	if (init_done)
 		complete(&svsb->init_completion);
