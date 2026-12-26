@@ -1233,14 +1233,15 @@ static int qca_recv_event(struct hci_dev *hdev, struct sk_buff *skb)
 		 * be dropped, otherwise it can be misinterpreted as
 		 * response to a later firmware download command (also a
 		 * vendor command).
+		 *
+		 * Anything else has to reach the HCI core: the command complete
+		 * event of the version request can still be on its way here.
 		 */
-
-		if (hdr->evt == HCI_EV_VENDOR)
+		if (hdr->evt == HCI_EV_VENDOR) {
 			complete(&qca->drop_ev_comp);
-
-		kfree_skb(skb);
-
-		return 0;
+			kfree_skb(skb);
+			return 0;
+		}
 	}
 	/* We receive chip memory dump as an event packet, With a dedicated
 	 * handler followed by a hardware error event. When this event is
