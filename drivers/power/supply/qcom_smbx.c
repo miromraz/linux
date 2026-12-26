@@ -1012,15 +1012,15 @@ static int smb5_pd_apply(struct smb_chip *chip)
 	rc = power_supply_get_property_from_supplier(chip->chg_psy,
 						     POWER_SUPPLY_PROP_ONLINE,
 						     &online);
-	if (rc < 0)
-		return rc;
+	if (!rc)
+		rc = power_supply_get_property_from_supplier(
+			chip->chg_psy, POWER_SUPPLY_PROP_VOLTAGE_NOW, &volt);
+	if (!rc)
+		rc = power_supply_get_property_from_supplier(
+			chip->chg_psy, POWER_SUPPLY_PROP_CURRENT_MAX, &curr);
 
-	rc = power_supply_get_property_from_supplier(
-		chip->chg_psy, POWER_SUPPLY_PROP_VOLTAGE_NOW, &volt);
-	if (rc < 0)
-		return rc;
-
-	if (!online.intval || volt.intval < PD_9V_MIN_UV ||
+	/* Without an answer there is no 9V contract to rely on */
+	if (rc || !online.intval || volt.intval < PD_9V_MIN_UV ||
 	    volt.intval > PD_9V_MAX_UV) {
 		rc = regmap_update_bits(chip->regmap,
 					chip->base +
@@ -1038,11 +1038,6 @@ static int smb5_pd_apply(struct smb_chip *chip)
 				rc);
 		return -ENODEV;
 	}
-
-	rc = power_supply_get_property_from_supplier(
-		chip->chg_psy, POWER_SUPPLY_PROP_CURRENT_MAX, &curr);
-	if (rc < 0)
-		return rc;
 
 	/*
 	 * Remember the current allowance so any later failure can put it back:
@@ -1400,13 +1395,15 @@ static irqreturn_t smb_handle_usb_plugin(int irq, void *data)
 	power_supply_changed(chip->chg_psy);
 
 	/*
-	 * On removal, stop the 9V contract's self-rearming temperature poll;
-	 * otherwise it keeps re-scheduling itself after the charger is gone.
+	 * On removal, run the work at once: it takes back the 9V adapter
+	 * allowance as soon as the supplier is offline, and then stops
+	 * re-arming itself. Cancelling it here could drop the run that the
+	 * supplier has just asked for, and leave an input that refuses 5V.
 	 * This is a threaded IRQ, so the regmap read may sleep.
 	 */
 	smb_get_prop_usb_online(chip, &usb_online);
 	if (!usb_online) {
-		cancel_delayed_work(&chip->status_change_work);
+		mod_delayed_work(system_percpu_wq, &chip->status_change_work, 0);
 		return IRQ_HANDLED;
 	}
 
