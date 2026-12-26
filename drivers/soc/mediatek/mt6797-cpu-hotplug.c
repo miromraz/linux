@@ -54,6 +54,8 @@
 /* The cluster's SRAM LDO, in units of 10 uV: 1.10 V, :547 */
 #define MT6797_SIP_BIG_SRAM_SET		MTK_SIP_SMC_CMD(0x3bf)
 #define A72_SRAM_LDO_BOOT		110000
+/* The voltage of the opp-suspend OPPs, in uV: it covers the PLL after CPU_ON */
+#define A72_VPROC_BOOT			1000000
 
 /* MCUCFG2 window */
 #define MCUCFG2_SYNC_DCM_MP2		0x274
@@ -72,6 +74,7 @@ struct a72_power {
 	struct regmap *spm;
 	void __iomem *mcucfg;
 	struct reset_control *pwrap_rst;
+	struct regulator *vproc;	/* only to read the voltage */
 	bool repowered;		/* cluster powered up again, DCM still off */
 };
 
@@ -204,9 +207,34 @@ static int mt6797_cpu_online(unsigned int cpu)
 	return 0;
 }
 
+/*
+ * The cluster comes back with the voltage it has when its last CPU goes, and
+ * with a PLL rate that may need more than the lowest OPPs. cpufreq raises the
+ * voltage just before this, but its core ignores an error.
+ */
 static int mt6797_cpu_offline(unsigned int cpu)
 {
-	return is_a72(cpu_logical_map(cpu)) && !a72_power ? -EBUSY : 0;
+	unsigned int other;
+	int uv;
+
+	if (!is_a72(cpu_logical_map(cpu)))
+		return 0;
+	if (!a72_power)
+		return -EBUSY;
+
+	for_each_online_cpu(other)
+		if (other != cpu && is_a72(cpu_logical_map(other)))
+			return 0;
+
+	uv = regulator_get_voltage(a72_power->vproc);
+	/* Firmware also resets SRAM to 1.10 V before CPU_ON. */
+	if (uv == A72_VPROC_BOOT)
+		return 0;
+
+	dev_err(a72_power->dev, "CPU%u stays on, its supply is at %d uV\n",
+		cpu, uv);
+
+	return -EBUSY;
 }
 
 /*
@@ -236,6 +264,11 @@ static int a72_check_semaphore(struct platform_device *pdev)
 	iounmap(dvfsp);
 
 	return taken ? 0 : -EBUSY;
+}
+
+static void a72_disable_supply(void *data)
+{
+	regulator_disable(data);
 }
 
 static int a72_power_probe(struct platform_device *pdev)
@@ -279,9 +312,15 @@ static int a72_power_probe(struct platform_device *pdev)
 	 * On since the boot loader. Keep it on while the cluster is off: on
 	 * resume the CPUs come back before the I2C bus of the regulator does.
 	 */
-	ret = devm_regulator_get_enable(dev, "vproc");
+	a72->vproc = devm_regulator_get_optional(dev, "vproc");
+	if (IS_ERR(a72->vproc))
+		return dev_err_probe(dev, PTR_ERR(a72->vproc), "no supply\n");
+	ret = regulator_enable(a72->vproc);
 	if (ret)
-		return dev_err_probe(dev, ret, "no supply\n");
+		return dev_err_probe(dev, ret, "cannot enable supply\n");
+	ret = devm_add_action_or_reset(dev, a72_disable_supply, a72->vproc);
+	if (ret)
+		return ret;
 
 	cpus_read_lock();
 	firmware_affinity_info = psci_ops.affinity_info;
