@@ -106,6 +106,7 @@ struct mt6351_fg {
 	s64 ocv_sum_uv;
 	unsigned int anchor_polls;
 	int status;
+	int last_capacity;
 };
 
 static int mt6351_fg_car_to_uah(u16 car_34_19, u16 car_18_03, u32 shunt_uohm)
@@ -204,7 +205,7 @@ static void mt6351_fg_work(struct work_struct *work)
 	int full_uah = bat->charge_full_design_uah;
 	int volt_uv, curr_ua, car_uah, cap, prev_status;
 	union power_supply_propval chg = {};
-	bool supplied, charged;
+	bool supplied, charged, changed = false;
 
 	mutex_lock(&fg->lock);
 	prev_status = fg->status;
@@ -249,6 +250,11 @@ static void mt6351_fg_work(struct work_struct *work)
 	else
 		fg->status = POWER_SUPPLY_STATUS_NOT_CHARGING;
 
+	cap = DIV_ROUND_CLOSEST_ULL(100ULL * mt6351_fg_charge_now(fg, car_uah),
+				    full_uah);
+	changed = fg->status != prev_status || cap != fg->last_capacity;
+	fg->last_capacity = cap;
+
 	dev_dbg(fg->psy->dev.parent,
 		"V %d uV, I %d uA, OCV %d uV, CAR %d uAh, charge %d uAh\n",
 		volt_uv, curr_ua, fg->ocv_uv, car_uah,
@@ -259,7 +265,7 @@ out:
 			   FG_ANCHOR_POLL_TIME : FG_POLL_TIME);
 	mutex_unlock(&fg->lock);
 
-	if (fg->status != prev_status)
+	if (changed)
 		power_supply_changed(fg->psy);
 }
 
@@ -332,7 +338,7 @@ static void mt6351_fg_cancel_work(void *data)
 {
 	struct mt6351_fg *fg = data;
 
-	cancel_delayed_work_sync(&fg->work);
+	disable_delayed_work_sync(&fg->work);
 }
 
 static int mt6351_fg_hw_init(struct mt6351_fg *fg)
@@ -456,7 +462,7 @@ static int mt6351_fg_suspend(struct device *dev)
 {
 	struct mt6351_fg *fg = dev_get_drvdata(dev);
 
-	cancel_delayed_work_sync(&fg->work);
+	disable_delayed_work_sync(&fg->work);
 	return 0;
 }
 
@@ -465,7 +471,8 @@ static int mt6351_fg_resume(struct device *dev)
 {
 	struct mt6351_fg *fg = dev_get_drvdata(dev);
 
-	queue_delayed_work(system_percpu_wq, &fg->work, 0);
+	enable_delayed_work(&fg->work);
+	mod_delayed_work(system_percpu_wq, &fg->work, 0);
 	return 0;
 }
 
