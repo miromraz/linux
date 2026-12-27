@@ -156,6 +156,7 @@ struct mtk_pmic_keys_info {
 	int irq;
 	int irq_r; /* optional: release irq if different */
 	bool wakeup:1;
+	bool latched_press:1;
 };
 
 struct mtk_pmic_keys {
@@ -221,12 +222,25 @@ static irqreturn_t mtk_pmic_keys_irq_handler_thread(int irq, void *data)
 {
 	struct mtk_pmic_keys_info *info = data;
 	u32 key_deb, pressed;
+	int error;
 
-	regmap_read(info->keys->regmap, info->regs->deb_reg, &key_deb);
+	error = regmap_read(info->keys->regmap, info->regs->deb_reg, &key_deb);
+	if (error) {
+		dev_err_ratelimited(info->keys->dev,
+				    "Failed to read key state: %d\n", error);
+		return IRQ_HANDLED;
+	}
 
-	key_deb &= info->regs->deb_mask;
-
-	pressed = !key_deb;
+	pressed = !(key_deb & info->regs->deb_mask);
+	/*
+	 * On MT6351 the press latch survives a full tap during resume.
+	 * Report it even if the debounce level already shows release.
+	 * Keep the live level last as both latches can be pending.
+	 */
+	if (info->latched_press && irq == info->irq && !pressed) {
+		input_report_key(info->keys->input_dev, info->keycode, true);
+		input_sync(info->keys->input_dev);
+	}
 
 	input_report_key(info->keys->input_dev, info->keycode, pressed);
 	input_sync(info->keys->input_dev);
@@ -383,6 +397,7 @@ static int mtk_pmic_keys_probe(struct platform_device *pdev)
 
 	for_each_child_of_node_scoped(node, child) {
 		keys->keys[index].regs = &mtk_pmic_regs->keys_regs[index];
+		keys->keys[index].latched_press = mtk_pmic_regs == &mt6351_regs;
 
 		keys->keys[index].irq =
 			platform_get_irq_byname(pdev, irqnames[index]);
