@@ -1786,6 +1786,8 @@
 
 	keys {
 		compatible = "mediatek,mt6351-keys";
+		mediatek,long-press-mode = <1>;
+		power-off-time-sec = <11>;
 
 		power {
 			linux,keycodes = <KEY_POWER>;
