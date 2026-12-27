@@ -56,8 +56,13 @@
 #define GC5035_REG_PREGAIN_L				0xb2
 #define GC5035_GAIN_UNIT				256
 #define GC5035_GAIN_MIN					GC5035_GAIN_UNIT
-/* Stock AEC exposure table tops out at 48x */
-#define GC5035_GAIN_MAX					(48 * GC5035_GAIN_UNIT)
+/*
+ * The AEC can trade shutter time for gain above the 48x table entry.
+ * The last analogue step is in 1/256 units. The sensor profile allows
+ * pre-gain up to 9 + 63/64. Round up to reach the last fine step.
+ */
+#define GC5035_LAST_AGAIN				3318
+#define GC5035_GAIN_MAX					DIV_ROUND_UP(GC5035_LAST_AGAIN * 639, 64)
 
 /* Vblank control */
 #define GC5035_REG_VTS_H				0x41
@@ -214,7 +219,7 @@ static const struct {
 	{ 0x00,  256 }, { 0x01,  302 }, { 0x02,  358 }, { 0x03,  425 },
 	{ 0x08,  502 }, { 0x09,  599 }, { 0x0a,  717 }, { 0x0b,  845 },
 	{ 0x0c,  998 }, { 0x0d, 1203 }, { 0x0e, 1434 }, { 0x0f, 1710 },
-	{ 0x10, 1997 }, { 0x11, 2355 }, { 0x12, 2816 }, { 0x13, 3318 },
+	{ 0x10, 1997 }, { 0x11, 2355 }, { 0x12, 2816 }, { 0x13, GC5035_LAST_AGAIN },
 };
 
 static const struct gc5035_regval gc5035_otp_init_regs[] = {
@@ -1668,7 +1673,7 @@ static int gc5035_set_analogue_gain(struct gc5035 *gc5035, u32 val)
 
 	while (i && gc5035_again_lut[i].gain > val)
 		i--;
-	/* <= 48x / 12.96x, so the pre-gain stays below the 4-bit integer limit */
+	/* The maximum fine pre-gain is 0x9fc in Q8. */
 	fine = val * GC5035_GAIN_UNIT / gc5035_again_lut[i].gain;
 
 	ret = gc5035_write_reg(gc5035, GC5035_PAGE_REG, 0);
