@@ -1213,7 +1213,12 @@ int venus_helper_set_format_constraints(struct venus_inst *inst)
 	const u32 ptype = HFI_PROPERTY_PARAM_UNCOMPRESSED_PLANE_ACTUAL_CONSTRAINTS_INFO;
 	struct hfi_uncompressed_plane_actual_constraints_info pconstraint;
 
-	if (!IS_V6(inst->core))
+	bool wide = inst->field_stride_quirk &&
+		    (inst->field_trial == 4 || inst->field_trial == 5) &&
+		    inst->opb_fmt == HFI_COLOR_FORMAT_NV12 &&
+		    inst->opb_buftype == HFI_BUFFER_OUTPUT2;
+
+	if (!IS_V6(inst->core) && !wide)
 		return 0;
 
 	if (inst->opb_fmt == HFI_COLOR_FORMAT_NV12_UBWC ||
@@ -1222,12 +1227,12 @@ int venus_helper_set_format_constraints(struct venus_inst *inst)
 
 	pconstraint.buffer_type = HFI_BUFFER_OUTPUT2;
 	pconstraint.num_planes = 2;
-	pconstraint.plane_format[0].stride_multiples = 128;
+	pconstraint.plane_format[0].stride_multiples = wide ? 256 : 128;
 	pconstraint.plane_format[0].max_stride = 8192;
 	pconstraint.plane_format[0].min_plane_buffer_height_multiple = 32;
 	pconstraint.plane_format[0].buffer_alignment = 256;
 
-	pconstraint.plane_format[1].stride_multiples = 128;
+	pconstraint.plane_format[1].stride_multiples = wide ? 256 : 128;
 	pconstraint.plane_format[1].max_stride = 8192;
 	pconstraint.plane_format[1].min_plane_buffer_height_multiple = 16;
 	pconstraint.plane_format[1].buffer_alignment = 256;

@@ -1308,7 +1308,10 @@ static int venus_session_stop(struct venus_inst *inst)
 
 static int venus_session_continue(struct venus_inst *inst)
 {
-	return venus_session_cmd(inst, HFI_CMD_SESSION_CONTINUE, false);
+	int ret = venus_session_cmd(inst, HFI_CMD_SESSION_CONTINUE, false);
+
+	dev_dbg(inst->core->dev, "vi4 continue rc=%d\n", ret);
+	return ret;
 }
 
 static int venus_session_etb(struct venus_inst *inst,
@@ -1352,7 +1355,13 @@ static int venus_session_ftb(struct venus_inst *inst,
 	if (ret)
 		return ret;
 
-	return venus_iface_cmdq_write(hdev, &pkt, false);
+	ret = venus_iface_cmdq_write(hdev, &pkt, false);
+	if (pkt.stream_id == 1 && !inst->logged_ftb) {
+		inst->logged_ftb = true;
+		dev_dbg(inst->core->dev, "vi4 ftb stream=%u len=%u rc=%d\n",
+			pkt.stream_id, pkt.alloc_len, ret);
+	}
+	return ret;
 }
 
 static int venus_session_set_buffers(struct venus_inst *inst,
@@ -1454,12 +1463,25 @@ static int venus_session_set_property(struct venus_inst *inst, u32 ptype,
 	pkt = (struct hfi_session_set_property_pkt *)packet;
 
 	ret = pkt_session_set_property(pkt, inst, ptype, pdata);
-	if (ret == -ENOTSUPP)
-		return 0;
-	if (ret)
-		return ret;
+	if (ret) {
+		dev_dbg(inst->core->dev, "vi4 pack p=%x rc=%d\n", ptype, ret);
+		return ret == -ENOTSUPP ? 0 : ret;
+	}
 
-	return venus_iface_cmdq_write(hdev, pkt, false);
+	ret = venus_iface_cmdq_write(hdev, pkt, false);
+	switch (ptype) {
+	case HFI_PROPERTY_PARAM_FRAME_SIZE:
+	case HFI_PROPERTY_PARAM_WORK_ROUTE:
+	case HFI_PROPERTY_PARAM_WORK_MODE:
+	case HFI_PROPERTY_PARAM_UNCOMPRESSED_FORMAT_SELECT:
+	case HFI_PROPERTY_PARAM_UNCOMPRESSED_PLANE_ACTUAL_CONSTRAINTS_INFO:
+	case HFI_PROPERTY_PARAM_BUFFER_SIZE_ACTUAL:
+	case HFI_PROPERTY_PARAM_VDEC_MULTI_STREAM:
+		dev_dbg(inst->core->dev, "vi4 tx trial=%u state=%u p=%x rc=%d data=%*phN\n",
+			inst->field_trial, inst->codec_state, pkt->data[0], ret,
+			(int)(pkt->shdr.hdr.size - sizeof(*pkt) - sizeof(u32)), &pkt->data[1]);
+	}
+	return ret;
 }
 
 static int venus_session_get_property(struct venus_inst *inst, u32 ptype)

@@ -102,6 +102,7 @@ static void event_seq_changed(struct venus_core *core, struct venus_inst *inst,
 
 			pic_struct = (struct hfi_pic_struct *)data_ptr;
 			event.pic_struct = pic_struct->progressive_only;
+			event.has_pic_struct = true;
 			size_read = sizeof(struct hfi_pic_struct);
 			break;
 		case HFI_PROPERTY_PARAM_VDEC_COLOUR_SPACE:
@@ -200,6 +201,7 @@ event_session_error(struct venus_core *core, struct venus_inst *inst,
 {
 	struct device *dev = core->dev;
 
+	dev_dbg(dev, "vi4 error code=%x detail=%x\n", pkt->event_data1, pkt->event_data2);
 	dev_dbg(dev, VDBGH "session error: event id:%x, session id:%x\n",
 		pkt->event_data1, pkt->shdr.session_id);
 
@@ -588,6 +590,11 @@ static void hfi_session_ftb_done(struct venus_core *core,
 		filled_len = pkt->filled_len;
 		pic_type = pkt->picture_type;
 		output_tag = pkt->output_tag;
+
+		if (pkt->stream_id == 1 && !inst->sequence_cap)
+			dev_dbg(core->dev, "vi4 fbd stream=%u wh=%ux%u len=%u used=%u offset=%u err=%x\n",
+				pkt->stream_id, pkt->frame_width, pkt->frame_height,
+				pkt->alloc_len, filled_len, offset, pkt->error_type);
 
 		if (pkt->stream_id == 0)
 			buffer_type = HFI_BUFFER_OUTPUT;
