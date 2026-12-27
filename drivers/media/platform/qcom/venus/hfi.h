@@ -68,6 +68,7 @@ struct hfi_event_data {
 	/* the following properties start appear from v4 onwards */
 	u32 bit_depth;
 	u32 pic_struct;
+	bool has_pic_struct;
 	u32 colour_space;
 	u32 entropy_mode;
 	u32 buf_count;

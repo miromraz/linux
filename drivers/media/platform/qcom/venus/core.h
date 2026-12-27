@@ -104,6 +104,7 @@ struct venus_resources {
 	bool dsp_ifaceq;
 	/* firmware stops responding on the first frame of a VBR encode */
 	bool enc_no_vbr;
+	bool broken_h264_field_stride;
 	const char * const resets[VIDC_RESETS_NUM_MAX];
 	unsigned int resets_num;
 	enum hfi_version hfi_version;
@@ -474,6 +475,8 @@ enum venus_inst_modes {
  * @core_acquired:	the Core has been acquired
  * @bit_depth:		current bitstream bit-depth
  * @pic_struct:		bitstream progressive vs interlaced
+ * @field_stride_quirk:	H.264 sequence needs special handling for linear output
+ * @field_stride_set:	OUTPUT2 still has the wider plane constraints
  * @next_buf_last: a flag to mark next queued capture buffer as last
  * @drain_active:	Drain sequence is in progress
  * @flags:	bitmask flags describing current instance mode
@@ -556,6 +559,8 @@ struct venus_inst {
 	unsigned int core_acquired: 1;
 	unsigned int bit_depth;
 	unsigned int pic_struct;
+	bool field_stride_quirk;
+	bool field_stride_set;
 	bool next_buf_last;
 	bool drain_active;
 	enum venus_inst_modes flags;

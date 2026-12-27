@@ -184,13 +184,21 @@ find_format_by_index(struct venus_inst *inst, unsigned int index, u32 type)
 	return &fmt[i];
 }
 
+static u32 vdec_storage_width(struct venus_inst *inst, u32 fmt, u32 width)
+{
+	if (inst->field_stride_quirk && fmt == V4L2_PIX_FMT_NV12)
+		return ALIGN(width, 256);
+
+	return width;
+}
+
 static const struct venus_format *
 vdec_try_fmt_common(struct venus_inst *inst, struct v4l2_format *f)
 {
 	struct v4l2_pix_format_mplane *pixmp = &f->fmt.pix_mp;
 	struct v4l2_plane_pix_format *pfmt = pixmp->plane_fmt;
 	const struct venus_format *fmt;
-	u32 szimage;
+	u32 szimage, stride;
 
 	memset(pfmt[0].reserved, 0, sizeof(pfmt[0].reserved));
 	memset(pixmp->reserved, 0, sizeof(pixmp->reserved));
@@ -221,12 +229,10 @@ vdec_try_fmt_common(struct venus_inst *inst, struct v4l2_format *f)
 	pixmp->num_planes = fmt->num_planes;
 	pixmp->flags = 0;
 
-	szimage = venus_helper_get_framesz(pixmp->pixelformat, pixmp->width,
-					   pixmp->height);
+	stride = vdec_storage_width(inst, pixmp->pixelformat, pixmp->width);
+	szimage = venus_helper_get_framesz(pixmp->pixelformat, stride, pixmp->height);
 
 	if (f->type == V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE) {
-		unsigned int stride = pixmp->width;
-
 		if (pixmp->pixelformat == V4L2_PIX_FMT_P010)
 			stride *= 2;
 
@@ -385,8 +391,7 @@ static int vdec_s_fmt(struct file *file, void *fh, struct v4l2_format *f)
 		inst->fmt_out = fmt;
 	else if (f->type == V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE) {
 		inst->fmt_cap = fmt;
-		inst->output2_buf_size =
-			venus_helper_get_framesz(pixfmt_cap, orig_pixmp.width, orig_pixmp.height);
+		inst->output2_buf_size = format.fmt.pix_mp.plane_fmt[0].sizeimage;
 	}
 
 	return 0;
@@ -945,7 +950,9 @@ static int vdec_output_conf(struct venus_inst *inst)
 	inst->output_buf_size =
 			venus_helper_get_framesz_raw(out_fmt, width, height);
 	inst->output2_buf_size =
-			venus_helper_get_framesz_raw(out2_fmt, width, height);
+			venus_helper_get_framesz_raw(out2_fmt,
+				vdec_storage_width(inst, inst->fmt_cap->pixfmt, width),
+				height);
 
 	if (is_ubwc_fmt(out_fmt)) {
 		inst->opb_buftype = HFI_BUFFER_OUTPUT2;
@@ -1081,6 +1088,14 @@ static int vdec_num_buffers(struct venus_inst *inst, unsigned int *in_num,
 	return 0;
 }
 
+static u32 vdec_capture_size(struct venus_inst *inst)
+{
+	u32 fmt = inst->fmt_cap->pixfmt;
+	u32 width = vdec_storage_width(inst, fmt, inst->width);
+
+	return venus_helper_get_framesz(fmt, width, inst->height);
+}
+
 static int vdec_queue_setup(struct vb2_queue *q,
 			    unsigned int *num_buffers, unsigned int *num_planes,
 			    unsigned int sizes[], struct device *alloc_devs[])
@@ -1105,9 +1120,26 @@ static int vdec_queue_setup(struct vb2_queue *q,
 		    sizes[0] < inst->input_buf_size)
 			return -EINVAL;
 
-		if (q->type == V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE &&
-		    sizes[0] < output_buf_size)
-			return -EINVAL;
+		if (q->type == V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE) {
+			/*
+			 * CREATE_BUFS can be the first allocation after a source
+			 * change. The old OUTPUT2 size belongs to the last format.
+			 */
+			mutex_lock(&inst->lock);
+			if (inst->core->res->broken_h264_field_stride &&
+			    inst->hfi_codec == HFI_VIDEO_CODEC_H264 &&
+			    inst->fmt_cap->pixfmt == V4L2_PIX_FMT_NV12 &&
+			    inst->codec_state == VENUS_DEC_STATE_CAPTURE_SETUP) {
+				output_buf_size = vdec_capture_size(inst);
+				if (sizes[0] >= output_buf_size) {
+					inst->output2_buf_size = output_buf_size;
+					inst->codec_state = VENUS_DEC_STATE_STOPPED;
+				}
+			}
+			mutex_unlock(&inst->lock);
+			if (sizes[0] < output_buf_size)
+				return -EINVAL;
+		}
 
 		return 0;
 	}
@@ -1152,9 +1184,7 @@ static int vdec_queue_setup(struct vb2_queue *q,
 		break;
 	case V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE:
 		*num_planes = inst->fmt_cap->num_planes;
-		sizes[0] = venus_helper_get_framesz(inst->fmt_cap->pixfmt,
-						    inst->width,
-						    inst->height);
+		sizes[0] = vdec_capture_size(inst);
 		if (inst->opb_buftype == HFI_BUFFER_OUTPUT2)
 			inst->output2_buf_size = sizes[0];
 		else
@@ -1227,6 +1257,15 @@ static int vdec_start_capture(struct venus_inst *inst)
 		return 0;
 
 reconfigure:
+	if (inst->field_stride_quirk && inst->fmt_cap->pixfmt == V4L2_PIX_FMT_NV12) {
+		struct venus_buffer *buf;
+		u32 need = vdec_capture_size(inst);
+
+		list_for_each_entry(buf, &inst->registeredbufs, reg_list)
+			if (buf->size < need)
+				return -EINVAL;
+	}
+
 	ret = vdec_output_conf(inst);
 	if (ret)
 		return ret;
@@ -1583,6 +1622,8 @@ static void vdec_session_release(struct venus_inst *inst)
 
 	mutex_lock(&inst->lock);
 	inst->codec_state = VENUS_DEC_STATE_DEINIT;
+	inst->field_stride_quirk = false;
+	inst->field_stride_set = false;
 
 	ret = hfi_session_stop(inst);
 	abort = (ret && ret != -EINVAL) ? 1 : 0;
@@ -1787,6 +1828,16 @@ static void vdec_event_change(struct venus_inst *inst,
 	struct v4l2_format format = {};
 
 	mutex_lock(&inst->lock);
+
+	/*
+	 * On SM7150, field-capable H.264 writes linear NV12 rows at
+	 * 256-byte boundaries, even when the initial buffer requirement
+	 * assumes 128. Keep the coded size and the UBWC DPB unchanged.
+	 */
+	inst->field_stride_quirk = inst->core->res->broken_h264_field_stride &&
+		inst->hfi_codec == HFI_VIDEO_CODEC_H264 &&
+		ev_data->has_pic_struct && !ev_data->pic_struct &&
+		!IS_ALIGNED(ALIGN(ev_data->width, 128), 256);
 
 	format.type = V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE;
 	format.fmt.pix_mp.pixelformat = inst->fmt_cap->pixfmt;
