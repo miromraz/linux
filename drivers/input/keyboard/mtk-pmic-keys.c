@@ -56,6 +56,7 @@ struct mtk_pmic_regs {
 	const struct mtk_pmic_keys_regs keys_regs[MTK_PMIC_MAX_KEY_COUNT];
 	u32 pmic_rst_reg;
 	u32 rst_lprst_mask; /* Long-press reset timeout bitmask */
+	u32 rst_lprst_seconds[4]; /* Optional selector-to-seconds table */
 	bool key_release_irq;
 };
 
@@ -105,6 +106,7 @@ static const struct mtk_pmic_regs mt6351_regs = {
 				   MTK_PMIC_MT6331_HOMEKEY_RST),
 	.pmic_rst_reg = MT6351_TOP_RST_MISC,
 	.rst_lprst_mask = MTK_PMIC_MT6331_RST_DU_MASK,
+	.rst_lprst_seconds = { 8, 11, 14, 5 },
 	.key_release_irq = true,
 };
 
@@ -172,8 +174,8 @@ enum mtk_pmic_keys_lp_mode {
 	LP_TWOKEY,
 };
 
-static void mtk_pmic_keys_lp_reset_setup(struct mtk_pmic_keys *keys,
-					 const struct mtk_pmic_regs *regs)
+static int mtk_pmic_keys_lp_reset_setup(struct mtk_pmic_keys *keys,
+					const struct mtk_pmic_regs *regs)
 {
 	const struct mtk_pmic_keys_regs *kregs_home, *kregs_pwr;
 	u32 long_press_mode, long_press_debounce;
@@ -185,8 +187,19 @@ static void mtk_pmic_keys_lp_reset_setup(struct mtk_pmic_keys *keys,
 
 	error = of_property_read_u32(keys->dev->of_node, "power-off-time-sec",
 				     &long_press_debounce);
-	if (error)
+	if (error) {
 		long_press_debounce = 0;
+	} else if (regs->rst_lprst_seconds[0]) {
+		unsigned int i;
+
+		for (i = 0; i < ARRAY_SIZE(regs->rst_lprst_seconds); i++)
+			if (long_press_debounce == regs->rst_lprst_seconds[i])
+				break;
+		if (i == ARRAY_SIZE(regs->rst_lprst_seconds))
+			return -EINVAL;
+
+		long_press_debounce = i;
+	}
 
 	mask = regs->rst_lprst_mask;
 	value = long_press_debounce << (ffs(regs->rst_lprst_mask) - 1);
@@ -215,7 +228,7 @@ static void mtk_pmic_keys_lp_reset_setup(struct mtk_pmic_keys *keys,
 		break;
 	}
 
-	regmap_update_bits(keys->regmap, regs->pmic_rst_reg, mask, value);
+	return regmap_update_bits(keys->regmap, regs->pmic_rst_reg, mask, value);
 }
 
 static irqreturn_t mtk_pmic_keys_irq_handler_thread(int irq, void *data)
@@ -431,14 +444,17 @@ static int mtk_pmic_keys_probe(struct platform_device *pdev)
 		index++;
 	}
 
+	error = mtk_pmic_keys_lp_reset_setup(keys, mtk_pmic_regs);
+	if (error)
+		return dev_err_probe(&pdev->dev, error,
+				     "Failed to configure long-press reset\n");
+
 	error = input_register_device(input_dev);
 	if (error) {
 		dev_err(&pdev->dev,
 			"register input device failed (%d)\n", error);
 		return error;
 	}
-
-	mtk_pmic_keys_lp_reset_setup(keys, mtk_pmic_regs);
 
 	platform_set_drvdata(pdev, keys);
 
