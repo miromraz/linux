@@ -815,9 +815,11 @@ static int bq25890_power_supply_set_property(struct power_supply *psy,
 		mutex_unlock(&bq->lock);
 		return ret;
 	case POWER_SUPPLY_PROP_ONLINE:
+		mutex_lock(&bq->lock);
 		ret = bq25890_field_write(bq, F_EN_HIZ, !val->intval);
 		if (!ret)
 			bq->force_hiz = !val->intval;
+		mutex_unlock(&bq->lock);
 		bq25890_update_state(bq, psp, &state);
 		return ret;
 	case POWER_SUPPLY_PROP_LOAD_SWITCH:
@@ -2043,8 +2045,8 @@ static int bq25890_resume(struct device *dev)
 	if (ret < 0)
 		goto unlock;
 
-	/* Re-enable ADC only if charger is plugged in. */
-	if (bq->state.online) {
+	/* Match the probe and IRQ paths even if the input is in HiZ. */
+	if (bq->state.online && !bq->state.hiz) {
 		ret = bq25890_field_write(bq, F_CONV_RATE, 1);
 		if (ret < 0)
 			goto unlock;
