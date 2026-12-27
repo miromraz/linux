@@ -1227,10 +1227,6 @@ static int vdec_start_capture(struct venus_inst *inst)
 		return 0;
 
 reconfigure:
-	/* On SM7150 the interlaced writer can exceed the NV12 stride. */
-	if (inst->field_stride_quirk && inst->fmt_cap->pixfmt == V4L2_PIX_FMT_NV12)
-		return -EINVAL;
-
 	ret = vdec_output_conf(inst);
 	if (ret)
 		return ret;
@@ -1587,7 +1583,6 @@ static void vdec_session_release(struct venus_inst *inst)
 
 	mutex_lock(&inst->lock);
 	inst->codec_state = VENUS_DEC_STATE_DEINIT;
-	inst->field_stride_quirk = false;
 
 	ret = hfi_session_stop(inst);
 	abort = (ret && ret != -EINVAL) ? 1 : 0;
@@ -1782,20 +1777,6 @@ static void vdec_buf_done(struct venus_inst *inst, unsigned int buf_type,
 		v4l2_event_queue_fh(&inst->fh, &eos);
 }
 
-/*
- * The firmware writes the rows of interlaced H.264 at a multiple of 256, the
- * capture format counts with 128. pic_struct is 1 for a progressive only
- * sequence.
- */
-static bool vdec_field_stride_quirk(struct venus_inst *inst,
-				    const struct hfi_event_data *ev_data)
-{
-	return inst->core->res->broken_h264_field_stride &&
-	       inst->hfi_codec == HFI_VIDEO_CODEC_H264 &&
-	       ev_data->has_pic_struct && !ev_data->pic_struct &&
-	       !IS_ALIGNED(ALIGN(ev_data->width, 128), 256);
-}
-
 static void vdec_event_change(struct venus_inst *inst,
 			      struct hfi_event_data *ev_data, bool sufficient)
 {
@@ -1806,8 +1787,6 @@ static void vdec_event_change(struct venus_inst *inst,
 	struct v4l2_format format = {};
 
 	mutex_lock(&inst->lock);
-
-	inst->field_stride_quirk = vdec_field_stride_quirk(inst, ev_data);
 
 	format.type = V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE;
 	format.fmt.pix_mp.pixelformat = inst->fmt_cap->pixfmt;

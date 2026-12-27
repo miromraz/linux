@@ -334,65 +334,6 @@ static void vdec_test_close(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, t->late_src, 0);
 }
 
-/* The widths and results are those of the clips tried on the Pixel 4a */
-static void vdec_test_interlaced_stride(struct kunit *test)
-{
-	static const struct {
-		u32 codec, width, progressive;
-		bool told, quirk;
-	} c[] = {
-		{ HFI_VIDEO_CODEC_H264, 352, 0, true, true },
-		{ HFI_VIDEO_CODEC_H264, 544, 0, true, true },
-		{ HFI_VIDEO_CODEC_H264, 640, 0, true, true },
-		{ HFI_VIDEO_CODEC_H264, 1920, 0, true, true },
-		{ HFI_VIDEO_CODEC_H264, 176, 0, true, false },
-		{ HFI_VIDEO_CODEC_H264, 720, 0, true, false },
-		{ HFI_VIDEO_CODEC_H264, 352, 1, true, false },
-		{ HFI_VIDEO_CODEC_H264, 1920, 1, true, false },
-		/* the firmware did not say what it is */
-		{ HFI_VIDEO_CODEC_H264, 352, 0, false, false },
-		{ HFI_VIDEO_CODEC_HEVC, 352, 0, true, false },
-	};
-	struct venus_resources res = {
-		.hfi_version = HFI_VERSION_4XX,
-		.broken_h264_field_stride = true,
-	};
-	struct vdec_test *t = test->priv;
-	struct venus_inst *inst = &t->inst;
-	unsigned int i;
-
-	t->core.res = &res;
-	for (i = 0; i < ARRAY_SIZE(c); i++) {
-		struct hfi_event_data data = {
-			.width = c[i].width,
-			.pic_struct = c[i].progressive,
-			.has_pic_struct = c[i].told,
-		};
-
-		inst->hfi_codec = c[i].codec;
-		KUNIT_EXPECT_EQ_MSG(test, vdec_field_stride_quirk(inst, &data),
-				    c[i].quirk, "case %u", i);
-	}
-
-	/* Another SoC */
-	res.broken_h264_field_stride = false;
-	inst->hfi_codec = HFI_VIDEO_CODEC_H264;
-	KUNIT_EXPECT_FALSE(test, vdec_field_stride_quirk(inst,
-			   &(struct hfi_event_data){ .width = 352,
-						     .has_pic_struct = true }));
-
-	/* Refused before the firmware is asked for anything */
-	inst->field_stride_quirk = true;
-	inst->fmt_cap = &vdec_formats[VENUS_FMT_NV12];
-	inst->streamon_out = 1;
-	inst->codec_state = VENUS_DEC_STATE_STOPPED;
-	KUNIT_EXPECT_EQ(test, vdec_start_capture(inst), -EINVAL);
-	KUNIT_EXPECT_EQ(test, inst->codec_state, VENUS_DEC_STATE_STOPPED);
-
-	/* res is on the stack */
-	t->core.res = &vdec_test_res;
-}
-
 static struct kunit_case vdec_test_cases[] = {
 	KUNIT_CASE(vdec_test_stop_capture_in_drain),
 	KUNIT_CASE(vdec_test_stop_capture_after_drain),
@@ -400,7 +341,6 @@ static struct kunit_case vdec_test_cases[] = {
 	KUNIT_CASE(vdec_test_release_no_power),
 	KUNIT_CASE(vdec_test_eos_after_last_buffer),
 	KUNIT_CASE(vdec_test_close),
-	KUNIT_CASE(vdec_test_interlaced_stride),
 	{}
 };
 
