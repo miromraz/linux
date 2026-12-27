@@ -21,6 +21,7 @@
 #include <linux/of.h>
 #include <linux/platform_device.h>
 #include <linux/regmap.h>
+#include <linux/suspend.h>
 
 #define MTK_PMIC_RST_DU_MASK	GENMASK(9, 8)
 #define MTK_PMIC_PWRKEY_RST	BIT(6)
@@ -236,6 +237,10 @@ static irqreturn_t mtk_pmic_keys_irq_handler_thread(int irq, void *data)
 	struct mtk_pmic_keys_info *info = data;
 	u32 key_deb, pressed;
 	int error;
+
+	/* A nested key IRQ can run before suspend_device_irqs() arms its parent. */
+	if (info->wakeup && pm_suspend_in_progress())
+		pm_system_wakeup();
 
 	error = regmap_read(info->keys->regmap, info->regs->deb_reg, &key_deb);
 	if (error) {
