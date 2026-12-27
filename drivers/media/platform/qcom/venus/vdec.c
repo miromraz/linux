@@ -669,11 +669,46 @@ static int vdec_shrink_sequence(struct venus_inst *inst,
 	return hfi_session_continue(inst);
 }
 
+/* Annex B access units, with an optional AUD or SEI before the SPS. */
+static bool vdec_h264_has_sps(const u8 *data, size_t size)
+{
+	size_t i;
+
+	for (i = 3; i < size; i++) {
+		u8 type;
+
+		if (data[i - 1] != 1 || data[i - 2] || data[i - 3])
+			continue;
+
+		type = data[i] & 0x1f;
+		if (type == 7)
+			return true;
+		/* Stop at the first coded slice. */
+		if (type >= 1 && type <= 5)
+			break;
+	}
+
+	return false;
+}
+
 /*
- * Shrinking the sequence acts on the whole session at once. Hold the frame that
- * needs it, and all that follow, until the firmware has returned the frames
- * before it.
+ * Hold this and subsequent source buffers until all previous inputs have
+ * come back and the capture queue is ready for another sequence change.
  */
+static bool vdec_defer_sequence(struct venus_inst *inst,
+				struct vb2_v4l2_buffer *vbuf)
+{
+	if (vdec_is_next_src(inst, vbuf) && vdec_sequence_settled(inst))
+		return false;
+
+	inst->held_src = vbuf;
+	/* The last frame may have come back meanwhile. */
+	if (vdec_is_next_src(inst, vbuf))
+		queue_work(system_freezable_wq, &inst->held_src_work);
+
+	return true;
+}
+
 static bool vdec_hold_src(struct venus_inst *inst, struct vb2_v4l2_buffer *vbuf)
 {
 	struct vb2_buffer *vb = &vbuf->vb2_buf;
@@ -682,12 +717,32 @@ static bool vdec_hold_src(struct venus_inst *inst, struct vb2_v4l2_buffer *vbuf)
 	struct vdec_vp9 vp9 = inst->vp9;
 	const u8 *data;
 
-	/* Only the HFI 4xx firmware is known to behave like this */
-	if (inst->hfi_codec != HFI_VIDEO_CODEC_VP9 || !IS_V4(inst->core))
+	if (!IS_V4(inst->core))
 		return false;
 
 	if (inst->held_src)
 		return true;
+
+	if (inst->hfi_codec == HFI_VIDEO_CODEC_H264 &&
+	    inst->core->res->broken_h264_field_stride) {
+		/*
+		 * SM7150 faulted with a second sequence queued behind
+		 * interlaced frames. Delay the next Annex B SPS.
+		 * Do not CPU-map imported buffers here.
+		 */
+		if (vb->memory != VB2_MEMORY_MMAP || offset >= size ||
+		    size > vb2_plane_size(vb, 0))
+			return false;
+
+		data = vb2_plane_vaddr(vb, 0);
+		if (!data || !vdec_h264_has_sps(data + offset, size - offset))
+			return false;
+
+		return vdec_defer_sequence(inst, vbuf);
+	}
+
+	if (inst->hfi_codec != HFI_VIDEO_CODEC_VP9)
+		return false;
 
 	data = vb2_plane_vaddr(vb, 0);
 	if (!data || offset >= size)
@@ -697,15 +752,8 @@ static bool vdec_hold_src(struct venus_inst *inst, struct vb2_v4l2_buffer *vbuf)
 	if (vdec_vp9_parse(&vp9, data + offset, size - offset) &&
 	    vp9.shown.width >= frame_width_min(inst) &&
 	    vp9.shown.height >= frame_height_min(inst)) {
-		if (!vdec_is_next_src(inst, vbuf) ||
-		    !vdec_sequence_settled(inst)) {
-			inst->held_src = vbuf;
-			/* The last frame may have come back meanwhile */
-			if (vdec_is_next_src(inst, vbuf))
-				queue_work(system_freezable_wq,
-					   &inst->held_src_work);
+		if (vdec_defer_sequence(inst, vbuf))
 			return true;
-		}
 
 		/* There is no sequence before the first event */
 		if (inst->codec_state != VENUS_DEC_STATE_DEINIT &&
