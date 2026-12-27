@@ -404,6 +404,8 @@ int venus_helper_intbufs_realloc(struct venus_inst *inst)
 		bd.response_required = true;
 
 		ret = hfi_session_unset_buffers(inst, &bd);
+		if (ret)
+			return ret;
 
 		dma_free_attrs(inst->core->dev, buf->size, buf->va, buf->da,
 			       buf->attrs);
