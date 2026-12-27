@@ -27,6 +27,7 @@
 #include <linux/of_platform.h>
 #include <linux/of_reserved_mem.h>
 #include <linux/platform_device.h>
+#include <linux/power_supply.h>
 #include <linux/psci.h>
 #include <linux/regmap.h>
 #include <linux/suspend.h>
@@ -391,6 +392,7 @@ struct spm_sleep {
 	unsigned int pmic_sleep_n;
 	struct mt6797_spm_prog prog;
 	u32 base_flags, suspend_flags;
+	u32 sleep_seconds;
 	bool guard_armed;
 	bool pmic_saved;
 	bool pwrap_prepared;
@@ -401,10 +403,10 @@ module_param(suspend_mem, bool, 0444);
 MODULE_PARM_DESC(suspend_mem,
 		 "Offer suspend-to-RAM through the SPM (default on)");
 
-static unsigned int suspend_timer = 20;
+static unsigned int suspend_timer;
 module_param(suspend_timer, uint, 0644);
 MODULE_PARM_DESC(suspend_timer,
-		 "PCM wake time in seconds, 1-129600 (up to 25 with CPU on, default 20)");
+		 "PCM wake in seconds, 0 = battery policy (default), 1-129600 = override (up to 25 with CPU on)");
 
 static bool cpu_pdn;
 module_param(cpu_pdn, bool, 0644);
@@ -655,14 +657,56 @@ static void spm_pmic_restore(struct spm_sleep *sl)
 	}
 }
 
+/*
+ * The Gemini uses the MT6351 ISENSE input on the cell side of its
+ * power-path charger. The system-side LBAT comparator is disabled in
+ * suspend. Follow get_dynamic_period() for SOC_BY_HW_FG + FG_BAT_INT
+ * (vendor drivers/power/mediatek/battery_meter.c), shortening the
+ * interval also at low indicated charge. Check even with USB connected.
+ */
+static u32 spm_battery_period(void)
+{
+	union power_supply_propval uv, cap;
+	struct power_supply *psy;
+	int ret;
+
+	if (!of_machine_is_compatible("planet,gemini-pda"))
+		return 20;
+	if (!IS_REACHABLE(CONFIG_POWER_SUPPLY))
+		return 30;
+
+	psy = power_supply_get_by_name("mt6351-fuel-gauge");
+	if (!psy)
+		return 30;
+
+	ret = power_supply_get_property(psy, POWER_SUPPLY_PROP_VOLTAGE_NOW, &uv);
+	if (!ret)
+		ret = power_supply_get_property(psy, POWER_SUPPLY_PROP_CAPACITY, &cap);
+	power_supply_put(psy);
+
+	if (ret || uv.intval <= 3500000 || uv.intval > 4500000 ||
+	    cap.intval <= 2 || cap.intval > 100)
+		return 30;
+	if (uv.intval <= 3600000 || cap.intval <= 5)
+		return 300;
+	return 900;
+}
+
 static int spm_suspend_begin(suspend_state_t state)
 {
-	if (mt6797_cpus_can_power_off())
-		return 0;
+	struct spm_sleep *sl = spm_sleep;
 
-	dev_err(spm_sleep->spm->dev,
-		"no suspend-to-RAM: the Cortex-A72 CPUs cannot go offline\n");
-	return -EBUSY;
+	if (!mt6797_cpus_can_power_off()) {
+		dev_err(sl->spm->dev,
+			"no suspend-to-RAM: the Cortex-A72 CPUs cannot go offline\n");
+		return -EBUSY;
+	}
+
+	/* Both the AUXADC and the gauge may sleep. Read before device suspend. */
+	sl->sleep_seconds = min_t(u32, suspend_timer, SPM_MAX_SLEEP_SEC) ?:
+			    spm_battery_period();
+
+	return 0;
 }
 
 /*
@@ -1201,7 +1245,7 @@ out:
 static int spm_suspend_enter(suspend_state_t state)
 {
 	struct spm_sleep *sl = spm_sleep;
-	u32 seconds = clamp_val(suspend_timer, 1, SPM_MAX_SLEEP_SEC);
+	u32 seconds = sl->sleep_seconds;
 	struct mt6797_spm_wake w;
 	char names[192];
 	int ret;
