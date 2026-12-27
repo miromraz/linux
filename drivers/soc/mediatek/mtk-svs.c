@@ -583,6 +583,8 @@ struct svs_bank_pdata {
  * @opp_count: number of entries in the opp tables below
  * @opp_dfreq: default opp frequency table
  * @opp_dvolt: default opp voltage table
+ * @opp_dmin: minimum voltage of the original OPP triplet
+ * @opp_dmax: maximum voltage of the original OPP triplet
  * @opp_avolt: adjusted opp voltage table
  * @freq_pct: frequency percent table for bank init
  * @volt: bank voltage table
@@ -639,6 +641,8 @@ struct svs_bank {
 	u32 opp_count;
 	u32 opp_dfreq[MAX_OPP_ENTRIES];
 	u32 opp_dvolt[MAX_OPP_ENTRIES];
+	u32 opp_dmin[MAX_OPP_ENTRIES];
+	u32 opp_dmax[MAX_OPP_ENTRIES];
 	u32 opp_avolt[MAX_OPP_ENTRIES];
 	u32 freq_pct[MAX_OPP_ENTRIES];
 	u32 volt[MAX_OPP_ENTRIES];
@@ -793,6 +797,23 @@ put_clk:
 	return ret;
 }
 
+/*
+ * A cold offset can hit the default target before a bank is disabled.
+ * Restore both bounds then too: the OPP core skips an unchanged target.
+ */
+static int svs_update_opp(struct svs_bank *svsb, u32 i, u32 uv)
+{
+	u32 low = uv, high = svsb->opp_dvolt[i];
+
+	if (uv == svsb->opp_dvolt[i]) {
+		low = svsb->opp_dmin[i];
+		high = svsb->opp_dmax[i];
+	}
+
+	return dev_pm_opp_adjust_voltage(svsb->opp_dev, svsb->opp_dfreq[i],
+					 uv, low, high);
+}
+
 static int svs_adjust_pm_opp_volts(struct svs_bank *svsb)
 {
 	const struct svs_bank_pdata *bdata = &svsb->pdata;
@@ -897,10 +918,7 @@ adjust:
 				opp_volt = svsb->opp_avolt[i];
 		}
 
-		ret = dev_pm_opp_adjust_voltage(svsb->opp_dev,
-						svsb->opp_dfreq[i],
-						opp_volt, opp_volt,
-						svsb->opp_dvolt[i]);
+		ret = svs_update_opp(svsb, i, opp_volt);
 		if (ret) {
 			dev_err(svsb->dev, "set %uuV fail: %d\n",
 				opp_volt, ret);
@@ -2101,9 +2119,7 @@ static void svs_finish_init01(struct svs_bank *svsb)
 	int i = svsb->vboot_opp;
 
 	if (i >= 0)
-		dev_pm_opp_adjust_voltage(svsb->opp_dev, svsb->opp_dfreq[i],
-					  svsb->opp_dvolt[i], svsb->opp_dvolt[i],
-					  svsb->opp_dvolt[i]);
+		svs_update_opp(svsb, i, svsb->opp_dvolt[i]);
 	svs_unpin_freq(svsb);
 	if (!IS_ERR_OR_NULL(svsb->vboot_clk))
 		clk_put(svsb->vboot_clk);
@@ -2473,6 +2489,33 @@ static void svs_put_regulator(void *data)
 	regulator_put(data);
 }
 
+static int svs_save_opp(struct svs_platform *svsp, struct svs_bank *svsb,
+			struct dev_pm_opp *opp, u32 i)
+{
+	struct dev_pm_opp_supply supply = {};
+	u32 uv = dev_pm_opp_get_voltage(opp);
+	int ret;
+
+	/* Only MT6797 uses this path. All five OPP tables have one supply. */
+	if (svsp->init01 == svs_mt6797_init01) {
+		ret = dev_pm_opp_get_supplies(opp, &supply);
+		if (ret)
+			return ret;
+		if (!uv || supply.u_volt != uv ||
+		    supply.u_volt_min > uv || supply.u_volt_max < uv)
+			return -EINVAL;
+		svsb->opp_dmin[i] = supply.u_volt_min;
+		svsb->opp_dmax[i] = supply.u_volt_max;
+	} else {
+		svsb->opp_dmin[i] = uv;
+		svsb->opp_dmax[i] = uv;
+	}
+	svsb->opp_dvolt[i] = uv;
+	svsb->opp_avolt[i] = uv;
+
+	return 0;
+}
+
 static int svs_bank_resource_setup(struct svs_platform *svsp)
 {
 	const struct svs_bank_pdata *bdata;
@@ -2582,11 +2625,12 @@ static int svs_bank_resource_setup(struct svs_platform *svsp)
 			}
 
 			svsb->opp_dfreq[i] = freq;
-			svsb->opp_dvolt[i] = dev_pm_opp_get_voltage(opp);
-			svsb->opp_avolt[i] = svsb->opp_dvolt[i];
+			ret = svs_save_opp(svsp, svsb, opp, i);
+			dev_pm_opp_put(opp);
+			if (ret)
+				return ret;
 			svsb->freq_pct[i] = percent(svsb->opp_dfreq[i],
 						    svsb->freq_base);
-			dev_pm_opp_put(opp);
 		}
 	}
 
