@@ -398,7 +398,7 @@ static int cci_reset(struct cci *cci)
 	return cci_init(cci);
 }
 
-static int cci_run_queue(struct cci *cci, u8 master, u8 queue)
+static int cci_run_queue(struct cci *cci, u8 master, u8 queue, bool drain)
 {
 	u32 val;
 
@@ -406,14 +406,21 @@ static int cci_run_queue(struct cci *cci, u8 master, u8 queue)
 	writel(val, cci->base + CCI_I2C_Mm_Qn_EXEC_WORD_CNT(master, queue));
 
 	reinit_completion(&cci->master[master].irq_complete);
-	val = BIT(master * 2 + queue);
-	writel(val, cci->base + CCI_QUEUE_START);
+	writel(BIT(master * 2 + queue), cci->base + CCI_QUEUE_START);
 
 	if (!wait_for_completion_timeout(&cci->master[master].irq_complete,
 					 CCI_TIMEOUT)) {
-		dev_err(cci->dev, "master %d queue %d timeout\n",
-			master, queue);
-		cci_reset(cci);
+		u32 irq, count, op;
+		int reset;
+
+		/* Sample before recovery. Never print the command payload. */
+		irq = readl(cci->base + CCI_IRQ_STATUS_0);
+		count = readl(cci->base + CCI_I2C_Mm_Qn_CUR_WORD_CNT(master, queue));
+		op = readl(cci->base + CCI_I2C_Mm_Qn_CUR_CMD(master, queue)) & 0xf;
+		reset = cci_reset(cci);
+		dev_err(cci->dev,
+			"master %d queue %d timeout phase=%s words=%u/%u op=%x pending=%08x reset=%d\n",
+			master, queue, drain ? "drain" : "msg", count, val, op, irq, reset);
 		return -ETIMEDOUT;
 	}
 
@@ -434,7 +441,7 @@ static int cci_validate_queue(struct cci *cci, u8 master, u8 queue)
 	val = CCI_I2C_REPORT | CCI_I2C_REPORT_IRQ_EN;
 	writel(val, cci->base + CCI_I2C_Mm_Qn_LOAD_DATA(master, queue));
 
-	return cci_run_queue(cci, master, queue);
+	return cci_run_queue(cci, master, queue, true);
 }
 
 static int cci_i2c_read(struct cci *cci, u16 master,
@@ -459,7 +466,7 @@ static int cci_i2c_read(struct cci *cci, u16 master,
 	val = CCI_I2C_READ | len << 4;
 	writel(val, cci->base + CCI_I2C_Mm_Qn_LOAD_DATA(master, queue));
 
-	ret = cci_run_queue(cci, master, queue);
+	ret = cci_run_queue(cci, master, queue, false);
 	if (ret < 0)
 		return ret;
 
@@ -525,16 +532,17 @@ static int cci_i2c_write(struct cci *cci, u16 master,
 	val = CCI_I2C_REPORT | CCI_I2C_REPORT_IRQ_EN;
 	writel(val, cci->base + CCI_I2C_Mm_Qn_LOAD_DATA(master, queue));
 
-	return cci_run_queue(cci, master, queue);
+	return cci_run_queue(cci, master, queue, false);
 }
 
 static int cci_xfer(struct i2c_adapter *adap, struct i2c_msg msgs[], int num)
 {
 	struct cci_master *cci_master = i2c_get_adapdata(adap);
 	struct cci *cci = cci_master->cci;
-	int i, ret;
+	int i, ret, pm_ret;
 
-	ret = pm_runtime_get_sync(cci->dev);
+	pm_ret = pm_runtime_get_sync(cci->dev);
+	ret = pm_ret;
 	if (ret < 0)
 		goto err;
 
@@ -548,6 +556,11 @@ static int cci_xfer(struct i2c_adapter *adap, struct i2c_msg msgs[], int num)
 					    msgs[i].addr, msgs[i].buf,
 					    msgs[i].len);
 
+		if (ret == -ETIMEDOUT)
+			dev_err(cci->dev,
+				"master %u request i2c-%d addr=%02x msg=%d/%d len=%u pm_get=%d\n",
+				cci_master->master, adap->nr, msgs[i].addr,
+				i + 1, num, msgs[i].len, pm_ret);
 		if (ret < 0)
 			break;
 	}
