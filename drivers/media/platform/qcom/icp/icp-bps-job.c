@@ -337,6 +337,7 @@ const struct icp_still_mode icp_still_modes[ICP_STILL_NUM_MODES] = {
 		.bps_fw = ICP_STILL_FW("bps", "-6528x4896"),
 		.bps_fw_no_pnr = ICP_STILL_FW("bps", "-6528x4896-nopnr"),
 		.ipe_fw = ICP_STILL_FW("ipe", "-6528x4896"),
+		.ipe_fw_no_tf = ICP_STILL_FW("ipe", "-6528x4896-notf"),
 		.bps_more = 3384, .ipe_more = 11,
 	},
 };

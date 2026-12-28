@@ -1125,6 +1125,12 @@ static void ipe_m2m_templates(struct kunit *test)
 	for (i = 0; i < ICP_STILL_NUM_MODES; i++) {
 		ctx->mode = &icp_still_modes[i];
 		ctx->job_iq.anr_dc[2].params[0] = 1;
+		if (ctx->mode->ipe_fw_no_tf) {
+			ctx->job_iq.tf_enable = false;
+			KUNIT_EXPECT_PTR_EQ(test, icp_m2m_template(ctx),
+					    m2m->tmpl[2 * (ICP_STILL_NUM_MODES + 1) + i]);
+		}
+		ctx->job_iq.tf_enable = true;
 		KUNIT_EXPECT_PTR_EQ(test, icp_m2m_template(ctx), m2m->tmpl[i]);
 		ctx->job_iq.anr_dc[2].params[0] = 0;
 		KUNIT_EXPECT_PTR_EQ(test, icp_m2m_template(ctx),

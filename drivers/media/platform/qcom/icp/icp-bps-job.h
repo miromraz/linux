@@ -37,6 +37,7 @@ struct icp_still_mode {
 	bool rggb;			/* else GRBG */
 	bool merged;			/* the input is a merged picture, PD10 */
 	const char *bps_fw, *ipe_fw;
+	const char *ipe_fw_no_tf;	/* same capacity as ipe_fw, no temporal filter */
 	const char *bps_fw_no_pnr;	/* bps_fw for ICP_BPS_SET_GIC_SCALE off; NULL: never off */
 	/* More tiles than the template structures hold: what follows them in the files */
 	u16 bps_more;			/* bytes of BPS striping */

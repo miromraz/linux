@@ -785,16 +785,32 @@ int icp_ipe_stripe_build(const struct icp_ipe_config *config, const struct icp_i
 
 	memset(info, 0, sizeof(*info));
 	mode = icp_still_mode_find(config->width, config->height);
-	if (!mode || le32_to_cpu(still->magic) != ICP_IPE_STILL_MAGIC ||
+	if (!mode || !iq ||
 	    get_unaligned_le32(still->stripes + ICP_IPE_STILL_HEADER_ENLARGE) != config->twice ||
-	    !(le32_to_cpu(still->cylpf_base) & 1) || !(le32_to_cpu(still->grain_base) & 1) ||
-	    !iq || params.flags != ICP_IPE_STILL_FLAGS)
+	    !(le32_to_cpu(still->cylpf_base) & 1) || !(le32_to_cpu(still->grain_base) & 1))
 		return -EINVAL;
-	/* The radial noise geometry is part of the stripes. */
-	for (i = 38; i <= 41; i++)
-		if (iq->tf.params[i] !=
-		    le32_to_cpu(still->iq[offsetof(struct icp_ipe_iq_settings, tf) / 4 + i]))
+	if (iq->tf_enable) {
+		const __le32 *tf = still->iq + offsetof(struct icp_ipe_iq_settings, tf) / 4;
+
+		if (le32_to_cpu(still->magic) != ICP_IPE_STILL_MAGIC ||
+		    params.flags != ICP_IPE_STILL_FLAGS)
 			return -EINVAL;
+		/* The radial noise geometry is part of the stripes. */
+		for (i = 38; i <= 41; i++)
+			if (iq->tf.params[i] != le32_to_cpu(tf[i]))
+				return -EINVAL;
+	} else {
+		/*
+		 * Front mode 0: the strength blender can disable TF at run time.
+		 * This changes the overlap and the number of stripes (35 to 33).
+		 */
+		if (!mode->ipe_fw_no_tf || config->twice || iq->gra_enable ||
+		    le32_to_cpu(still->magic) != ICP_IPE_STILL_NO_TF_MAGIC ||
+		    params.flags != (ICP_IPE_STILL_FLAGS & ~ICP_IPE_STRIPE_TF) ||
+		    get_unaligned_le16(still->stripes + ICP_IPE_STILL_HEADER_STRIPES) != 33 ||
+		    get_unaligned_le32(still->stripes + ICP_IPE_STILL_HEADER_PASSES) != 4)
+			return -EINVAL;
+	}
 	/* So are the passes that run: all, or all but DS64 for a merged photo. */
 	passes = get_unaligned_le32(still->stripes + ICP_IPE_STILL_HEADER_PASSES);
 	for (i = 0; i < ICP_IPE_NUM_DS; i++)

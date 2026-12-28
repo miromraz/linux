@@ -88,6 +88,7 @@ struct icp_ipe_config {
  * (icp_still_mode.ipe_more, ipe_twice_more) follow the structure.
  */
 #define ICP_IPE_STILL_MAGIC		0x31455049	/* "IPE1" */
+#define ICP_IPE_STILL_NO_TF_MAGIC	0x30455049	/* "IPE0", front mode 0 without TF */
 #define ICP_IPE_STILL_DISPLAY_WIDTH	1280
 #define ICP_IPE_STILL_DISPLAY_HEIGHT	960
 #define ICP_IPE_STILL_STRIPES		24
