@@ -716,6 +716,82 @@ static void icp_ipe_job_still_ownership(struct kunit *test)
 	}
 }
 
+/* The file sets how many stripes the engine runs: all have to be in it and in the room. */
+static void icp_ipe_job_still_stripes(struct kunit *test)
+{
+	static const struct {
+		u16 mode, stripes, room, rooms;		/* rooms: 0, refused */
+	} t[] = {
+		{ 0, 24, 41, 41 }, { 0, 24, 0, 41 }, { 0, 25, 41, 0 }, { 0, 0, 41, 0 },
+		{ 4, 47, 71, 71 }, { 4, 41, 0, 41 }, { 4, 42, 41, 0 }, { 4, 48, 71, 0 },
+		{ 4, 47, 72, 0 }, { 4, U16_MAX, U16_MAX, 0 },
+		{ 5, 35, 54, 54 }, { 5, 36, 54, 0 },
+	};
+	struct icp_ipe_iq *iq = kunit_kzalloc(test, sizeof(*iq), GFP_KERNEL);
+	unsigned int i, j;
+
+	KUNIT_ASSERT_NOT_NULL(test, iq);
+	iq->asf_enable = true;
+	iq->asf.params[ICP_IPE_ASF_EN] = 1;
+	iq->asf.params[ICP_IPE_ASF_LAYER_1_EN] = 1;
+	iq->asf.params[ICP_IPE_ASF_LAYER_2_EN] = 1;
+	iq->asf.params[ICP_IPE_ASF_CONTRAST_EN] = 1;
+	iq->asf.params[ICP_IPE_ASF_EDGE_ALIGN_EN] = 1;
+	iq->anr_enable = true;
+	iq->anr.params[0] = 1;
+	for (i = 0; i < ICP_IPE_NUM_DS; i++)
+		iq->anr_dc[i].params[0] = 1;
+	iq->ltm_enable = true;
+	iq->ltm.params[ICP_IPE_LTM_EN] = 1;
+	iq->ltm.params[ICP_IPE_LTM_DC_EN] = 1;
+	iq->ltm.params[ICP_IPE_LTM_IP_EN] = 1;
+	iq->tf_enable = true;
+	iq->tf.params[0] = 1;
+	iq->tf.refinement[27] = 1;
+	for (i = 0; i < ARRAY_SIZE(t); i++) {
+		const struct icp_still_mode *mode = &icp_still_modes[t[i].mode];
+		const struct icp_still_plane *size = &mode->image[ICP_STILL_NV12];
+		/* No more than the file has, so that KASAN sees a read behind it. */
+		struct icp_ipe_still *still = kunit_kzalloc(test, sizeof(*still) +
+				mode->ipe_more * ICP_IPE_STILL_STRIPE_SIZE, GFP_KERNEL);
+		const struct icp_ipe_config config = {
+			.width = size->width, .height = size->height, .stride = size->width,
+			.still = still,
+		};
+		const u32 bytes = ICP_IPE_STILL_STRIPE_HEADER + 4 + t[i].rooms * 632;
+		struct icp_ipe_stripe_info info;
+		u8 *out;
+
+		KUNIT_ASSERT_NOT_NULL(test, still);
+		still->magic = cpu_to_le32(ICP_IPE_STILL_MAGIC);
+		still->cylpf_base = cpu_to_le32(1);
+		still->grain_base = cpu_to_le32(1);
+		put_unaligned_le16(t[i].stripes, still->stripes + ICP_IPE_STILL_HEADER_STRIPES);
+		put_unaligned_le16(t[i].room, still->stripes + ICP_IPE_STILL_HEADER_ROOM);
+		put_unaligned_le32(4, still->stripes + ICP_IPE_STILL_HEADER_PASSES);
+		put_unaligned_le16(t[i].stripes, still->stripes + 24 + 408);
+		if (!t[i].rooms) {
+			KUNIT_EXPECT_EQ_MSG(test, icp_ipe_stripe_build(&config, iq, NULL, 0, false,
+								       &info), -EINVAL, "%u", i);
+			continue;
+		}
+		KUNIT_ASSERT_EQ_MSG(test, icp_ipe_stripe_build(&config, iq, NULL, 0, false, &info),
+				    -ENOSPC, "%u", i);
+		KUNIT_EXPECT_EQ(test, info.bytes, bytes);
+		KUNIT_EXPECT_EQ(test, info.cdm_bytes, 12608 + t[i].rooms * 12064);
+		out = kunit_kmalloc(test, bytes, GFP_KERNEL);
+		KUNIT_ASSERT_NOT_NULL(test, out);
+		KUNIT_EXPECT_EQ(test, icp_ipe_stripe_build(&config, iq, out, bytes - 1, false,
+							   &info), -ENOSPC);
+		KUNIT_EXPECT_EQ(test, icp_ipe_stripe_build(&config, iq, out, bytes, false, &info),
+				0);
+		KUNIT_EXPECT_EQ(test, info.stripes, t[i].stripes);
+		for (j = info.used_bytes; j < bytes && !out[j]; j++)
+			;
+		KUNIT_EXPECT_EQ(test, j, bytes);
+	}
+}
+
 /* The scale job of a merged photo: every failure gives all memory and images back. */
 static void icp_ipe_job_mf_ownership(struct kunit *test)
 {
@@ -911,6 +987,7 @@ static void icp_ipe_job_video_chain(struct kunit *test)
 static struct kunit_case icp_ipe_job_test_cases[] = {
 	KUNIT_CASE(icp_ipe_job_video_chain),
 	KUNIT_CASE(icp_ipe_job_still_ownership),
+	KUNIT_CASE(icp_ipe_job_still_stripes),
 	KUNIT_CASE(icp_ipe_job_mf_ownership),
 	KUNIT_CASE(icp_ipe_job_tf_references),
 	KUNIT_CASE(icp_ipe_job_ccm_ownership),

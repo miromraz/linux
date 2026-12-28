@@ -482,8 +482,8 @@ int icp_ipe_job_prepare_cached(struct device *dma_dev,
 	if (IS_ERR(job))
 		return PTR_ERR(job);
 	out_luma = config->video ? ICP_IPE_VIDEO_OUT_STRIDE * ICP_IPE_VIDEO_OUT_HEIGHT :
-				   sizes.luma;
-	out_image = config->video ? out_luma * 3 / 2 : sizes.image;
+				   sizes.luma << 2 * config->twice;
+	out_image = config->video || config->twice ? out_luma * 3 / 2 : sizes.image;
 	deadline = jiffies + msecs_to_jiffies(1000);
 	for (i = 0; i < num_images; i++) {
 		enum dma_data_direction direction = i == 1 ? DMA_FROM_DEVICE : DMA_TO_DEVICE;

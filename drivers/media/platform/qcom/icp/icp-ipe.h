@@ -57,6 +57,7 @@ struct icp_ipe_config {
 	 * with its own template; tf_enable stays false.
 	 */
 	const struct icp_ipe_still *still;
+	bool twice;	/* still: a picture of twice the width and height comes out */
 	/*
 	 * Non-NULL: the stock preview/video topology, 1440x1080 only: DS4 and
 	 * DS16 inputs, ANR and TF over three levels, ICA2, UBWC TP10 reference
@@ -83,20 +84,24 @@ struct icp_ipe_config {
  * words of iq are zero and filled from the controls; the stripe dither seeds are
  * rescaled from cylpf_base and grain_base to those of the frame, and the lens
  * noise reduction words follow the ANR parameters. The striping has room for 24
- * stripes; its header holds their number.
+ * stripes; its header holds their number. The other stripes of a larger size
+ * (icp_still_mode.ipe_more, ipe_twice_more) follow the structure.
  */
 #define ICP_IPE_STILL_MAGIC		0x31455049	/* "IPE1" */
 #define ICP_IPE_STILL_DISPLAY_WIDTH	1280
 #define ICP_IPE_STILL_DISPLAY_HEIGHT	960
 #define ICP_IPE_STILL_STRIPES		24
+#define ICP_IPE_STILL_ROOM_MAX		71	/* what stock reserves for 9248 columns */
 #define ICP_IPE_STILL_STRIPE_HEADER	2292
 #define ICP_IPE_STILL_STRIPE_SIZE	628
 #define ICP_IPE_STILL_STRIPE_BYTES	(ICP_IPE_STILL_STRIPE_HEADER + \
 	ICP_IPE_STILL_STRIPES * ICP_IPE_STILL_STRIPE_SIZE)
 /* Offsets in the header: __le16 number of stripes, __le32 passes and pixels of work. */
 #define ICP_IPE_STILL_HEADER_STRIPES	16
+#define ICP_IPE_STILL_HEADER_ROOM	18	/* __le16: how many the stock code reserves */
 #define ICP_IPE_STILL_HEADER_PASSES	20
 #define ICP_IPE_STILL_HEADER_WORK	1688
+#define ICP_IPE_STILL_HEADER_ENLARGE	2224	/* __le32: the enlarger runs */
 struct icp_ipe_still {
 	__le32 magic;
 	__le32 cylpf_base;

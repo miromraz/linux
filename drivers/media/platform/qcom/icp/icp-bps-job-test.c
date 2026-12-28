@@ -12,9 +12,13 @@
 #define BPS_T_GOLDEN	"qcom-icp-test/bps-golden.bin"
 #define BPS_T_NATIVE	"qcom-icp-test/bps-native-golden.bin"
 #define BPS_T_MFNR	"qcom-icp-test/bps-mfnr-golden.bin"
+#define BPS_T_FULL	"qcom-icp-test/bps-full-golden.bin"
 #define BPS_T_MAGIC	0x47535042	/* "BPSG" */
 
-/* One captured stock job: what went in and every byte that must come out. */
+/*
+ * One captured stock job: what went in and every byte that must come out. The rest of
+ * a larger striping (icp_still_mode.bps_more) follows it.
+ */
 struct icp_bps_golden {
 	struct icp_bps_template tmpl;	/* not used: the test loads the installed file */
 	u8 addrs[offsetof(struct icp_bps_addrs, reg)];
@@ -57,11 +61,12 @@ static struct icp_bps_template *icp_bps_t_template(struct kunit *test,
 						   const struct icp_still_mode *mode, u32 first)
 {
 	static const u16 on[] = { BPS_IQ_LIN, BPS_IQ_GTM, BPS_IQ_HNR, BPS_IQ_PNR };
-	struct icp_bps_template *t = kunit_kzalloc(test, sizeof(*t), GFP_KERNEL);
+	struct icp_bps_template *t;
 	unsigned int i;
 
-	KUNIT_ASSERT_NOT_NULL(test, t);
 	KUNIT_ASSERT_NOT_NULL(test, mode);
+	t = kunit_kzalloc(test, sizeof(*t) + mode->bps_more, GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, t);
 	t->magic = cpu_to_le32(ICP_BPS_TEMPLATE_MAGIC);
 	t->version = cpu_to_le32(ICP_BPS_TEMPLATE_VERSION);
 	if (!mode->merged) {
@@ -173,6 +178,7 @@ static void icp_bps_reject_test(struct kunit *test)
 	BPS_T_BAD(ICP_BPS_SET_ABF, p->abf.curve_offset[3] = 128);
 	BPS_T_BAD(ICP_BPS_SET_ABF, p->abf.noise[64] = 512);
 	BPS_T_BAD(ICP_BPS_SET_PDPC, p->pdpc.cross = 2);
+	BPS_T_BAD(ICP_BPS_SET_PDPC, p->pdpc.v9 = 2);
 	BPS_T_BAD(ICP_BPS_SET_PDPC, p->pdpc.exp_ratio = 0);
 	BPS_T_BAD(ICP_BPS_SET_PDPC, p->pdpc.exp_recip = 0);
 	BPS_T_BAD(ICP_BPS_SET_PDPC, p->pdpc.rg = 0x7f);
@@ -197,6 +203,42 @@ static void icp_bps_reject_test(struct kunit *test)
 	a = icp_bps_t_addrs();
 	a.work_size = ICP_BPS_WORK_MAX + 1;
 	KUNIT_EXPECT_EQ(test, icp_bps_build(mode, t, p, &a, &b), -ERANGE);
+}
+
+/* The file sets how many tiles the engine runs: all of them have to be in the file. */
+static void icp_bps_stripe_bounds_test(struct kunit *test)
+{
+	static const u16 pass[] = { 8, 212 };
+	unsigned int i, j;
+
+	for (i = 0; i < ICP_STILL_NUM_MODES; i++) {
+		const struct icp_still_mode *mode = &icp_still_modes[i];
+		struct icp_bps_template *t = icp_bps_t_template(test, mode, 0);
+		const size_t size = sizeof(*t) + mode->bps_more;
+		const u32 slots = (ICP_BPS_STRIPE_BYTES + mode->bps_more - 424) / 376;
+
+		KUNIT_EXPECT_EQ(test, icp_bps_template_check(mode, t, size), 0);
+		KUNIT_EXPECT_EQ(test, icp_bps_template_check(mode, t, size + 1), -EINVAL);
+		if (mode->bps_more)
+			KUNIT_EXPECT_EQ(test, icp_bps_template_check(mode, t, sizeof(*t)),
+					-EINVAL);
+		for (j = 0; j < ARRAY_SIZE(pass); j++) {
+			u8 *p = t->striping + pass[j];
+
+			put_unaligned_le32(424 - pass[j], p + 200);
+			put_unaligned_le16(slots, p + 196);
+			KUNIT_EXPECT_EQ(test, icp_bps_template_check(mode, t, size), 0);
+			put_unaligned_le16(slots + 1, p + 196);
+			KUNIT_EXPECT_EQ(test, icp_bps_template_check(mode, t, size), -EINVAL);
+			put_unaligned_le16(U16_MAX, p + 196);
+			KUNIT_EXPECT_EQ(test, icp_bps_template_check(mode, t, size), -EINVAL);
+			put_unaligned_le16(1, p + 196);
+			put_unaligned_le32(U32_MAX, p + 200);
+			KUNIT_EXPECT_EQ(test, icp_bps_template_check(mode, t, size), -EINVAL);
+			put_unaligned_le32(0, p + 200);
+			put_unaligned_le16(0, p + 196);
+		}
+	}
 }
 
 /*
@@ -347,13 +389,13 @@ static void icp_bps_t_poison(struct icp_bps_template *t, u32 valid)
 	if (valid & ICP_BPS_SET_DEMOSAIC)
 		memset(t->iq + BPS_IQ_DEMOSAIC, 0xa5, 24);
 	if (valid & ICP_BPS_SET_PDPC)
-		memset(t->iq + BPS_IQ_PDPC_CROSS, 0xa5, 4);
+		memset(t->iq + BPS_IQ_PDPC_CROSS, 0xa5, 8);
 }
 
 /*
- * The four sizes against the numbers in the CONFIG_IO and the frame of the stock
- * photos: bytes per plane (a wrong one sends the engine out of the buffer), the
- * chroma offset and the colour order.
+ * The sizes against the numbers in the CONFIG_IO and the frame of the stock photos:
+ * bytes per plane (a wrong one sends the engine out of the buffer), the chroma offset
+ * and the colour order. The two of full resolution are calculated by stock's rules.
  */
 static void icp_bps_modes_test(struct kunit *test)
 {
@@ -368,6 +410,10 @@ static void icp_bps_modes_test(struct kunit *test)
 		  { 816, 612, 3264, 308 }, { 52, 40, 384, 20 } },
 		{ 2576, 1932, { 6244224, 7465248, 655872, 49152, 3072 }, 0x4bf0c0, 1,
 		  { 644, 484, 2688, 244 }, { 42, 32, 192, 16 } },
+		{ 9248, 6936, { 80235648, 96216192, 8166144, 549120, 43008 }, 0x3d2c300, 1,
+		  { 2312, 1734, 9408, 868 }, { 146, 110, 768, 56 } },
+		{ 6528, 4896, { 39951360, 47941632, 3995136, 269568, 23040 }, 0x1e7b000, 0,
+		  { 1632, 1224, 6528, 612 }, { 102, 78, 576, 40 } },
 	};
 	struct icp_bps_params *p = kunit_kzalloc(test, sizeof(*p), GFP_KERNEL);
 	__le32 *cfg = kunit_kzalloc(test, sizeof(*cfg) * ICP_BPS_CONFIG_IO_WORDS, GFP_KERNEL);
@@ -593,7 +639,7 @@ static int icp_bps_t_installed(struct device *dev, const struct icp_still_mode *
 		return ret;
 	ret = icp_bps_template_check(mode, fw->data, fw->size);
 	if (!ret)
-		memcpy(t, fw->data, sizeof(*t));
+		memcpy(t, fw->data, fw->size);
 	release_firmware(fw);
 	return ret;
 }
@@ -610,7 +656,7 @@ static void icp_bps_t_stock(struct kunit *test, const char *name, bool merge)
 	struct device *dev;
 	unsigned int i, j, n, at;
 
-	t = kunit_kzalloc(test, sizeof(*t), GFP_KERNEL);
+	t = kunit_kzalloc(test, sizeof(*t) + ICP_BPS_MORE_MAX, GFP_KERNEL);
 	p = kunit_kzalloc(test, sizeof(*p), GFP_KERNEL);
 	cfg = kunit_kzalloc(test, sizeof(g->config_io), GFP_KERNEL);
 	b = icp_bps_t_buffers(test);
@@ -625,14 +671,19 @@ static void icp_bps_t_stock(struct kunit *test, const char *name, bool merge)
 	/* no assertions past this point: they would leak fw */
 	n = fw->size > 8 && get_unaligned_le32(fw->data) == BPS_T_MAGIC ?
 	    get_unaligned_le32(fw->data + 4) : 0;
-	if (!n || fw->size != 8 + n * sizeof(*g)) {
+	if (!n || fw->size < 8 + n * sizeof(*g)) {
 		KUNIT_FAIL(test, "malformed private blob");
 		n = 0;
 	}
 	g = (const void *)(fw->data + 8);
 
-	for (i = 0; i < n; i++, g++) {
+	for (i = 0; i < n; i++) {
 		const struct icp_still_mode *mode;
+
+		if ((const u8 *)(g + 1) > fw->data + fw->size) {
+			KUNIT_FAIL(test, "job %u is not in the blob", i);
+			break;
+		}
 
 		memcpy(&addrs, g->addrs, sizeof(g->addrs));
 		memcpy(p, g->params, sizeof(g->params));
@@ -647,6 +698,10 @@ static void icp_bps_t_stock(struct kunit *test, const char *name, bool merge)
 		}
 		if (!mode) {
 			KUNIT_FAIL(test, "job %u: unknown picture size", i);
+			break;
+		}
+		if ((const u8 *)(g + 1) + mode->bps_more > fw->data + fw->size) {
+			KUNIT_FAIL(test, "job %u: tiles are missing", i);
 			break;
 		}
 		/* Stock had the noise filter of the green balance off (ultra-wide). */
@@ -672,6 +727,7 @@ static void icp_bps_t_stock(struct kunit *test, const char *name, bool merge)
 		KUNIT_EXPECT_MEMEQ(test, b.fw + ICP_BPS_IQ_AT, g->iq,
 				   sizeof(g->iq));
 		KUNIT_EXPECT_MEMEQ(test, b.fw, g->striping, sizeof(g->striping));
+		KUNIT_EXPECT_MEMEQ(test, b.fw + sizeof(g->striping), g + 1, mode->bps_more);
 		KUNIT_EXPECT_MEMEQ(test, b.cdm, g->program, sizeof(g->program));
 		KUNIT_EXPECT_MEMEQ(test, b.cdm + ICP_BPS_DMI_AT, g->dmi,
 				   sizeof(g->dmi));
@@ -683,7 +739,10 @@ static void icp_bps_t_stock(struct kunit *test, const char *name, bool merge)
 		}
 		kunit_info(test, "stock job %u (%ux%u, request %u) compared\n", i,
 			   mode->image[0].width, mode->image[0].height, addrs.request_id);
+		g = (const void *)(g + 1) + mode->bps_more;
 	}
+	if (n)
+		KUNIT_EXPECT_PTR_EQ(test, (const u8 *)g, fw->data + fw->size);
 	release_firmware(fw);
 }
 
@@ -705,6 +764,15 @@ static void icp_bps_stock_mfnr_test(struct kunit *test)
 	icp_bps_t_stock(test, BPS_T_MFNR, true);
 }
 
+/*
+ * Main and front camera in full resolution. No recording has them: recorded jobs with
+ * stock's layout code and settings for the larger picture.
+ */
+static void icp_bps_stock_full_test(struct kunit *test)
+{
+	icp_bps_t_stock(test, BPS_T_FULL, false);
+}
+
 static struct kunit_case icp_bps_job_cases[] = {
 	KUNIT_CASE(icp_bps_structure_test),
 	KUNIT_CASE(icp_bps_modes_test),
@@ -712,12 +780,14 @@ static struct kunit_case icp_bps_job_cases[] = {
 	KUNIT_CASE(icp_bps_modules_off_test),
 	KUNIT_CASE(icp_bps_pnr_test),
 	KUNIT_CASE(icp_bps_reject_test),
+	KUNIT_CASE(icp_bps_stripe_bounds_test),
 	KUNIT_CASE(icp_bps_pdpc_ratio_test),
 	KUNIT_CASE(icp_bps_gic_scale_test),
 	KUNIT_CASE(icp_bps_gic_radius_test),
 	KUNIT_CASE(icp_bps_stock_test),
 	KUNIT_CASE(icp_bps_stock_native_test),
 	KUNIT_CASE(icp_bps_stock_mfnr_test),
+	KUNIT_CASE(icp_bps_stock_full_test),
 	{}
 };
 

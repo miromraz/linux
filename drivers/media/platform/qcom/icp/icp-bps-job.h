@@ -38,9 +38,15 @@ struct icp_still_mode {
 	bool merged;			/* the input is a merged picture, PD10 */
 	const char *bps_fw, *ipe_fw;
 	const char *bps_fw_no_pnr;	/* bps_fw for ICP_BPS_SET_GIC_SCALE off; NULL: never off */
+	/* More tiles than the template structures hold: what follows them in the files */
+	u16 bps_more;			/* bytes of BPS striping */
+	u8 ipe_more;			/* IPE stripes */
+	/* The IPE's file for a picture of twice the width and height; NULL: no such picture. */
+	const char *ipe_twice_fw;
+	u8 ipe_twice_more;		/* its stripes, as above */
 };
 
-#define ICP_STILL_NUM_MODES	4
+#define ICP_STILL_NUM_MODES	6
 extern const struct icp_still_mode icp_still_modes[ICP_STILL_NUM_MODES];
 
 /* The BPS jobs of a photo merged from several frames; icp_still_mode_*() skip them. */
@@ -81,6 +87,7 @@ static inline unsigned int icp_still_num_images(const struct icp_still_mode *mod
 #define ICP_BPS_FRAME_BYTES	464
 #define ICP_BPS_IQ_BYTES	684
 #define ICP_BPS_STRIPE_BYTES	9824
+#define ICP_BPS_MORE_MAX	8648	/* largest icp_still_mode.bps_more */
 #define ICP_BPS_REG_WORDS	186
 #define ICP_BPS_PROGRAM_BYTES	840	/* with every module on */
 #define ICP_BPS_DMI_AT		0x1d00
@@ -93,6 +100,7 @@ static inline unsigned int icp_still_num_images(const struct icp_still_mode *mod
  * striping output, default register and LUT values). Loaded at run time with
  * request_firmware(), one file per mode; made from stock captures by
  * cameras/bps/make_blobs.py, kernel-r7/r25-native.py and kernel-r7/r27-mfnr.py.
+ * The rest of a larger striping (icp_still_mode.bps_more) follows the structure.
  */
 #define ICP_BPS_TEMPLATE_MAGIC	0x54535042	/* "BPST" */
 #define ICP_BPS_TEMPLATE_VERSION 1
@@ -247,8 +255,8 @@ struct icp_bps_abf {
 struct icp_bps_pdpc {		/* named by tuning value index */
 	u16 v0, v1;		/* 8 bit */
 	u16 v4, v5, v6, v7, v8, v11;	/* 14 bit */
-	u16 cross;		/* 0 or 1 */
-	u16 reserved;
+	u16 cross;		/* value 10: 0 or 1 */
+	u16 v9;			/* 0 or 1 */
 	/* Per shot, not tuning: AEC exposure-gain ratio and AWB ratios */
 	u16 exp_ratio;		/* Q10, not 0; 1024 for one exposure */
 	u16 exp_recip;		/* Q8, not 0 */

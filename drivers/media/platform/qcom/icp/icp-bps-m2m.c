@@ -377,12 +377,12 @@ static int icp_bps_load_template(struct icp_bps_ctx *ctx)
 		return ret;
 	ret = icp_bps_template_check(mode, fw->data, fw->size);
 	if (!ret && !ctx->tmpl) {
-		ctx->tmpl = kmalloc_obj(*ctx->tmpl);
+		ctx->tmpl = kmalloc(sizeof(*ctx->tmpl) + mode->bps_more, GFP_KERNEL);
 		if (!ctx->tmpl)
 			ret = -ENOMEM;
 	}
 	if (!ret)
-		memcpy(ctx->tmpl, fw->data, sizeof(*ctx->tmpl));
+		memcpy(ctx->tmpl, fw->data, sizeof(*ctx->tmpl) + mode->bps_more);
 	release_firmware(fw);
 	return ret;
 }
@@ -819,6 +819,10 @@ MODULE_FIRMWARE("qcom/sm7125/a52q-bps-still.bin");
 MODULE_FIRMWARE("qcom/sm7125/a52q-bps-still-4000x3000.bin");
 MODULE_FIRMWARE("qcom/sm7125/a52q-bps-still-3264x2448.bin");
 MODULE_FIRMWARE("qcom/sm7125/a52q-bps-still-2576x1932.bin");
+MODULE_FIRMWARE("qcom/sm7125/a52q-bps-still-9248x6936.bin");
+MODULE_FIRMWARE("qcom/sm7125/a52q-bps-still-9248x6936-nopnr.bin");
+MODULE_FIRMWARE("qcom/sm7125/a52q-bps-still-6528x4896.bin");
+MODULE_FIRMWARE("qcom/sm7125/a52q-bps-still-6528x4896-nopnr.bin");
 MODULE_FIRMWARE("qcom/sm7125/a52q-bps-mfnr.bin");
 MODULE_FIRMWARE("qcom/sm7125/a52q-bps-merged.bin");
 

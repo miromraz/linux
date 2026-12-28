@@ -23,6 +23,7 @@
 #include "icp-bps-job.h"
 
 static_assert(sizeof(struct icp_bps_template) == 15988);
+static_assert(ICP_BPS_STRIPE_BYTES + ICP_BPS_MORE_MAX <= ICP_BPS_WORK_AT);
 static_assert(offsetof(struct icp_bps_params, off) == 4048);
 static_assert(offsetof(struct icp_bps_params, gic_scale) == 3980);
 
@@ -48,6 +49,7 @@ static_assert(offsetof(struct icp_bps_params, gic_scale) == 3980);
 #define BPS_REG_HNR_2		169
 #define BPS_IQ_LIN		44
 #define BPS_IQ_PDPC_CROSS	68
+#define BPS_IQ_PDPC_V9		72
 #define BPS_IQ_SIZE		108
 #define BPS_IQ_PNR		164
 #define BPS_IQ_DEMOSAIC		264
@@ -279,7 +281,11 @@ static const u32 bps_hnr_config_mask[22] = {
 
 #define ICP_STILL_FW(engine, size)	"qcom/sm7125/a52q-" engine "-still" size ".bin"
 
-/* Every number is from the CONFIG_IO of a stock photo with that camera. */
+/*
+ * Every number is from the CONFIG_IO of a stock photo with that camera, but for the
+ * last two sizes: no stock photo of them was recorded. Theirs follow the rules that
+ * give all numbers of the recorded sizes; the stock layout code takes them.
+ */
 const struct icp_still_mode icp_still_modes[ICP_STILL_NUM_MODES] = {
 	{	/* main */
 		.image = {
@@ -288,6 +294,7 @@ const struct icp_still_mode icp_still_modes[ICP_STILL_NUM_MODES] = {
 		},
 		.bps_fw = ICP_STILL_FW("bps", ""), .ipe_fw = ICP_STILL_FW("ipe", ""),
 		.bps_fw_no_pnr = ICP_STILL_FW("bps", "-nopnr"),
+		.ipe_twice_fw = ICP_STILL_FW("ipe", "-4624x3468-9248x6936"), .ipe_twice_more = 10,
 	}, {	/* ultra-wide */
 		.image = {
 			{ 4000, 3000, 5008, 3000 }, { 4000, 3000, 4000, 3000 },
@@ -304,6 +311,7 @@ const struct icp_still_mode icp_still_modes[ICP_STILL_NUM_MODES] = {
 		.rggb = true,
 		.bps_fw = ICP_STILL_FW("bps", "-3264x2448"),
 		.ipe_fw = ICP_STILL_FW("ipe", "-3264x2448"),
+		.ipe_twice_fw = ICP_STILL_FW("ipe", "-3264x2448-6528x4896"), .ipe_twice_more = 2,
 	}, {	/* macro and depth */
 		.image = {
 			{ 2576, 1932, 3232, 1932 }, { 2576, 1932, 2576, 1932 },
@@ -311,6 +319,25 @@ const struct icp_still_mode icp_still_modes[ICP_STILL_NUM_MODES] = {
 		},
 		.bps_fw = ICP_STILL_FW("bps", "-2576x1932"),
 		.ipe_fw = ICP_STILL_FW("ipe", "-2576x1932"),
+	}, {	/* main, full resolution */
+		.image = {
+			{ 9248, 6936, 11568, 6936 }, { 9248, 6936, 9248, 6936 },
+			{ 2312, 1734, 9408, 868 }, { 578, 434, 2496, 220 }, { 146, 110, 768, 56 },
+		},
+		.bps_fw = ICP_STILL_FW("bps", "-9248x6936"),
+		.bps_fw_no_pnr = ICP_STILL_FW("bps", "-9248x6936-nopnr"),
+		.ipe_fw = ICP_STILL_FW("ipe", "-9248x6936"),
+		.bps_more = 8648, .ipe_more = 23,
+	}, {	/* front, full resolution */
+		.image = {
+			{ 6528, 4896, 8160, 4896 }, { 6528, 4896, 6528, 4896 },
+			{ 1632, 1224, 6528, 612 }, { 408, 306, 1728, 156 }, { 102, 78, 576, 40 },
+		},
+		.rggb = true,
+		.bps_fw = ICP_STILL_FW("bps", "-6528x4896"),
+		.bps_fw_no_pnr = ICP_STILL_FW("bps", "-6528x4896-nopnr"),
+		.ipe_fw = ICP_STILL_FW("ipe", "-6528x4896"),
+		.bps_more = 3384, .ipe_more = 11,
 	},
 };
 
@@ -371,6 +398,22 @@ static bool bps_hnr(const struct icp_still_mode *mode)
 	return icp_still_num_images(mode) == ICP_BPS_NUM_IMAGES;
 }
 
+/* The striping starts with its two passes; the stripes of each have to lie inside. */
+static bool bps_stripes_inside(const struct icp_bps_template *t, u32 bytes)
+{
+	static const u16 pass[] = { 8, 212 };
+	unsigned int i;
+
+	for (i = 0; i < ARRAY_SIZE(pass); i++) {
+		u32 at = get_unaligned_le32(t->striping + pass[i] + 200);
+		u32 end = pass[i] + get_unaligned_le16(t->striping + pass[i] + 196) * 376;
+
+		if (end > bytes || at > bytes - end)
+			return false;
+	}
+	return true;
+}
+
 int icp_bps_template_check(const struct icp_still_mode *mode, const void *data, size_t size)
 {
 	/* The words belong to the linearization, which a merged picture does not see. */
@@ -378,7 +421,8 @@ int icp_bps_template_check(const struct icp_still_mode *mode, const void *data, 
 						       &mode->image[ICP_STILL_RAW];
 	const struct icp_bps_template *t = data;
 
-	if (!data || size != sizeof(*t) ||
+	if (!data || size != sizeof(*t) + mode->bps_more ||
+	    !bps_stripes_inside(t, ICP_BPS_STRIPE_BYTES + mode->bps_more) ||
 	    le32_to_cpu(t->magic) != ICP_BPS_TEMPLATE_MAGIC ||
 	    le32_to_cpu(t->version) != ICP_BPS_TEMPLATE_VERSION ||
 	    get_unaligned_le32(t->iq + BPS_IQ_SIZE) != raw->width ||
@@ -548,7 +592,7 @@ static int bps_params_check_more(const struct icp_bps_params *p)
 	if (p->valid & ICP_BPS_SET_PDPC &&
 	    (d->v0 > 255 || d->v1 > 255 || d->v4 > 16383 || d->v5 > 16383 ||
 	     d->v6 > 16383 || d->v7 > 16383 || d->v8 > 16383 ||
-	     d->v11 > 16383 || d->cross > 1 ||
+	     d->v11 > 16383 || d->cross > 1 || d->v9 > 1 ||
 	     !d->exp_ratio || !d->exp_recip ||
 	     !bps_ratio_valid(d->rg) || !bps_ratio_valid(d->bg) ||
 	     !bps_ratio_valid(d->gr) || !bps_ratio_valid(d->gb)))
@@ -1021,6 +1065,7 @@ int icp_bps_build(const struct icp_still_mode *mode,
 	lut = out->lut;
 
 	memcpy(fw, tmpl->striping, ICP_BPS_STRIPE_BYTES);
+	memcpy(fw + ICP_BPS_STRIPE_BYTES, tmpl + 1, mode->bps_more);
 	bps_frame(mode, (__le32 *)(fw + ICP_BPS_FRAME_AT), addrs);
 	memcpy(fw + ICP_BPS_IQ_AT, tmpl->iq, ICP_BPS_IQ_BYTES);
 	if (valid & ICP_BPS_SET_DEMOSAIC) {
@@ -1033,9 +1078,11 @@ int icp_bps_build(const struct icp_still_mode *mode,
 						  BPS_IQ_DEMOSAIC + 4 * i);
 	}
 
-	if (valid & ICP_BPS_SET_PDPC)
+	if (valid & ICP_BPS_SET_PDPC) {
 		put_unaligned_le32(params->pdpc.cross,
 				   fw + ICP_BPS_IQ_AT + BPS_IQ_PDPC_CROSS);
+		put_unaligned_le32(params->pdpc.v9, fw + ICP_BPS_IQ_AT + BPS_IQ_PDPC_V9);
+	}
 	/*
 	 * Off in stock photos of the front camera (linearization) and the macro
 	 * camera (both), and so in their templates.

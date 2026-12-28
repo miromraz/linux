@@ -46,6 +46,7 @@
 #define ICP_M2M_MFNR_NAME	"qcom-icp-ipe-mfnr"
 #define ICP_M2M_VIDEO_FW	"qcom/sm7125/a52q-ipe-video.bin"
 #define ICP_M2M_MFNR_FW		"qcom/sm7125/a52q-ipe-mfnr.bin"
+#define ICP_M2M_FINAL_TWICE_FW	"qcom/sm7125/a52q-ipe-mfnr-final-9248x6936.bin"
 #define ICP_M2M_FINAL_FW	"qcom/sm7125/a52q-ipe-mfnr-final.bin"
 #define ICP_M2M_PLANES		(1 + ICP_IPE_NUM_DS)
 
@@ -97,9 +98,10 @@ struct icp_ipe_m2m {
 	bool still, video, mfnr;
 	/*
 	 * Loaded by the first job that needs them; one job at a time runs per device.
-	 * The still node has one per size and that of a merged photo, the others one.
+	 * The still node has one per size and that of a merged photo, and as many for
+	 * pictures of twice the size; the others one.
 	 */
-	void *tmpl[ICP_STILL_NUM_MODES + 1];
+	void *tmpl[2 * (ICP_STILL_NUM_MODES + 1)];
 	/* Serializes the video node ioctls and both vb2 queues of every context. */
 	struct mutex lock;
 };
@@ -110,6 +112,7 @@ struct icp_m2m_ctx {
 	struct v4l2_ctrl_handler ctrls;
 	struct v4l2_pix_format fmt;
 	const struct icp_still_mode *mode;	/* still node; fmt follows it */
+	bool twice;				/* its pictures have twice the size of fmt */
 	enum icp_ipe_mf_job mf_job;		/* MFNR node */
 	struct icp_ipe_session *session;
 	const void *session_tmpl;
@@ -320,23 +323,64 @@ static void icp_m2m_fill_still_fmt(struct icp_m2m_ctx *ctx, const struct icp_sti
 	}
 }
 
+static void icp_m2m_fill_picture_fmt(struct icp_m2m_ctx *ctx, bool twice, struct v4l2_format *f)
+{
+	struct v4l2_pix_format_mplane *pix = &f->fmt.pix_mp;
+
+	icp_m2m_fill_still_fmt(ctx, ctx->mode, f);
+	pix->width <<= twice;
+	pix->height <<= twice;
+	pix->plane_fmt[0].bytesperline <<= twice;
+	pix->plane_fmt[0].sizeimage <<= 2 * twice;
+}
+
 static void icp_m2m_set_still_mode(struct icp_m2m_ctx *ctx, const struct icp_still_mode *mode)
 {
 	const struct icp_still_plane *nv12 = &mode->image[ICP_STILL_NV12];
 
 	ctx->mode = mode;
+	ctx->twice = false;
 	ctx->fmt.width = nv12->width;
 	ctx->fmt.height = nv12->height;
 	ctx->fmt.bytesperline = nv12->stride;
 	ctx->fmt.sizeimage = icp_still_size(mode, ICP_STILL_NV12);
 }
 
-/* g_fmt of both queues, try and s_fmt of the capture queue: the output queue decides. */
 static int icp_m2m_still_fmt(struct file *file, void *priv, struct v4l2_format *f)
 {
 	struct icp_m2m_ctx *ctx = icp_m2m_file2ctx(file);
 
-	icp_m2m_fill_still_fmt(ctx, ctx->mode, f);
+	icp_m2m_fill_picture_fmt(ctx, ctx->twice && !V4L2_TYPE_IS_OUTPUT(f->type), f);
+	return 0;
+}
+
+/* The output queue decides, but for a picture of twice its size where stock has that. */
+static bool icp_m2m_still_twice(struct icp_m2m_ctx *ctx, const struct v4l2_format *f)
+{
+	return ctx->mode && ctx->mode->ipe_twice_fw &&
+	       f->fmt.pix_mp.width == 2 * ctx->fmt.width &&
+	       f->fmt.pix_mp.height == 2 * ctx->fmt.height;
+}
+
+static int icp_m2m_still_try_fmt_cap(struct file *file, void *priv, struct v4l2_format *f)
+{
+	struct icp_m2m_ctx *ctx = icp_m2m_file2ctx(file);
+
+	icp_m2m_fill_picture_fmt(ctx, icp_m2m_still_twice(ctx, f), f);
+	return 0;
+}
+
+static int icp_m2m_still_s_fmt_cap(struct file *file, void *priv, struct v4l2_format *f)
+{
+	struct icp_m2m_ctx *ctx = icp_m2m_file2ctx(file);
+	bool twice = icp_m2m_still_twice(ctx, f);
+
+	if (twice != ctx->twice &&
+	    (vb2_is_busy(v4l2_m2m_get_vq(ctx->fh.m2m_ctx, f->type)) ||
+	     vb2_is_busy(v4l2_m2m_get_vq(ctx->fh.m2m_ctx, V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE))))
+		return -EBUSY;
+	ctx->twice = twice;
+	icp_m2m_fill_picture_fmt(ctx, twice, f);
 	return 0;
 }
 
@@ -358,7 +402,7 @@ static int icp_m2m_still_s_fmt_out(struct file *file, void *priv, struct v4l2_fo
 	icp_m2m_still_try_fmt_out(file, priv, f);
 	mode = ctx->m2m->video ? NULL : icp_still_mode_find(f->fmt.pix_mp.width,
 							    f->fmt.pix_mp.height);
-	if (mode == ctx->mode)
+	if (mode == ctx->mode && !ctx->twice)
 		return 0;
 	if (vb2_is_busy(v4l2_m2m_get_vq(ctx->fh.m2m_ctx, f->type)) ||
 	    vb2_is_busy(v4l2_m2m_get_vq(ctx->fh.m2m_ctx, V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE)))
@@ -490,8 +534,8 @@ static const struct v4l2_ioctl_ops icp_m2m_still_ioctl_ops = {
 	.vidioc_enum_framesizes		= icp_m2m_still_enum_framesizes,
 	.vidioc_enum_fmt_vid_cap	= icp_m2m_still_enum_fmt,
 	.vidioc_g_fmt_vid_cap_mplane	= icp_m2m_still_fmt,
-	.vidioc_try_fmt_vid_cap_mplane	= icp_m2m_still_fmt,
-	.vidioc_s_fmt_vid_cap_mplane	= icp_m2m_still_fmt,
+	.vidioc_try_fmt_vid_cap_mplane	= icp_m2m_still_try_fmt_cap,
+	.vidioc_s_fmt_vid_cap_mplane	= icp_m2m_still_s_fmt_cap,
 	.vidioc_enum_fmt_vid_out	= icp_m2m_still_enum_fmt,
 	.vidioc_g_fmt_vid_out_mplane	= icp_m2m_still_fmt,
 	.vidioc_try_fmt_vid_out_mplane	= icp_m2m_still_try_fmt_out,
@@ -565,14 +609,17 @@ static const void *icp_m2m_template(struct icp_m2m_ctx *ctx)
 	if (!icp_m2m_mplane(m2m))
 		return NULL;
 	if (m2m->still) {
-		size = sizeof(struct icp_ipe_still);
+		size = sizeof(struct icp_ipe_still) + ICP_IPE_STILL_STRIPE_SIZE *
+		       (ctx->twice ? ctx->mode->ipe_twice_more : ctx->mode->ipe_more);
 		i = ctx->mode - icp_still_modes;
-		name = ctx->mode->ipe_fw;
+		name = ctx->twice ? ctx->mode->ipe_twice_fw : ctx->mode->ipe_fw;
 		/* Stock's settings of a merged photo, and only those, switch the DS64 pass off. */
 		if (!i && !ctx->job_iq.anr_dc[ICP_IPE_NUM_DS - 1].params[0]) {
 			i = ICP_STILL_NUM_MODES;
-			name = ICP_M2M_FINAL_FW;
+			name = ctx->twice ? ICP_M2M_FINAL_TWICE_FW : ICP_M2M_FINAL_FW;
 		}
+		if (ctx->twice)
+			i += ICP_STILL_NUM_MODES + 1;
 	}
 	if (!m2m->tmpl[i]) {
 		data = icp_m2m_load(m2m->provider, name, size);
@@ -615,6 +662,8 @@ static u32 icp_m2m_queue_size(struct icp_m2m_ctx *ctx, unsigned int type, unsign
 		return icp_m2m_mf_layout(ctx->mf_job, type, plane)->size;
 	if (ctx->m2m->video && !V4L2_TYPE_IS_OUTPUT(type))
 		return ICP_M2M_VIDEO_OUT_SIZE;
+	if (ctx->twice && !V4L2_TYPE_IS_OUTPUT(type))
+		return 4 * ctx->fmt.sizeimage;
 	return icp_m2m_plane_size(ctx, plane);
 }
 
@@ -660,7 +709,7 @@ static void icp_m2m_work(struct work_struct *work)
 			const struct icp_ipe_config config = {
 				.width = ctx->fmt.width, .height = ctx->fmt.height,
 				.stride = ctx->fmt.bytesperline, .tf_enable = tf,
-				.still = m2m->still ? tmpl : NULL,
+				.still = m2m->still ? tmpl : NULL, .twice = ctx->twice,
 				.video = m2m->video ? tmpl : NULL,
 				.mf = m2m->mfnr ? tmpl : NULL, .mf_job = ctx->mf_job,
 			};
@@ -1474,6 +1523,11 @@ MODULE_FIRMWARE("qcom/sm7125/a52q-ipe-still.bin");
 MODULE_FIRMWARE("qcom/sm7125/a52q-ipe-still-4000x3000.bin");
 MODULE_FIRMWARE("qcom/sm7125/a52q-ipe-still-3264x2448.bin");
 MODULE_FIRMWARE("qcom/sm7125/a52q-ipe-still-2576x1932.bin");
+MODULE_FIRMWARE("qcom/sm7125/a52q-ipe-still-9248x6936.bin");
+MODULE_FIRMWARE("qcom/sm7125/a52q-ipe-still-6528x4896.bin");
+MODULE_FIRMWARE("qcom/sm7125/a52q-ipe-still-4624x3468-9248x6936.bin");
+MODULE_FIRMWARE("qcom/sm7125/a52q-ipe-still-3264x2448-6528x4896.bin");
+MODULE_FIRMWARE(ICP_M2M_FINAL_TWICE_FW);
 MODULE_FIRMWARE(ICP_M2M_VIDEO_FW);
 MODULE_FIRMWARE(ICP_M2M_MFNR_FW);
 MODULE_FIRMWARE(ICP_M2M_FINAL_FW);

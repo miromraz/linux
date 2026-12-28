@@ -79,8 +79,10 @@ static void bps_m2m_sizes(struct kunit *test)
 		  9987840, { 11985408, 1005312, 76800, 7680 } },
 		{ V4L2_PIX_FMT_SGRBG10P, 3264, 2448, V4L2_PIX_FMT_SGRBG10P, 2576, 1932,
 		  6244224, { 7465248, 655872, 49152, 3072 } },
-		{ V4L2_PIX_FMT_SGRBG10P, U32_MAX, U32_MAX, V4L2_PIX_FMT_SGRBG10P, 4624, 3468,
-		  20086656, { 24054048, 2092800, 150528, 10752 } },
+		{ V4L2_PIX_FMT_SGRBG10P, U32_MAX, U32_MAX, V4L2_PIX_FMT_SGRBG10P, 9248, 6936,
+		  80235648, { 96216192, 8166144, 549120, 43008 } },
+		{ V4L2_PIX_FMT_SRGGB10P, 9248, 6936, V4L2_PIX_FMT_SRGGB10P, 6528, 4896,
+		  39951360, { 47941632, 3995136, 269568, 23040 } },
 		{ V4L2_PIX_FMT_NV12, 0, 0, V4L2_PIX_FMT_SGRBG10P, 2576, 1932,
 		  6244224, { 7465248, 655872, 49152, 3072 } },
 	};
@@ -297,6 +299,7 @@ static void bps_m2m_template(struct kunit *test)
 	const struct icp_still_mode *mode[] = {
 		&icp_still_modes[0], &icp_still_modes[1], &icp_still_modes[2],
 		&icp_still_modes[3], &icp_bps_mode_frame, &icp_bps_mode_merged,
+		&icp_still_modes[4], &icp_still_modes[5],
 	};
 	struct icp_bps_m2m *m2m = kunit_kzalloc(test, sizeof(*m2m), GFP_KERNEL);
 	struct icp_bps_ctx *ctx = kunit_kzalloc(test, sizeof(*ctx), GFP_KERNEL);
