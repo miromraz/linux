@@ -487,9 +487,12 @@ static int ois_mode_set(void *data, u64 val)
 }
 DEFINE_DEBUGFS_ATTRIBUTE(ois_mode_fops, ois_mode_get, ois_mode_set, "%llu\n");
 
-static const struct dev_pm_ops ois_pm_ops = {
-	SET_RUNTIME_PM_OPS(ois_runtime_suspend, ois_runtime_resume, NULL)
-};
+/*
+ * The sensor can require system resume even when its OIS supplier was
+ * idle. Keep runtime PM in sync with the MCU and its regulator votes.
+ */
+static DEFINE_RUNTIME_DEV_PM_OPS(ois_pm_ops, ois_runtime_suspend,
+				 ois_runtime_resume, NULL);
 
 /*
  * Link the OIS as a runtime-PM supplier of the image sensor it stabilises,
