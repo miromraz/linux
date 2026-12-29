@@ -13,6 +13,7 @@
 #define BPS_T_NATIVE	"qcom-icp-test/bps-native-golden.bin"
 #define BPS_T_MFNR	"qcom-icp-test/bps-mfnr-golden.bin"
 #define BPS_T_FULL	"qcom-icp-test/bps-full-golden.bin"
+#define BPS_T_PLAIN	"qcom-icp-test/bps-plain-golden.bin"
 #define BPS_T_MAGIC	0x47535042	/* "BPSG" */
 
 /*
@@ -34,11 +35,12 @@ struct icp_bps_golden {
 
 static struct icp_bps_addrs icp_bps_t_addrs(void)
 {
+	/* room for the largest picture */
 	return (struct icp_bps_addrs){
-		.raw = 0x11000000, .full = 0x13000000, .ds4 = 0x15000000,
-		.ds16 = 0x16000000, .ds64 = 0x17000000, .fw = 0x07f10000,
-		.cdm = 0x18000000, .lut = 0x19000000, .work_size = 160416,
-		.request_id = 7, .user_arg = 9, .reg = 0x1a000000,
+		.raw = 0x20000000, .full = 0x28000000, .ds4 = 0x30000000,
+		.ds16 = 0x31000000, .ds64 = 0x32000000, .fw = 0x07f10000,
+		.cdm = 0x33000000, .lut = 0x34000000, .work_size = 160416,
+		.request_id = 7, .user_arg = 9, .reg = 0x35000000,
 	};
 }
 
@@ -69,7 +71,7 @@ static struct icp_bps_template *icp_bps_t_template(struct kunit *test,
 	KUNIT_ASSERT_NOT_NULL(test, t);
 	t->magic = cpu_to_le32(ICP_BPS_TEMPLATE_MAGIC);
 	t->version = cpu_to_le32(ICP_BPS_TEMPLATE_VERSION);
-	if (!mode->merged) {
+	if (icp_bps_raw_blocks(mode)) {
 		put_unaligned_le32(mode->image[ICP_STILL_RAW].width, t->iq + BPS_IQ_SIZE);
 		put_unaligned_le32(mode->image[ICP_STILL_RAW].height, t->iq + BPS_IQ_SIZE + 4);
 	}
@@ -211,8 +213,11 @@ static void icp_bps_stripe_bounds_test(struct kunit *test)
 	static const u16 pass[] = { 8, 212 };
 	unsigned int i, j;
 
-	for (i = 0; i < ICP_STILL_NUM_MODES; i++) {
-		const struct icp_still_mode *mode = &icp_still_modes[i];
+	for (i = 0; i < ICP_STILL_NUM_MODES + 2; i++) {
+		const struct icp_still_mode *mode = i < ICP_STILL_NUM_MODES ? &icp_still_modes[i] :
+						    i == ICP_STILL_NUM_MODES ?
+						    &icp_bps_mode_to_plain :
+						    &icp_bps_mode_from_plain;
 		struct icp_bps_template *t = icp_bps_t_template(test, mode, 0);
 		const size_t size = sizeof(*t) + mode->bps_more;
 		const u32 slots = (ICP_BPS_STRIPE_BYTES + mode->bps_more - 424) / 376;
@@ -532,6 +537,178 @@ static void icp_bps_merge_modes_test(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, icp_bps_build(still, photo, p, &a, &b), -EINVAL);
 }
 
+/* The register blocks and program types of a job, as bits. */
+static void icp_bps_t_program(struct kunit *test, const struct icp_bps_buffers *b,
+			      const struct icp_bps_addrs *a, u32 *blocks, u32 *types)
+{
+	const __le32 *f = b->fw + ICP_BPS_FRAME_AT, *cdm = b->cdm;
+	const __le32 *end = cdm + ((le32_to_cpu(f[51]) >> 12) + 1) / 4;
+	unsigned int i;
+
+	*blocks = 0;
+	*types = 0;
+	KUNIT_ASSERT_EQ(test, le32_to_cpu(f[50]), a->cdm);
+	while (cdm < end) {
+		for (i = 0; i < ARRAY_SIZE(bps_reg_blocks); i++)
+			if (le32_to_cpu(cdm[1]) == bps_reg_blocks[i].reg)
+				break;
+		KUNIT_ASSERT_LT(test, i, ARRAY_SIZE(bps_reg_blocks));
+		*blocks |= BIT(i);
+		cdm += 2 + bps_reg_blocks[i].words;
+	}
+	KUNIT_EXPECT_PTR_EQ(test, cdm, end);
+	for (i = 1; i < le32_to_cpu(f[49]); i++)
+		*types |= BIT(le32_to_cpu(f[52 + 6 * i]));
+}
+
+/*
+ * The jobs before and after a merge of raws: a plain raw of full size at the right port,
+ * each register block and table of a photo in one job of the two, and no word of the
+ * other half's settings in the processor's.
+ */
+static void icp_bps_plain_modes_test(struct kunit *test)
+{
+	const struct icp_still_mode *still = &icp_still_modes[0];
+	const struct icp_still_mode *to = &icp_bps_mode_to_plain, *from = &icp_bps_mode_from_plain;
+	struct icp_bps_params *p = kunit_kzalloc(test, sizeof(*p), GFP_KERNEL);
+	const size_t bytes = ICP_BPS_CONFIG_IO_WORDS * sizeof(__le32);
+	__le32 *cfg = kunit_kzalloc(test, bytes, GFP_KERNEL);
+	__le32 *want = kunit_kzalloc(test, bytes, GFP_KERNEL);
+	struct icp_bps_buffers b = icp_bps_t_buffers(test);
+	struct icp_bps_addrs a = icp_bps_t_addrs();
+	const __le32 *f = b.fw + ICP_BPS_FRAME_AT;
+	struct icp_bps_template *raw, *picture, *photo;
+	u32 blocks[3], types[3];
+
+	KUNIT_ASSERT_NOT_NULL(test, p);
+	KUNIT_ASSERT_NOT_NULL(test, cfg);
+	KUNIT_ASSERT_NOT_NULL(test, want);
+	raw = icp_bps_t_template(test, to, 0x1000);
+	picture = icp_bps_t_template(test, from, 0x1000);
+	photo = icp_bps_t_template(test, still, 0x1000);
+
+	KUNIT_EXPECT_EQ(test, icp_still_num_images(to), 2);
+	KUNIT_EXPECT_EQ(test, icp_still_size(to, ICP_STILL_RAW), 20086656);
+	KUNIT_EXPECT_EQ(test, icp_still_size(to, ICP_STILL_NV12), 32072064);
+	KUNIT_EXPECT_EQ(test, icp_still_num_images(from), 5);
+	KUNIT_EXPECT_EQ(test, icp_still_size(from, ICP_STILL_RAW), 32072064);
+	KUNIT_EXPECT_EQ(test, icp_still_size(from, ICP_STILL_NV12), 24054048);
+	KUNIT_EXPECT_EQ(test, icp_still_size(from, ICP_STILL_DS4), 2092800);
+
+	/* The packed raw as in a photo, the plain one at port 2 and no other image */
+	icp_bps_config_io(still, want);
+	memset(want + 21, 0, bytes - 21 * sizeof(*want));
+	want[42] = cpu_to_le32(6);
+	want[43] = cpu_to_le32(4624);
+	want[44] = cpu_to_le32(3468);
+	want[55] = cpu_to_le32(9248);
+	want[58] = cpu_to_le32(3468);
+	icp_bps_config_io(to, cfg);
+	KUNIT_EXPECT_MEMEQ(test, cfg, want, bytes);
+	/* The pyramid as in a photo, from the plain raw */
+	icp_bps_config_io(still, want);
+	want[0] = cpu_to_le32(6);
+	want[13] = cpu_to_le32(9248);
+	icp_bps_config_io(from, cfg);
+	KUNIT_EXPECT_MEMEQ(test, cfg, want, bytes);
+
+	/* A template of another job, or cut short */
+	KUNIT_EXPECT_EQ(test, icp_bps_template_check(to, raw, sizeof(*raw) + 10528), 0);
+	KUNIT_EXPECT_EQ(test, icp_bps_template_check(to, raw, sizeof(*raw)), -EINVAL);
+	KUNIT_EXPECT_EQ(test, icp_bps_template_check(still, raw, sizeof(*raw)), -EINVAL);
+	KUNIT_EXPECT_EQ(test, icp_bps_template_check(from, raw, sizeof(*raw)), -EINVAL);
+	KUNIT_EXPECT_EQ(test, icp_bps_template_check(from, picture, sizeof(*raw)), 0);
+	KUNIT_EXPECT_EQ(test, icp_bps_template_check(still, picture, sizeof(*raw)), -EINVAL);
+	KUNIT_EXPECT_EQ(test, icp_bps_template_check(from, photo, sizeof(*raw)), -EINVAL);
+
+	put_unaligned_le32(0, raw->iq + BPS_IQ_GTM);
+	put_unaligned_le32(0, picture->iq + BPS_IQ_LIN);
+	p->demosaic.dir_g = 1;
+	p->valid = ICP_BPS_SET_LIN | ICP_BPS_SET_GTM | ICP_BPS_SET_DEMOSAIC;
+	KUNIT_ASSERT_EQ(test, icp_bps_build(to, raw, p, &a, &b), 0);
+	icp_bps_t_program(test, &b, &a, &blocks[0], &types[0]);
+	KUNIT_EXPECT_MEMEQ(test, b.fw + ICP_BPS_IQ_AT, raw->iq, ICP_BPS_IQ_BYTES);
+	KUNIT_EXPECT_EQ(test, le32_to_cpu(f[0]), a.raw);
+	KUNIT_EXPECT_EQ(test, le32_to_cpu(f[8]), a.full);
+	KUNIT_EXPECT_EQ(test, f[4] | f[5] | f[12] | f[16] | f[28] | f[29], 0);
+	KUNIT_ASSERT_EQ(test, icp_bps_build(from, picture, p, &a, &b), 0);
+	icp_bps_t_program(test, &b, &a, &blocks[1], &types[1]);
+	KUNIT_EXPECT_EQ(test, get_unaligned_le32(b.fw + ICP_BPS_IQ_AT + BPS_IQ_LIN), 0);
+	KUNIT_EXPECT_EQ(test, get_unaligned_le32(b.fw + ICP_BPS_IQ_AT + BPS_IQ_DEMOSAIC + 8), 1);
+	KUNIT_EXPECT_EQ(test, le32_to_cpu(f[0]), a.raw);
+	KUNIT_EXPECT_EQ(test, le32_to_cpu(f[5]), a.full + 4624 * 3468);
+	KUNIT_EXPECT_EQ(test, le32_to_cpu(f[8]), a.ds4);
+	KUNIT_ASSERT_EQ(test, icp_bps_build(still, photo, p, &a, &b), 0);
+	icp_bps_t_program(test, &b, &a, &blocks[2], &types[2]);
+	KUNIT_EXPECT_EQ(test, blocks[0], GENMASK(6, 0));
+	KUNIT_EXPECT_EQ(test, blocks[0] & blocks[1], 0);
+	KUNIT_EXPECT_EQ(test, blocks[0] | blocks[1], blocks[2]);
+	KUNIT_EXPECT_EQ(test, types[0],
+			BIT(BPS_LIN) | BIT(BPS_GIC) | BIT(BPS_ABF) | BIT(BPS_LSC));
+	KUNIT_EXPECT_EQ(test, types[0] & types[1], 0);
+	KUNIT_EXPECT_EQ(test, types[0] | types[1], types[2]);
+
+	/* Each template has the tiles for its filters: green balance here, noise there. */
+	p->off = ICP_BPS_SET_GIC_SCALE;
+	KUNIT_EXPECT_EQ(test, icp_bps_build(to, raw, p, &a, &b), -EINVAL);
+	KUNIT_EXPECT_EQ(test, icp_bps_build(from, picture, p, &a, &b), 0);
+	p->off = ICP_BPS_SET_HNR;
+	KUNIT_EXPECT_EQ(test, icp_bps_build(to, raw, p, &a, &b), 0);
+	KUNIT_EXPECT_EQ(test, icp_bps_build(from, picture, p, &a, &b), -EINVAL);
+}
+
+/* No two buffers of a job may share a byte; they may touch. */
+static void icp_bps_overlap_test(struct kunit *test)
+{
+	static const struct icp_still_mode * const modes[] = {
+		&icp_bps_mode_to_plain, &icp_bps_mode_from_plain,
+	};
+	static const u8 word[] = {
+		offsetof(struct icp_bps_addrs, raw) / 4, offsetof(struct icp_bps_addrs, full) / 4,
+		offsetof(struct icp_bps_addrs, ds4) / 4, offsetof(struct icp_bps_addrs, ds16) / 4,
+		offsetof(struct icp_bps_addrs, ds64) / 4, offsetof(struct icp_bps_addrs, reg) / 4,
+		offsetof(struct icp_bps_addrs, fw) / 4, offsetof(struct icp_bps_addrs, cdm) / 4,
+		offsetof(struct icp_bps_addrs, lut) / 4,
+	};
+	struct icp_bps_params *p = kunit_kzalloc(test, sizeof(*p), GFP_KERNEL);
+	struct icp_bps_buffers b = icp_bps_t_buffers(test);
+	unsigned int i, j, k;
+
+	KUNIT_ASSERT_NOT_NULL(test, p);
+	for (i = 0; i < ARRAY_SIZE(modes); i++) {
+		struct icp_bps_template *t = icp_bps_t_template(test, modes[i], 0);
+		const unsigned int num = icp_still_num_images(modes[i]);
+
+		for (j = 0; j < ARRAY_SIZE(word); j++) {
+			for (k = 0; k < j; k++) {
+				struct icp_bps_addrs a = icp_bps_t_addrs();
+				u32 *w = (u32 *)&a;
+				bool used = (j >= ICP_BPS_MAX_IMAGES || j < num) &&
+					    (k >= ICP_BPS_MAX_IMAGES || k < num);
+
+				w[word[j]] = w[word[k]];
+				KUNIT_EXPECT_EQ_MSG(test, icp_bps_build(modes[i], t, p, &a, &b),
+						    used ? -EINVAL : 0, "mode %u: %u, %u", i, j, k);
+			}
+		}
+	}
+	for (i = 0; i < ARRAY_SIZE(modes); i++) {
+		struct icp_bps_template *t = icp_bps_t_template(test, modes[i], 0);
+		struct icp_bps_addrs a = icp_bps_t_addrs();
+
+		a.full = a.raw + PAGE_ALIGN(icp_still_size(modes[i], ICP_STILL_RAW));
+		KUNIT_EXPECT_EQ(test, icp_bps_build(modes[i], t, p, &a, &b), 0);
+		a.full -= PAGE_SIZE;
+		KUNIT_EXPECT_EQ(test, icp_bps_build(modes[i], t, p, &a, &b), -EINVAL);
+		/* The end of the plain raw, far behind that of the DS4 plane */
+		a = icp_bps_t_addrs();
+		a.lut = (i == 0 ? a.full : a.raw) + round_down(32072064, PAGE_SIZE);
+		KUNIT_EXPECT_EQ(test, icp_bps_build(modes[i], t, p, &a, &b), -EINVAL);
+		a.lut += PAGE_SIZE;
+		KUNIT_EXPECT_EQ(test, icp_bps_build(modes[i], t, p, &a, &b), 0);
+	}
+}
+
 /*
  * The noise filter of the green balance: the template decides, and a job that wants
  * the other state is refused instead of being run with the wrong one. Its settings
@@ -644,7 +821,9 @@ static int icp_bps_t_installed(struct device *dev, const struct icp_still_mode *
 	return ret;
 }
 
-static void icp_bps_t_stock(struct kunit *test, const char *name, bool merge)
+/* modes: those of the jobs in the blob, or NULL for photos of any size */
+static void icp_bps_t_stock(struct kunit *test, const char *name,
+			    const struct icp_still_mode * const *modes, unsigned int num_modes)
 {
 	const struct icp_bps_golden *g;
 	struct icp_bps_addrs addrs = {};
@@ -671,7 +850,7 @@ static void icp_bps_t_stock(struct kunit *test, const char *name, bool merge)
 	/* no assertions past this point: they would leak fw */
 	n = fw->size > 8 && get_unaligned_le32(fw->data) == BPS_T_MAGIC ?
 	    get_unaligned_le32(fw->data + 4) : 0;
-	if (!n || fw->size < 8 + n * sizeof(*g)) {
+	if (!n || fw->size < 8 + n * sizeof(*g) || (modes && n != num_modes)) {
 		KUNIT_FAIL(test, "malformed private blob");
 		n = 0;
 	}
@@ -690,11 +869,10 @@ static void icp_bps_t_stock(struct kunit *test, const char *name, bool merge)
 		mode = icp_still_mode_find(get_unaligned_le32(g->iq + BPS_IQ_SIZE),
 					   get_unaligned_le32(g->iq + BPS_IQ_SIZE + 4));
 		p->off = 0;
-		if (merge) {
-			/* The blob has the frames, then the merged picture. */
-			mode = i < n - 1 ? &icp_bps_mode_frame : &icp_bps_mode_merged;
+		if (modes) {
+			mode = modes[i];
 			addrs.reg = get_unaligned_le32(g->frame + 4 * 28);
-			p->off = mode->merged ? 0 : ICP_BPS_SET_HNR;
+			p->off = mode == &icp_bps_mode_frame ? ICP_BPS_SET_HNR : 0;
 		}
 		if (!mode) {
 			KUNIT_FAIL(test, "job %u: unknown picture size", i);
@@ -705,21 +883,25 @@ static void icp_bps_t_stock(struct kunit *test, const char *name, bool merge)
 			break;
 		}
 		/* Stock had the noise filter of the green balance off (ultra-wide). */
-		if (!mode->merged && !get_unaligned_le32(g->iq + BPS_IQ_PNR))
+		if (icp_bps_raw_blocks(mode) && !get_unaligned_le32(g->iq + BPS_IQ_PNR))
 			p->off |= ICP_BPS_SET_GIC_SCALE;
 		KUNIT_EXPECT_EQ(test, icp_bps_t_installed(dev, mode, p->off, t), 0);
 		icp_bps_config_io(mode, cfg);
 		/* Front and macro run without linearization, macro without GTM. */
-		if (!merge)
+		if (!modes)
 			KUNIT_EXPECT_EQ(test, p->valid | ICP_BPS_SET_LIN | ICP_BPS_SET_GTM,
 					ICP_BPS_SET_ALL);
+		else if (mode->blocks)
+			KUNIT_EXPECT_EQ(test, p->valid, mode->blocks == ICP_BPS_BLOCKS_PICTURE ?
+					ICP_BPS_SET_PICTURE : ICP_BPS_SET_ALL &
+					~(ICP_BPS_SET_PICTURE | ICP_BPS_SET_GIC_RADIUS));
 		else
 			KUNIT_EXPECT_EQ(test, p->valid, mode->merged ? ICP_BPS_SET_HNR :
 					ICP_BPS_SET_ALL & ~ICP_BPS_SET_HNR);
 		icp_bps_t_poison(t, p->valid);
 		KUNIT_EXPECT_EQ(test, icp_bps_build(mode, t, p, &addrs, &b), 0);
 		/* Stock's merged photos are Cr first in memory, ours Cb first as everywhere. */
-		if (merge)
+		if (modes && !mode->blocks)
 			cfg[21 + 6] = cpu_to_le32(1);
 		KUNIT_EXPECT_MEMEQ(test, cfg, g->config_io, sizeof(g->config_io));
 		KUNIT_EXPECT_MEMEQ(test, b.fw + ICP_BPS_FRAME_AT, g->frame,
@@ -749,19 +931,24 @@ static void icp_bps_t_stock(struct kunit *test, const char *name, bool merge)
 /* Main camera. */
 static void icp_bps_stock_test(struct kunit *test)
 {
-	icp_bps_t_stock(test, BPS_T_GOLDEN, false);
+	icp_bps_t_stock(test, BPS_T_GOLDEN, NULL, 0);
 }
 
 /* One photo each of the ultra-wide, the front and the macro camera. */
 static void icp_bps_stock_native_test(struct kunit *test)
 {
-	icp_bps_t_stock(test, BPS_T_NATIVE, false);
+	icp_bps_t_stock(test, BPS_T_NATIVE, NULL, 0);
 }
 
 /* The four BPS jobs of the recorded 3-frame photo; one template serves all frames. */
 static void icp_bps_stock_mfnr_test(struct kunit *test)
 {
-	icp_bps_t_stock(test, BPS_T_MFNR, true);
+	static const struct icp_still_mode * const modes[] = {
+		&icp_bps_mode_frame, &icp_bps_mode_frame, &icp_bps_mode_frame,
+		&icp_bps_mode_merged,
+	};
+
+	icp_bps_t_stock(test, BPS_T_MFNR, modes, ARRAY_SIZE(modes));
 }
 
 /*
@@ -770,13 +957,29 @@ static void icp_bps_stock_mfnr_test(struct kunit *test)
  */
 static void icp_bps_stock_full_test(struct kunit *test)
 {
-	icp_bps_t_stock(test, BPS_T_FULL, false);
+	icp_bps_t_stock(test, BPS_T_FULL, NULL, 0);
+}
+
+/*
+ * The jobs around a merge of raws, the first one also without the noise filter of the
+ * green balance: the separate program of cameras/bps/ideal-1227, whose CONFIG_IO, tiles
+ * and settings were compared with stock's own code.
+ */
+static void icp_bps_stock_plain_test(struct kunit *test)
+{
+	static const struct icp_still_mode * const modes[] = {
+		&icp_bps_mode_to_plain, &icp_bps_mode_to_plain, &icp_bps_mode_from_plain,
+	};
+
+	icp_bps_t_stock(test, BPS_T_PLAIN, modes, ARRAY_SIZE(modes));
 }
 
 static struct kunit_case icp_bps_job_cases[] = {
 	KUNIT_CASE(icp_bps_structure_test),
 	KUNIT_CASE(icp_bps_modes_test),
 	KUNIT_CASE(icp_bps_merge_modes_test),
+	KUNIT_CASE(icp_bps_plain_modes_test),
+	KUNIT_CASE(icp_bps_overlap_test),
 	KUNIT_CASE(icp_bps_modules_off_test),
 	KUNIT_CASE(icp_bps_pnr_test),
 	KUNIT_CASE(icp_bps_reject_test),
@@ -788,6 +991,7 @@ static struct kunit_case icp_bps_job_cases[] = {
 	KUNIT_CASE(icp_bps_stock_native_test),
 	KUNIT_CASE(icp_bps_stock_mfnr_test),
 	KUNIT_CASE(icp_bps_stock_full_test),
+	KUNIT_CASE(icp_bps_stock_plain_test),
 	{}
 };
 

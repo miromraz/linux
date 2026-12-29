@@ -2014,10 +2014,11 @@ static struct icp_bps_test *icp_bps_test_init(struct kunit *test,
 					      const struct icp_still_mode *mode)
 {
 	struct icp_bps_test *t = kunit_kzalloc(test, sizeof(*t), GFP_KERNEL);
-	struct icp_bps_template *tmpl = kunit_kzalloc(test, sizeof(*tmpl), GFP_KERNEL);
+	struct icp_bps_template *tmpl;
 	unsigned int i;
 
 	KUNIT_ASSERT_NOT_NULL(test, mode);
+	tmpl = kunit_kzalloc(test, sizeof(*tmpl) + mode->bps_more, GFP_KERNEL);
 	KUNIT_ASSERT_NOT_NULL(test, t);
 	KUNIT_ASSERT_NOT_NULL(test, tmpl);
 	t->ctx = icp_process_test_init(test);
@@ -2116,10 +2117,68 @@ static void icp_bps_roundtrip_frame(struct kunit *test)
 	icp_bps_roundtrip_mode(test, &icp_bps_mode_frame);
 }
 
-static void icp_bps_failure_retains(struct kunit *test, enum icp_session_test_failure failure,
-				    int expected)
+static void icp_bps_roundtrip_to_plain(struct kunit *test)
 {
-	struct icp_bps_test *t = icp_bps_test_init(test, icp_still_mode_find(2576, 1932));
+	icp_bps_roundtrip_mode(test, &icp_bps_mode_to_plain);
+}
+
+static void icp_bps_roundtrip_from_plain(struct kunit *test)
+{
+	icp_bps_roundtrip_mode(test, &icp_bps_mode_from_plain);
+}
+
+/*
+ * A buffer for the DS4 plane where the plain raw goes: refused before the firmware sees
+ * any address, nothing stays mapped, and the session still takes a good job.
+ */
+static void icp_bps_short_buffer(struct kunit *test, const struct icp_still_mode *mode,
+				 enum icp_still_image plain)
+{
+	struct icp_bps_test *t = icp_bps_test_init(test, mode);
+	struct icp_bps_params *p = kunit_kzalloc(test, sizeof(*p), GFP_KERNEL);
+	const size_t shorter[] = { PAGE_ALIGN(4800 * 436), PAGE_ALIGN(32072064) - PAGE_SIZE };
+	struct icp_ipe_process_status status = {};
+	struct dma_buf *buf;
+	unsigned int i;
+	size_t size;
+
+	if (!t)
+		return;
+	KUNIT_ASSERT_NOT_NULL(test, p);
+	buf = t->buf[plain];
+	size = buf->size;
+	for (i = 0; i < ARRAY_SIZE(shorter); i++) {
+		buf->size = shorter[i];
+		KUNIT_EXPECT_EQ(test, icp_bps_session_process(t->session, t->buf, p, 1, &status),
+				-ENOSPC);
+		KUNIT_EXPECT_FALSE(test, status.dma_retained);
+	}
+	buf->size = size;
+	KUNIT_EXPECT_EQ(test, t->ctx->frames, 0);
+	KUNIT_EXPECT_EQ(test, t->ctx->maps, 4);
+	for (i = 0; i < t->num; i++)
+		KUNIT_EXPECT_EQ(test, t->image[i].mapped, t->image[i].unmapped);
+	KUNIT_EXPECT_EQ(test, icp_bps_session_process(t->session, t->buf, p, 1, &status), 0);
+	KUNIT_EXPECT_EQ(test, icp_ipe_session_destroy(t->session), 0);
+	icp_bps_test_close(t);
+	for (i = 0; i < t->num; i++)
+		KUNIT_EXPECT_EQ(test, t->image[i].released, 1);
+}
+
+static void icp_bps_short_to_plain(struct kunit *test)
+{
+	icp_bps_short_buffer(test, &icp_bps_mode_to_plain, ICP_STILL_NV12);
+}
+
+static void icp_bps_short_from_plain(struct kunit *test)
+{
+	icp_bps_short_buffer(test, &icp_bps_mode_from_plain, ICP_STILL_RAW);
+}
+
+static void icp_bps_failure_retains_mode(struct kunit *test, const struct icp_still_mode *mode,
+					 enum icp_session_test_failure failure, int expected)
+{
+	struct icp_bps_test *t = icp_bps_test_init(test, mode);
 	struct icp_bps_params *p = kunit_kzalloc(test, sizeof(*p), GFP_KERNEL);
 	struct icp_ipe_process_status status = {};
 	struct icp_session_test_context *ctx;
@@ -2153,6 +2212,24 @@ static void icp_bps_failure_retains(struct kunit *test, enum icp_session_test_fa
 		KUNIT_EXPECT_EQ(test, t->image[i].released, 1);
 	KUNIT_EXPECT_TRUE(test, list_empty(&ctx->icp.sessions));
 	KUNIT_EXPECT_EQ(test, ctx->responder_error, 0);
+}
+
+static void icp_bps_failure_retains(struct kunit *test, enum icp_session_test_failure failure,
+				    int expected)
+{
+	icp_bps_failure_retains_mode(test, icp_still_mode_find(2576, 1932), failure, expected);
+}
+
+static void icp_bps_plain_error_quarantines(struct kunit *test)
+{
+	icp_bps_failure_retains_mode(test, &icp_bps_mode_to_plain, ICP_TEST_PAYLOAD_ERROR,
+				     -EREMOTEIO);
+}
+
+static void icp_bps_plain_timeout_quarantines(struct kunit *test)
+{
+	icp_bps_failure_retains_mode(test, &icp_bps_mode_from_plain, ICP_TEST_TIMEOUT,
+				     -ETIMEDOUT);
 }
 
 static void icp_bps_nested_error_quarantines(struct kunit *test)
@@ -2630,6 +2707,12 @@ static struct kunit_case icp_dispatch_cases[] = {
 	KUNIT_CASE(icp_process_timeout_quarantines),
 	KUNIT_CASE(icp_bps_roundtrip),
 	KUNIT_CASE(icp_bps_roundtrip_frame),
+	KUNIT_CASE(icp_bps_roundtrip_to_plain),
+	KUNIT_CASE(icp_bps_roundtrip_from_plain),
+	KUNIT_CASE(icp_bps_short_to_plain),
+	KUNIT_CASE(icp_bps_short_from_plain),
+	KUNIT_CASE(icp_bps_plain_error_quarantines),
+	KUNIT_CASE(icp_bps_plain_timeout_quarantines),
 	KUNIT_CASE(icp_bps_nested_error_quarantines),
 	KUNIT_CASE(icp_bps_timeout_quarantines),
 	KUNIT_CASE(icp_mf_merge_roundtrip),

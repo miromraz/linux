@@ -22,6 +22,13 @@
  *   BPS   MF_MERGED -> BPS_PYR     noise reduction of the merged picture
  * and "qcom-icp-ipe-still" makes the photo from that pyramid.
  *
+ * A photo can also be merged from raws, by software between two jobs (4624x3468 only):
+ *   BPS   SGRBG10P -> SGRBG10      a frame, the raw blocks only
+ *   BPS   SGRBG10  -> BPS_PYR      the merged raw, the other blocks
+ * This SGRBG10 has bytesperline 9248, its values are 0..1023 and black is 0. The
+ * first job uses BLS, DEMUX, LIN, LSC, ABF, PDPC and GIC*, the second WB, DEMOSAIC,
+ * CC, CST, GAMMA, GTM and HNR; either ignores the other's blocks.
+ *
  * Controls hold hardware field values, never addresses or register offsets.
  * Each block control is a V4L2_CTRL_TYPE_U16 array overlaying one struct
  * below (set it through v4l2_ext_control.ptr). A block is used only while its
@@ -77,6 +84,7 @@
  * ("PNR"); its settings may stay as they are. A photo of 3264x2448 or 2576x1932
  * without it fails, the stock camera always has it on there. Two jobs do not follow
  * the mask: BPS_PYR_REG never runs HNR, and MF_MERGED runs HNR and nothing else.
+ * Nor do the jobs with SGRBG10 follow it for a block that they do not use.
  * Without HNR a BPS_PYR job fails.
  */
 #define V4L2_CID_QCOM_ICP_BPS_MODULES_OFF	(V4L2_CID_QCOM_ICP_BPS_BASE + 17)

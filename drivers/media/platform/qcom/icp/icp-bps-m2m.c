@@ -2,8 +2,8 @@
 /*
  * BPS memory-to-memory video device: one RAW10 frame in the picture size of one
  * of the sensors in, linear NV12 plus the DS4/DS16/DS64 pyramid planes out; also
- * the two BPS jobs of a photo merged from several frames. The formats and controls
- * are described in <linux/qcom-icp-bps.h>.
+ * the BPS jobs before and after the merge of a photo from several frames. The
+ * formats and controls are described in <linux/qcom-icp-bps.h>.
  */
 
 #include <linux/dma-buf.h>
@@ -127,6 +127,9 @@ static struct icp_bps_ctx *icp_bps_file2ctx(struct file *file)
 
 static u32 icp_bps_format(const struct icp_still_mode *mode, enum v4l2_buf_type type)
 {
+	if (mode->blocks == (V4L2_TYPE_IS_OUTPUT(type) ? ICP_BPS_BLOCKS_PICTURE :
+							 ICP_BPS_BLOCKS_RAW))
+		return V4L2_PIX_FMT_SGRBG10;
 	if (!V4L2_TYPE_IS_OUTPUT(type))
 		return icp_still_num_images(mode) > ICP_STILL_REG ? V4L2_PIX_FMT_QCOM_BPS_PYR_REG :
 								    V4L2_PIX_FMT_QCOM_BPS_PYR;
@@ -137,8 +140,8 @@ static u32 icp_bps_format(const struct icp_still_mode *mode, enum v4l2_buf_type 
 
 /*
  * The output format sets the job to the photo with the nearest size in this
- * colour order; any other pixel format but that of a merged picture counts as
- * GRBG.
+ * colour order; any other pixel format but those of a merged picture and a plain
+ * raw counts as GRBG.
  */
 static const struct icp_still_mode *icp_bps_mode(const struct v4l2_pix_format_mplane *pix)
 {
@@ -146,14 +149,19 @@ static const struct icp_still_mode *icp_bps_mode(const struct v4l2_pix_format_mp
 
 	if (pix->pixelformat == V4L2_PIX_FMT_QCOM_MF_MERGED)
 		return &icp_bps_mode_merged;
+	if (pix->pixelformat == V4L2_PIX_FMT_SGRBG10)
+		return &icp_bps_mode_from_plain;
 	return icp_still_mode_nearest(pix->width, pix->height, !rggb, rggb);
 }
 
 /* The capture format can then turn the main camera's photo into a frame to be merged. */
 static const struct icp_still_mode *icp_bps_cap_mode(const struct icp_still_mode *mode, u32 format)
 {
-	if (mode != &icp_still_modes[0] && mode != &icp_bps_mode_frame)
+	if (mode != &icp_still_modes[0] && mode != &icp_bps_mode_frame &&
+	    mode != &icp_bps_mode_to_plain)
 		return mode;
+	if (format == V4L2_PIX_FMT_SGRBG10)
+		return &icp_bps_mode_to_plain;
 	return format == V4L2_PIX_FMT_QCOM_BPS_PYR_REG ? &icp_bps_mode_frame : &icp_still_modes[0];
 }
 
@@ -206,9 +214,11 @@ static int icp_bps_enum_fmt(struct file *file, void *priv, struct v4l2_fmtdesc *
 	} out[] = {
 		{ V4L2_PIX_FMT_SGRBG10P }, { V4L2_PIX_FMT_SRGGB10P },
 		{ V4L2_PIX_FMT_QCOM_MF_MERGED, "QCOM merged picture" },
+		{ V4L2_PIX_FMT_SGRBG10 },
 	}, cap[] = {
 		{ V4L2_PIX_FMT_QCOM_BPS_PYR, "QCOM BPS NV12+PD10 pyramid" },
 		{ V4L2_PIX_FMT_QCOM_BPS_PYR_REG, "QCOM BPS pyramid+registration" },
+		{ V4L2_PIX_FMT_SGRBG10 },
 	};
 	const struct fmt *fmt = V4L2_TYPE_IS_OUTPUT(f->type) ? out : cap;
 
@@ -225,7 +235,8 @@ static int icp_bps_enum_framesizes(struct file *file, void *priv,
 {
 	const u32 format = fsize->pixel_format;
 	const bool main_only = format == V4L2_PIX_FMT_QCOM_BPS_PYR_REG ||
-			       format == V4L2_PIX_FMT_QCOM_MF_MERGED;
+			       format == V4L2_PIX_FMT_QCOM_MF_MERGED ||
+			       format == V4L2_PIX_FMT_SGRBG10;
 	unsigned int i, index = fsize->index;
 
 	for (i = 0; i < (main_only ? 1 : ICP_STILL_NUM_MODES); i++) {
@@ -369,7 +380,9 @@ static int icp_bps_load_template(struct icp_bps_ctx *ctx)
 
 	if (ctx->tmpl && icp_bps_template_fits(mode, ctx->tmpl, off))
 		return 0;
-	name = off & ICP_BPS_SET_GIC_SCALE && !mode->merged ? mode->bps_fw_no_pnr : mode->bps_fw;
+	name = mode->bps_fw;
+	if (off & ICP_BPS_SET_GIC_SCALE && icp_bps_raw_blocks(mode))
+		name = mode->bps_fw_no_pnr;
 	if (!name)
 		return -EINVAL;
 	ret = request_firmware(&fw, name, ctx->m2m->provider);
@@ -521,10 +534,14 @@ static int icp_bps_buf_prepare(struct vb2_buffer *vb)
 	unsigned int i, num, first = icp_bps_images(ctx->mode, vb->vb2_queue->type, &num);
 
 	/* The engine addresses every plane from the start of its buffer. */
-	for (i = 0; i < vb->num_planes; i++)
-		if (vb2_plane_size(vb, i) < icp_still_size(ctx->mode, first + i) ||
-		    vb->planes[i].data_offset)
+	for (i = 0; i < vb->num_planes; i++) {
+		unsigned int size = icp_still_size(ctx->mode, first + i);
+
+		if (vb2_plane_size(vb, i) < size || vb->planes[i].data_offset)
 			return -EINVAL;
+		if (V4L2_TYPE_IS_OUTPUT(vb->type) && vb2_get_plane_payload(vb, i) < size)
+			return -EINVAL;
+	}
 	return 0;
 }
 
@@ -825,6 +842,9 @@ MODULE_FIRMWARE("qcom/sm7125/a52q-bps-still-6528x4896.bin");
 MODULE_FIRMWARE("qcom/sm7125/a52q-bps-still-6528x4896-nopnr.bin");
 MODULE_FIRMWARE("qcom/sm7125/a52q-bps-mfnr.bin");
 MODULE_FIRMWARE("qcom/sm7125/a52q-bps-merged.bin");
+MODULE_FIRMWARE("qcom/sm7125/a52q-bps-to-plain.bin");
+MODULE_FIRMWARE("qcom/sm7125/a52q-bps-to-plain-nopnr.bin");
+MODULE_FIRMWARE("qcom/sm7125/a52q-bps-from-plain.bin");
 
 #if IS_ENABLED(CONFIG_VIDEO_QCOM_ICP_KUNIT_TEST)
 #include "icp-bps-m2m-test.c"
