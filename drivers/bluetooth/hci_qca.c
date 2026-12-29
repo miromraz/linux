@@ -2165,6 +2165,7 @@ static const struct qca_device_data qca_soc_data_wcn3950 __maybe_unused = {
 
 static const struct qca_device_data qca_soc_data_wcn3988 __maybe_unused = {
 	.soc_type = QCA_WCN3988,
+	.capabilities = QCA_CAP_HFP_HW_OFFLOAD,
 	.vregs = (struct qca_vreg []) {
 		{ "vddio", 15000  },
 		{ "vddxo", 80000  },
