@@ -119,8 +119,8 @@
 		voltage-min-design-microvolt = <3300000>;
 		voltage-max-design-microvolt = <4450000>;
 		charge-full-design-microamp-hours = <3080000>;
-		/* Measured by the stock system on this phone, for a steady load */
-		factory-internal-resistance-micro-ohms = <180000>;
+		/* From the averages of the gauge on this phone, 30 to 34 degrees */
+		factory-internal-resistance-micro-ohms = <280000>;
 
 		/* The profile of Google's last kernel for the LSN pack */
 		charge-limit-celsius = <0 10 20 42 46 48 55>;
