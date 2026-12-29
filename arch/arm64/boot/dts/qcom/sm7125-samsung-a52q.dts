@@ -1329,6 +1329,7 @@
 };
 
 &slim {
+	compatible = "qcom,slim-ngd-v2.1.0";
 	status = "okay";
 
 	slim@1 {
