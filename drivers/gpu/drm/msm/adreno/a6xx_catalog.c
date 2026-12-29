@@ -865,10 +865,7 @@ static const struct adreno_info a6xx_gpus[] = {
 			.gmu_cgc_mode = 0x00000222,
 			.prim_fifo_threshold = 0x00180000,
 		},
-		.speedbins = ADRENO_SPEEDBINS(
-			{ 0,   0 },
-			{ 159, 0 },
-		),
+		.speedbins = ADRENO_SPEEDBINS({ 0, 0 }, { 159, 0 }),
 	}, {
 		.chip_ids = ADRENO_CHIP_IDS(0x06010800),
 		.family = ADRENO_6XX_GEN1,
