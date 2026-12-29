@@ -153,6 +153,7 @@ struct qca_data {
 	bool rx_vote;		/* Clock must be on for RX */
 	struct timer_list tx_idle_timer;
 	u32 tx_idle_delay;
+	unsigned long speech_until;
 	struct timer_list wake_retrans_timer;
 	u32 wake_retrans;
 	struct workqueue_struct *workqueue;
@@ -490,6 +491,12 @@ static void hci_ibs_tx_idle_timeout(struct timer_list *t)
 
 	switch (qca->tx_ibs_state) {
 	case HCI_IBS_TX_AWAKE:
+		if (qca->speech_until && time_before(jiffies, qca->speech_until)) {
+			mod_timer(&qca->tx_idle_timer, qca->speech_until);
+			pr_info("WCN IBS defer TX sleep\n");
+			break;
+		}
+		qca->speech_until = 0;
 		/* TX_IDLE, go to SLEEP */
 		if (send_hci_ibs_cmd(HCI_IBS_SLEEP_IND, hu) < 0) {
 			BT_ERR("Failed to send SLEEP to device");
@@ -497,6 +504,7 @@ static void hci_ibs_tx_idle_timeout(struct timer_list *t)
 		}
 		qca->tx_ibs_state = HCI_IBS_TX_ASLEEP;
 		qca->ibs_sent_slps++;
+		pr_info("WCN IBS TX sleep\n");
 		queue_work(qca->workqueue, &qca->ws_tx_vote_off);
 		break;
 
@@ -771,6 +779,7 @@ static void device_want_to_wakeup(struct hci_uart *hu)
 	spin_lock_irqsave(&qca->hci_ibs_lock, flags);
 
 	qca->ibs_recv_wakes++;
+	pr_info("WCN IBS RX wake\n");
 
 	/* Don't wake the rx up when suspending. */
 	if (test_bit(QCA_SUSPENDING, &qca->flags)) {
@@ -823,6 +832,7 @@ static void device_want_to_sleep(struct hci_uart *hu)
 	spin_lock_irqsave(&qca->hci_ibs_lock, flags);
 
 	qca->ibs_recv_slps++;
+	pr_info("WCN IBS RX sleep\n");
 
 	switch (qca->rx_ibs_state) {
 	case HCI_IBS_RX_AWAKE:
@@ -860,6 +870,7 @@ static void device_woke_up(struct hci_uart *hu)
 	spin_lock_irqsave(&qca->hci_ibs_lock, flags);
 
 	qca->ibs_recv_wacks++;
+	pr_info("WCN IBS wake ACK\n");
 
 	/* Don't react to the wake-up-acknowledgment when suspending. */
 	if (test_bit(QCA_SUSPENDING, &qca->flags)) {
@@ -2541,6 +2552,63 @@ static int qca_register(struct qca_serdev *qcadev, bool power_ctrl_enabled)
 	return 0;
 }
 
+/* One UART/NGD pair on the trial phone. Detach before closing the UART. */
+static DEFINE_MUTEX(speech_lock);
+static struct qca_serdev *speech_radio;
+
+int qca_trial_speech_vote(struct device *bus, bool hold)
+{
+	struct qca_data *qca;
+	struct hci_dev *hdev;
+	bool wake;
+	int ret;
+
+	guard(mutex)(&speech_lock);
+	if (!speech_radio || speech_radio->slim != bus)
+		return -ENODEV;
+
+	qca = speech_radio->serdev_hu.priv;
+	hdev = speech_radio->serdev_hu.hdev;
+	if (!qca || !hdev)
+		return -ENODEV;
+
+	scoped_guard(spinlock_irqsave, &qca->hci_ibs_lock) {
+		if (!hold) {
+			qca->speech_until = 0;
+			if (qca->tx_ibs_state == HCI_IBS_TX_AWAKE)
+				mod_timer(&qca->tx_idle_timer, jiffies +
+					  msecs_to_jiffies(qca->tx_idle_delay));
+			dev_info(bus, "WCN IBS release\n");
+			return 0;
+		}
+		if (!test_bit(HCI_UP, &hdev->flags) ||
+		    test_bit(QCA_IBS_DISABLED, &qca->flags) ||
+		    test_bit(QCA_SUSPENDING, &qca->flags))
+			return -EHOSTDOWN;
+
+		wake = qca->tx_ibs_state != HCI_IBS_TX_AWAKE;
+		/* Fail safe beyond the trial PCM timeout, even on a lost close. */
+		qca->speech_until = jiffies + 10 * HZ;
+	}
+
+	if (wake) {
+		ret = hci_cmd_sync_status(hdev, HCI_OP_READ_LOCAL_VERSION,
+					  0, NULL, HCI_CMD_TIMEOUT);
+		if (ret)
+			return ret < 0 ? ret : -EIO;
+	}
+
+	guard(spinlock_irqsave)(&qca->hci_ibs_lock);
+	if (qca->tx_ibs_state != HCI_IBS_TX_AWAKE)
+		return -EHOSTDOWN;
+
+	ret = READ_ONCE(hdev->conn_hash.sco_num);
+	dev_info(bus, "WCN IBS hold wake=%d tx=%u rx=%u sco=%d\n",
+		 wake, qca->tx_ibs_state, qca->rx_ibs_state, ret);
+	return ret;
+}
+EXPORT_SYMBOL_GPL(qca_trial_speech_vote);
+
 static int qca_slim_bind(struct device *dev)
 {
 	struct qca_serdev *qcadev = dev_get_drvdata(dev);
@@ -2556,6 +2624,9 @@ static int qca_slim_bind(struct device *dev)
 		component_unbind_all(dev, &qcadev->slim);
 		qcadev->slim = NULL;
 		qcadev->serdev_hu = (struct hci_uart){ .serdev = to_serdev_device(dev) };
+	} else {
+		guard(mutex)(&speech_lock);
+		speech_radio = qcadev;
 	}
 	return ret;
 }
@@ -2566,6 +2637,8 @@ static void qca_slim_unbind(struct device *dev)
 	struct qca_serdev *qcadev = dev_get_drvdata(dev);
 
 	guard(mutex)(&qcadev->bind_lock);
+	scoped_guard(mutex, &speech_lock)
+		speech_radio = NULL;
 	hci_uart_unregister_device(&qcadev->serdev_hu);
 	component_unbind_all(dev, &qcadev->slim);
 	qcadev->slim = NULL;
@@ -3006,95 +3079,12 @@ static void hciqca_coredump(struct device *dev)
 }
 #endif
 
-/* Trial only. Observe UART sleep before and at the first IFD read. */
-static bool qca_trial_asleep(struct qca_data *qca)
-{
-	guard(spinlock_irqsave)(&qca->hci_ibs_lock);
-	return !test_bit(QCA_IBS_DISABLED, &qca->flags) &&
-	       qca->tx_ibs_state == HCI_IBS_TX_ASLEEP &&
-	       qca->rx_ibs_state == HCI_IBS_RX_ASLEEP;
-}
-
-static int qca_trial_ifd(struct device *dev, const void *unused)
-{
-	return dev->bus == &slimbus_bus && !to_slim_device(dev)->e_addr.dev_index;
-}
-
-static ssize_t slim_trial_store(struct device *dev, struct device_attribute *attr,
-				const char *buf, size_t count)
-{
-	struct qca_serdev *qcadev = dev_get_drvdata(dev);
-	struct device *ifd __free(put_device) = NULL;
-	bool wake = sysfs_streq(buf, "wake");
-	int i, rc, cmd = 0, hi = 0, lo = 0;
-	struct slim_device *sl;
-	struct qca_data *qca;
-	struct hci_dev *hdev;
-	bool asleep, ack;
-	u8 tx, rx;
-	u64 acks;
-
-	if (!wake && !sysfs_streq(buf, "quiet"))
-		return -EINVAL;
-
-	guard(mutex)(&qcadev->bind_lock);
-	hdev = qcadev->serdev_hu.hdev;
-	qca = qcadev->serdev_hu.priv;
-	if (!qcadev->slim || !hdev || !qca || !test_bit(HCI_UP, &hdev->flags))
-		return -ENODEV;
-	ifd = device_find_child(qcadev->slim, NULL, qca_trial_ifd);
-	if (!ifd)
-		return -ENODEV;
-	sl = to_slim_device(ifd);
-
-	for (i = 0; i < 40 && !qca_trial_asleep(qca); i++)
-		msleep(100);
-
-	rc = pm_runtime_resume_and_get(qcadev->slim);
-	if (rc < 0)
-		return rc;
-
-	slim_report_absent(sl);
-	rc = slim_get_logical_addr(sl);
-	asleep = qca_trial_asleep(qca);
-	acks = READ_ONCE(qca->ibs_recv_wacks);
-	if (wake)
-		cmd = hci_cmd_sync_status(hdev, HCI_OP_READ_LOCAL_VERSION,
-					  0, NULL, HCI_CMD_TIMEOUT);
-
-	scoped_guard(spinlock_irqsave, &qca->hci_ibs_lock) {
-		tx = qca->tx_ibs_state;
-		rx = qca->rx_ibs_state;
-		ack = qca->ibs_recv_wacks != acks;
-	}
-	dev_info(dev, "WCN trial begin %s\n", wake ? "wake" : "quiet");
-	if (!rc) {
-		hi = slim_readb(sl, 0x801);
-		if (hi >= 0)
-			lo = slim_readb(sl, 0x802);
-		rc = hi < 0 ? hi : min(lo, 0);
-	}
-	dev_info(dev, "WCN trial %s asleep=%d cmd=%d ack=%d tx=%u rx=%u rc=%d rev=%02x.%02x\n",
-		 wake ? "wake" : "quiet", asleep, cmd, ack, tx, rx, rc,
-		 rc ? 0 : hi, rc ? 0 : lo);
-	pm_runtime_put_autosuspend(qcadev->slim);
-	return count;
-}
-static DEVICE_ATTR_WO(slim_trial);
-
-static struct attribute *qca_trial_attrs[] = {
-	&dev_attr_slim_trial.attr,
-	NULL,
-};
-ATTRIBUTE_GROUPS(qca_trial);
-
 static struct serdev_device_driver qca_serdev_driver = {
 	.probe = qca_serdev_probe,
 	.remove = qca_serdev_remove,
 	.shutdown = qca_serdev_shutdown,
 	.driver = {
 		.name = "hci_uart_qca",
-		.dev_groups = qca_trial_groups,
 		.of_match_table = of_match_ptr(qca_bluetooth_of_match),
 		.acpi_match_table = ACPI_PTR(qca_bluetooth_acpi_match),
 		.pm = &qca_pm_ops,

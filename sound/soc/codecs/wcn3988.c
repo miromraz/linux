@@ -70,12 +70,48 @@ static int wcn_enumerate(struct wcn3988 *wcn)
 	return 0;
 }
 
+/* Keep the codec preload independent of the UART and its firmware. */
+static int wcn_vote(struct wcn3988 *wcn, bool hold)
+{
+	typeof(&qca_trial_speech_vote) vote = symbol_get(qca_trial_speech_vote);
+	int ret;
+
+	if (!vote)
+		return -ENODEV;
+
+	ret = vote(wcn->data->dev.parent, hold);
+	symbol_put(qca_trial_speech_vote);
+	return ret;
+}
+
+static int wcn_ready(struct wcn3988 *wcn)
+{
+	ktime_t start = ktime_get();
+	int ret, delay = 5, tries = 0;
+	s64 elapsed;
+
+	dev_info(&wcn->data->dev, "WCN wait for IFD\n");
+	do {
+		usleep_range(delay * 1000, delay * 1000 + 500);
+		tries++;
+		ret = wcn_enumerate(wcn);
+		elapsed = ktime_us_delta(ktime_get(), start);
+		dev_info(&wcn->data->dev, "WCN IFD try=%d us=%lld rc=%d\n",
+			 tries, elapsed, ret);
+		if (ret != -ETIMEDOUT)
+			break;
+		delay = min(delay * 2, 80);
+	} while (elapsed < 1200000);
+
+	return ret;
+}
+
 /* NGD DMA completion alone cannot distinguish a rejected CHANGE_VALUE. */
 static int wcn_write(struct slim_device *ifc, u16 reg, u8 value)
 {
 	int ret, i;
 
-	for (i = 0; i < 3; i++) {
+	for (i = 0; i < (value ? 3 : 1); i++) {
 		if (i)
 			usleep_range(5000, 5100);
 		ret = slim_writeb(ifc, reg, value);
@@ -89,6 +125,8 @@ static int wcn_write(struct slim_device *ifc, u16 reg, u8 value)
 				ret = -EIO;
 		}
 	}
+	if (!value && ret == -EREMOTEIO)
+		return ret;
 	dev_err(&ifc->dev, "Cannot verify register %#x: %d\n", reg, ret);
 	return ret;
 }
@@ -97,18 +135,28 @@ static int wcn_free(struct snd_pcm_substream *sub, struct snd_soc_dai *dai)
 {
 	struct wcn3988 *wcn = snd_soc_dai_get_drvdata(dai);
 	struct slim_stream_runtime *rt;
-	int ret, err;
+	int ret, err, sco;
+	u16 reg = sub->stream ? WCN_TX_CFG : WCN_RX_CFG;
 
 	guard(mutex)(&wcn->lock);
 	rt = wcn->stream[sub->stream];
 	if (!rt)
 		return 0;
 
-	ret = wcn_write(wcn->ifc, sub->stream ? WCN_TX_CFG : WCN_RX_CFG, 0);
+	sco = wcn_vote(wcn, true);
+	dev_info(dai->dev, "WCN stop reg=%#x sco=%d\n", reg, sco);
+	ret = sco < 0 ? sco : wcn_write(wcn->ifc, reg, 0);
+	if (!sco && ret == -EREMOTEIO) {
+		dev_info(dai->dev, "WCN stop reg=%#x no SCO, disable NACK\n", reg);
+		ret = 0;
+	}
+	dev_info(dai->dev, "WCN stop done reg=%#x rc=%d\n", reg, ret);
 	err = slim_stream_disable(rt);
 	slim_stream_unprepare(rt);
 	slim_stream_free(rt);
 	wcn->stream[sub->stream] = NULL;
+	if (!wcn->stream[0] && !wcn->stream[1])
+		wcn_vote(wcn, false);
 	pm_runtime_put_autosuspend(wcn->data->dev.parent);
 	return ret ?: err;
 }
@@ -138,7 +186,10 @@ static int wcn_params(struct snd_pcm_substream *sub, struct snd_pcm_hw_params *p
 	if (ret < 0)
 		return ret;
 	if (!wcn->stream[0] && !wcn->stream[1]) {
-		ret = wcn_enumerate(wcn);
+		ret = wcn_vote(wcn, true);
+		if (ret < 0)
+			goto put;
+		ret = wcn_ready(wcn);
 		if (ret)
 			goto put;
 	}
@@ -180,6 +231,8 @@ disable:
 free:
 	slim_stream_free(rt);
 put:
+	if (!wcn->stream[0] && !wcn->stream[1])
+		wcn_vote(wcn, false);
 	pm_runtime_put_autosuspend(wcn->data->dev.parent);
 	return ret;
 }

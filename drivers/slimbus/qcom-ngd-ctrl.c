@@ -170,6 +170,8 @@ struct qcom_slim_ngd_ctrl {
 	bool service_up;
 	spinlock_t tx_buf_lock;
 	struct mutex tx_lock;
+	atomic_t value_nacks;
+	atomic_t change_nacks;
 	struct mutex ssr_lock;
 	bool component_added;
 	bool registered;
@@ -811,8 +813,16 @@ static irqreturn_t qcom_slim_ngd_interrupt(int irq, void *d)
 	if ((stat & NGD_INT_MSG_BUF_CONTE) ||
 		(stat & NGD_INT_MSG_TX_INVAL) || (stat & NGD_INT_DEV_ERR) ||
 		(stat & NGD_INT_TX_NACKED_2)) {
-		dev_err(ctrl->dev, "Error Interrupt received %#x nack_mc=%#lx\n",
-			stat, FIELD_GET(GENMASK(26, 20), readl(base + NGD_STATUS)));
+		u32 mc = FIELD_GET(GENMASK(26, 20), readl(base + NGD_STATUS));
+
+		if ((stat & ~NGD_INT_RECFG_DONE) ==
+		    (NGD_INT_TX_MSG_SENT | NGD_INT_TX_NACKED_2)) {
+			if (mc == SLIM_MSG_MC_REQUEST_VALUE)
+				atomic_inc(&ctrl->value_nacks);
+			if (mc == SLIM_MSG_MC_CHANGE_VALUE)
+				atomic_inc(&ctrl->change_nacks);
+		}
+		dev_err(ctrl->dev, "Error Interrupt received %#x nack_mc=%#x\n", stat, mc);
 	}
 
 	writel(stat, base + NGD_INT_CLR);
@@ -834,6 +844,7 @@ static int qcom_slim_ngd_xfer_msg(struct slim_controller *sctrl,
 	u8 *puc;
 	u8 la = txn->la;
 	bool usr_msg = false;
+	int reads, writes;
 
 	if (txn->mt == SLIM_MSG_MT_CORE &&
 		(txn->mc >= SLIM_MSG_MC_BEGIN_RECONFIGURATION &&
@@ -923,6 +934,8 @@ static int qcom_slim_ngd_xfer_msg(struct slim_controller *sctrl,
 		memcpy(puc, txn->msg->wbuf, txn->msg->num_bytes);
 
 	mutex_lock(&ctrl->tx_lock);
+	reads = atomic_read(&ctrl->value_nacks);
+	writes = atomic_read(&ctrl->change_nacks);
 	if (txn->mt == SLIM_MSG_MT_CORE && txn->mc == SLIM_MSG_MC_CHANGE_VALUE)
 		dev_info(sctrl->dev, "NGD write mc=%#x la=%u reg=%#x value=%#x\n",
 			 txn->mc, la, txn->ec >> 4, txn->msg->wbuf[0]);
@@ -938,6 +951,33 @@ static int qcom_slim_ngd_xfer_msg(struct slim_controller *sctrl,
 					txn->mt);
 		mutex_unlock(&ctrl->tx_lock);
 		return -ETIMEDOUT;
+	}
+
+	/*
+	 * Trial only. One serialized IFD reader. DMA completion alone
+	 * cannot distinguish a TX NACK. On an explicit read NACK ask
+	 * review32 slim_do_transfer() to retire the TID and PM vote
+	 * immediately. Only -ETIMEDOUT takes that path in this core.
+	 */
+	if (txn->mt == SLIM_MSG_MT_CORE && txn->mc == SLIM_MSG_MC_REQUEST_VALUE &&
+	    txn->comp && !txn->msg->comp) {
+		for (i = 0; i < 40 && !completion_done(txn->comp); i++) {
+			if (reads != atomic_read(&ctrl->value_nacks)) {
+				mutex_unlock(&ctrl->tx_lock);
+				return -ETIMEDOUT;
+			}
+			usleep_range(500, 700);
+		}
+	}
+
+	/* A rejected disable needs no readback. Kit 7 saw up to 11.3 ms. */
+	if (txn->mt == SLIM_MSG_MT_CORE && txn->mc == SLIM_MSG_MC_CHANGE_VALUE &&
+	    !txn->msg->wbuf[0] && (txn->ec >> 4 == 0x840 || txn->ec >> 4 == 0x850)) {
+		usleep_range(15000, 16000);
+		if (writes != atomic_read(&ctrl->change_nacks)) {
+			mutex_unlock(&ctrl->tx_lock);
+			return -EREMOTEIO;
+		}
 	}
 
 	if (usr_msg) {

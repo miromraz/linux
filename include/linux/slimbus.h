@@ -212,4 +212,7 @@ int slim_stream_disable(struct slim_stream_runtime *stream);
 int slim_stream_unprepare(struct slim_stream_runtime *stream);
 int slim_stream_free(struct slim_stream_runtime *stream);
 
+/* Local A52 trial, resolved only when both modules are loaded. */
+int qca_trial_speech_vote(struct device *bus, bool hold);
+
 #endif /* _LINUX_SLIMBUS_H */
