@@ -38,6 +38,54 @@ static const struct pll_vco fabia_vco[] = {
 	{ 125000000, 1000000000, 1 },
 };
 
+/*
+ * The NPU firmware ends with a power collapse. It resets both clock
+ * controllers while the clock framework still counts the clocks as running.
+ * These are the common operations with a prepare and a disable that cope
+ * with the lost registers.
+ */
+static struct clk_ops npu_cc_pll_ops __ro_after_init;
+static struct clk_ops npu_cc_rcg_ops __ro_after_init;
+
+static int npu_cc_pll_prepare(struct clk_hw *hw)
+{
+	struct clk_alpha_pll *pll = container_of(to_clk_regmap(hw), struct clk_alpha_pll, clkr);
+	unsigned long parent_rate;
+	u32 l;
+	int ret;
+
+	ret = regmap_read(pll->clkr.regmap, pll->offset + pll->regs[PLL_OFF_L_VAL], &l);
+	if (ret)
+		return ret;
+
+	/* No rate has an L value of 0. */
+	if (!l) {
+		clk_fabia_pll_configure(pll, pll->clkr.regmap, pll->config);
+		parent_rate = clk_hw_get_rate(clk_hw_get_parent(hw));
+		if (clk_alpha_pll_fabia_ops.recalc_rate(hw, parent_rate) != clk_hw_get_rate(hw))
+			ret = clk_alpha_pll_fabia_ops.set_rate(hw, clk_hw_get_rate(hw),
+							       parent_rate);
+		if (ret)
+			return ret;
+	}
+
+	return clk_alpha_pll_fabia_ops.prepare(hw);
+}
+
+static void npu_cc_rcg_disable(struct clk_hw *hw)
+{
+	struct clk_rcg2 *rcg = to_clk_rcg2(hw);
+	u32 parked_cfg = rcg->parked_cfg;
+
+	/*
+	 * This saves CFG for the next enable. No rate has a CFG of 0. Then keep
+	 * the value of the last enable, rates are only set with the clock off.
+	 */
+	clk_rcg2_shared_ops.disable(hw);
+	if (!rcg->parked_cfg)
+		rcg->parked_cfg = parked_cfg;
+}
+
 static const struct clk_div_table even_div_table[] = {
 	{ 0, 1 },
 	{ }
@@ -62,7 +110,7 @@ static struct clk_alpha_pll npu_cc_pll0 = {
 		.name = "npu_cc_pll0",
 		.parent_data = &(const struct clk_parent_data){ .fw_name = "xo" },
 		.num_parents = 1,
-		.ops = &clk_alpha_pll_fabia_ops,
+		.ops = &npu_cc_pll_ops,
 	},
 };
 
@@ -102,7 +150,7 @@ static struct clk_alpha_pll npu_cc_pll1 = {
 		.name = "npu_cc_pll1",
 		.parent_data = &(const struct clk_parent_data){ .fw_name = "xo" },
 		.num_parents = 1,
-		.ops = &clk_alpha_pll_fabia_ops,
+		.ops = &npu_cc_pll_ops,
 	},
 };
 
@@ -142,7 +190,7 @@ static struct clk_alpha_pll npu_q6ss_pll = {
 		.name = "npu_q6ss_pll",
 		.parent_data = &(const struct clk_parent_data){ .fw_name = "xo" },
 		.num_parents = 1,
-		.ops = &clk_alpha_pll_fabia_ops,
+		.ops = &npu_cc_pll_ops,
 	},
 };
 
@@ -195,7 +243,7 @@ static struct clk_rcg2 npu_cc_cal_hm0_clk_src = {
 		.parent_data = npu_cc_parent_data,
 		.num_parents = ARRAY_SIZE(npu_cc_parent_data),
 		.flags = CLK_SET_RATE_PARENT,
-		.ops = &clk_rcg2_shared_ops,
+		.ops = &npu_cc_rcg_ops,
 	},
 };
 
@@ -219,7 +267,7 @@ static struct clk_rcg2 npu_cc_core_clk_src = {
 		.parent_data = npu_cc_parent_data,
 		.num_parents = ARRAY_SIZE(npu_cc_parent_data),
 		.flags = CLK_SET_RATE_PARENT,
-		.ops = &clk_rcg2_shared_ops,
+		.ops = &npu_cc_rcg_ops,
 	},
 };
 
@@ -244,7 +292,7 @@ static struct clk_rcg2 npu_dsp_core_clk_src = {
 		.parent_data = npu_dsp_parent_data,
 		.num_parents = ARRAY_SIZE(npu_dsp_parent_data),
 		.flags = CLK_SET_RATE_PARENT,
-		.ops = &clk_rcg2_shared_ops,
+		.ops = &npu_cc_rcg_ops,
 	},
 };
 
@@ -665,7 +713,23 @@ static struct platform_driver npu_cc_sm7125_driver = {
 		.of_match_table = npu_cc_sm7125_match_table,
 	},
 };
-module_platform_driver(npu_cc_sm7125_driver);
+
+static int __init npu_cc_sm7125_init(void)
+{
+	npu_cc_pll_ops = clk_alpha_pll_fabia_ops;
+	npu_cc_pll_ops.prepare = npu_cc_pll_prepare;
+	npu_cc_rcg_ops = clk_rcg2_shared_ops;
+	npu_cc_rcg_ops.disable = npu_cc_rcg_disable;
+
+	return platform_driver_register(&npu_cc_sm7125_driver);
+}
+module_init(npu_cc_sm7125_init);
+
+static void __exit npu_cc_sm7125_exit(void)
+{
+	platform_driver_unregister(&npu_cc_sm7125_driver);
+}
+module_exit(npu_cc_sm7125_exit);
 
 MODULE_DESCRIPTION("Qualcomm SM7125 NPU clock controllers");
 MODULE_LICENSE("GPL");
