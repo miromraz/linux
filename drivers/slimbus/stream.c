@@ -206,7 +206,7 @@ int slim_stream_prepare(struct slim_stream_runtime *rt,
 {
 	struct slim_controller *ctrl = rt->dev->ctrl;
 	struct slim_port *port;
-	int num_ports, i, port_id, prrate;
+	int num_ports, i, port_id, prrate, ret;
 
 	if (rt->ports) {
 		dev_err(&rt->dev->dev, "Stream already Prepared\n");
@@ -227,7 +227,8 @@ int slim_stream_prepare(struct slim_stream_runtime *rt,
 	if (prrate < 0) {
 		dev_err(&rt->dev->dev, "Cannot get presence rate for rate %d Hz\n",
 			cfg->rate);
-		return prrate;
+		ret = prrate;
+		goto release;
 	}
 
 	if (cfg->rate % ctrl->a_framer->superfreq) {
@@ -261,11 +262,22 @@ int slim_stream_prepare(struct slim_stream_runtime *rt,
 		else
 			port->direction = SLIM_PORT_SOURCE;
 
-		slim_connect_port_channel(rt, port);
+		ret = slim_connect_port_channel(rt, port);
+		if (ret) {
+			while (i)
+				slim_disconnect_port(rt, &rt->ports[--i]);
+			goto release;
+		}
 		i++;
 	}
 
 	return 0;
+
+release:
+	kfree(rt->ports);
+	rt->ports = NULL;
+	rt->num_ports = 0;
+	return ret;
 }
 EXPORT_SYMBOL_GPL(slim_stream_prepare);
 
@@ -420,7 +432,7 @@ int slim_stream_disable(struct slim_stream_runtime *stream)
 		return -EINVAL;
 
 	if (ctrl->disable_stream)
-		ctrl->disable_stream(stream);
+		return ctrl->disable_stream(stream);
 
 	ret = slim_do_transfer(ctrl, &txn);
 	if (ret)
