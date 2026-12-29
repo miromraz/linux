@@ -15,6 +15,14 @@
 	qcom,board-id = <0x22 0x6>;
 };
 
+&{/gpio-keys/button-vol-up} {
+	wakeup-source;
+};
+
+&{/gpio-keys/event-hall-sensor} {
+	wakeup-source;
+};
+
 &gpu_zap_shader {
 	firmware-name = "qcom/sm7125/samsung/a52q/a615_zap.mbn";
 };
