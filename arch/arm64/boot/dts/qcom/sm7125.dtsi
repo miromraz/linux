@@ -3,6 +3,7 @@
  * Copyright (c) 2021, The Linux Foundation. All rights reserved.
  */
 
+#include <dt-bindings/clock/qcom,sm7125-npucc.h>
 #include "sc7180.dtsi"
 
 /* SM7125 uses Kryo 465 instead of Kryo 468 */
@@ -85,6 +86,104 @@
 		reg = <0x0 0x00793000 0x0 0x1000>;
 		clocks = <&gcc GCC_PRNG_AHB_CLK>;
 		clock-names = "core";
+	};
+
+	npu_dspcc: clock-controller@9800000 {
+		compatible = "qcom,sm7125-npu-dspcc";
+		reg = <0 0x09800000 0 0x20000>;
+		clocks = <&rpmhcc RPMH_CXO_CLK>, <&gcc GCC_NPU_CFG_AHB_CLK>;
+		clock-names = "xo", "iface";
+		power-domains = <&rpmhpd SC7180_CX>;
+		#clock-cells = <1>;
+		status = "disabled";
+	};
+
+	remoteproc_npu: remoteproc@9900000 {
+		compatible = "qcom,sm7125-npu-pas";
+		reg = <0 0x09900000 0 0x20000>,
+		      <0 0x099f0000 0 0x10000>;
+		reg-names = "tcm", "core";
+		interrupts = <GIC_SPI 583 IRQ_TYPE_LEVEL_HIGH>,
+			     <GIC_SPI 585 IRQ_TYPE_EDGE_RISING>,
+			     <GIC_SPI 588 IRQ_TYPE_EDGE_RISING>,
+			     <GIC_SPI 584 IRQ_TYPE_LEVEL_HIGH>;
+		interrupt-names = "error", "wdog", "ipc", "general";
+		iommus = <&apps_smmu 0x1441 0>, <&apps_smmu 0x1442 0>,
+			 <&apps_smmu 0x1461 0>, <&apps_smmu 0x1462 0>,
+			 <&apps_smmu 0x1481 0>, <&apps_smmu 0x1482 0>;
+		clocks = <&npucc NPU_CC_XO_CLK>,
+			 <&npucc NPU_CC_CORE_CLK>,
+			 <&npucc NPU_CC_CAL_HM0_CLK>,
+			 <&npucc NPU_CC_CAL_HM0_CDC_CLK>,
+			 <&npucc NPU_CC_NOC_AXI_CLK>,
+			 <&npucc NPU_CC_NOC_AHB_CLK>,
+			 <&npucc NPU_CC_NOC_DMA_CLK>,
+			 <&npucc NPU_CC_RSC_XO_CLK>,
+			 <&npucc NPU_CC_S2P_CLK>,
+			 <&npucc NPU_CC_BWMON_CLK>,
+			 <&npucc NPU_CC_CAL_HM0_PERF_CNT_CLK>,
+			 <&npucc NPU_CC_BTO_CORE_CLK>,
+			 <&npu_dspcc NPU_DSP_CORE_CLK_SRC>;
+		clock-names = "xo", "core", "cal", "cal-cdc", "axi", "ahb",
+			      "dma", "rsc-xo", "s2p", "bwmon", "cal-perf",
+			      "bto", "dsp";
+		interconnects = <&compute_noc MASTER_NPU 0 &mc_virt SLAVE_EBI1 0>,
+				<&compute_noc MASTER_NPU_PROC 0 &mc_virt SLAVE_EBI1 0>,
+				<&compute_noc MASTER_NPU 0 &config_noc SLAVE_CLK_CTL 0>;
+		interconnect-names = "npu-ddr", "dsp-ddr", "npu-cfg";
+		power-domains = <&rpmhpd SC7180_CX>, <&npucc NPU_CC_CORE_GDSC>;
+		power-domain-names = "cx", "core";
+		mboxes = <&apss_shared 37>;
+		qcom,npucc = <&npucc>;
+		qcom,tcsr = <&tcsr_regs_1>;
+		operating-points-v2 = <&npu_opp_table>;
+		status = "disabled";
+
+		npu_opp_table: opp-table {
+			compatible = "operating-points-v2";
+
+			opp-100000000 {
+				opp-hz = /bits/ 64 <100000000 192000000 300000000>;
+				opp-level = <RPMH_REGULATOR_LEVEL_LOW_SVS>;
+			};
+
+			opp-200000000 {
+				opp-hz = /bits/ 64 <200000000 268800000 400000000>;
+				opp-level = <RPMH_REGULATOR_LEVEL_SVS>;
+			};
+
+			opp-333000000 {
+				opp-hz = /bits/ 64 <333000000 403200000 500000000>;
+				opp-level = <RPMH_REGULATOR_LEVEL_SVS_L1>;
+			};
+
+			opp-428000000 {
+				opp-hz = /bits/ 64 <428000000 515000000 660000000>;
+				opp-level = <RPMH_REGULATOR_LEVEL_NOM>;
+			};
+
+			opp-500000000 {
+				opp-hz = /bits/ 64 <500000000 748800000 800000000>;
+				opp-level = <RPMH_REGULATOR_LEVEL_TURBO>;
+			};
+		};
+	};
+
+	npucc: clock-controller@9980000 {
+		compatible = "qcom,sm7125-npucc";
+		reg = <0 0x09980000 0 0x10000>;
+		clocks = <&rpmhcc RPMH_CXO_CLK>,
+			 <&gcc GCC_NPU_CFG_AHB_CLK>,
+			 <&gcc GCC_NPU_GPLL0_CLK_SRC>,
+			 <&gcc GCC_NPU_GPLL0_DIV_CLK_SRC>,
+			 <&gcc GCC_NPU_AXI_CLK>,
+			 <&gcc GCC_NPU_DMA_CLK>;
+		clock-names = "xo", "iface", "gpll0", "gpll0-div", "axi", "dma";
+		power-domains = <&rpmhpd SC7180_CX>;
+		#clock-cells = <1>;
+		#reset-cells = <1>;
+		#power-domain-cells = <1>;
+		status = "disabled";
 	};
 
 	/* Camera A5 image control processor with one IPE and the BPS. */

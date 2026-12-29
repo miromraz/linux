@@ -17,7 +17,7 @@
 
 struct qcom_apcs_ipc {
 	struct mbox_controller mbox;
-	struct mbox_chan mbox_chans[QCOM_APCS_IPC_BITS];
+	struct mbox_chan mbox_chans[2 * QCOM_APCS_IPC_BITS];
 
 	struct regmap *regmap;
 	unsigned long offset;
@@ -26,6 +26,7 @@ struct qcom_apcs_ipc {
 
 struct qcom_apcs_ipc_data {
 	int offset;
+	bool second_bank;
 	char *clk_name;
 };
 
@@ -49,6 +50,11 @@ static const struct qcom_apcs_ipc_data apps_shared_apcs_data = {
 	.offset = 12, .clk_name = NULL
 };
 
+static const struct qcom_apcs_ipc_data sc7180_apcs_data = {
+	.offset = 12,
+	.second_bank = true,
+};
+
 static const struct qcom_apcs_ipc_data sdx55_apcs_data = {
 	.offset = 0x1008, .clk_name = "qcom-sdx55-acps-clk"
 };
@@ -65,8 +71,10 @@ static int qcom_apcs_ipc_send_data(struct mbox_chan *chan, void *data)
 	struct qcom_apcs_ipc *apcs = container_of(chan->mbox,
 						  struct qcom_apcs_ipc, mbox);
 	unsigned long idx = (unsigned long)chan->con_priv;
+	unsigned int bank = idx / QCOM_APCS_IPC_BITS;
 
-	return regmap_write(apcs->regmap, apcs->offset, BIT(idx));
+	return regmap_write(apcs->regmap, apcs->offset + bank * sizeof(u32),
+			    BIT(idx % QCOM_APCS_IPC_BITS));
 }
 
 static const struct mbox_chan_ops qcom_apcs_ipc_ops = {
@@ -106,7 +114,9 @@ static int qcom_apcs_ipc_probe(struct platform_device *pdev)
 	apcs->mbox.dev = &pdev->dev;
 	apcs->mbox.ops = &qcom_apcs_ipc_ops;
 	apcs->mbox.chans = apcs->mbox_chans;
-	apcs->mbox.num_chans = ARRAY_SIZE(apcs->mbox_chans);
+	apcs->mbox.num_chans = QCOM_APCS_IPC_BITS;
+	if (apcs_data->second_bank)
+		apcs->mbox.num_chans *= 2;
 
 	ret = devm_mbox_controller_register(&pdev->dev, &apcs->mbox);
 	if (ret) {
@@ -166,7 +176,7 @@ static const struct of_device_id qcom_apcs_ipc_of_match[] = {
 	{ .compatible = "qcom,ipq5332-apcs-apps-global", .data = &ipq6018_apcs_data },
 	{ .compatible = "qcom,ipq5424-apcs-apps-global", .data = &msm8994_apcs_data },
 	{ .compatible = "qcom,ipq8074-apcs-apps-global", .data = &ipq6018_apcs_data },
-	{ .compatible = "qcom,sc7180-apss-shared", .data = &apps_shared_apcs_data },
+	{ .compatible = "qcom,sc7180-apss-shared", .data = &sc7180_apcs_data },
 	{ .compatible = "qcom,sc8180x-apss-shared", .data = &apps_shared_apcs_data },
 	{ .compatible = "qcom,sm8150-apss-shared", .data = &apps_shared_apcs_data },
 	{}
