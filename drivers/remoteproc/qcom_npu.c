@@ -279,13 +279,16 @@ static const struct {
 	u32 size;
 	u32 id;
 } layout[] = {
-	{ "arena", 0x844f00 }, { "aco", 0x11154 },
-	{ "0", 273600, 0 }, { "3018752", 184832, 3018752 },
-	{ "3543040", 102400, 3543040 }, { "3805184", 12800, 3805184 },
-	{ "4067328", 2304, 4067328 }, { "4329472", 1024, 4329472 },
-	{ "4788224", 32, 4788224 }, { "4657152", 11552, 4657152 },
-	{ "4919296", 32, 4919296 },
+	{ "weights", 0x53b000 }, { "scratch", 0x37b000 }, { "aco", 0xf000 },
+	{ "0", 288000, 0 },
+	{ "4788224", 32, 4788224 }, { "4919296", 32, 4919296 },
+	{ "4329472", 1024, 4329472 }, { "4067328", 2304, 4067328 },
+	{ "3805184", 12800, 3805184 }, { "3543040", 102400, 3543040 },
+	{ "4657152", 12160, 4657152 }, { "3018752", 194560, 3018752 },
 };
+
+#define ACO		2
+#define FIRST_IO	3
 
 struct trial_buffer {
 	struct npu *npu;
@@ -305,6 +308,7 @@ struct npu_net {
 	u32 log_bytes;
 	int log_error;
 	u32 handle;
+	u32 version;
 	enum { FILL, LOADED, EXECUTED, CLOSED } phase;
 };
 
@@ -453,11 +457,12 @@ static int net_command(struct npu *npu, u32 *cmd, size_t count)
 	struct npu_net *net = npu->net;
 	int i;
 
-	if (count < 20 || cmd[0] != count || cmd[2] != npu->off_tx || cmd[3])
+	if (count < 20 || cmd[0] != count || cmd[2] != npu->off_tx ||
+	    cmd[3] != (cmd[1] == 9 ? 0x40 : 0))
 		return -EINVAL;
-	if (cmd[1] == 9 && net->phase == FILL && count == 756 &&
-	    cmd[4] == 1 && cmd[5] == 0x7aa0 && cmd[6] == net->addr[1] &&
-	    cmd[7] == 38 && cmd[8] == 30) {
+	if (cmd[1] == 9 && net->phase == FILL && count == 420 &&
+	    cmd[4] == 1 && cmd[5] == 0x77e0 && cmd[6] == net->addr[ACO] &&
+	    cmd[7] == 38 && cmd[8] == 16) {
 		for (i = 0; i < ARRAY_SIZE(layout); i++)
 			if (!net->buf[i].filled)
 				return -EINVAL;
@@ -471,8 +476,8 @@ static int net_command(struct npu *npu, u32 *cmd, size_t count)
 		return net_exchange(npu, cmd, 0x10002);
 	if (cmd[1] != 10 || net->phase != LOADED || count != 96 || cmd[5] != 9)
 		return -EINVAL;
-	for (i = 2; i < ARRAY_SIZE(layout); i++)
-		if (cmd[2 * i + 2] != net->addr[i] || cmd[2 * i + 3] != layout[i].id)
+	for (i = FIRST_IO; i < ARRAY_SIZE(layout); i++)
+		if (cmd[2 * i] != net->addr[i] || cmd[2 * i + 1] != layout[i].id)
 			return -EINVAL;
 	return net_exchange(npu, cmd, 0x10006);
 }
@@ -505,7 +510,7 @@ static ssize_t trial_read(struct file *file, char __user *dst, size_t count, lof
 static ssize_t command_write(struct file *file, const char __user *src, size_t count, loff_t *pos)
 {
 	struct npu *npu = file->private_data;
-	u32 cmd[189];
+	u32 cmd[105];
 	int ret;
 
 	if (*pos || count > sizeof(cmd))
@@ -570,6 +575,9 @@ static int net_start(struct npu *npu)
 		return -ENOMEM;
 	npu->net = net;
 	mutex_init(&net->lock);
+	/* The stock library compiles for the generation in the top digit. */
+	net->version = readl(npu->core);
+	dev_info(npu->dev, "hardware version %#x\n", net->version);
 	for (i = 0; i < ARRAY_SIZE(layout); i++) {
 		struct trial_buffer *b = &net->buf[i];
 
@@ -593,6 +601,7 @@ static int net_start(struct npu *npu)
 		return PTR_ERR(net->dir);
 	for (i = 0; i < ARRAY_SIZE(layout); i++)
 		debugfs_create_file(layout[i].name, 0600, net->dir, &net->buf[i], &buffer_ops);
+	debugfs_create_x32("version", 0400, net->dir, &net->version);
 	debugfs_create_file("fwlog", 0400, net->dir, npu, &log_ops);
 	debugfs_create_file("addresses", 0400, net->dir, net, &map_ops);
 	debugfs_create_file("reply", 0400, net->dir, net, &reply_ops);
