@@ -705,6 +705,7 @@ static const struct of_device_id npu_match[] = {
 	{ .compatible = "qcom,sm7125-npu-pas" },
 	{ }
 };
+MODULE_DEVICE_TABLE(of, npu_match);
 
 static struct platform_driver npu_driver = {
 	.probe = npu_probe,
