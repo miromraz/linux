@@ -1465,11 +1465,19 @@ static void qcom_slim_ngd_notify_slaves(struct qcom_slim_ngd_ctrl *ctrl)
 	struct device_node *node;
 
 	for_each_child_of_node(ctrl->ngd->pdev->dev.of_node, node) {
-		sbdev = of_slim_get_device(&ctrl->ctrl, node);
-		if (!sbdev)
-			continue;
+		int ret;
 
-		if (slim_get_logical_addr(sbdev))
+		sbdev = of_slim_get_device(&ctrl->ctrl, node);
+		if (!sbdev) {
+			if (ctrl->trace)
+				dev_warn(ctrl->dev, "NGD missing child %pOFn\n", node);
+			continue;
+		}
+
+		ret = slim_get_logical_addr(sbdev);
+		if (ctrl->trace)
+			dev_info(ctrl->dev, "NGD initial %s rc=%d\n", dev_name(&sbdev->dev), ret);
+		else if (ret)
 			dev_err(ctrl->dev, "Failed to get logical address\n");
 		put_device(&sbdev->dev);
 	}
@@ -1510,7 +1518,7 @@ capability_retry:
 			dev_err(ctrl->dev, "unexpected state:%d\n",
 						ctrl->state);
 
-		if (ctrl->state == QCOM_SLIM_NGD_CTRL_DOWN)
+		if (!ctrl->trace && ctrl->state == QCOM_SLIM_NGD_CTRL_DOWN)
 			qcom_slim_ngd_notify_slaves(ctrl);
 
 	} else if (ret == -EIO) {
@@ -1577,10 +1585,13 @@ static int qcom_slim_ngd_enable(struct qcom_slim_ngd_ctrl *ctrl, bool enable)
 			return ret;
 		}
 
+		/* Keep the initial vote until the children and TID table exist. */
+		ret = slim_register_controller(&ctrl->ctrl);
+		if (!ret && ctrl->trace)
+			qcom_slim_ngd_notify_slaves(ctrl);
 		pm_runtime_mark_last_busy(ctrl->ctrl.dev);
 		pm_runtime_put(ctrl->ctrl.dev);
 
-		ret = slim_register_controller(&ctrl->ctrl);
 		if (ret) {
 			dev_err(ctrl->dev, "error adding slim controller\n");
 			return ret;
