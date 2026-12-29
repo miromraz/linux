@@ -923,6 +923,9 @@ static int qcom_slim_ngd_xfer_msg(struct slim_controller *sctrl,
 		memcpy(puc, txn->msg->wbuf, txn->msg->num_bytes);
 
 	mutex_lock(&ctrl->tx_lock);
+	if (txn->mt == SLIM_MSG_MT_CORE && txn->mc == SLIM_MSG_MC_CHANGE_VALUE)
+		dev_info(sctrl->dev, "NGD write mc=%#x la=%u reg=%#x value=%#x\n",
+			 txn->mc, la, txn->ec >> 4, txn->msg->wbuf[0]);
 	ret = qcom_slim_ngd_tx_msg_post(ctrl, pbuf, txn->rl);
 	if (ret) {
 		mutex_unlock(&ctrl->tx_lock);
@@ -951,7 +954,7 @@ static int qcom_slim_ngd_xfer_msg(struct slim_controller *sctrl,
 			return -EIO;
 		}
 		if (txn->mc != SLIM_USR_MC_DISCONNECT_PORT)
-			dev_dbg(sctrl->dev, "NGD connected port %u channel %u\n",
+			dev_info(sctrl->dev, "NGD connected port %u channel %u\n",
 				 wbuf[1], wbuf[2]);
 	}
 
@@ -1250,6 +1253,7 @@ static int qcom_slim_ngd_get_laddr(struct slim_controller *ctrl,
 		return ret;
 	}
 
+	dev_info(ctrl->dev, "NGD address index=%u la=%u\n", ea->dev_index, rbuf[6]);
 	if (!memcmp(rbuf, failed_ea, 6))
 		return -ENXIO;
 
@@ -1361,6 +1365,14 @@ static int qcom_slim_ngd_power_up(struct qcom_slim_ngd_ctrl *ctrl)
 	ctrl->ver >>= 16;
 
 	laddr = readl_relaxed(ngd->base + NGD_STATUS);
+	if (of_machine_is_compatible("samsung,a52q")) {
+		u32 rx = FIELD_GET(GENMASK(9, 2), laddr);
+
+		dev_info_once(ctrl->dev, "QMI 0x301 NGD version %#x queues %u/%u\n",
+			      ctrl->ver, rx, rx + 1);
+		if (ctrl->ver != 0x201 || rx != 3)
+			return -EINVAL;
+	}
 	if (laddr & NGD_LADDR) {
 		/*
 		 * external MDM restart case where ADSP itself was active framer
@@ -1930,6 +1942,7 @@ static int __maybe_unused qcom_slim_ngd_runtime_suspend(struct device *dev)
 
 	qcom_slim_ngd_exit_dma(ctrl);
 	ret = qcom_slim_qmi_power_request(ctrl, false);
+	dev_info(dev, "NGD idle rc=%d\n", ret);
 	if (ret) {
 		/* Runtime PM leaves the controller active on a refused vote. */
 		if (qcom_slim_ngd_init_dma(ctrl))

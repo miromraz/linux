@@ -65,7 +65,7 @@ static int wcn_enumerate(struct wcn3988 *wcn)
 	minor = slim_readb(wcn->ifc, WCN_REV_LSB);
 	if (minor < 0)
 		return minor;
-	dev_dbg(&wcn->data->dev, "WCN data %u interface %u revision %02x.%02x\n",
+	dev_info(&wcn->data->dev, "WCN data %u interface %u revision %02x.%02x\n",
 		wcn->data->laddr, wcn->ifc->laddr, major, minor);
 	return 0;
 }
@@ -81,6 +81,8 @@ static int wcn_write(struct slim_device *ifc, u16 reg, u8 value)
 		ret = slim_writeb(ifc, reg, value);
 		if (!ret) {
 			ret = slim_readb(ifc, reg);
+			dev_info(&ifc->dev, "WCN readback reg=%#x got=%d want=%u\n",
+				 reg, ret, value);
 			if (ret == value)
 				return 0;
 			if (ret >= 0)
@@ -170,7 +172,7 @@ static int wcn_params(struct snd_pcm_substream *sub, struct snd_pcm_hw_params *p
 	}
 
 	wcn->stream[sub->stream] = rt;
-	dev_dbg(dai->dev, "WCN speech port %u enabled at %u Hz\n", rx ? 16 : 0, cfg.rate);
+	dev_info(dai->dev, "WCN speech port %u enabled at %u Hz\n", rx ? 16 : 0, cfg.rate);
 	return 0;
 
 disable:
@@ -251,6 +253,14 @@ static int wcn_probe(struct slim_device *sl)
 	ret = devm_add_action_or_reset(dev, wcn_put, &wcn->ifc->dev);
 	if (ret)
 		return ret;
+	/* Existing review32 core checks addresses immediately after probe. */
+	ret = pm_runtime_resume_and_get(dev->parent);
+	if (ret < 0)
+		return ret;
+	ret = wcn_enumerate(wcn);
+	pm_runtime_put_autosuspend(dev->parent);
+	if (ret)
+		return dev_err_probe(dev, ret, "WCN enumeration failed\n");
 	mutex_init(&wcn->lock);
 	slim_set_devicedata(sl, wcn);
 	return devm_snd_soc_register_component(dev, &wcn_component, &wcn_dai, 1);
