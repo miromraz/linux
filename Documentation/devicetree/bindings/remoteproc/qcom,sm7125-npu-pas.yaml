@@ -101,6 +101,9 @@ properties:
 
   operating-points-v2: true
 
+  opp-table:
+    type: object
+
   qcom,npucc:
     $ref: /schemas/types.yaml#/definitions/phandle
     description: NPU clock controller containing the power handshake registers
