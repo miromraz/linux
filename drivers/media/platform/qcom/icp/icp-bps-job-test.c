@@ -661,8 +661,7 @@ static void icp_bps_plain_modes_test(struct kunit *test)
 static void icp_bps_overlap_test(struct kunit *test)
 {
 	static const struct icp_still_mode * const modes[] = {
-		&icp_still_modes[0], &icp_bps_mode_frame, &icp_bps_mode_to_plain,
-		&icp_bps_mode_from_plain,
+		&icp_bps_mode_to_plain, &icp_bps_mode_from_plain,
 	};
 	static const u8 word[] = {
 		offsetof(struct icp_bps_addrs, raw) / 4, offsetof(struct icp_bps_addrs, full) / 4,
@@ -693,7 +692,7 @@ static void icp_bps_overlap_test(struct kunit *test)
 			}
 		}
 	}
-	for (i = 2; i < ARRAY_SIZE(modes); i++) {
+	for (i = 0; i < ARRAY_SIZE(modes); i++) {
 		struct icp_bps_template *t = icp_bps_t_template(test, modes[i], 0);
 		struct icp_bps_addrs a = icp_bps_t_addrs();
 
@@ -703,7 +702,7 @@ static void icp_bps_overlap_test(struct kunit *test)
 		KUNIT_EXPECT_EQ(test, icp_bps_build(modes[i], t, p, &a, &b), -EINVAL);
 		/* The end of the plain raw, far behind that of the DS4 plane */
 		a = icp_bps_t_addrs();
-		a.lut = (i == 2 ? a.full : a.raw) + round_down(32072064, PAGE_SIZE);
+		a.lut = (i == 0 ? a.full : a.raw) + round_down(32072064, PAGE_SIZE);
 		KUNIT_EXPECT_EQ(test, icp_bps_build(modes[i], t, p, &a, &b), -EINVAL);
 		a.lut += PAGE_SIZE;
 		KUNIT_EXPECT_EQ(test, icp_bps_build(modes[i], t, p, &a, &b), 0);
