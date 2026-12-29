@@ -71,7 +71,8 @@
  *   Mbps/lane): at its line length a line needs 1961 Mbps/lane, so it cannot
  *   be halved without changing the vendor timing;
  * - the 60 fps mode keeps the vendor OP PLL (257, 2056 Mbps/lane): a line needs
- *   1227 Mbps/lane.
+ *   1227 Mbps/lane;
+ * - the 120 fps video mode needs 1861 Mbps/lane and uses the full-size link.
  */
 static const s64 imx616_link_freq_menu[] = { 516000000, 1108000000, 1028000000 };
 
@@ -131,6 +132,19 @@ static const struct imx616_mode imx616_modes[] = {
 		.regs = imx616_mode_3264x1836_regs,
 		.num_regs = ARRAY_SIZE(imx616_mode_3264x1836_regs),
 	},
+};
+
+/*
+ * Same geometry as the 60 fps entry. Select F8 via LINK_FREQ so S_FMT
+ * keeps its existing default. Use the actual 0x0340 value (1900 lines).
+ */
+static const struct imx616_mode imx616_video_120 = {
+	.width = 3264, .height = 1836, .llp = 3768, .fll = 1900,
+	.fll_def = 1900,
+	.pixel_rate = 859200000,
+	.link_freq_index = 1,
+	.regs = imx616_mode_3264x1836_120_regs,
+	.num_regs = ARRAY_SIZE(imx616_mode_3264x1836_120_regs),
 };
 
 /* Bayer order of the readout, indexed by (vflip << 1 | hflip) */
@@ -251,11 +265,36 @@ static int imx616_s_stream(struct v4l2_subdev *sd, int enable)
 		pm_runtime_put(&c->dev);
 	}
 	s->streaming = enable;
-	/* flips change the bayer order: no changes while streaming */
+	/* Lock link timing and Bayer order for the stream. */
+	__v4l2_ctrl_grab(s->link_freq, enable);
 	__v4l2_ctrl_grab(s->hflip, enable);
 	__v4l2_ctrl_grab(s->vflip, enable);
 out:
 	mutex_unlock(&s->lock);
+	return ret;
+}
+
+/* Called with s->lock held: switch the active mode and its timing controls */
+static int imx616_apply_mode(struct imx616 *s, const struct imx616_mode *mode)
+{
+	int vblank_min = mode->fll - mode->height;
+	int vblank = mode->fll_def - mode->height;
+	int hblank = mode->llp - mode->width;
+	int ret;
+
+	s->mode = mode;
+	ret = __v4l2_ctrl_s_ctrl_int64(s->pixel_rate, mode->pixel_rate);
+	if (!ret)
+		ret = __v4l2_ctrl_modify_range(s->hblank, hblank, hblank, 1, hblank);
+	if (!ret)
+		ret = __v4l2_ctrl_modify_range(s->vblank, vblank_min,
+					       0xffff - mode->height, 1, vblank);
+	if (!ret)
+		ret = __v4l2_ctrl_s_ctrl(s->vblank, vblank);
+	if (!ret)
+		ret = __v4l2_ctrl_modify_range(s->exposure, IMX616_EXPOSURE_MIN,
+					       mode->fll_def - IMX616_EXPOSURE_MARGIN,
+					       1, mode->fll - IMX616_EXPOSURE_MARGIN);
 	return ret;
 }
 
@@ -264,6 +303,20 @@ static int imx616_set_ctrl(struct v4l2_ctrl *ctrl)
 	struct imx616 *s = container_of(ctrl->handler, struct imx616, ctrls);
 	struct i2c_client *c = v4l2_get_subdevdata(&s->sd);
 	int ret;
+
+	if (ctrl->id == V4L2_CID_LINK_FREQ) {
+		const struct imx616_mode *video = &imx616_modes[3];
+
+		if (ctrl->val == s->mode->link_freq_index)
+			return 0;
+		if (s->streaming)
+			return -EBUSY;
+		if (s->mode == video && ctrl->val == imx616_video_120.link_freq_index)
+			return imx616_apply_mode(s, &imx616_video_120);
+		if (s->mode == &imx616_video_120 && ctrl->val == video->link_freq_index)
+			return imx616_apply_mode(s, video);
+		return -EINVAL;
+	}
 
 	if (ctrl->id == V4L2_CID_VBLANK) {
 		int max = s->mode->height + ctrl->val - IMX616_EXPOSURE_MARGIN;
@@ -348,32 +401,6 @@ static int imx616_get_fmt(struct v4l2_subdev *sd,
 	return 0;
 }
 
-/* Called with s->lock held: switch the active mode and its timing controls */
-static int imx616_apply_mode(struct imx616 *s, const struct imx616_mode *mode)
-{
-	int vblank_min = mode->fll - mode->height;
-	int vblank = mode->fll_def - mode->height;
-	int hblank = mode->llp - mode->width;
-	int ret;
-
-	s->mode = mode;
-	ret = __v4l2_ctrl_s_ctrl(s->link_freq, mode->link_freq_index);
-	if (!ret)
-		ret = __v4l2_ctrl_s_ctrl_int64(s->pixel_rate, mode->pixel_rate);
-	if (!ret)
-		ret = __v4l2_ctrl_modify_range(s->hblank, hblank, hblank, 1, hblank);
-	if (!ret)
-		ret = __v4l2_ctrl_modify_range(s->vblank, vblank_min,
-					       0xffff - mode->height, 1, vblank);
-	if (!ret)
-		ret = __v4l2_ctrl_s_ctrl(s->vblank, vblank);
-	if (!ret)
-		ret = __v4l2_ctrl_modify_range(s->exposure, IMX616_EXPOSURE_MIN,
-					       mode->fll_def - IMX616_EXPOSURE_MARGIN,
-					       1, mode->fll - IMX616_EXPOSURE_MARGIN);
-	return ret;
-}
-
 static int imx616_set_fmt(struct v4l2_subdev *sd,
 			  const struct v4l2_subdev_client_info *ci,
 			  struct v4l2_subdev_state *state,
@@ -396,6 +423,8 @@ static int imx616_set_fmt(struct v4l2_subdev *sd,
 			ret = -EBUSY;
 		else
 			ret = imx616_apply_mode(s, mode);
+		if (!ret)
+			ret = __v4l2_ctrl_s_ctrl(s->link_freq, mode->link_freq_index);
 	}
 	mutex_unlock(&s->lock);
 	return ret;
@@ -438,8 +467,10 @@ static int imx616_get_selection(struct v4l2_subdev *sd,
 				struct v4l2_subdev_state *state,
 				struct v4l2_subdev_selection *sel)
 {
+	struct imx616 *s = to_imx616(sd);
 	struct v4l2_subdev_format fmt = { .which = sel->which };
-	u32 height;
+	u32 height, top;
+	bool f8 = false;
 
 	switch (sel->target) {
 	case V4L2_SEL_TGT_NATIVE_SIZE:
@@ -447,11 +478,18 @@ static int imx616_get_selection(struct v4l2_subdev *sd,
 					     IMX616_NATIVE_HEIGHT };
 		return 0;
 	case V4L2_SEL_TGT_CROP:
-		/* every mode has the whole width and the middle of the height */
-		imx616_get_fmt(sd, state, &fmt);
+		if (sel->which == V4L2_SUBDEV_FORMAT_TRY) {
+			imx616_get_fmt(sd, state, &fmt);
+		} else {
+			mutex_lock(&s->lock);
+			imx616_fill_fmt(s, s->mode, &fmt.format);
+			f8 = s->mode == &imx616_video_120;
+			mutex_unlock(&s->lock);
+		}
 		height = IMX616_ACTIVE_WIDTH * fmt.format.height / fmt.format.width;
-		sel->r = (struct v4l2_rect){ IMX616_ACTIVE_LEFT,
-					     (IMX616_NATIVE_HEIGHT - height) / 2,
+		/* F8 starts four rows above the centred 16:9 crop. */
+		top = f8 ? 624 : (IMX616_NATIVE_HEIGHT - height) / 2;
+		sel->r = (struct v4l2_rect){ IMX616_ACTIVE_LEFT, top,
 					     IMX616_ACTIVE_WIDTH, height };
 		return 0;
 	case V4L2_SEL_TGT_CROP_DEFAULT:
@@ -540,12 +578,11 @@ static int imx616_init_ctrls(struct imx616 *s)
 	v4l2_ctrl_handler_init(h, 12);
 	h->lock = &s->lock;
 
-	s->link_freq = v4l2_ctrl_new_int_menu(h, NULL, V4L2_CID_LINK_FREQ,
+	s->link_freq = v4l2_ctrl_new_int_menu(h, &imx616_ctrl_ops,
+					      V4L2_CID_LINK_FREQ,
 					      ARRAY_SIZE(imx616_link_freq_menu) - 1,
 					      mode->link_freq_index,
 					      imx616_link_freq_menu);
-	if (s->link_freq)
-		s->link_freq->flags |= V4L2_CTRL_FLAG_READ_ONLY;
 
 	s->pixel_rate = v4l2_ctrl_new_std(h, NULL, V4L2_CID_PIXEL_RATE,
 					  imx616_modes[1].pixel_rate,

@@ -16,6 +16,67 @@ static void imx616_test_free_ctrls(void *handler)
 	v4l2_ctrl_handler_free(handler);
 }
 
+static struct imx616 *imx616_test_sensor(struct kunit *test, struct cci_test *t)
+{
+	struct imx616 *s;
+
+	s = kunit_kzalloc(test, sizeof(*s), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, s);
+	mutex_init(&s->lock);
+	v4l2_subdev_init(&s->sd, &imx616_subdev_ops);
+	v4l2_set_subdevdata(&s->sd, &t->client);
+	s->regmap = t->regmap;
+	s->mode = &imx616_modes[0];
+	KUNIT_ASSERT_EQ(test, imx616_init_ctrls(s), 0);
+	KUNIT_ASSERT_EQ(test, kunit_add_action_or_reset(test, imx616_test_free_ctrls,
+							&s->ctrls), 0);
+	return s;
+}
+
+static void imx616_test_video_link(struct kunit *test)
+{
+	struct v4l2_subdev_format fmt = {
+		.which = V4L2_SUBDEV_FORMAT_ACTIVE,
+		.format = { .width = 3264, .height = 1836 },
+	};
+	struct v4l2_subdev_selection sel = {
+		.which = V4L2_SUBDEV_FORMAT_ACTIVE,
+		.target = V4L2_SEL_TGT_CROP,
+	};
+	struct cci_test *t = cci_test_init(test);
+	struct imx616 *s = imx616_test_sensor(test, t);
+
+	KUNIT_EXPECT_EQ(test, v4l2_ctrl_s_ctrl(s->link_freq, 1), -EINVAL);
+	KUNIT_ASSERT_EQ(test, imx616_set_fmt(&s->sd, NULL, NULL, &fmt), 0);
+	KUNIT_ASSERT_EQ(test, s->link_freq->val, 2);
+	KUNIT_ASSERT_EQ(test, v4l2_ctrl_s_ctrl(s->link_freq, 1), 0);
+	KUNIT_ASSERT_PTR_EQ(test, s->mode, &imx616_video_120);
+	KUNIT_EXPECT_EQ(test, s->vblank->val, 64);
+	KUNIT_EXPECT_EQ(test, s->hblank->val, 504);
+	KUNIT_EXPECT_EQ(test, s->pixel_rate->p_cur.p_s64[0], 859200000);
+	KUNIT_EXPECT_EQ(test, imx616_get_selection(&s->sd, NULL, NULL, &sel), 0);
+	KUNIT_EXPECT_EQ(test, sel.r.top, 624);
+
+	cci_test_resume(test, t);
+	mutex_lock(&s->lock);
+	KUNIT_EXPECT_EQ(test, imx616_start(s), 0);
+	mutex_unlock(&s->lock);
+	KUNIT_EXPECT_EQ(test, cci_test_reg(t, 0, 0x0340), 1900);
+	KUNIT_EXPECT_EQ(test, cci_test_reg(t, 0, 0x0342), 3768);
+	KUNIT_EXPECT_EQ(test, cci_test_reg(t, 0, 0x030e), 277);
+	KUNIT_EXPECT_EQ(test, cci_test_reg(t, 0, 0x0346), sel.r.top);
+
+	s->streaming = true;
+	KUNIT_EXPECT_EQ(test, v4l2_ctrl_s_ctrl(s->link_freq, 2), -EBUSY);
+	s->streaming = false;
+	KUNIT_ASSERT_EQ(test, imx616_set_fmt(&s->sd, NULL, NULL, &fmt), 0);
+	KUNIT_EXPECT_PTR_EQ(test, s->mode, &imx616_modes[3]);
+	KUNIT_EXPECT_EQ(test, s->link_freq->val, 2);
+	KUNIT_EXPECT_EQ(test, s->vblank->val, 678);
+	cci_test_expect_stock(test, t, ARRAY_SIZE(imx616_init),
+			      cci_test_stock(test, t, "imx616-8"), NULL, 0);
+}
+
 static void imx616_test_mode(struct kunit *test)
 {
 	/* the output PLL at half the stock rate, see imx616_link_freq_menu */
@@ -34,19 +95,9 @@ static void imx616_test_mode(struct kunit *test)
 	};
 	const struct cci_test_stock *stock;
 	struct cci_test *t = cci_test_init(test);
-	struct imx616 *s;
+	struct imx616 *s = imx616_test_sensor(test, t);
 	u32 bin;
 
-	s = kunit_kzalloc(test, sizeof(*s), GFP_KERNEL);
-	KUNIT_ASSERT_NOT_NULL(test, s);
-	mutex_init(&s->lock);
-	v4l2_subdev_init(&s->sd, &imx616_subdev_ops);
-	v4l2_set_subdevdata(&s->sd, &t->client);
-	s->regmap = t->regmap;
-	s->mode = &imx616_modes[0];
-	KUNIT_ASSERT_EQ(test, imx616_init_ctrls(s), 0);
-	KUNIT_ASSERT_EQ(test, kunit_add_action_or_reset(test, imx616_test_free_ctrls,
-							&s->ctrls), 0);
 	KUNIT_ASSERT_EQ(test, imx616_set_fmt(&s->sd, NULL, NULL, &fmt), 0);
 	KUNIT_ASSERT_PTR_EQ(test, s->mode, mode);
 
@@ -91,6 +142,7 @@ static void imx616_test_mode(struct kunit *test)
 }
 
 static struct kunit_case imx616_test_list[] = {
+	KUNIT_CASE(imx616_test_video_link),
 	KUNIT_CASE_PARAM(imx616_test_mode, imx616_test_gen_params),
 	{}
 };
