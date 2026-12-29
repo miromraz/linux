@@ -7,10 +7,12 @@
 
 #include <linux/clk.h>
 #include <linux/completion.h>
+#include <linux/delay.h>
 #include <linux/firmware/qcom/qcom_pas.h>
 #include <linux/interconnect.h>
 #include <linux/interrupt.h>
 #include <linux/iopoll.h>
+#include <linux/ktime.h>
 #include <linux/mailbox_client.h>
 #include <linux/mfd/syscon.h>
 #include <linux/module.h>
@@ -499,6 +501,31 @@ static int npu_stop(struct rproc *rproc)
 	return 0;
 }
 
+/*
+ * Trial only. Wait after the firmware reported ready and log each change of
+ * its status, read as often as before.
+ */
+static uint settle_ms = 300;
+module_param(settle_ms, uint, 0600);
+
+static void npu_settle(struct npu *npu)
+{
+	ktime_t start = ktime_get();
+	u32 old = 0, status;
+	s64 us;
+
+	do {
+		status = readl(npu->core + FW_STATUS);
+		us = ktime_us_delta(ktime_get(), start);
+		if (status != old)
+			dev_info(npu->dev, "status %#x at %lld us\n", status, us);
+		old = status;
+		if (us < settle_ms * USEC_PER_MSEC)
+			usleep_range(500, 1000);
+	} while (us < settle_ms * USEC_PER_MSEC);
+	dev_info(npu->dev, "settled %u ms\n", settle_ms);
+}
+
 static int npu_start(struct rproc *rproc)
 {
 	struct npu *npu = rproc->priv;
@@ -516,16 +543,22 @@ static int npu_start(struct rproc *rproc)
 	}
 
 	npu->running = true;
+	dev_info(npu->dev, "mark released\n");
 	ret = readl_poll_timeout(npu->core + FW_STATUS, status, status & FW_READY,
 				 1000, 60 * USEC_PER_SEC);
 	if (ret)
 		goto stop;
 
 	dev_info(npu->dev, "PAS 23 firmware ready\n");
+	npu_settle(npu);
+	dev_info(npu->dev, "mark interrupts\n");
 	npu_irqs(npu, true);
+	dev_info(npu->dev, "mark power message\n");
 	ret = npu_power_notify(npu, true);
+	dev_info(npu->dev, "mark question, power message %d\n", ret);
 	if (!ret)
 		ret = npu_get_caps(npu);
+	dev_info(npu->dev, "mark started %d\n", ret);
 	if (!ret)
 		return 0;
 stop:
