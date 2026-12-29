@@ -52,8 +52,6 @@
 /* 8.8 fixed point; stock uses it above 16x analogue, up to 24x in all */
 #define S5K3L6XX_DGAIN_MIN	0x100
 #define S5K3L6XX_DGAIN_MAX	0x300
-/* OP PLL: 19.2 MHz / 3 * 93 = 595.2 MHz (1190.4 Mbps/lane). */
-#define S5K3L6XX_LINK_FREQ	595200000LL
 /*
  * VT PLL: 19.2 MHz / 3 * 112 = 716.8 MHz, 2/3 of it is the pixel rate.
  * Checks out on the phone: LLP 4896 x FLL 3253 streams at 30.00 fps.
@@ -64,7 +62,8 @@
 
 /*
  * a52q vendor tables, decoded from com.samsung.sensormodule.2_0_lsi_s5k3l6.bin.
- * MCLK 19.2 MHz, 4-lane RAW10, 4000x3000@30, requested link rate 1190 Mbps/lane.
+ * MCLK 19.2 MHz, 4-lane RAW10, 30 fps: mode[0] 4000x3000, requested link rate
+ * 1190 Mbps/lane, and mode[1] 4000x2256 for video, 1139 Mbps/lane.
  */
 static const struct cci_reg_sequence s5k3l6xx_vendor_init[] = {
 	{CCI_REG16(0x306a), 0x2f4c}, {CCI_REG16(0x306c), 0xca01}, {CCI_REG16(0x307a), 0x0d20},
@@ -98,6 +97,27 @@ static const struct cci_reg_sequence s5k3l6xx_vendor_4000x3000[] = {
 	{CCI_REG16(0x3892), 0x3600}, {CCI_REG16(0x3c1e), 0x0100},
 };
 
+static const struct cci_reg_sequence s5k3l6xx_vendor_4000x2256[] = {
+	{CCI_REG16(0x314a), 0x5f00}, {CCI_REG16(0x3064), 0xffcf}, {CCI_REG16(0x3066), 0x7e00},
+	{CCI_REG16(0x309c), 0x0640}, {CCI_REG16(0x380c), 0x001a}, {CCI_REG16(0x32b2), 0x0000},
+	{CCI_REG16(0x32b4), 0x0000}, {CCI_REG16(0x32b6), 0x0000}, {CCI_REG16(0x32b8), 0x0000},
+	{CCI_REG16(0x3090), 0x8800}, {CCI_REG16(0x3238), 0x000c}, {CCI_REG16(0x0100), 0x0000},
+	{CCI_REG16(0x0344), 0x0070}, {CCI_REG16(0x0348), 0x100f}, {CCI_REG16(0x0346), 0x01b8},
+	{CCI_REG16(0x034a), 0x0a87}, {CCI_REG16(0x034c), 0x0fa0}, {CCI_REG16(0x034e), 0x08d0},
+	{CCI_REG16(0x0202), 0x03de}, {CCI_REG16(0x3400), 0x0000}, {CCI_REG16(0x3402), 0x4e42},
+	{CCI_REG16(0x0136), 0x1333}, {CCI_REG16(0x0304), 0x0003}, {CCI_REG16(0x0306), 0x0070},
+	{CCI_REG16(0x030c), 0x0003}, {CCI_REG16(0x030e), 0x0059}, {CCI_REG16(0x3c16), 0x0000},
+	{CCI_REG16(0x0342), 0x1320}, {CCI_REG16(0x0340), 0x0cb5}, {CCI_REG16(0x0900), 0x0000},
+	{CCI_REG16(0x0386), 0x0001}, {CCI_REG16(0x3452), 0x0000}, {CCI_REG16(0x345a), 0x0000},
+	{CCI_REG16(0x345c), 0x0000}, {CCI_REG16(0x345e), 0x0000}, {CCI_REG16(0x3460), 0x0000},
+	{CCI_REG16(0x38c4), 0x0009}, {CCI_REG16(0x38d8), 0x0028}, {CCI_REG16(0x38da), 0x000a},
+	{CCI_REG16(0x38dc), 0x000a}, {CCI_REG16(0x38c2), 0x0009}, {CCI_REG16(0x38c0), 0x000e},
+	{CCI_REG16(0x38d6), 0x0009}, {CCI_REG16(0x38d4), 0x0008}, {CCI_REG16(0x38b0), 0x000e},
+	{CCI_REG16(0x3932), 0x1000}, {CCI_REG16(0x0820), 0x0473}, {CCI_REG16(0x3c34), 0x0008},
+	{CCI_REG16(0x3c36), 0x3800}, {CCI_REG16(0x3c38), 0x0020}, {CCI_REG16(0x393e), 0x4000},
+	{CCI_REG16(0x3892), 0x3600}, {CCI_REG16(0x3c1e), 0x0100},
+};
+
 /*
  * 2x2 binning on top of the 4000x3000 table: same crop, PLL and line length.
  * 0x0900/0x0386 follow the vendor 4x4 mode (0x0144, 7); without its 0x380c
@@ -116,19 +136,34 @@ struct s5k3l6xx_mode {
 	u32 height;
 	u32 fll_def;	/* 30 fps */
 	u32 fll_min;
-	const struct cci_reg_sequence *regs;	/* applied after the 4000x3000 table */
+	u8 link_freq_index;
+	const struct cci_reg_sequence *vendor;
+	unsigned int num_vendor;
+	const struct cci_reg_sequence *regs;	/* applied after the vendor table */
 	unsigned int num_regs;
 };
 
 static const struct s5k3l6xx_mode s5k3l6xx_modes[] = {
-	{ .width = 4000, .height = 3000, .fll_def = 3253, .fll_min = 3253 },
+	{
+		.width = 4000, .height = 3000, .fll_def = 3253, .fll_min = 3253,
+		.vendor = s5k3l6xx_vendor_4000x3000,
+		.num_vendor = ARRAY_SIZE(s5k3l6xx_vendor_4000x3000),
+	},
 	{
 		.width = 2000, .height = 1500, .fll_def = 3253, .fll_min = 1626,
+		.vendor = s5k3l6xx_vendor_4000x3000,
+		.num_vendor = ARRAY_SIZE(s5k3l6xx_vendor_4000x3000),
 		.regs = s5k3l6xx_bin2x2, .num_regs = ARRAY_SIZE(s5k3l6xx_bin2x2),
+	},
+	{
+		.width = 4000, .height = 2256, .fll_def = 3253, .fll_min = 3253,
+		.link_freq_index = 1,
+		.vendor = s5k3l6xx_vendor_4000x2256,
+		.num_vendor = ARRAY_SIZE(s5k3l6xx_vendor_4000x2256),
 	},
 };
 
-/* Analogue crop of both modes (vendor x 0x0070..0x100f, y 0x0044..0x0bfb). */
+/* Analogue crop of the 4:3 modes (vendor x 0x0070..0x100f, y 0x0044..0x0bfb). */
 static const struct v4l2_rect s5k3l6xx_crop = {
 	.left = 112, .top = 68, .width = 4000, .height = 3000,
 };
@@ -146,7 +181,8 @@ static const char * const s5k3l6xx_supply_names[] = {
 };
 #define S5K3L6XX_NUM_SUPPLIES ARRAY_SIZE(s5k3l6xx_supply_names)
 
-static const s64 s5k3l6xx_link_freq_menu[] = { S5K3L6XX_LINK_FREQ };
+/* OP PLL: 19.2 MHz / 3 * 93, and * 89 for 4000x2256; half the lane rate */
+static const s64 s5k3l6xx_link_freq_menu[] = { 595200000, 569600000 };
 
 static const char * const s5k3l6xx_test_pattern_menu[] = {
 	"Disabled", "Solid Color", "100% Color Bars", "Fade to Grey",
@@ -163,6 +199,7 @@ struct s5k3l6xx {
 	u32 mclk_freq;
 
 	struct v4l2_ctrl_handler ctrls;
+	struct v4l2_ctrl *link_freq;
 	struct v4l2_ctrl *exposure;
 	struct v4l2_ctrl *vblank;
 	struct v4l2_ctrl *hblank;
@@ -228,8 +265,7 @@ static int s5k3l6xx_start(struct s5k3l6xx *s)
 
 	cci_multi_reg_write(s->regmap, s5k3l6xx_vendor_init,
 			    ARRAY_SIZE(s5k3l6xx_vendor_init), &ret);
-	cci_multi_reg_write(s->regmap, s5k3l6xx_vendor_4000x3000,
-			    ARRAY_SIZE(s5k3l6xx_vendor_4000x3000), &ret);
+	cci_multi_reg_write(s->regmap, s->mode->vendor, s->mode->num_vendor, &ret);
 	if (s->mode->regs)
 		cci_multi_reg_write(s->regmap, s->mode->regs, s->mode->num_regs,
 				    &ret);
@@ -377,9 +413,11 @@ static int s5k3l6xx_set_fmt(struct v4l2_subdev *sd,
 		goto out;
 	}
 	s->mode = mode;
-	ret = v4l2_ctrl_modify_range(s->hblank, S5K3L6XX_LLP - mode->width,
-				     S5K3L6XX_LLP - mode->width, 1,
-				     S5K3L6XX_LLP - mode->width);
+	ret = v4l2_ctrl_s_ctrl(s->link_freq, mode->link_freq_index);
+	if (!ret)
+		ret = v4l2_ctrl_modify_range(s->hblank, S5K3L6XX_LLP - mode->width,
+					     S5K3L6XX_LLP - mode->width, 1,
+					     S5K3L6XX_LLP - mode->width);
 	if (!ret)
 		ret = v4l2_ctrl_modify_range(s->vblank,
 					     mode->fll_min - mode->height,
@@ -397,8 +435,16 @@ static int s5k3l6xx_get_selection(struct v4l2_subdev *sd,
 				  struct v4l2_subdev_state *state,
 				  struct v4l2_subdev_selection *sel)
 {
+	struct v4l2_subdev_format fmt = { .which = sel->which };
+
 	switch (sel->target) {
 	case V4L2_SEL_TGT_CROP:
+		/* every mode has the whole width and the middle of the height */
+		s5k3l6xx_get_fmt(sd, state, &fmt);
+		sel->r = s5k3l6xx_crop;
+		sel->r.height = sel->r.width * fmt.format.height / fmt.format.width;
+		sel->r.top = (S5K3L6XX_NATIVE_HEIGHT - sel->r.height) / 2;
+		return 0;
 	case V4L2_SEL_TGT_CROP_DEFAULT:
 		sel->r = s5k3l6xx_crop;
 		return 0;
@@ -485,10 +531,12 @@ static int s5k3l6xx_init_ctrls(struct s5k3l6xx *s)
 
 	v4l2_ctrl_handler_init(h, 10);
 
-	ctrl = v4l2_ctrl_new_int_menu(h, NULL, V4L2_CID_LINK_FREQ, 0, 0,
-				      s5k3l6xx_link_freq_menu);
-	if (ctrl)
-		ctrl->flags |= V4L2_CTRL_FLAG_READ_ONLY;
+	s->link_freq = v4l2_ctrl_new_int_menu(h, NULL, V4L2_CID_LINK_FREQ,
+					      ARRAY_SIZE(s5k3l6xx_link_freq_menu) - 1,
+					      s->mode->link_freq_index,
+					      s5k3l6xx_link_freq_menu);
+	if (s->link_freq)
+		s->link_freq->flags |= V4L2_CTRL_FLAG_READ_ONLY;
 
 	ctrl = v4l2_ctrl_new_std(h, NULL, V4L2_CID_PIXEL_RATE,
 				 S5K3L6XX_PIXEL_RATE, S5K3L6XX_PIXEL_RATE, 1,
@@ -683,6 +731,10 @@ static struct i2c_driver s5k3l6xx_i2c_driver = {
 	.remove = s5k3l6xx_remove,
 };
 module_i2c_driver(s5k3l6xx_i2c_driver);
+
+#if IS_ENABLED(CONFIG_VIDEO_A52Q_SENSOR_KUNIT_TEST)
+#include "s5k3l6xx-test.c"
+#endif
 
 MODULE_DESCRIPTION("Samsung S5K3L6XX sensor driver");
 MODULE_AUTHOR("Martin Kepplinger <martin.kepplinger@puri.sm>");

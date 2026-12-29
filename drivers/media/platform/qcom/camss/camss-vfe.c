@@ -30,6 +30,11 @@
 
 #define MSM_VFE_NAME "msm_vfe"
 
+static bool vfe_dual_ife;
+module_param_named(titan170_dual_ife, vfe_dual_ife, bool, 0644);
+MODULE_PARM_DESC(titan170_dual_ife,
+		 "Two VFEs for every PIX picture that their crops are known for, also where one is enough");
+
 /* VFE reset timeout */
 #define VFE_RESET_TIMEOUT_MS 50
 
@@ -1036,15 +1041,17 @@ static bool vfe_check_clock_levels(struct camss_clock *clock)
  * vfe_pix_clock - Clock needed by the Titan 170 PIX line
  * @line: VFE PIX line
  * @pixel_clock: sensor V4L2_CID_PIXEL_RATE
+ * @width: columns this VFE gets
  *
  * The pipeline takes one pixel per clock. Only the active part of each line
  * has to keep up with the sensor, so scale the VT pixel rate by the active
  * share of the line length when the sensor reports its horizontal blanking.
- * Without HBLANK fall back to the full pixel rate.
+ * Without HBLANK fall back to the full pixel rate. One of two IFEs takes
+ * @width of the pixels in the time of the whole line.
  */
-static u64 vfe_pix_clock(struct vfe_line *line, u64 pixel_clock)
+static u64 vfe_pix_clock(struct vfe_line *line, u64 pixel_clock, u32 width)
 {
-	u32 width = line->fmt[MSM_VFE_PAD_SINK].width;
+	u32 full = line->fmt[MSM_VFE_PAD_SINK].width;
 	struct media_pad *sensor_pad;
 	struct v4l2_subdev *sensor;
 	struct v4l2_ctrl *ctrl;
@@ -1063,7 +1070,55 @@ static u64 vfe_pix_clock(struct vfe_line *line, u64 pixel_clock)
 	if (hblank <= 0)
 		return pixel_clock;
 
-	return div_u64(pixel_clock * width, width + hblank);
+	return div_u64(pixel_clock * width, full + hblank);
+}
+
+/*
+ * vfe_pix_split - How two VFEs share the picture of a Titan 170 PIX line
+ *
+ * Stock uses two for every 60 fps stream of the main sensor: the clock would
+ * do for one on average, but its lines come in bursts (overflow, 1080p60 on
+ * 2026-12-28). Otherwise two are taken when one cannot be clocked for it.
+ *
+ * Return NULL if one VFE makes the picture, an error pointer if it takes two
+ * and nobody knows their crops.
+ */
+static const struct vfe_split *vfe_pix_split(struct vfe_line *line, u64 pixel_clock)
+{
+	const struct vfe_device *vfe = to_vfe(line);
+	u32 width = line->fmt[MSM_VFE_PAD_SINK].width;
+	const struct vfe_split *split;
+	u64 rate, max = 0;
+	int i;
+
+	if (!vfe_line_is_pix(line))
+		return NULL;
+
+	split = vfe_split_find(width, line->fmt[MSM_VFE_PAD_SRC].width);
+	if (split && READ_ONCE(vfe_dual_ife))
+		return split;
+	if (width == VFE_SPLIT_ALWAYS)
+		return split ?: ERR_PTR(-EINVAL);
+
+	for (i = 0; i < vfe->nclocks; i++)
+		if (vfe->clock[i].nfreqs && !strncmp(vfe->clock[i].name, "vfe", 3))
+			max = max(max, (u64)vfe->clock[i].freq[vfe->clock[i].nfreqs - 1]);
+	rate = vfe_pix_clock(line, pixel_clock, width);
+	camss_add_clock_margin(&rate);
+
+	return max && rate >= max ? split : NULL;
+}
+
+/* The clock of the PIX line, whether it takes one VFE or two */
+static u64 vfe_pix_line_clock(struct vfe_line *line, u64 pixel_clock)
+{
+	const struct vfe_split *split = vfe_pix_split(line, pixel_clock);
+	u32 width = line->fmt[MSM_VFE_PAD_SINK].width;
+
+	if (!IS_ERR_OR_NULL(split))
+		width = max(split->left_last + 1, width - split->right_first);
+
+	return vfe_pix_clock(line, pixel_clock, width);
 }
 
 /*
@@ -1075,12 +1130,14 @@ static u64 vfe_pix_clock(struct vfe_line *line, u64 pixel_clock)
 static int vfe_set_clock_rates(struct vfe_device *vfe)
 {
 	struct device *dev = vfe->camss->dev;
+	/* a borrowed VFE is as fast as its borrower */
+	struct vfe_line *lines = vfe->borrower ? to_vfe(vfe->borrower)->line : vfe->line;
 	u64 pixel_clock[VFE_LINE_NUM_MAX];
 	int i, j;
 	int ret;
 
 	for (i = VFE_LINE_RDI0; i < vfe->res->line_num; i++) {
-		ret = camss_get_pixel_clock(&vfe->line[i].subdev.entity,
+		ret = camss_get_pixel_clock(&lines[i].subdev.entity,
 					    &pixel_clock[i]);
 		if (ret)
 			pixel_clock[i] = 0;
@@ -1097,13 +1154,13 @@ static int vfe_set_clock_rates(struct vfe_device *vfe)
 				u32 tmp;
 				u8 bpp;
 
-				if (vfe_line_is_pix(&vfe->line[j])) {
-					tmp = vfe_pix_clock(&vfe->line[j],
-							    pixel_clock[j]);
+				if (vfe_line_is_pix(&lines[j])) {
+					tmp = vfe_pix_line_clock(&lines[j],
+								 pixel_clock[j]);
 				} else if (j == VFE_LINE_PIX) {
 					tmp = pixel_clock[j];
 				} else {
-					struct vfe_line *l = &vfe->line[j];
+					struct vfe_line *l = &lines[j];
 
 					bpp = camss_format_get_bpp(l->formats,
 								   l->nformats,
@@ -1123,7 +1180,8 @@ static int vfe_set_clock_rates(struct vfe_device *vfe)
 
 			if (j == clock->nfreqs) {
 				dev_err(dev,
-					"Pixel clock is too high for VFE");
+					"Pixel clock is too high for VFE%u: needs %llu Hz, has %u Hz\n",
+					vfe->id, min_rate, clock->freq[j - 1]);
 				return -EINVAL;
 			}
 
@@ -1159,12 +1217,13 @@ static int vfe_set_clock_rates(struct vfe_device *vfe)
  */
 static int vfe_check_clock_rates(struct vfe_device *vfe)
 {
+	struct vfe_line *lines = vfe->line;
 	u64 pixel_clock[VFE_LINE_NUM_MAX];
 	int i, j;
 	int ret;
 
 	for (i = VFE_LINE_RDI0; i < vfe->res->line_num; i++) {
-		ret = camss_get_pixel_clock(&vfe->line[i].subdev.entity,
+		ret = camss_get_pixel_clock(&lines[i].subdev.entity,
 					    &pixel_clock[i]);
 		if (ret)
 			pixel_clock[i] = 0;
@@ -1181,13 +1240,13 @@ static int vfe_check_clock_rates(struct vfe_device *vfe)
 				u32 tmp;
 				u8 bpp;
 
-				if (vfe_line_is_pix(&vfe->line[j])) {
-					tmp = vfe_pix_clock(&vfe->line[j],
-							    pixel_clock[j]);
+				if (vfe_line_is_pix(&lines[j])) {
+					tmp = vfe_pix_line_clock(&lines[j],
+								 pixel_clock[j]);
 				} else if (j == VFE_LINE_PIX) {
 					tmp = pixel_clock[j];
 				} else {
-					struct vfe_line *l = &vfe->line[j];
+					struct vfe_line *l = &lines[j];
 
 					bpp = camss_format_get_bpp(l->formats,
 								   l->nformats,
@@ -1210,13 +1269,8 @@ static int vfe_check_clock_rates(struct vfe_device *vfe)
 	return 0;
 }
 
-/*
- * vfe_get - Power up and reset VFE module
- * @vfe: VFE Device
- *
- * Return 0 on success or a negative error code otherwise
- */
-int vfe_get(struct vfe_device *vfe)
+/* Power up and reset a VFE, for its own lines or, whole, for @borrower */
+static int vfe_get_for(struct vfe_device *vfe, struct vfe_line *borrower)
 {
 	int ret;
 
@@ -1228,7 +1282,14 @@ int vfe_get(struct vfe_device *vfe)
 		goto error_pm_domain;
 	}
 
+	if (vfe->power_count && (borrower || vfe->borrower)) {
+		ret = -EBUSY;
+		goto error_pm_domain;
+	}
+
 	if (vfe->power_count == 0) {
+		WRITE_ONCE(vfe->borrower, borrower);
+
 		/* places the interconnect votes: before any power domain */
 		ret = pm_runtime_resume_and_get(vfe->camss->dev);
 		if (ret < 0)
@@ -1291,9 +1352,22 @@ error_pm_runtime_put:
 	pm_runtime_put_sync(vfe->camss->dev);
 
 error_pm_domain:
+	if (!vfe->power_count)
+		WRITE_ONCE(vfe->borrower, NULL);
 	mutex_unlock(&vfe->power_lock);
 
 	return ret;
+}
+
+/*
+ * vfe_get - Power up and reset VFE module
+ * @vfe: VFE Device
+ *
+ * Return 0 on success or a negative error code otherwise
+ */
+int vfe_get(struct vfe_device *vfe)
+{
+	return vfe_get_for(vfe, NULL);
 }
 
 /*
@@ -1321,12 +1395,81 @@ void vfe_put(struct vfe_device *vfe)
 		camss_disable_clocks(vfe->nclocks, vfe->clock);
 		vfe->res->hw_ops->pm_domain_off(vfe);
 		pm_runtime_put_sync(vfe->camss->dev);
+		WRITE_ONCE(vfe->borrower, NULL);
 	}
 
 	vfe->power_count--;
 
 exit:
 	mutex_unlock(&vfe->power_lock);
+}
+
+int vfe_twin_get(struct vfe_line *line)
+{
+	struct vfe_device *vfe = to_vfe(line);
+	const struct vfe_split *split;
+	struct vfe_device *twin;
+	u64 pixel_clock;
+	int ret;
+
+	if (camss_get_pixel_clock(&line->subdev.entity, &pixel_clock))
+		pixel_clock = 0;
+	split = vfe_pix_split(line, pixel_clock);
+	if (IS_ERR(split))
+		dev_err(vfe->camss->dev,
+			"VFE%u PIX: %ux%u needs two VFEs, no crops to %u columns known\n",
+			vfe->id, line->fmt[MSM_VFE_PAD_SINK].width,
+			line->fmt[MSM_VFE_PAD_SINK].height,
+			line->fmt[MSM_VFE_PAD_SRC].width);
+	if (IS_ERR_OR_NULL(split))
+		return PTR_ERR_OR_ZERO(split);
+
+	/* The two full VFEs are 0 and 1, each behind the CSID of its number. */
+	twin = &vfe->camss->vfe[vfe->id ^ 1];
+	ret = vfe_get_for(twin, line);
+	if (ret) {
+		dev_err(vfe->camss->dev, "VFE%u PIX: needs VFE%u too, which is %s: %d\n",
+			vfe->id, twin->id, ret == -EBUSY ? "in use" : "not available", ret);
+		return ret;
+	}
+	ret = msm_csid_twin_get(vfe->camss, vfe->id, twin->id, split);
+	if (ret) {
+		vfe_put(twin);
+		return ret;
+	}
+
+	vfe->half = (struct vfe_half) { VFE_LEFT, split->left_last, split->right_first };
+	twin->half = (struct vfe_half) { VFE_RIGHT, split->left_last, split->right_first };
+	vfe->twin_users = 1;
+	vfe->twin = twin;
+
+	return 0;
+}
+
+void vfe_twin_hold(struct vfe_device *vfe)
+{
+	guard(mutex)(&vfe->stream_lock);
+	vfe->twin_users++;
+}
+
+void vfe_twin_put(struct vfe_device *vfe)
+{
+	struct vfe_device *twin = vfe->twin, *hw;
+
+	scoped_guard(mutex, &vfe->stream_lock) {
+		if (!twin || --vfe->twin_users)
+			return;
+	}
+
+	vfe_for_each_half(hw, vfe) {
+		memset(&hw->half, 0, sizeof(hw->half));
+		memset(hw->half_offset, 0, sizeof(hw->half_offset));
+		hw->sync_wms = 0;
+	}
+	twin->reg_update = 0;
+	vfe->twin = NULL;
+	msm_csid_twin_put(vfe->camss, vfe->id);
+	vfe_put(twin);
 }
 
 /*
@@ -2533,3 +2676,7 @@ bool vfe_is_lite(struct vfe_device *vfe)
 {
 	return vfe->camss->res->vfe_res[vfe->id].vfe.is_lite;
 }
+
+#if IS_ENABLED(CONFIG_VIDEO_QCOM_CAMSS_IFE_KUNIT_TEST)
+#include "camss-vfe-clock-test.c"
+#endif

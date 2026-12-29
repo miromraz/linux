@@ -29,7 +29,11 @@ static inline u32 vfe_stats_cell(u32 size, u32 cells)
 	return size / cells & ~1U;
 }
 
-/* What does not follow from the size of the picture, as recorded */
+/*
+ * What does not follow from the size of the picture, as recorded at 4624x3468,
+ * 4624x2604, 4000x3000, 3264x2448 and 2576x1932. The other sizes have the
+ * limits of their sensor's recorded ones.
+ */
 struct vfe_stock_stats {
 	u16 width, height;
 	u32 mbus_code;
@@ -45,10 +49,14 @@ static const struct vfe_stock_stats vfe_stock_stats[] __maybe_unused = {
 	/* main, S5KGW1P */
 	{ 4624, 3468, MEDIA_BUS_FMT_SGRBG10_1X10, 0x3f9d, true },
 	{ 4624, 2604, MEDIA_BUS_FMT_SGRBG10_1X10, 0x3f9d, true },
+	{ 3328, 1872, MEDIA_BUS_FMT_SGRBG10_1X10, 0x3f9d, true },
+	{ 2000, 1128, MEDIA_BUS_FMT_SGRBG10_1X10, 0x3f9d, true },
 	/* ultra-wide, S5K3L6 */
 	{ 4000, 3000, MEDIA_BUS_FMT_SGRBG10_1X10, 0x3fff },
+	{ 4000, 2256, MEDIA_BUS_FMT_SGRBG10_1X10, 0x3fff },
 	/* front, IMX616 */
 	{ 3264, 2448, MEDIA_BUS_FMT_SRGGB10_1X10, 0x3fff },
+	{ 3264, 1836, MEDIA_BUS_FMT_SRGGB10_1X10, 0x3fff },
 	/* macro and depth, GC5035 */
 	{ 2576, 1932, MEDIA_BUS_FMT_SGRBG10_1X10, 0x3fff },
 };
@@ -71,7 +79,8 @@ vfe_stock_stats_find(u32 width, u32 height, u32 mbus_code)
  * BF (AF, BAF v2.3) profile of the stock main sensor, as CamX programmed it
  * from request 5 on (identical in five recordings and both picture heights),
  * bank 0. The registers that follow the picture are written on their own:
- * 0xba4 = width / 2 - 1, 0xca8 = width - 128 | (height - 32) << 16.
+ * 0xb94 = width / 2 - 1 | (width / 4 - 1) << 16 (the filter halves the
+ * width), 0xba4 = width / 2 - 1, 0xca8 = width - 128 | (height - 32) << 16.
  */
 static const struct { u16 off; u32 val; } vfe_bf_stock[] __maybe_unused = {
 	{ 0xae4, 0x00002212 },
@@ -85,7 +94,7 @@ static const struct { u16 off; u32 val; } vfe_bf_stock[] __maybe_unused = {
 	{ 0xb78, 0x00000190 }, { 0xb7c, 0 },
 	{ 0xb80, 0x03081040 }, { 0xb84, 0x0b247144 }, { 0xb88, 0x0000040d },
 	{ 0xb8c, 0x00000010 }, { 0xb90, 0x00000010 },
-	{ 0xb94, 0x04830907 }, { 0xb98, 0x30040000 }, { 0xb9c, 0 }, { 0xba0, 0 },
+	{ 0xb98, 0x30040000 }, { 0xb9c, 0 }, { 0xba0, 0 },
 	{ 0xba8, 0 },
 	{ 0xc9c, 0x00001076 }, { 0xca0, 0xcf5b5e89 },
 	{ 0xca4, 0x00200080 },
@@ -141,19 +150,26 @@ static inline bool vfe_stats_bf_window_inside(u64 roi, u32 width, u32 height)
 	       (roi >> 27 & 0x3fff) + (roi & 0x1fff) < height;
 }
 
-/* The stock 5x5 windows of the two picture heights */
-static inline u64 vfe_stats_pack_bf_roi(unsigned int region, u32 pic_height)
+/*
+ * The stock 5x5 windows, recorded at 4624x3468 and 4624x2604. Another picture
+ * gets the same share of it, until the client sends the windows of its own.
+ */
+static inline u64 vfe_stats_pack_bf_roi(unsigned int region, u32 pic_width,
+					u32 pic_height)
 {
 	static const u16 left[VFE_BF_GRID] = { 1618, 1894, 2172, 2448, 2726 };
 	static const u16 top[2][VFE_BF_GRID] = {
 		{ 1214, 1424, 1636, 1846, 2058 },
 		{ 912, 1070, 1230, 1388, 1548 },
 	};
-	bool wide = pic_height == VFE_3A_HEIGHT_16_9;
+	bool wide = pic_height * 3 < pic_width * 2;
+	u32 from = wide ? VFE_3A_HEIGHT_16_9 : VFE_BF_HEIGHT;
 
-	return vfe_stats_pack_bf_window(region, left[region % VFE_BF_GRID],
-					top[wide][region / VFE_BF_GRID],
-					276, wide ? 158 : 210);
+	return vfe_stats_pack_bf_window(region,
+					left[region % VFE_BF_GRID] * pic_width / VFE_BF_WIDTH & ~1U,
+					top[wide][region / VFE_BF_GRID] * pic_height / from,
+					276 * pic_width / VFE_BF_WIDTH & ~1U,
+					(wide ? 158 : 210) * pic_height / from);
 }
 
 /* The registers of camss_params_bf.filter[] and .threshold[], in order */
@@ -167,15 +183,14 @@ static const u16 vfe_bf_param_regs[] __maybe_unused = {
 #define VFE_BF_CFG_BANK1	0x00010004
 
 /*
- * RS (row sums) for one IFE: 16 columns of 289 pixels, the grid stock's init
- * packet programs across its two IFEs (9 + 7 columns). In steady state stock
- * measures columns 0..3 and 8..11 of it, with one IFE columns 0..7. Rows as
- * in CamX: the region height that needs at most 1024 of them, so 867 rows of
- * 4 lines at 4624x3468 and 868 rows of 3 lines at 4624x2604.
+ * RS (row sums) for one IFE: 16 columns, 289 pixels each at 4624, the grid
+ * stock's init packet programs across its two IFEs (9 + 7 columns). In steady
+ * state stock measures columns 0..3 and 8..11 of it, with one IFE columns
+ * 0..7. Rows as in CamX: the region height that needs at most 1024 of them, so
+ * 867 rows of 4 lines at 4624x3468, 868 of 3 at 4624x2604 and 936 of 2 at
+ * 3328x1872.
  */
 #define VFE_RS_COLS		16
-#define VFE_RS_MAX_ROWS		868
-#define VFE_RS_REGION_WIDTH	289
 
 static inline u32 vfe_stats_rs_region_height(u32 pic_height)
 {

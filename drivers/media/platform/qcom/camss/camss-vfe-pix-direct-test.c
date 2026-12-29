@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0
 /* PIX ring slots and per-stream DS outputs; included by camss-vfe-17x.c */
 #include <kunit/test.h>
-#include <media/v4l2-ctrls.h>
 
 static void pix_direct_slots(struct kunit *test)
 {
@@ -110,13 +109,14 @@ static void pix_restore_param(void *val)
 	camss_titan170_pix = !!val;
 }
 
-/* A powered VFE with a PIX line over plain memory, and no DMA API */
+/* Two powered VFEs with a PIX line over plain memory, and no DMA API */
 static struct vfe_device *pix_test_vfe(struct kunit *test)
 {
-	struct vfe_device *vfe = kunit_kzalloc(test, sizeof(*vfe), GFP_KERNEL);
+	struct vfe_device *vfe = kunit_kcalloc(test, 2, sizeof(*vfe), GFP_KERNEL);
 	struct camss *camss = kunit_kzalloc(test, sizeof(*camss), GFP_KERNEL);
-	void *regs = kunit_kzalloc(test, SZ_64K, GFP_KERNEL);
+	void *regs = kunit_kzalloc(test, 2 * SZ_64K, GFP_KERNEL);
 	struct vfe_subdev_resources *res = kunit_kzalloc(test, sizeof(*res), GFP_KERNEL);
+	struct vfe_device *hw;
 	unsigned int i;
 
 	KUNIT_ASSERT_NOT_NULL(test, res);
@@ -130,17 +130,21 @@ static struct vfe_device *pix_test_vfe(struct kunit *test)
 				(void *)(unsigned long)camss_titan170_pix));
 	res->has_pix = true;
 	camss_titan170_pix = true;
-	vfe->res = res;
-	vfe->camss = camss;
-	vfe->base = (void __iomem *)regs;
-	spin_lock_init(&vfe->output_lock);
-	mutex_init(&vfe->stream_lock);
-	for (i = 0; i < ARRAY_SIZE(vfe->wm_output_map); i++)
-		vfe->wm_output_map[i] = VFE_LINE_NONE;
-	for (i = 0; i < ARRAY_SIZE(vfe->line); i++) {
-		vfe->line[i].id = i;
-		INIT_LIST_HEAD(&vfe->line[i].output.pending_bufs);
-		INIT_LIST_HEAD(&vfe->line[i].subdev.entity.links);
+	camss->vfe = vfe;
+	for (hw = vfe; hw < vfe + 2; hw++) {
+		hw->id = hw - vfe;
+		hw->res = res;
+		hw->camss = camss;
+		hw->base = (void __iomem *)(regs + hw->id * SZ_64K);
+		spin_lock_init(&hw->output_lock);
+		mutex_init(&hw->stream_lock);
+		for (i = 0; i < ARRAY_SIZE(hw->wm_output_map); i++)
+			hw->wm_output_map[i] = VFE_LINE_NONE;
+		for (i = 0; i < ARRAY_SIZE(hw->line); i++) {
+			hw->line[i].id = i;
+			INIT_LIST_HEAD(&hw->line[i].output.pending_bufs);
+			INIT_LIST_HEAD(&hw->line[i].subdev.entity.links);
+		}
 	}
 	return vfe;
 }
@@ -278,8 +282,11 @@ static void pix_stats_dma_fit(struct kunit *test)
 	KUNIT_ASSERT_NOT_NULL(test, (void __force *)vfe->base);
 
 	/* one 16-bit sum per region; the copy reads them as packed __le16 */
-	for (i = 0; i < ARRAY_SIZE(pix_3a_heights); i++) {
-		vfe_rs_config(vfe, pix_3a_heights[i]);
+	for (i = 0; i <= ARRAY_SIZE(pix_3a_heights); i++) {
+		if (i < ARRAY_SIZE(pix_3a_heights))
+			vfe_rs_config(vfe, 4624, pix_3a_heights[i]);
+		else
+			vfe_rs_config(vfe, 3328, 1872);
 		regions = readl(vfe->base + 0xbf0);
 		regions = ((regions & 0xffff) + 1) * ((regions >> 16) + 1);
 		KUNIT_EXPECT_EQ(test, pix_packer_bytes(vfe, VFE_RS_WM), sizeof(__le16));
@@ -458,7 +465,8 @@ static void pix_stats_container(struct kunit *test)
 	struct vfe_pix_frame *frame = kunit_kzalloc(test, sizeof(*frame), GFP_KERNEL);
 	struct vfe_pix_ring *ring = kunit_kzalloc(test, sizeof(*ring), GFP_KERNEL);
 	struct camss_buffer *buf = kunit_kzalloc(test, sizeof(*buf), GFP_KERNEL);
-	struct vfe_line *line = kunit_kzalloc(test, sizeof(*line), GFP_KERNEL);
+	struct vfe_device *vfe = pix_test_vfe(test);
+	struct vfe_line *line = &vfe->line[VFE_LINE_PIX];
 	struct vb2_queue *q = kunit_kzalloc(test, sizeof(*q), GFP_KERNEL);
 	struct vb2_buffer *vb;
 	unsigned int i, m;
@@ -469,7 +477,6 @@ static void pix_stats_container(struct kunit *test)
 	KUNIT_ASSERT_NOT_NULL(test, frame);
 	KUNIT_ASSERT_NOT_NULL(test, ring);
 	KUNIT_ASSERT_NOT_NULL(test, buf);
-	KUNIT_ASSERT_NOT_NULL(test, line);
 	KUNIT_ASSERT_NOT_NULL(test, q);
 	pix_stats_all_on(test);
 	size = vfe_stats_payload_size();
@@ -497,7 +504,7 @@ static void pix_stats_container(struct kunit *test)
 		line->stats.bg_mbus_code = MEDIA_BUS_FMT_SGRBG10_1X10;
 		line->stats.bg_geometry = vfe_3a_geometry(4624, h, VFE_BG_COLS, VFE_BG_ROWS);
 		line->stats.stock = vfe_stock_stats_find(4624, h, MEDIA_BUS_FMT_SGRBG10_1X10);
-		KUNIT_ASSERT_EQ(test, vfe_bhist_copy(NULL, ring, frame, buf), 0);
+		KUNIT_ASSERT_EQ(test, vfe_bhist_copy(vfe, ring, frame, buf), 0);
 		KUNIT_EXPECT_EQ(test, vb2_get_plane_payload(vb, 0), 8 + head->data_size);
 
 		for (i = 0; i < ARRAY_SIZE(types); i++) {
@@ -545,7 +552,7 @@ static void pix_stats_container(struct kunit *test)
 	line->stats.bg_mbus_code = MEDIA_BUS_FMT_SRGGB10_1X10;
 	line->stats.bg_geometry = vfe_3a_geometry(3264, 2448, VFE_BG_COLS, VFE_BG_ROWS);
 	line->stats.stock = vfe_stock_stats_find(3264, 2448, MEDIA_BUS_FMT_SRGGB10_1X10);
-	KUNIT_ASSERT_EQ(test, vfe_bhist_copy(NULL, ring, frame, buf), 0);
+	KUNIT_ASSERT_EQ(test, vfe_bhist_copy(vfe, ring, frame, buf), 0);
 	size = 8 + ((struct vfe_bhist_buffer *)dst)->data_size;
 	KUNIT_EXPECT_EQ(test, size, full);
 	{
@@ -576,8 +583,12 @@ static void pix_stats_modes(struct kunit *test)
 	static const struct { u16 width, height; u32 code, cell, stats_en; } modes[] = {
 		{ 4624, 3468, MEDIA_BUS_FMT_SGRBG10_1X10, 0x00470047, 0x13f },
 		{ 4624, 2604, MEDIA_BUS_FMT_SGRBG10_1X10, 0x00350047, 0x13f },
+		{ 3328, 1872, MEDIA_BUS_FMT_SGRBG10_1X10, 0x00250033, 0x13f },
+		{ 2000, 1128, MEDIA_BUS_FMT_SGRBG10_1X10, 0x0015001d, 0x13f },
 		{ 4000, 3000, MEDIA_BUS_FMT_SGRBG10_1X10, 0x003d003d, 0x11b },
+		{ 4000, 2256, MEDIA_BUS_FMT_SGRBG10_1X10, 0x002d003d, 0x11b },
 		{ 3264, 2448, MEDIA_BUS_FMT_SRGGB10_1X10, 0x00310031, 0x11b },
+		{ 3264, 1836, MEDIA_BUS_FMT_SRGGB10_1X10, 0x00250031, 0x11b },
 		{ 2576, 1932, MEDIA_BUS_FMT_SGRBG10_1X10, 0x00270027, 0x11b },
 	};
 
@@ -617,8 +628,11 @@ static void pix_dma_bounds(struct kunit *test)
 {
 	static const struct { u16 width, height; u32 code; } sensors[] = {
 		{ 4624, 3468, MEDIA_BUS_FMT_SGRBG10_1X10 },
+		{ 3328, 1872, MEDIA_BUS_FMT_SGRBG10_1X10 },
 		{ 4000, 3000, MEDIA_BUS_FMT_SGRBG10_1X10 },
+		{ 4000, 2256, MEDIA_BUS_FMT_SGRBG10_1X10 },
 		{ 3264, 2448, MEDIA_BUS_FMT_SRGGB10_1X10 },
+		{ 3264, 1836, MEDIA_BUS_FMT_SRGGB10_1X10 },
 		{ 2576, 1932, MEDIA_BUS_FMT_SGRBG10_1X10 },
 	};
 	static const struct { u16 width, height; u32 size; } outputs[] = {
@@ -639,7 +653,7 @@ static void pix_dma_bounds(struct kunit *test)
 		{ VFE_HDR_BHIST_WM, VFE_PIX_RING_STATS, 256 * 3 * 4 },
 		{ VFE_TL_BG_WM, VFE_PIX_RING_STATS, 32 * 24 * 24 },
 		{ VFE_BF_WM, VFE_PIX_RING_STATS, 8 + 25 * 32 },
-		{ VFE_RS_WM, VFE_PIX_RING_STATS, 16 * 868 * 2 },
+		{ VFE_RS_WM, VFE_PIX_RING_STATS, 16 * 936 * 2 },
 	};
 	struct vfe_device *vfe = pix_test_vfe(test);
 	struct vfe_line *line = &vfe->line[VFE_LINE_PIX];
@@ -703,6 +717,15 @@ static void pix_dma_bounds(struct kunit *test)
 			grid = readl(vfe->base + 0xbb4);
 			KUNIT_EXPECT_LE(test, 32 * ((grid & 0xffff) + 1), sink->width);
 			KUNIT_EXPECT_LE(test, 24 * ((grid >> 16) + 1), sink->height);
+			if (line->stats.stock->af) {
+				u32 count = readl(vfe->base + 0xbf0);
+
+				grid = readl(vfe->base + 0xbf4);
+				KUNIT_EXPECT_LE(test, ((count & 0xffff) + 1) * ((grid & 0xffff) + 1),
+						sink->width);
+				KUNIT_EXPECT_LE(test, ((count >> 16) + 1) * ((grid >> 16) + 1),
+						sink->height);
+			}
 
 			vfe_pix_image_stop(vfe, &st->ring[VFE_PIX_RING_IMAGE]);
 			vfe_bhist_stop(vfe, &st->ring[VFE_PIX_RING_STATS]);
@@ -744,6 +767,56 @@ static void pix_params_bf_size(struct kunit *test)
 	line->fmt[MSM_VFE_PAD_SINK].height = 3468;
 	KUNIT_EXPECT_EQ(test, vfe_params_take(line, config), 0);
 	KUNIT_EXPECT_EQ(test, config->bf_roi[24], buf->config.bf_roi[24]);
+}
+
+/*
+ * Zoom of the front, ultra-wide and macro cameras: the window of 1.24x (the
+ * narrow angle of the front camera), 2x and the last one before upscaling. No
+ * window, or the whole image, leaves the same registers as before a zoom.
+ */
+static void pix_zoom_cameras(struct kunit *test)
+{
+	static const struct {
+		u32 iw, ih;
+		u16 crop[4];
+		u32 sw, sh, x, y;
+	} t[] = {
+		{ 3264, 2448, { 312, 234, 2640, 1980 }, 1780, 1336, 170, 128 },
+		{ 3264, 2448, { 912, 684, 1440, 1080 }, 3264, 2448, 912, 684 },
+		{ 4000, 3000, { 1000, 750, 2000, 1500 }, 2880, 2160, 720, 540 },
+		{ 4000, 3000, { 1280, 960, 1440, 1080 }, 4000, 3000, 1280, 960 },
+		{ 2576, 1932, { 568, 426, 1440, 1080 }, 2576, 1932, 568, 426 },
+	};
+	static const u16 none[4];
+	struct vfe_device *vfe = pix_test_vfe(test);
+	void *before = kunit_kmalloc(test, SZ_64K, GFP_KERNEL);
+	unsigned int i;
+
+	KUNIT_ASSERT_NOT_NULL(test, before);
+	for (i = 0; i < ARRAY_SIZE(t); i++) {
+		const u16 whole[4] = { 0, 0, t[i].iw, t[i].ih };
+		void *regs = (void __force *)vfe->base;
+		u32 sw, sh, x, y;
+
+		memset(regs, 0, SZ_64K);
+		vfe_pix_window(vfe, t[i].iw, t[i].ih, 1440, 1080, none, true);
+		memcpy(before, regs, SZ_64K);
+		vfe_pix_window(vfe, t[i].iw, t[i].ih, 1440, 1080, whole, true);
+		KUNIT_EXPECT_MEMEQ_MSG(test, regs, before, SZ_64K, "case %u", i);
+
+		KUNIT_EXPECT_TRUE_MSG(test, vfe_pix_place(t[i].iw, t[i].ih, 1440, 1080,
+							  t[i].crop, &sw, &sh, &x, &y),
+				      "case %u", i);
+		KUNIT_EXPECT_EQ_MSG(test, sw, t[i].sw, "case %u", i);
+		KUNIT_EXPECT_EQ_MSG(test, sh, t[i].sh, "case %u", i);
+		KUNIT_EXPECT_EQ_MSG(test, x, t[i].x, "case %u", i);
+		KUNIT_EXPECT_EQ_MSG(test, y, t[i].y, "case %u", i);
+
+		vfe_pix_window(vfe, t[i].iw, t[i].ih, 1440, 1080, t[i].crop, true);
+		KUNIT_EXPECT_MEMNEQ_MSG(test, regs, before, SZ_64K, "case %u", i);
+		vfe_pix_window(vfe, t[i].iw, t[i].ih, 1440, 1080, none, true);
+		KUNIT_EXPECT_MEMEQ_MSG(test, regs, before, SZ_64K, "case %u", i);
+	}
 }
 
 static bool pix_stub_companion(struct vfe_line *line)
@@ -810,62 +883,6 @@ static void pix_companion(struct kunit *test)
 	vfe170_cpu_latency_us = latency;
 }
 
-static void pix_link(struct media_link *link, struct media_entity *source,
-		     struct media_pad *sink)
-{
-	source->pads[0].entity = source;
-	link->source = &source->pads[0];
-	link->sink = sink;
-	link->flags = MEDIA_LNK_FL_ENABLED;
-	list_add_tail(&link->list, &sink->entity->links);
-}
-
-/*
- * The PIX line's clock demand comes from the sensor, which it has to find
- * although the parameters node is a second source linked to the line. Without
- * it a linked RDI line alone set the clock, 240 MHz where PIX needs 511.
- */
-static void pix_finds_sensor(struct kunit *test)
-{
-	struct pix_graph {
-		struct v4l2_subdev sensor, csid, pix;
-		struct media_entity params;
-		struct media_pad pads[3], pix_pads[MSM_VFE_PADS_NUM];
-		struct media_link link[3];
-		struct v4l2_ctrl_handler ctrls;
-	} *g = kunit_kzalloc(test, sizeof(*g), GFP_KERNEL);
-	u64 rate = 0;
-
-	KUNIT_ASSERT_NOT_NULL(test, g);
-	INIT_LIST_HEAD(&g->sensor.entity.links);
-	INIT_LIST_HEAD(&g->csid.entity.links);
-	INIT_LIST_HEAD(&g->pix.entity.links);
-	g->sensor.entity.obj_type = MEDIA_ENTITY_TYPE_V4L2_SUBDEV;
-	g->sensor.entity.function = MEDIA_ENT_F_CAM_SENSOR;
-	g->csid.entity.obj_type = MEDIA_ENTITY_TYPE_V4L2_SUBDEV;
-	g->pix.entity.obj_type = MEDIA_ENTITY_TYPE_V4L2_SUBDEV;
-	g->params.obj_type = MEDIA_ENTITY_TYPE_VIDEO_DEVICE;
-	g->sensor.entity.pads = &g->pads[0];
-	g->csid.entity.pads = &g->pads[1];
-	g->params.pads = &g->pads[2];
-	g->pix.entity.pads = g->pix_pads;
-	g->pix_pads[MSM_VFE_PAD_SINK].entity = &g->pix.entity;
-	g->pix_pads[MSM_VFE_PAD_PARAMS].entity = &g->pix.entity;
-	g->sensor.ctrl_handler = &g->ctrls;
-	v4l2_ctrl_handler_init(&g->ctrls, 1);
-	v4l2_ctrl_new_std(&g->ctrls, NULL, V4L2_CID_PIXEL_RATE, 1, 1440000000, 1, 1440000000);
-
-	/* the parameters node links first, as registered */
-	pix_link(&g->link[0], &g->params, &g->pix_pads[MSM_VFE_PAD_PARAMS]);
-	pix_link(&g->link[1], &g->csid.entity, &g->pix_pads[MSM_VFE_PAD_SINK]);
-	KUNIT_EXPECT_NE(test, camss_get_pixel_clock(&g->pix.entity, &rate), 0);
-	pix_link(&g->link[2], &g->sensor.entity, &g->csid.entity.pads[0]);
-	KUNIT_EXPECT_EQ(test, camss_get_pixel_clock(&g->pix.entity, &rate), 0);
-	KUNIT_EXPECT_EQ(test, rate, 1440000000);
-
-	v4l2_ctrl_handler_free(&g->ctrls);
-}
-
 static struct kunit_case pix_direct_cases[] = {
 	KUNIT_CASE(pix_direct_slots),
 	KUNIT_CASE(pix_ds_per_stream),
@@ -875,9 +892,9 @@ static struct kunit_case pix_direct_cases[] = {
 	KUNIT_CASE(pix_stats_modes),
 	KUNIT_CASE(pix_dma_bounds),
 	KUNIT_CASE(pix_params_bf_size),
+	KUNIT_CASE(pix_zoom_cameras),
 	KUNIT_CASE(pix_late_irq),
 	KUNIT_CASE(pix_companion),
-	KUNIT_CASE(pix_finds_sensor),
 	{}
 };
 

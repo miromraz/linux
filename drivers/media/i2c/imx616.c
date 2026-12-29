@@ -64,14 +64,17 @@
  * Link frequencies (half the D-PHY lane rate), indexed by imx616_mode:
  * - the binned modes run the vendor OP PLL halved (OPPLL_MPY 257 -> 129,
  *   2056 -> 1032 Mbps/lane): at 2056 Mbps/lane CAMSS received scrambled,
- *   truncated frames;
+ *   truncated frames. That was before CAMSS raised its receive clock with the
+ *   link; 2216 Mbps/lane works since;
  * - the full-size mode keeps the vendor OP PLL (OPPLL_MPY 277, 2216
  *   Mbps/lane): at its line length a line needs 1961 Mbps/lane, so it cannot
- *   be halved without changing the vendor timing.
+ *   be halved without changing the vendor timing;
+ * - the 60 fps mode keeps the vendor OP PLL (257, 2056 Mbps/lane): a line needs
+ *   1227 Mbps/lane.
  */
-static const s64 imx616_link_freq_menu[] = { 516000000, 1108000000 };
+static const s64 imx616_link_freq_menu[] = { 516000000, 1108000000, 1028000000 };
 
-/* Full pixel array and the 6528x4896 active area every mode reads */
+/* Full pixel array and its 6528x4896 active area */
 #define IMX616_NATIVE_WIDTH	6560
 #define IMX616_NATIVE_HEIGHT	4928
 #define IMX616_ACTIVE_LEFT	16
@@ -86,7 +89,7 @@ struct imx616_mode {
 	u32 height;
 	u32 llp;		/* line_length_pck */
 	u32 fll;		/* frame_length_lines at the mode's max frame rate */
-	u32 fll_def;		/* frame_length_lines for 30 fps */
+	u32 fll_def;		/* default: 30 fps, or what a slower or a video mode has */
 	/* VT pixel rate: 24 MHz / 4 * pll_mpy / vt_pix_clk_div 5 * 4 / vt_sys_clk_div */
 	s64 pixel_rate;
 	u8 link_freq_index;
@@ -118,6 +121,14 @@ static const struct imx616_mode imx616_modes[] = {
 		.qsc = true,
 		.regs = imx616_mode_6528x4896_regs,
 		.num_regs = ARRAY_SIZE(imx616_mode_6528x4896_regs),
+	},
+	{	/* 2x2 binned, 16:9, 60 fps, for video */
+		.width = 3264, .height = 1836, .llp = 3768, .fll = 2514,
+		.fll_def = 2514,
+		.pixel_rate = 568800000,
+		.link_freq_index = 2,
+		.regs = imx616_mode_3264x1836_regs,
+		.num_regs = ARRAY_SIZE(imx616_mode_3264x1836_regs),
 	},
 };
 
@@ -426,12 +437,22 @@ static int imx616_get_selection(struct v4l2_subdev *sd,
 				struct v4l2_subdev_state *state,
 				struct v4l2_subdev_selection *sel)
 {
+	struct v4l2_subdev_format fmt = { .which = sel->which };
+	u32 height;
+
 	switch (sel->target) {
 	case V4L2_SEL_TGT_NATIVE_SIZE:
 		sel->r = (struct v4l2_rect){ 0, 0, IMX616_NATIVE_WIDTH,
 					     IMX616_NATIVE_HEIGHT };
 		return 0;
-	case V4L2_SEL_TGT_CROP:		/* every mode reads the whole active area */
+	case V4L2_SEL_TGT_CROP:
+		/* every mode has the whole width and the middle of the height */
+		imx616_get_fmt(sd, state, &fmt);
+		height = IMX616_ACTIVE_WIDTH * fmt.format.height / fmt.format.width;
+		sel->r = (struct v4l2_rect){ IMX616_ACTIVE_LEFT,
+					     (IMX616_NATIVE_HEIGHT - height) / 2,
+					     IMX616_ACTIVE_WIDTH, height };
+		return 0;
 	case V4L2_SEL_TGT_CROP_DEFAULT:
 	case V4L2_SEL_TGT_CROP_BOUNDS:
 		sel->r = (struct v4l2_rect){ IMX616_ACTIVE_LEFT, IMX616_ACTIVE_TOP,
@@ -742,6 +763,10 @@ static struct i2c_driver imx616_i2c_driver = {
 	.remove = imx616_remove,
 };
 module_i2c_driver(imx616_i2c_driver);
+
+#if IS_ENABLED(CONFIG_VIDEO_A52Q_SENSOR_KUNIT_TEST)
+#include "imx616-test.c"
+#endif
 
 MODULE_DESCRIPTION("Sony IMX616 sensor driver");
 MODULE_AUTHOR("Miroslav Mráz <miroslav.mraz@techmania.cz>");

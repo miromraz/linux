@@ -62,7 +62,40 @@ static void stats_stock_profiles(struct kunit *test)
 		KUNIT_EXPECT_EQ(test, val[2], rec[i].tl_size);
 	}
 	KUNIT_EXPECT_NULL(test, vfe_stock_stats_find(4624, 3468, MEDIA_BUS_FMT_SRGGB10_1X10));
-	KUNIT_EXPECT_NULL(test, vfe_stock_stats_find(2000, 1128, MEDIA_BUS_FMT_SGRBG10_1X10));
+	KUNIT_EXPECT_NULL(test, vfe_stock_stats_find(2304, 1728, MEDIA_BUS_FMT_SGRBG10_1X10));
+}
+
+/*
+ * A size that was not recorded has the limits of its sensor's recorded one, and
+ * the video of the main sensor its share of the focus windows.
+ */
+static void stats_sizes_not_recorded(struct kunit *test)
+{
+	static const struct { u16 width, height, recorded; u32 code; } sizes[] = {
+		{ 3328, 1872, 4624, MEDIA_BUS_FMT_SGRBG10_1X10 },
+		{ 2000, 1128, 4624, MEDIA_BUS_FMT_SGRBG10_1X10 },
+		{ 4000, 2256, 4000, MEDIA_BUS_FMT_SGRBG10_1X10 },
+		{ 3264, 1836, 3264, MEDIA_BUS_FMT_SRGGB10_1X10 },
+	};
+	unsigned int i;
+
+	for (i = 0; i < ARRAY_SIZE(sizes); i++) {
+		const struct vfe_stock_stats *s =
+			vfe_stock_stats_find(sizes[i].width, sizes[i].height, sizes[i].code);
+		const struct vfe_stock_stats *old =
+			vfe_stock_stats_find(sizes[i].recorded, sizes[i].recorded * 3 / 4,
+					     sizes[i].code);
+
+		KUNIT_ASSERT_NOT_NULL(test, s);
+		KUNIT_ASSERT_NOT_NULL(test, old);
+		KUNIT_EXPECT_EQ(test, s->hdr_be_high, old->hdr_be_high);
+		KUNIT_EXPECT_EQ(test, s->af, old->af);
+	}
+	KUNIT_EXPECT_EQ(test, vfe_stats_pack_bf_roi(12, 3328, 1872),
+			vfe_stats_pack_bf_window(12, 1562, 884, 198, 113));
+	KUNIT_EXPECT_EQ(test, vfe_stats_rs_rows(1872), 936);
+	KUNIT_EXPECT_EQ(test, vfe_stats_rs_region_height(1872), 2);
+	KUNIT_EXPECT_EQ(test, vfe_stats_3a_cfg(3328, 1872), 0xb48);
 }
 
 /* The stock ROI LUT entries of all 25 regions, recorded with one IFE in both modes. */
@@ -92,9 +125,11 @@ static void stats_bf_roi_stock(struct kunit *test)
 	unsigned int i;
 
 	for (i = 0; i < VFE_BF_REGIONS; i++) {
-		KUNIT_EXPECT_EQ(test, vfe_stats_pack_bf_roi(i, 3468), full[i]);
-		KUNIT_EXPECT_EQ(test, vfe_stats_pack_bf_roi(i, 2604), wide[i]);
+		KUNIT_EXPECT_EQ(test, vfe_stats_pack_bf_roi(i, 4624, 3468), full[i]);
+		KUNIT_EXPECT_EQ(test, vfe_stats_pack_bf_roi(i, 4624, 2604), wide[i]);
 		KUNIT_EXPECT_TRUE(test, vfe_stats_bf_window_inside(wide[i], 4624, 2604));
+		KUNIT_EXPECT_TRUE(test, vfe_stats_bf_window_inside(
+				vfe_stats_pack_bf_roi(i, 3328, 1872), 3328, 1872));
 	}
 }
 
@@ -132,6 +167,7 @@ static void stats_bf_window(struct kunit *test)
 static struct kunit_case stats_pack_cases[] = {
 	KUNIT_CASE(stats_grid_stock),
 	KUNIT_CASE(stats_stock_profiles),
+	KUNIT_CASE(stats_sizes_not_recorded),
 	KUNIT_CASE(stats_bf_roi_stock),
 	KUNIT_CASE(stats_bf_window),
 	KUNIT_CASE(stats_bf_window_inside),

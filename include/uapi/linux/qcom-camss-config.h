@@ -258,7 +258,8 @@ struct camss_params_crop {
 #define CAMSS_STATS_HDR_BHIST_EXPERIMENTAL 0x8003
 /* Stock profile, main sensor (4624x3468 or 4624x2604) and, if the read-only
  * module option titan170_sensors is there, 4000x3000, 3264x2448 and 2576x1932:
- * nonuniform Y BHIST.
+ * nonuniform Y BHIST. Also 3328x1872, 4000x2256 and 3264x1836 on every kernel
+ * whose sensor drivers have these sizes.
  * Same 1024-bin layout as BHIST, deliberately a different block ID.
  */
 #define CAMSS_STATS_STOCK_BHIST_EXPERIMENTAL 0x8004
@@ -297,8 +298,8 @@ struct camss_stats_awb_bg {
 /* HDR-BE uses camss_stats_awb_bg's layout with its own type and thresholds.
  * HDR-BHIST bins are interleaved R/G/B, 256 bins per channel, 25-bit counts.
  * The green channel and field selection are recorded in stats_cfg: 0xf48 at
- * 4624x3468, 0xd48 at 4624x2604. They differ in bits 9..11, the right shift of
- * the row sums; the histogram is the same.
+ * 4624x3468, 0xd48 at 4624x2604, 0xb48 at 3328x1872. They differ in bits 9..11,
+ * the right shift of the row sums; the histogram is the same.
  */
 struct camss_stats_hdr_bhist {
 	struct v4l2_isp_block_header header;
@@ -323,7 +324,8 @@ struct camss_stats_bf {
 
 /*
  * Row sums, row-major, from the top left pixel: 16 columns of 289 pixels and
- * 867 rows of 4 lines at 4624x3468, 868 rows of 3 lines at 4624x2604.
+ * 867 rows of 4 lines at 4624x3468, 868 rows of 3 lines at 4624x2604. 208
+ * pixels and 936 rows of 2 lines at 3328x1872.
  * header.size covers columns * rows sums, so it can be smaller than the struct.
  * Without a lens to focus: main's 4624x3468 size, zero rows. So is BF then, with
  * zero regions.
@@ -331,7 +333,7 @@ struct camss_stats_bf {
 struct camss_stats_rs {
 	struct v4l2_isp_block_header header;
 	__u16 columns, rows, region_width, region_height;
-	__u16 sums[868 * 16];
+	__u16 sums[936 * 16];
 } __attribute__((aligned(8)));
 
 #endif

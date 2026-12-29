@@ -54,6 +54,7 @@
 #include "s5kgw1p_mode_4624x2604.h"
 #include "s5kgw1p_mode_4000x3000.h"
 #include "s5kgw1p_mode_9248x6936.h"
+#include "s5kgw1p_mode_3328x1872.h"
 
 struct s5kgw1p_mode {
 	u32 width;
@@ -74,15 +75,17 @@ struct s5kgw1p_mode {
 /*
  * C-PHY symbol rate: 19.2 MHz / 3 * op_pll_mult (0x0310) / 0x0312:
  * 1001.6 MHz for mode[1]/[5] and fast_1g, 960 MHz for mode[4], 1664 MHz
- * for the full-resolution mode[0]. Report
+ * for the full-resolution mode[0] and for mode[6]. Report
  * the exact rates instead of rounding the existing modes to 1 GHz.
- * The vendor 4x4 mode runs its link at 1708.8 MHz, which
- * camss rejects ("Pixel clock is too high for CSIPHY"), so it is moved onto
- * the mode[1] output PLL. Its VT pixel rate is then 864 MP/s, measured:
+ * The vendor 4x4 mode[2] runs its link at 1708.8 MHz and reaches 240 fps,
+ * twice what one VFE can process. Its size is therefore offered on the
+ * mode[1] output PLL. Its VT pixel rate is then 864 MP/s, measured:
  * 4160 x 20000 -> 10.38 fps, 8324 x 6920 -> 15.01 fps, 8324 x 14968 -> 6.94 fps.
+ * Setting V4L2_CID_LINK_FREQ to 1708.8 MHz after the format gives the vendor's
+ * mode, for raw capture; setting the format again leaves it.
  */
 static const s64 s5kgw1p_link_freq_menu[] = {
-	1001600000, 960000000, 1664000000,
+	1001600000, 960000000, 1664000000, 1708800000,
 };
 
 static const struct cci_reg_sequence s5kgw1p_fast_1g[] = {
@@ -111,7 +114,7 @@ static const struct s5kgw1p_mode s5kgw1p_modes[] = {
 		.num_regs = ARRAY_SIZE(s5kgw1p_mode_fast_regs),
 		.fast_1g = true,
 		/* x 0x0280..0x21bf, y 0x04c0..0x165f, relative to mode[1] */
-		.crop = { 312, 608, 4000, 2256 },
+		.crop = { 312, 606, 4000, 2256 },
 	},
 	{	/* vendor mode[5]: 2x2 binned 16:9 crop, 30.01 fps */
 		.width = 4624, .height = 2604, .llp = 13696, .fll = 3504,
@@ -143,6 +146,25 @@ static const struct s5kgw1p_mode s5kgw1p_modes[] = {
 		.link_freq_index = 2,
 		.crop = { 0, 0, 4624, 3468 },
 	},
+	{	/* vendor mode[6]: 2x2 binned 16:9 crop, 60.03 fps, for video */
+		.width = 3328, .height = 1872, .llp = 10933, .fll = 2194,
+		.fll_def = 2194, .pixel_rate = 1440000000,
+		.pd_width = 416, .pd_height = 1872,
+		.regs = s5kgw1p_mode_3328x1872_regs,
+		.num_regs = ARRAY_SIZE(s5kgw1p_mode_3328x1872_regs),
+		.link_freq_index = 2,
+		.crop = { 648, 798, 3328, 1872 },
+	},
+};
+
+/* vendor mode[2] as it is, 240.1 fps: not in the list, see s5kgw1p_link_freq_menu */
+static const struct s5kgw1p_mode s5kgw1p_mode_240fps = {
+	.width = 2000, .height = 1128, .llp = 4160, .fll = 1730,
+	.fll_def = 1730, .pixel_rate = 1728000000,
+	.regs = s5kgw1p_mode_fast_regs,
+	.num_regs = ARRAY_SIZE(s5kgw1p_mode_fast_regs),
+	.link_freq_index = 3,
+	.crop = { 312, 606, 4000, 2256 },
 };
 
 static const char * const s5kgw1p_supply_names[] = {
@@ -319,9 +341,37 @@ static int s5kgw1p_s_stream(struct v4l2_subdev *sd, int enable)
 	/* flips change the Bayer order, so they are fixed while streaming */
 	__v4l2_ctrl_grab(s->hflip, enable);
 	__v4l2_ctrl_grab(s->vflip, enable);
+	__v4l2_ctrl_grab(s->link_freq, enable);
 out:
 	mutex_unlock(&s->lock);
 	return ret;
+}
+
+static void s5kgw1p_set_mode(struct s5kgw1p *s, const struct s5kgw1p_mode *mode)
+{
+	s->mode = mode;
+	__v4l2_ctrl_s_ctrl_int64(s->pixel_rate, mode->pixel_rate);
+	__v4l2_ctrl_modify_range(s->hblank, mode->llp - mode->width,
+				 mode->llp - mode->width, 1,
+				 mode->llp - mode->width);
+	__v4l2_ctrl_modify_range(s->vblank, mode->fll - mode->height,
+				 0xffff - mode->height, 1,
+				 mode->fll_def - mode->height);
+	__v4l2_ctrl_s_ctrl(s->vblank, mode->fll_def - mode->height);
+}
+
+/* Only one size has a second link frequency, the others keep theirs */
+static int s5kgw1p_set_link_freq(struct s5kgw1p *s, s32 index)
+{
+	const struct s5kgw1p_mode *mode = index == s5kgw1p_mode_240fps.link_freq_index ?
+		&s5kgw1p_mode_240fps : &s5kgw1p_modes[1];
+
+	if (index == s->mode->link_freq_index)
+		return 0;
+	if (mode->width != s->mode->width || mode->link_freq_index != index)
+		return -EINVAL;
+	s5kgw1p_set_mode(s, mode);
+	return 0;
 }
 
 static int s5kgw1p_set_ctrl(struct v4l2_ctrl *ctrl)
@@ -329,6 +379,9 @@ static int s5kgw1p_set_ctrl(struct v4l2_ctrl *ctrl)
 	struct s5kgw1p *s = container_of(ctrl->handler, struct s5kgw1p, ctrls);
 	struct i2c_client *c = v4l2_get_subdevdata(&s->sd);
 	int ret;
+
+	if (ctrl->id == V4L2_CID_LINK_FREQ)
+		return s5kgw1p_set_link_freq(s, ctrl->val);
 
 	if (ctrl->id == V4L2_CID_VBLANK)
 		__v4l2_ctrl_modify_range(s->exposure, S5KGW1P_EXPOSURE_MIN,
@@ -459,16 +512,8 @@ static int s5kgw1p_set_fmt(struct v4l2_subdev *sd,
 		ret = -EBUSY;
 		goto out;
 	}
-	s->mode = mode;
+	s5kgw1p_set_mode(s, mode);
 	__v4l2_ctrl_s_ctrl(s->link_freq, mode->link_freq_index);
-	__v4l2_ctrl_s_ctrl_int64(s->pixel_rate, mode->pixel_rate);
-	__v4l2_ctrl_modify_range(s->hblank, mode->llp - mode->width,
-				 mode->llp - mode->width, 1,
-				 mode->llp - mode->width);
-	__v4l2_ctrl_modify_range(s->vblank, mode->fll - mode->height,
-				 0xffff - mode->height, 1,
-				 mode->fll_def - mode->height);
-	__v4l2_ctrl_s_ctrl(s->vblank, mode->fll_def - mode->height);
 out:
 	mutex_unlock(&s->lock);
 	return ret;
@@ -580,12 +625,10 @@ static int s5kgw1p_init_ctrls(struct s5kgw1p *s)
 	v4l2_ctrl_handler_init(h, 13);
 	h->lock = &s->lock;
 
-	s->link_freq = v4l2_ctrl_new_int_menu(h, NULL, V4L2_CID_LINK_FREQ,
+	s->link_freq = v4l2_ctrl_new_int_menu(h, &s5kgw1p_ctrl_ops, V4L2_CID_LINK_FREQ,
 					 ARRAY_SIZE(s5kgw1p_link_freq_menu) - 1,
 					 s->mode->link_freq_index,
 					 s5kgw1p_link_freq_menu);
-	if (s->link_freq)
-		s->link_freq->flags |= V4L2_CTRL_FLAG_READ_ONLY;
 
 	s->pixel_rate = v4l2_ctrl_new_std(h, NULL, V4L2_CID_PIXEL_RATE, 1,
 					  INT_MAX * 2LL, 1, s->mode->pixel_rate);
@@ -793,6 +836,10 @@ static struct i2c_driver s5kgw1p_i2c_driver = {
 	.remove = s5kgw1p_remove,
 };
 module_i2c_driver(s5kgw1p_i2c_driver);
+
+#if IS_ENABLED(CONFIG_VIDEO_A52Q_SENSOR_KUNIT_TEST)
+#include "s5kgw1p-test.c"
+#endif
 
 MODULE_DESCRIPTION("Samsung S5KGW1P sensor driver");
 MODULE_AUTHOR("Miroslav Mráz <miroslav.mraz@techmania.cz>");

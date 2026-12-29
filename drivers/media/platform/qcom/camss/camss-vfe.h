@@ -18,6 +18,7 @@
 #include <media/v4l2-subdev.h>
 
 #include "camss-video.h"
+#include "camss-vfe-split.h"
 #include "camss-vfe-stats.h"
 #include "camss-vfe-params.h"
 #include "camss-vfe-gen1.h"
@@ -156,6 +157,7 @@ struct vfe_pix_staging {
 	u32 sof_sequence;	/* next PIX SOF sequence of this generation */
 	bool faulted;		/* completions no longer trusted, see vfe_pix_error() */
 	bool late_end;		/* retired after the next count: commit at its SOF */
+	u8 drift;		/* frames in a row that the two IFEs count differently */
 };
 
 struct vfe_output {
@@ -285,6 +287,17 @@ struct vfe_device {
 	bool error_snapshot_taken;
 	/* PIX DMA frames retained after an unconfirmed reset */
 	size_t quarantined;
+	/*
+	 * Two IFEs for one picture: the PIX line of the first borrows the second,
+	 * whole. half, half_offset and sync_wms are set before its stream starts
+	 * and cleared after both are reset. Users: the VFE's and the CSID's stream.
+	 */
+	struct vfe_device *twin;	/* the borrowed one, of its borrower */
+	struct vfe_line *borrower;	/* whose picture, of the borrowed one */
+	u8 twin_users;
+	struct vfe_half half;
+	u32 half_offset[3];	/* bytes from the left half in NV12, DS4, DS16 */
+	u32 sync_wms;		/* write masters in step with the other IFE's */
 	/* CPU wakeup latency limit held while PIX streams (titan170_pix) */
 	struct pm_qos_request pix_qos;
 	spinlock_t output_lock;
@@ -299,6 +312,11 @@ struct vfe_device {
 	struct device *genpd;
 	struct device_link *genpd_link;
 };
+
+/* Both IFEs of a picture, the borrowed one first as in the stock driver, or one */
+#define vfe_for_each_half(hw, vfe)					\
+	for ((hw) = (vfe)->twin ?: (vfe); (hw);				\
+	     (hw) = (hw) == (vfe) ? NULL : (vfe))
 
 struct camss_subdev_resources;
 
@@ -382,6 +400,18 @@ extern const struct vfe_hw_ops vfe_ops_gen3;
 
 int vfe_get(struct vfe_device *vfe);
 void vfe_put(struct vfe_device *vfe);
+
+/*
+ * vfe_twin_get - Borrow the other full VFE and its CSID if the picture needs it
+ * @line: VFE PIX line about to stream
+ *
+ * Return 0, also if one VFE is enough, or a negative error code
+ */
+int vfe_twin_get(struct vfe_line *line);
+
+/* The CSID's own hold on a borrowed VFE: the two streams stop in either order */
+void vfe_twin_hold(struct vfe_device *vfe);
+void vfe_twin_put(struct vfe_device *vfe);
 
 /*
  * vfe_is_lite - Return if VFE is VFE lite.
