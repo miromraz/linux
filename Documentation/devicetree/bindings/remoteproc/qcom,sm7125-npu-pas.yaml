@@ -1,0 +1,132 @@
+# SPDX-License-Identifier: (GPL-2.0-only OR BSD-2-Clause)
+%YAML 1.2
+---
+$id: http://devicetree.org/schemas/remoteproc/qcom,sm7125-npu-pas.yaml#
+$schema: http://devicetree.org/meta-schemas/core.yaml#
+
+title: Qualcomm SM7125 neural processor Hexagon subsystem
+
+maintainers:
+  - Bjorn Andersson <andersson@kernel.org>
+
+description: |
+  TrustZone authenticates the NPU firmware. The host exchanges commands
+  and responses through queues in tightly coupled memory (TCM). The
+  operating points list core, CAL and DSP frequencies in that order.
+  The OPP level is the minimum CX performance state.
+
+properties:
+  compatible:
+    const: qcom,sm7125-npu-pas
+
+  reg:
+    items:
+      - description: Shared TCM
+      - description: NPU core
+
+  reg-names:
+    items:
+      - const: tcm
+      - const: core
+
+  interrupts:
+    items:
+      - description: Fatal error
+      - description: Watchdog bite
+      - description: HFI response
+      - description: Power handshake
+
+  interrupt-names:
+    items:
+      - const: error
+      - const: wdog
+      - const: ipc
+      - const: general
+
+  clocks:
+    minItems: 13
+    maxItems: 13
+
+  clock-names:
+    items:
+      - const: xo
+      - const: core
+      - const: cal
+      - const: cal-cdc
+      - const: axi
+      - const: ahb
+      - const: dma
+      - const: rsc-xo
+      - const: s2p
+      - const: bwmon
+      - const: cal-perf
+      - const: bto
+      - const: dsp
+
+  interconnects:
+    items:
+      - description: NPU to DRAM
+      - description: DSP to DRAM
+      - description: NPU to clock controller
+
+  interconnect-names:
+    items:
+      - const: npu-ddr
+      - const: dsp-ddr
+      - const: npu-cfg
+
+  power-domains:
+    items:
+      - description: CX rail
+      - description: NPU core GDSC
+
+  power-domain-names:
+    items:
+      - const: cx
+      - const: core
+
+  iommus:
+    minItems: 6
+    maxItems: 6
+
+  mboxes:
+    maxItems: 1
+    description: APSS doorbell to the NPU
+
+  memory-region:
+    maxItems: 1
+
+  firmware-name:
+    maxItems: 1
+
+  operating-points-v2: true
+
+  qcom,npucc:
+    $ref: /schemas/types.yaml#/definitions/phandle
+    description: NPU clock controller containing the power handshake registers
+
+  qcom,tcsr:
+    $ref: /schemas/types.yaml#/definitions/phandle
+    description: TCSR block containing the NPU power status bit
+
+required:
+  - compatible
+  - reg
+  - reg-names
+  - interrupts
+  - interrupt-names
+  - clocks
+  - clock-names
+  - interconnects
+  - interconnect-names
+  - power-domains
+  - power-domain-names
+  - iommus
+  - mboxes
+  - memory-region
+  - firmware-name
+  - operating-points-v2
+  - qcom,npucc
+  - qcom,tcsr
+
+additionalProperties: false
