@@ -6,6 +6,7 @@
 #include <linux/clk.h>
 #include <linux/module.h>
 #include <linux/platform_device.h>
+#include <linux/of.h>
 #include <linux/pm_runtime.h>
 #include <linux/slab.h>
 #include <media/v4l2-mem2mem.h>
@@ -171,6 +172,17 @@ static int venc_enum_fmt(struct file *file, void *fh, struct v4l2_fmtdesc *f)
 	return 0;
 }
 
+static u32 venc_capture_size(struct venus_inst *inst, u32 pixfmt, u32 width, u32 height)
+{
+	u32 size = venus_helper_get_framesz(pixfmt, width, height);
+
+	/* SC7180 firmware can require a full aligned luma plane. */
+	if (of_device_is_compatible(inst->core->dev->of_node, "qcom,sc7180-venus"))
+		size = max(size, ALIGN(ALIGN(width, 128) * ALIGN(height, 32), SZ_4K));
+
+	return size;
+}
+
 static const struct venus_format *
 venc_try_fmt_common(struct venus_inst *inst, struct v4l2_format *f)
 {
@@ -211,9 +223,12 @@ venc_try_fmt_common(struct venus_inst *inst, struct v4l2_format *f)
 	pixmp->num_planes = fmt->num_planes;
 	pixmp->flags = 0;
 
-	sizeimage = venus_helper_get_framesz(pixmp->pixelformat,
-					     pixmp->width,
-					     pixmp->height);
+	if (f->type == V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE)
+		sizeimage = venc_capture_size(inst, pixmp->pixelformat, pixmp->width,
+					      pixmp->height);
+	else
+		sizeimage = venus_helper_get_framesz(pixmp->pixelformat, pixmp->width,
+						     pixmp->height);
 	pfmt[0].sizeimage = max(ALIGN(pfmt[0].sizeimage, SZ_4K), sizeimage);
 
 	if (f->type == V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE)
@@ -1153,9 +1168,8 @@ static int venc_queue_setup(struct vb2_queue *q,
 		*num_planes = inst->fmt_cap->num_planes;
 		*num_buffers = max(*num_buffers, min);
 		inst->num_output_bufs = *num_buffers;
-		sizes[0] = venus_helper_get_framesz(inst->fmt_cap->pixfmt,
-						    inst->width,
-						    inst->height);
+		sizes[0] = venc_capture_size(inst, inst->fmt_cap->pixfmt,
+					     inst->width, inst->height);
 		sizes[0] = max(sizes[0], inst->output_buf_size);
 		inst->output_buf_size = sizes[0];
 		break;
@@ -1229,6 +1243,11 @@ static int venc_verify_conf(struct venus_inst *inst)
 	ret = venus_helper_get_bufreq(inst, HFI_BUFFER_OUTPUT, &bufreq);
 	if (ret)
 		return ret;
+
+	/* Controls applied at STREAMON may change the required size. */
+	if (of_device_is_compatible(inst->core->dev->of_node, "qcom,sc7180-venus") &&
+	    inst->output_buf_size < bufreq.size)
+		return -ENOSPC;
 
 	if (inst->num_output_bufs < bufreq.count_actual ||
 	    inst->num_output_bufs < hfi_bufreq_get_count_min(&bufreq, ver))
