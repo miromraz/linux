@@ -298,10 +298,15 @@ static bool dpu_crtc_get_scanout_position(struct drm_crtc *crtc,
 	/* last scan line before VSYNC */
 	vfp_end = mode->crtc_vtotal;
 
+	/* An attached encoder does not guarantee that the DPU is powered. */
+	if (pm_runtime_get_if_in_use(crtc->dev->dev) <= 0)
+		return false;
+
 	if (stime)
 		*stime = ktime_get();
 
 	line = dpu_encoder_get_linecount(encoder);
+	pm_runtime_put(crtc->dev->dev);
 
 	if (line < vactive_start)
 		line -= vactive_start;
