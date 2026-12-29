@@ -32,6 +32,7 @@
 #include <linux/pwrseq/consumer.h>
 #include <linux/regulator/consumer.h>
 #include <linux/serdev.h>
+#include <linux/slimbus.h>
 #include <linux/string_choices.h>
 #include <linux/mutex.h>
 #include <linux/unaligned.h>
@@ -2129,6 +2130,23 @@ out:
 	return ret;
 }
 
+/* Separate initial enumeration from any later loss at bus idle. */
+static int qca_check_address(struct device *dev, void *unused)
+{
+	struct slim_device *sl;
+	int ret;
+
+	if (dev->bus != &slimbus_bus)
+		return 0;
+
+	sl = to_slim_device(dev);
+	slim_report_absent(sl);
+	ret = slim_get_logical_addr(sl);
+	dev_info(dev, "WCN setup index=%u rc=%d la=%u\n",
+		 sl->e_addr.dev_index, ret, ret ? 0 : sl->laddr);
+	return 0;
+}
+
 /* WCN3988 samples the audio bus during power-up, before firmware download. */
 static int qca_setup(struct hci_uart *hu)
 {
@@ -2145,6 +2163,8 @@ static int qca_setup(struct hci_uart *hu)
 
 	dev_info(qcadev->slim, "WCN vote begin\n");
 	ret = qca_setup_uart(hu);
+	if (!ret)
+		device_for_each_child(qcadev->slim, NULL, qca_check_address);
 	dev_info(qcadev->slim, "WCN vote end rc=%d\n", ret);
 	pm_runtime_put_autosuspend(qcadev->slim);
 	return ret;
