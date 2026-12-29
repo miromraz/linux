@@ -872,8 +872,8 @@ void pm_genpd_inc_rejected(struct generic_pm_domain *genpd,
 			   unsigned int state_idx)
 {
 	genpd_lock(genpd);
-	genpd->states[genpd->state_idx].rejected++;
-	genpd->states[genpd->state_idx].usage--;
+	genpd->states[state_idx].rejected++;
+	genpd->states[state_idx].usage--;
 	genpd_unlock(genpd);
 }
 EXPORT_SYMBOL_GPL(pm_genpd_inc_rejected);
