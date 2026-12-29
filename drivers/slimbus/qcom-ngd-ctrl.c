@@ -850,11 +850,6 @@ static int qcom_slim_ngd_xfer_msg(struct slim_controller *sctrl,
 		wbuf[i++] = txn->la;
 		la = SLIM_LA_MGR;
 		wbuf[i++] = txn->msg->wbuf[0];
-		if (!(rbuf[0] & BIT(5))) {
-			dev_err(sctrl->dev, "NGD NACK on port %u\n", wbuf[1]);
-			mutex_unlock(&ctrl->tx_lock);
-			return -EIO;
-		}
 		if (txn->mc != SLIM_USR_MC_DISCONNECT_PORT)
 			wbuf[i++] = txn->msg->wbuf[1];
 
