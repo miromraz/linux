@@ -625,6 +625,7 @@ static void dual_borrow(struct kunit *test)
 		csid[i].id = i;
 		csid[i].camss = vfe->camss;
 		csid[i].res = cres;
+		csid[i].fmt[MSM_CSID_PAD_SINK].code = MEDIA_BUS_FMT_SGRBG10_1X10;
 	}
 	vfe[1].irq = dual_pw->irq[0];
 	csid[1].irq = dual_pw->irq[1];
