@@ -331,6 +331,14 @@
 };
 
 &q6afedai {
+	dai@cd {
+		reg = <SLIMBUS_7_RX>;
+	};
+
+	dai@ce {
+		reg = <SLIMBUS_7_TX>;
+	};
+
 	dai@113 {
 		reg = <RX_CODEC_DMA_RX_0>;
 	};
@@ -812,6 +820,38 @@
 			};
 		};
 
+		sco-playback-dai-link {
+			link-name = "SLIMBUS_7_RX";
+
+			cpu {
+				sound-dai = <&q6afedai SLIMBUS_7_RX>;
+			};
+
+			platform {
+				sound-dai = <&q6routing>;
+			};
+
+			codec {
+				sound-dai = <&wcn_sco>;
+			};
+		};
+
+		sco-capture-dai-link {
+			link-name = "SLIMBUS_7_TX";
+
+			cpu {
+				sound-dai = <&q6afedai SLIMBUS_7_TX>;
+			};
+
+			platform {
+				sound-dai = <&q6routing>;
+			};
+
+			codec {
+				sound-dai = <&wcn_sco>;
+			};
+		};
+
 		speaker-dai-link {
 			link-name = "Speaker Playback";
 
@@ -1271,6 +1311,18 @@
 		reg = <1>;
 		#address-cells = <2>;
 		#size-cells = <0>;
+
+		wcn_ifc: ifd@0,0 {
+			compatible = "slim217,220";
+			reg = <0 0>;
+		};
+
+		wcn_sco: codec@1,0 {
+			compatible = "slim217,220";
+			reg = <1 0>;
+			slim-ifc-dev = <&wcn_ifc>;
+			#sound-dai-cells = <0>;
+		};
 	};
 };
 
