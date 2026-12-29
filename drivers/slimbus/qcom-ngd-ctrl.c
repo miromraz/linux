@@ -43,6 +43,7 @@
 #define	NGD_INT_TX_MSG_SENT	BIT(31)
 #define	NGD_INT_STAT		0x14
 #define	NGD_INT_CLR		0x18
+#define NGD_RX_MSG		0x70
 #define DEF_NGD_INT_MASK (NGD_INT_TX_NACKED_2 | NGD_INT_MSG_BUF_CONTE | \
 				NGD_INT_MSG_TX_INVAL | NGD_INT_IE_VE_CHG | \
 				NGD_INT_DEV_ERR | NGD_INT_TX_MSG_SENT | \
@@ -180,6 +181,7 @@ struct qcom_slim_ngd_ctrl {
 	int tx_tail;
 	int tx_head;
 	u32 ver;
+	bool trace;
 };
 
 enum slimbus_mode_enum_type_v01 {
@@ -604,25 +606,54 @@ static int qcom_slim_ngd_tx_msg_post(struct qcom_slim_ngd_ctrl *ctrl,
 	return 0;
 }
 
-static void qcom_slim_ngd_rx(struct qcom_slim_ngd_ctrl *ctrl, u8 *buf)
+static void qcom_slim_ngd_rx(struct qcom_slim_ngd_ctrl *ctrl, u8 *buf, const char *path)
 {
-	u8 mc, mt, len;
+	u8 mt = SLIM_HEADER_GET_MT(buf[0]);
+	u8 len = SLIM_HEADER_GET_RL(buf[0]);
+	u8 mc = SLIM_HEADER_GET_MC(buf[1]);
+	bool user = mt == SLIM_MSG_MT_SRC_REFERRED_USER;
+	bool core = mt == SLIM_MSG_MT_CORE;
 
-	mt = SLIM_HEADER_GET_MT(buf[0]);
-	len = SLIM_HEADER_GET_RL(buf[0]);
-	mc = SLIM_HEADER_GET_MC(buf[1]);
+	if (ctrl->trace)
+		dev_info(ctrl->dev, "NGD RX %s mt=%u mc=%#x len=%u bytes=%*ph\n",
+			 path, mt, mc, len, max_t(int, 2, len), buf);
 
-	if (mc == SLIM_USR_MC_MASTER_CAPABILITY &&
-		mt == SLIM_MSG_MT_SRC_REFERRED_USER)
+	if (user && mc == SLIM_USR_MC_MASTER_CAPABILITY) {
 		queue_work(ctrl->mwq, &ctrl->m_work);
+		return;
+	}
 
-	if (mc == SLIM_MSG_MC_REPLY_INFORMATION ||
-	    mc == SLIM_MSG_MC_REPLY_VALUE || (mc == SLIM_USR_MC_ADDR_REPLY &&
-	    mt == SLIM_MSG_MT_SRC_REFERRED_USER) ||
-		(mc == SLIM_USR_MC_GENERIC_ACK &&
-		 mt == SLIM_MSG_MT_SRC_REFERRED_USER)) {
+	if ((core && (mc == SLIM_MSG_MC_REPLY_INFORMATION || mc == SLIM_MSG_MC_REPLY_VALUE)) ||
+	    (user && (mc == SLIM_USR_MC_ADDR_REPLY || mc == SLIM_USR_MC_GENERIC_ACK))) {
+		struct slim_msg_txn *txn;
+		unsigned long flags;
+		bool valid;
+
+		if (len < 5 || (user && mc == SLIM_USR_MC_ADDR_REPLY && len != 11)) {
+			dev_err(ctrl->dev, "NGD RX invalid reply length %u\n", len);
+			return;
+		}
+
+		/* Do not forward duplicate or oversized register replies. */
+		spin_lock_irqsave(&ctrl->ctrl.txn_lock, flags);
+		txn = idr_find(&ctrl->ctrl.tid_idr, buf[3]);
+		valid = txn && txn->msg && txn->msg->rbuf;
+		if (valid && core)
+			valid = txn->mt == SLIM_MSG_MT_CORE && len - 4 <= txn->msg->num_bytes;
+		if (valid && user)
+			valid = txn->mt == SLIM_MSG_MT_DEST_REFERRED_USER &&
+				((mc == SLIM_USR_MC_ADDR_REPLY) ==
+				 (txn->mc == SLIM_USR_MC_ADDR_QUERY));
+		spin_unlock_irqrestore(&ctrl->ctrl.txn_lock, flags);
+		if (!valid) {
+			dev_warn(ctrl->dev, "NGD RX unmatched tid=%u len=%u\n", buf[3], len);
+			return;
+		}
 		slim_msg_response(&ctrl->ctrl, &buf[4], buf[3], len - 4);
 		pm_runtime_mark_last_busy(ctrl->ctrl.dev);
+	} else if (ctrl->trace) {
+		dev_info(ctrl->dev, "NGD RX unhandled mt=%u mc=%#x%s\n", mt, mc,
+			 core && mc == SLIM_MSG_MC_REPORT_PRESENT ? " REPORT_PRESENT" : "");
 	}
 }
 
@@ -631,7 +662,7 @@ static void qcom_slim_ngd_rx_msgq_cb(void *args)
 	struct qcom_slim_ngd_dma_desc *desc = args;
 	struct qcom_slim_ngd_ctrl *ctrl = desc->ctrl;
 
-	qcom_slim_ngd_rx(ctrl, (u8 *)desc->base);
+	qcom_slim_ngd_rx(ctrl, (u8 *)desc->base, "dma");
 	/* Add descriptor back to the queue */
 	desc->desc = dmaengine_prep_slave_single(ctrl->dma_rx_channel,
 					desc->phys, SLIM_MSGQ_BUF_LEN,
@@ -771,6 +802,7 @@ static irqreturn_t qcom_slim_ngd_interrupt(int irq, void *d)
 {
 	struct qcom_slim_ngd_ctrl *ctrl = d;
 	void __iomem *base = ctrl->ngd->base;
+	u32 rx[SLIM_MSGQ_BUF_LEN / sizeof(u32)];
 	u32 stat;
 
 	if (pm_runtime_suspended(ctrl->ctrl.dev)) {
@@ -786,7 +818,22 @@ static irqreturn_t qcom_slim_ngd_interrupt(int irq, void *d)
 		dev_err(ctrl->dev, "Error Interrupt received 0x%x\n", stat);
 	}
 
+	if (ctrl->trace && (stat & ~NGD_INT_TX_MSG_SENT))
+		dev_info(ctrl->dev, "NGD IRQ stat=%#x ie_ve=%u rx=%u\n", stat,
+			 !!(stat & NGD_INT_IE_VE_CHG), !!(stat & NGD_INT_RX_MSG_RCVD));
+
+	/* Samsung slim-msm-ngd.c drains the register window before ACK. */
+	if (ctrl->trace && (stat & NGD_INT_RX_MSG_RCVD)) {
+		unsigned int i, words;
+
+		rx[0] = readl(base + NGD_RX_MSG);
+		words = DIV_ROUND_UP(SLIM_HEADER_GET_RL(rx[0]), sizeof(u32));
+		for (i = 1; i < words; i++)
+			rx[i] = readl(base + NGD_RX_MSG + sizeof(u32) * i);
+	}
 	writel(stat, base + NGD_INT_CLR);
+	if (ctrl->trace && (stat & NGD_INT_RX_MSG_RCVD))
+		qcom_slim_ngd_rx(ctrl, (u8 *)rx, "register");
 
 	return IRQ_HANDLED;
 }
@@ -1191,9 +1238,9 @@ static int qcom_slim_ngd_get_laddr(struct slim_controller *ctrl,
 {
 	struct slim_val_inf msg =  {0};
 	u8 failed_ea[6] = {0, 0, 0, 0, 0, 0};
-	struct slim_msg_txn txn;
+	struct slim_msg_txn txn = {};
 	u8 wbuf[10] = {0};
-	u8 rbuf[10] = {0};
+	u8 rbuf[SLIM_MSGQ_BUF_LEN] = {};
 	int ret;
 
 	txn.mt = SLIM_MSG_MT_DEST_REFERRED_USER;
@@ -1209,23 +1256,27 @@ static int qcom_slim_ngd_get_laddr(struct slim_controller *ctrl,
 	txn.msg->rbuf = rbuf;
 
 	ret = slim_alloc_txn_tid(ctrl, &txn);
-	if (ret < 0)
+	if (ret < 0) {
+		dev_err(ctrl->dev, "NGD query ea=%6ph no tid rc=%d\n", ea, ret);
 		return ret;
+	}
 
 	wbuf[0] = (u8)txn.tid;
 	memcpy(&wbuf[1], ea, sizeof(*ea));
 
+	dev_info(ctrl->dev, "NGD query tid=%u ea=%6ph\n", txn.tid, ea);
 	ret = qcom_slim_ngd_xfer_msg_sync(ctrl, &txn);
-	if (ret) {
+	if (ret)
 		slim_free_txn_tid(ctrl, &txn);
-		return ret;
-	}
+	else if (!memcmp(rbuf, failed_ea, 6) || rbuf[6] == SLIM_LA_MGR)
+		ret = -ENXIO;
+	else if (memcmp(rbuf, ea, sizeof(*ea)))
+		ret = -EPROTO;
+	else
+		*laddr = rbuf[6];
 
-	if (!memcmp(rbuf, failed_ea, 6))
-		return -ENXIO;
-
-	*laddr = rbuf[6];
-
+	dev_info(ctrl->dev, "NGD answer tid=%u rc=%d ea=%6ph la=%u\n",
+		 txn.tid, ret, rbuf, rbuf[6]);
 	return ret;
 }
 
@@ -1731,6 +1782,7 @@ static int qcom_slim_ngd_ctrl_probe(struct platform_device *pdev)
 	if (!ctrl)
 		return -ENOMEM;
 
+	ctrl->trace = of_machine_is_compatible("samsung,a52q");
 	dev_set_drvdata(dev, ctrl);
 
 	ctrl->base = devm_platform_get_and_ioremap_resource(pdev, 0, NULL);
