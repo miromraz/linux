@@ -279,7 +279,7 @@ static const struct {
 	u32 size;
 	u32 id;
 } layout[] = {
-	{ "arena", 0x844f00 }, { "aco", 0x10fc4 },
+	{ "arena", 0x844f00 }, { "aco", 0x11154 },
 	{ "0", 273600, 0 }, { "3018752", 184832, 3018752 },
 	{ "3543040", 102400, 3543040 }, { "3805184", 12800, 3805184 },
 	{ "4067328", 2304, 4067328 }, { "4329472", 1024, 4329472 },
@@ -301,6 +301,9 @@ struct npu_net {
 	struct trial_buffer buf[ARRAY_SIZE(layout)];
 	u32 addr[ARRAY_SIZE(layout)];
 	u32 reply[1024];
+	u32 log[2048];
+	u32 log_bytes;
+	int log_error;
 	u32 handle;
 	enum { FILL, LOADED, EXECUTED, CLOSED } phase;
 };
@@ -341,6 +344,43 @@ static void net_free(struct npu *npu)
 	npu->net = NULL;
 }
 
+/* CONFIG_LOG has no response. Queue 5 carries binary events, not ULog text. */
+static int net_logging(struct npu *npu, u32 mask)
+{
+	struct hfi_queue __iomem *q = &npu->hfi->queue[Q_HIGH];
+	u32 cmd[] = { 24, 4, npu->off_tx++, 0xf, mask, mask };
+	u32 rd, wr;
+	int ret;
+
+	ret = npu_queue(npu, Q_HIGH, cmd, true);
+	if (ret)
+		return ret;
+	wr = readl(&q->wr);
+	ret = readl_poll_timeout(&q->rd, rd, rd == wr || READ_ONCE(npu->fault),
+				 100, 100000);
+	return READ_ONCE(npu->fault) ? -EIO : ret;
+}
+
+static void net_drain(struct npu *npu)
+{
+	struct npu_net *net = npu->net;
+	int budget = 48;
+
+	while (!net->log_error && budget-- && !READ_ONCE(npu->fault)) {
+		u32 *p = net->log + net->log_bytes / 4;
+		int ret;
+
+		ret = npu_queue_limit(npu, Q_LOG, p, false, sizeof(net->log) - net->log_bytes);
+		if (ret == -EAGAIN)
+			return;
+		if (ret) {
+			net->log_error = ret;
+			return;
+		}
+		net->log_bytes += p[0];
+	}
+}
+
 static int net_exchange(struct npu *npu, u32 *cmd, u32 expected)
 {
 	unsigned long left = msecs_to_jiffies(HFI_TIMEOUT_MS);
@@ -363,6 +403,7 @@ static int net_exchange(struct npu *npu, u32 *cmd, u32 expected)
 	while (budget--) {
 		if (READ_ONCE(npu->fault))
 			return -EIO;
+		net_drain(npu);
 		ret = npu_queue_limit(npu, Q_RESPONSE, r, false, sizeof(net->reply));
 		if (ret == -EAGAIN) {
 			left = wait_for_completion_timeout(&npu->response, left);
@@ -381,8 +422,17 @@ static int net_exchange(struct npu *npu, u32 *cmd, u32 expected)
 			return -EPROTO;
 		if (READ_ONCE(npu->fault) || !guards_ok(net))
 			return -EIO;
-		if (r[2])
+		/* Preserve a clean execute refusal for exactly one UNLOAD. */
+		if (cmd[1] == 2 || (cmd[1] == 9 && r[2])) {
+			ret = net_logging(npu, 0);
+			if (ret)
+				net->log_error = ret;
+		}
+		if (r[2]) {
+			if (cmd[1] == 10 && r[5] == net->handle)
+				net->phase = EXECUTED;
 			return -EREMOTEIO;
+		}
 		if (cmd[1] == 9) {
 			if (r[5] >> 16 != 1)
 				return -EPROTO;
@@ -406,7 +456,7 @@ static int net_command(struct npu *npu, u32 *cmd, size_t count)
 	if (count < 20 || cmd[0] != count || cmd[2] != npu->off_tx || cmd[3])
 		return -EINVAL;
 	if (cmd[1] == 9 && net->phase == FILL && count == 756 &&
-	    cmd[4] == 1 && cmd[5] == 31024 && cmd[6] == net->addr[1] &&
+	    cmd[4] == 1 && cmd[5] == 0x7aa0 && cmd[6] == net->addr[1] &&
 	    cmd[7] == 38 && cmd[8] == 30) {
 		for (i = 0; i < ARRAY_SIZE(layout); i++)
 			if (!net->buf[i].filled)
@@ -478,6 +528,20 @@ static ssize_t reply_read(struct file *file, char __user *dst, size_t count, lof
 	return simple_read_from_buffer(dst, count, pos, net->reply, net->reply[0]);
 }
 
+static ssize_t log_read(struct file *file, char __user *dst, size_t count, loff_t *pos)
+{
+	struct npu *npu = file->private_data;
+	struct npu_net *net = npu->net;
+
+	guard(mutex)(&net->lock);
+	if (!*pos) {
+		net_drain(npu);
+		if (net->log_error || readl(&npu->hfi->queue[Q_LOG].drops))
+			dev_err(npu->dev, "NPU fault: incomplete firmware log\n");
+	}
+	return simple_read_from_buffer(dst, count, pos, net->log, net->log_bytes);
+}
+
 static ssize_t map_read(struct file *file, char __user *dst, size_t count, loff_t *pos)
 {
 	struct npu_net *net = file->private_data;
@@ -488,6 +552,7 @@ static ssize_t map_read(struct file *file, char __user *dst, size_t count, loff_
 static const struct debugfs_short_fops buffer_ops = { .read = trial_read, .write = trial_write };
 static const struct debugfs_short_fops cmd_ops = { .write = command_write };
 static const struct debugfs_short_fops reply_ops = { .read = reply_read };
+static const struct debugfs_short_fops log_ops = { .read = log_read };
 static const struct debugfs_short_fops map_ops = { .read = map_read };
 
 static int net_start(struct npu *npu)
@@ -520,11 +585,15 @@ static int net_start(struct npu *npu)
 			return -ERANGE;
 		net->addr[i] = b->dma + PAGE_SIZE;
 	}
+	i = net_logging(npu, U32_MAX);
+	if (i)
+		return i;
 	net->dir = debugfs_create_dir("a52q-npu-net", NULL);
 	if (IS_ERR(net->dir))
 		return PTR_ERR(net->dir);
 	for (i = 0; i < ARRAY_SIZE(layout); i++)
 		debugfs_create_file(layout[i].name, 0600, net->dir, &net->buf[i], &buffer_ops);
+	debugfs_create_file("fwlog", 0400, net->dir, npu, &log_ops);
 	debugfs_create_file("addresses", 0400, net->dir, net, &map_ops);
 	debugfs_create_file("reply", 0400, net->dir, net, &reply_ops);
 	debugfs_create_file("command", 0200, net->dir, npu, &cmd_ops);
