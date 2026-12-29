@@ -38,6 +38,35 @@ static const struct pll_vco fabia_vco[] = {
 	{ 125000000, 1000000000, 1 },
 };
 
+/* The Fabia operations with a prepare that survives a lost configuration. */
+static struct clk_ops npu_pll_ops;
+
+static int npu_pll_prepare(struct clk_hw *hw)
+{
+	struct clk_alpha_pll *pll = container_of(to_clk_regmap(hw), struct clk_alpha_pll, clkr);
+	struct regmap *regmap = pll->clkr.regmap;
+	u32 l, config;
+	int ret;
+
+	ret = regmap_read(regmap, pll->offset + pll->regs[PLL_OFF_L_VAL], &l);
+	if (!ret)
+		ret = regmap_read(regmap, pll->offset + pll->regs[PLL_OFF_CONFIG_CTL], &config);
+	if (ret)
+		return ret;
+
+	if (!l || config != pll->config->config_ctl_val) {
+		pr_info("%s: configuration lost, L %#x config %#x, writing it again\n",
+			clk_hw_get_name(hw), l, config);
+		clk_fabia_pll_configure(pll, regmap, pll->config);
+		ret = npu_pll_ops.set_rate(hw, clk_hw_get_rate(hw),
+					   clk_hw_get_rate(clk_hw_get_parent(hw)));
+		if (ret)
+			return ret;
+	}
+
+	return clk_alpha_pll_fabia_ops.prepare(hw);
+}
+
 static const struct clk_div_table even_div_table[] = {
 	{ 0, 1 },
 	{ }
@@ -62,7 +91,7 @@ static struct clk_alpha_pll npu_cc_pll0 = {
 		.name = "npu_cc_pll0",
 		.parent_data = &(const struct clk_parent_data){ .fw_name = "xo" },
 		.num_parents = 1,
-		.ops = &clk_alpha_pll_fabia_ops,
+		.ops = &npu_pll_ops,
 	},
 };
 
@@ -102,7 +131,7 @@ static struct clk_alpha_pll npu_cc_pll1 = {
 		.name = "npu_cc_pll1",
 		.parent_data = &(const struct clk_parent_data){ .fw_name = "xo" },
 		.num_parents = 1,
-		.ops = &clk_alpha_pll_fabia_ops,
+		.ops = &npu_pll_ops,
 	},
 };
 
@@ -142,7 +171,7 @@ static struct clk_alpha_pll npu_q6ss_pll = {
 		.name = "npu_q6ss_pll",
 		.parent_data = &(const struct clk_parent_data){ .fw_name = "xo" },
 		.num_parents = 1,
-		.ops = &clk_alpha_pll_fabia_ops,
+		.ops = &npu_pll_ops,
 	},
 };
 
@@ -665,7 +694,20 @@ static struct platform_driver npu_cc_sm7125_driver = {
 		.of_match_table = npu_cc_sm7125_match_table,
 	},
 };
-module_platform_driver(npu_cc_sm7125_driver);
+
+static int __init npu_cc_sm7125_init(void)
+{
+	npu_pll_ops = clk_alpha_pll_fabia_ops;
+	npu_pll_ops.prepare = npu_pll_prepare;
+	return platform_driver_register(&npu_cc_sm7125_driver);
+}
+module_init(npu_cc_sm7125_init);
+
+static void __exit npu_cc_sm7125_exit(void)
+{
+	platform_driver_unregister(&npu_cc_sm7125_driver);
+}
+module_exit(npu_cc_sm7125_exit);
 
 MODULE_DESCRIPTION("Qualcomm SM7125 NPU clock controllers");
 MODULE_LICENSE("GPL");
