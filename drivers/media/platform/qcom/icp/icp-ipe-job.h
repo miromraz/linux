@@ -64,7 +64,8 @@ void icp_ipe_work_release(struct icp_ipe_work *work);
  * ponytail: LRU over a fixed array; buffers freed while streaming stay pinned
  * until eviction or stream stop (a vb2 buf_cleanup hook would release them).
  */
-#define ICP_IPE_IMPORT_CACHE_SIZE	16
+/* A recording cycles 6 input, 4 downscaled and 12 output buffers: one too few evicts them all */
+#define ICP_IPE_IMPORT_CACHE_SIZE	32
 struct icp_ipe_import_cache {
 	struct icp_ipe_job_import entry[ICP_IPE_IMPORT_CACHE_SIZE];
 	u64 clock;
