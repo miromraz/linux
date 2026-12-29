@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0
 /* PIX ring slots and per-stream DS outputs; included by camss-vfe-17x.c */
 #include <kunit/test.h>
-#include <media/v4l2-ctrls.h>
 
 static void pix_direct_slots(struct kunit *test)
 {
@@ -884,62 +883,6 @@ static void pix_companion(struct kunit *test)
 	vfe170_cpu_latency_us = latency;
 }
 
-static void pix_link(struct media_link *link, struct media_entity *source,
-		     struct media_pad *sink)
-{
-	source->pads[0].entity = source;
-	link->source = &source->pads[0];
-	link->sink = sink;
-	link->flags = MEDIA_LNK_FL_ENABLED;
-	list_add_tail(&link->list, &sink->entity->links);
-}
-
-/*
- * The PIX line's clock demand comes from the sensor, which it has to find
- * although the parameters node is a second source linked to the line. Without
- * it a linked RDI line alone set the clock, 240 MHz where PIX needs 511.
- */
-static void pix_finds_sensor(struct kunit *test)
-{
-	struct pix_graph {
-		struct v4l2_subdev sensor, csid, pix;
-		struct media_entity params;
-		struct media_pad pads[3], pix_pads[MSM_VFE_PADS_NUM];
-		struct media_link link[3];
-		struct v4l2_ctrl_handler ctrls;
-	} *g = kunit_kzalloc(test, sizeof(*g), GFP_KERNEL);
-	u64 rate = 0;
-
-	KUNIT_ASSERT_NOT_NULL(test, g);
-	INIT_LIST_HEAD(&g->sensor.entity.links);
-	INIT_LIST_HEAD(&g->csid.entity.links);
-	INIT_LIST_HEAD(&g->pix.entity.links);
-	g->sensor.entity.obj_type = MEDIA_ENTITY_TYPE_V4L2_SUBDEV;
-	g->sensor.entity.function = MEDIA_ENT_F_CAM_SENSOR;
-	g->csid.entity.obj_type = MEDIA_ENTITY_TYPE_V4L2_SUBDEV;
-	g->pix.entity.obj_type = MEDIA_ENTITY_TYPE_V4L2_SUBDEV;
-	g->params.obj_type = MEDIA_ENTITY_TYPE_VIDEO_DEVICE;
-	g->sensor.entity.pads = &g->pads[0];
-	g->csid.entity.pads = &g->pads[1];
-	g->params.pads = &g->pads[2];
-	g->pix.entity.pads = g->pix_pads;
-	g->pix_pads[MSM_VFE_PAD_SINK].entity = &g->pix.entity;
-	g->pix_pads[MSM_VFE_PAD_PARAMS].entity = &g->pix.entity;
-	g->sensor.ctrl_handler = &g->ctrls;
-	v4l2_ctrl_handler_init(&g->ctrls, 1);
-	v4l2_ctrl_new_std(&g->ctrls, NULL, V4L2_CID_PIXEL_RATE, 1, 1440000000, 1, 1440000000);
-
-	/* the parameters node links first, as registered */
-	pix_link(&g->link[0], &g->params, &g->pix_pads[MSM_VFE_PAD_PARAMS]);
-	pix_link(&g->link[1], &g->csid.entity, &g->pix_pads[MSM_VFE_PAD_SINK]);
-	KUNIT_EXPECT_NE(test, camss_get_pixel_clock(&g->pix.entity, &rate), 0);
-	pix_link(&g->link[2], &g->sensor.entity, &g->csid.entity.pads[0]);
-	KUNIT_EXPECT_EQ(test, camss_get_pixel_clock(&g->pix.entity, &rate), 0);
-	KUNIT_EXPECT_EQ(test, rate, 1440000000);
-
-	v4l2_ctrl_handler_free(&g->ctrls);
-}
-
 static struct kunit_case pix_direct_cases[] = {
 	KUNIT_CASE(pix_direct_slots),
 	KUNIT_CASE(pix_ds_per_stream),
@@ -952,7 +895,6 @@ static struct kunit_case pix_direct_cases[] = {
 	KUNIT_CASE(pix_zoom_cameras),
 	KUNIT_CASE(pix_late_irq),
 	KUNIT_CASE(pix_companion),
-	KUNIT_CASE(pix_finds_sensor),
 	{}
 };
 
