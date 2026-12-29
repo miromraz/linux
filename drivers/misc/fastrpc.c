@@ -1496,6 +1496,12 @@ static void fastrpc_restart_cdsp(struct work_struct *work)
 
 	dev_err(&rproc->dev, "%s does not answer, restarting it\n", rproc->name);
 	err = rproc_shutdown(rproc);
+	/*
+	 * A hung DSP often answers the shutdown request with a fatal error.
+	 * Let the crash handler see that the DSP is off, or it would take the
+	 * freshly booted one for the crashed one and restart it again.
+	 */
+	flush_work(&rproc->crash_handler);
 	if (!err)
 		err = rproc_boot(rproc);
 	if (err)
