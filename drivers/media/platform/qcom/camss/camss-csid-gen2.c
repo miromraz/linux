@@ -509,12 +509,15 @@ static void csid_configure_stream(struct csid_device *csid, u8 enable)
 	for (i = 0; i < MSM_CSID_MAX_SRC_STREAMS; i++)
 		if (csid->phy.en_vc & BIT(i)) {
 			/*
-			 * Stop: only request the halt. Clearing RDI_CFG0_ENABLE
-			 * here would cut the frame in flight.
+			 * A companion still armed when PIX stops will get no
+			 * later stop callback. Drain it before clearing ENABLE.
+			 * Standalone ports only request the halt here.
 			 */
 			if (!enable && camss_csid_halt_first) {
 				if (csid_port_is_ipp(csid, i))
 					__csid_ctrl_ipp(csid, 0);
+				else if (csid->companions & BIT(i))
+					csid_companion_stream(csid, i, false);
 				else
 					__csid_ctrl_rdi(csid, 0, i);
 				continue;

@@ -20,6 +20,7 @@ static void csid_companion(struct kunit *test)
 	struct camss_subdev_resources *res = kunit_kzalloc(test, sizeof(*res), GFP_KERNEL);
 	struct camss_resources *soc = kunit_kzalloc(test, sizeof(*soc), GFP_KERNEL);
 	struct camss *camss = kunit_kzalloc(test, sizeof(*camss), GFP_KERNEL);
+	bool halt_first = camss_csid_halt_first;
 	bool pix = camss_titan170_pix;
 	unsigned int i;
 
@@ -79,6 +80,17 @@ static void csid_companion(struct kunit *test)
 	csid->companions = BIT(1);
 	csid_configure_stream(csid, 1);
 	KUNIT_EXPECT_TRUE(test, readl(csid->base + CSID_RDI_CFG0(1)) & BIT(RDI_CFG0_ENABLE));
+
+	/* PIX stops first, with the companion node still streaming. */
+	camss_csid_halt_first = true;
+	writel(RDI_STATUS_HALTED, csid->base + CSID_RDI_STATUS(1));
+	csid_configure_stream(csid, 0);
+	KUNIT_EXPECT_FALSE(test, readl(csid->base + CSID_RDI_CFG0(1)) & BIT(RDI_CFG0_ENABLE));
+	KUNIT_EXPECT_EQ(test, readl(csid->base + CSID_RDI_CTRL(1)),
+			HALT_CMD_HALT_AT_FRAME_BOUNDARY);
+	csid_configure_stream(csid, 1);
+	KUNIT_EXPECT_TRUE(test, readl(csid->base + CSID_RDI_CFG0(1)) & BIT(RDI_CFG0_ENABLE));
+	camss_csid_halt_first = halt_first;
 	camss_titan170_pix = pix;
 }
 
