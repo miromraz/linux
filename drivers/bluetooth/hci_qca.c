@@ -2143,7 +2143,9 @@ static int qca_setup(struct hci_uart *hu)
 	if (ret < 0)
 		return ret;
 
+	dev_info(qcadev->slim, "WCN vote begin\n");
 	ret = qca_setup_uart(hu);
+	dev_info(qcadev->slim, "WCN vote end rc=%d\n", ret);
 	pm_runtime_put_autosuspend(qcadev->slim);
 	return ret;
 }

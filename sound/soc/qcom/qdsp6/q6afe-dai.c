@@ -445,7 +445,7 @@ static int q6afe_dai_prepare(struct snd_pcm_substream *substream,
 		return rc;
 	}
 	if (dai->id == SLIMBUS_7_RX || dai->id == SLIMBUS_7_TX)
-		dev_dbg(dai->dev, "AFE %s started at %u Hz\n", dai->driver->name,
+		dev_info(dai->dev, "AFE %s started at %u Hz\n", dai->driver->name,
 			 dai_data->port_config[dai->id].slim.sample_rate);
 	dai_data->is_port_started[dai->id] = true;
 
