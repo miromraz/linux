@@ -1263,3 +1263,17 @@
 &wifi {
 	qcom,calibration-variant = "samsung_a52q";
 };
+
+&slim {
+	status = "okay";
+
+	slim@1 {
+		reg = <1>;
+		#address-cells = <2>;
+		#size-cells = <0>;
+	};
+};
+
+&slimbam {
+	status = "okay";
+};
