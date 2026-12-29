@@ -118,10 +118,19 @@ static const struct hfi_core_ops venus_core_ops = {
 
 #define RPM_WAIT_FOR_IDLE_MAX_ATTEMPTS 10
 
-/* A codec whose driver is not bound has no device */
+/*
+ * The core is the parent of the codec devices and has power as long as one of
+ * them is active, so do not wait until the autosuspend delay of an unused one
+ * is over. A codec whose driver is not bound has no device.
+ */
 static bool venus_codec_active(struct device *dev)
 {
-	return dev && pm_runtime_active(dev);
+	if (!dev)
+		return false;
+
+	pm_runtime_suspend(dev);
+
+	return pm_runtime_active(dev);
 }
 
 static void venus_sys_error_handler(struct work_struct *work)
