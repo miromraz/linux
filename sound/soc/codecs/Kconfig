@@ -2471,6 +2471,7 @@ config SND_SOC_WCN3988
 	  Enable mono Bluetooth speech over the SLIMbus connection between
 	  the Qualcomm audio DSP and WCN3988. This supports 8 and 16 kHz
 	  PCM streams for narrowband and wideband headset calls.
+	  Select this for the Samsung Galaxy A52 4G with the WCN3988.
 
 config SND_SOC_WCD9335
 	tristate "WCD9335 Codec"
