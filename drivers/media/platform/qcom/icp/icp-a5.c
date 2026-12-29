@@ -1267,7 +1267,8 @@ static int icp_session_process(struct icp_ipe_session *session, struct dma_buf *
 	struct icp_hfi_frame_result result;
 	struct icp_a5 *icp;
 	__le32 packet[10], address;
-	u64 cookie;
+	u64 cookie, before, locked, ran = 0, ack = 0;
+	unsigned long old_rate;
 	bool completed = false;
 	int ret, bytes;
 
@@ -1277,8 +1278,11 @@ static int icp_session_process(struct icp_ipe_session *session, struct dma_buf *
 	if (!session)
 		return -EINVAL;
 	icp = session->icp;
+	before = ktime_get_ns();
 	device_lock(icp->dev);
 	mutex_lock(&icp->session_lock);
+	locked = ktime_get_ns();
+	old_rate = icp->ipe_rate;
 	ret = atomic_read(&icp->fault);
 	if (icp->removing || session->dead)
 		ret = -ENODEV;
@@ -1347,10 +1351,12 @@ static int icp_session_process(struct icp_ipe_session *session, struct dma_buf *
 		ret = bytes;
 		goto unlock;
 	}
+	ran = ktime_get_ns();
 	dma_wmb();
 	ret = icp_transaction_reply(icp, packet, bytes, ICP_HFI_MSG_IPEBPS_ASYNC_INDIRECT_ACK,
 				     ICP_HFI_OP_IPE_FRAME_PROCESS, session->cookie, cookie,
 				     NULL, &result, &session->frame_submitted);
+	ack = ktime_get_ns();
 	if (!ret)
 		ret = icp_ipe_job_result_validate(session->job, &result);
 	if (ret && session->frame_submitted) {
@@ -1373,6 +1379,12 @@ static int icp_session_process(struct icp_ipe_session *session, struct dma_buf *
 unlock:
 	/* On success the session and its job are gone from the hardware. */
 	icp_recover(icp);
+	/* Private trial telemetry. Use the same sequence as the CAPTURE DQBUF. */
+	if (session->format.video && session->format.width == 1920)
+		dev_info(icp->dev,
+			 "FHD job %u lock_ns %llu fw_ns %llu provider_ns %llu rate %lu prior %lu rc %d\n",
+			 request_id, locked - before, ack - ran, ktime_get_ns() - locked,
+			 icp->ipe_rate, old_rate, ret);
 	status->frame_completed = completed;
 	status->dma_retained = !!session->job;
 	status->dma_uncertain = session->frame_submitted;
