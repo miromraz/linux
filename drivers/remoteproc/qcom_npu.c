@@ -648,8 +648,6 @@ static int npu_probe(struct platform_device *pdev)
 
 	if (!qcom_pas_is_available())
 		return -EPROBE_DEFER;
-	if (!qcom_pas_supported(NPU_PAS_ID))
-		return dev_err_probe(dev, -ENODEV, "PAS 23 unsupported\n");
 
 	ret = device_property_read_string(dev, "firmware-name", &firmware);
 	if (ret)
