@@ -3,6 +3,7 @@
 // Copyright (c) 2018, Linaro Limited
 
 #include <linux/bitfield.h>
+#include <linux/component.h>
 #include <linux/irq.h>
 #include <linux/kernel.h>
 #include <linux/init.h>
@@ -169,6 +170,8 @@ struct qcom_slim_ngd_ctrl {
 	spinlock_t tx_buf_lock;
 	struct mutex tx_lock;
 	struct mutex ssr_lock;
+	bool component_added;
+	bool registered;
 	struct notifier_block nb;
 	void *notifier;
 	struct pdr_handle *pdr;
@@ -1407,7 +1410,7 @@ capability_retry:
 			dev_err(ctrl->dev, "unexpected state:%d\n",
 						ctrl->state);
 
-		if (ctrl->state == QCOM_SLIM_NGD_CTRL_DOWN)
+		if (ctrl->registered && ctrl->state == QCOM_SLIM_NGD_CTRL_DOWN)
 			qcom_slim_ngd_notify_slaves(ctrl);
 
 	} else if (ret == -EIO) {
@@ -1452,10 +1455,28 @@ static int qcom_slim_ngd_runtime_resume(struct device *dev)
 	return ret;
 }
 
+/* Some dual-interface radios sample SLIMbus at UART power-up. */
+static int ngd_bind(struct device *dev, struct device *master, void *data)
+{
+	struct device **supplier = data;
+
+	*supplier = dev;
+	return 0;
+}
+
+static const struct component_ops ngd_ops = {
+	.bind = ngd_bind,
+};
+
 static int qcom_slim_ngd_enable(struct qcom_slim_ngd_ctrl *ctrl, bool enable)
 {
 	if (enable) {
-		int ret = qcom_slim_qmi_init(ctrl, false);
+		struct device_node *radio __free(device_node) = NULL;
+		int ret;
+
+		if (ctrl->registered)
+			return 0;
+		ret = qcom_slim_qmi_init(ctrl, false);
 
 		if (ret) {
 			dev_err(ctrl->dev, "qmi init fail, ret:%d, state:%d\n",
@@ -1474,19 +1495,29 @@ static int qcom_slim_ngd_enable(struct qcom_slim_ngd_ctrl *ctrl, bool enable)
 			return ret;
 		}
 
-		pm_runtime_mark_last_busy(ctrl->ctrl.dev);
-		pm_runtime_put(ctrl->ctrl.dev);
-
 		ret = slim_register_controller(&ctrl->ctrl);
 		if (ret) {
-			dev_err(ctrl->dev, "error adding slim controller\n");
+			qcom_slim_qmi_exit(ctrl);
 			return ret;
 		}
-
-		dev_info(ctrl->dev, "SLIM controller Registered\n");
-	} else {
+		ctrl->registered = true;
+		radio = of_get_compatible_child(ctrl->ctrl.dev->of_node, "slim217,220");
+		if (radio) {
+			ret = component_add(ctrl->ctrl.dev, &ngd_ops);
+			if (ret)
+				dev_err(ctrl->dev, "Cannot register SLIMbus supplier: %d\n", ret);
+			else
+				ctrl->component_added = true;
+		}
+		pm_runtime_put_autosuspend(ctrl->ctrl.dev);
+	} else if (ctrl->registered) {
+		if (ctrl->component_added) {
+			component_del(ctrl->ctrl.dev, &ngd_ops);
+			ctrl->component_added = false;
+		}
 		qcom_slim_qmi_exit(ctrl);
 		slim_unregister_controller(&ctrl->ctrl);
+		ctrl->registered = false;
 	}
 
 	return 0;
@@ -1819,6 +1850,7 @@ static void qcom_slim_ngd_ctrl_remove(struct platform_device *pdev)
 	pdr_handle_release(ctrl->pdr);
 	qcom_unregister_ssr_notifier(ctrl->notifier, &ctrl->nb);
 
+	cancel_work_sync(&ctrl->ngd_up_work);
 	qcom_slim_ngd_unregister(ctrl);
 
 	destroy_workqueue(ctrl->mwq);
@@ -1853,15 +1885,16 @@ static int __maybe_unused qcom_slim_ngd_runtime_suspend(struct device *dev)
 	struct qcom_slim_ngd_ctrl *ctrl = dev_get_drvdata(dev);
 	int ret = 0;
 
-	qcom_slim_ngd_exit_dma(ctrl);
 	if (!ctrl->qmi.handle)
 		return 0;
 
 	ret = qcom_slim_qmi_power_request(ctrl, false);
 	if (ret && ret != -EBUSY)
 		dev_info(ctrl->dev, "slim resource not idle:%d\n", ret);
-	if (!ret || ret == -ETIMEDOUT)
+	if (!ret) {
+		qcom_slim_ngd_exit_dma(ctrl);
 		ctrl->state = QCOM_SLIM_NGD_CTRL_ASLEEP;
+	}
 
 	return ret;
 }
