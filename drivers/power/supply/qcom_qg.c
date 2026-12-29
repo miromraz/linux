@@ -19,6 +19,8 @@
 #include <linux/regmap.h>
 #include <linux/workqueue.h>
 
+#include <linux/unaligned.h>
+
 /* BATT offsets */
 #define QG_PERPH_SUBTYPE_REG		0x05
 #define  QG_SUBTYPE_10A			0x04
@@ -28,6 +30,8 @@
 #define QG_S7_PON_OCV_I_DATA0_REG	0x72 /* 2-byte 0x72-0x73 */
 #define QG_S2_NORMAL_AVG_V_DATA0_REG	0x80 /* 2-byte 0x80-0x81 */
 #define QG_S2_NORMAL_AVG_I_DATA0_REG	0x82 /* 2-byte 0x82-0x83 */
+#define QG_V_ACCUM_DATA0_RT_REG		0x88 /* 3 bytes voltage, 3 current, 1 count */
+#define  QG_ACCUM_COUNT_MIN		10
 #define QG_V_FIFO0_DATA0_REG		0x90 /* 8 times 2 bytes */
 #define QG_I_FIFO0_DATA0_REG		0xa0 /* 8 times 2 bytes */
 #define  QG_FIFO_LENGTH			8
@@ -41,7 +45,8 @@
 #define QG_I_LSB_10A_NA			305176
 
 /* The S2 averages cover 256 samples, 300 ms apart */
-#define QG_S2_WINDOW_MS			(256 * 300)
+#define QG_SAMPLE_MS			300
+#define QG_S2_WINDOW_MS			(256 * QG_SAMPLE_MS)
 #define QG_UPDATE_MS			30000
 
 /*
@@ -195,6 +200,42 @@ static int qcom_qg_get_average(struct qcom_qg_chip *chip, u8 v_reg, u8 i_reg,
 }
 
 /*
+ * The average that is still being taken: the sums of its samples so far. They
+ * change with every sample, so read them until two readings agree.
+ */
+static int qcom_qg_get_running(struct qcom_qg_chip *chip, int *voltage,
+			       int *current_ua, unsigned int *ms)
+{
+	u8 sum[7], last[7] = {};
+	int ret, i, count;
+
+	for (i = 0; i < 4; i++) {
+		ret = regmap_bulk_read(chip->regmap,
+				       chip->base + QG_V_ACCUM_DATA0_RT_REG,
+				       sum, sizeof(sum));
+		if (ret)
+			return ret;
+
+		count = sum[6];
+		if (count < QG_ACCUM_COUNT_MIN)
+			return -ENODATA;
+
+		if (!memcmp(sum, last, sizeof(sum)))
+			break;
+		memcpy(last, sum, sizeof(sum));
+	}
+	if (i == 4)
+		return -ENODATA;
+
+	*voltage = div_u64((u64)get_unaligned_le24(sum) * 194637, count * 1000);
+	*current_ua = -div_s64((s64)sign_extend32(get_unaligned_le24(sum + 3), 23) *
+			       chip->current_lsb_na, count * 1000);
+	*ms = count * QG_SAMPLE_MS;
+
+	return 0;
+}
+
+/*
  * A voltage without the drop over the internal resistance. lag_ua is the
  * current that the slow part of the resistance has followed so far.
  */
@@ -230,14 +271,22 @@ static void qcom_qg_correct_charge(struct qcom_qg_chip *chip, int ocv, int temp,
 }
 
 /*
- * The averages start again with every reboot. Until the first one is there
- * only two values exist: what the PMIC measured when it started, and the last
- * average before, which can be old or of a heavy load. A voltage that is too
- * low would make user space switch the phone off, so take the higher one.
+ * The averages start again with every reboot, and the first one takes 77 s.
+ * Until then there are the voltage that the PMIC measured when it started, the
+ * last average from before and the one that is still being taken.
+ *
+ * The first comes without a current, its register always reads 0. A load
+ * lowers it and a charger raises it, by an unknown amount. The last average
+ * has a current and tells more, unless the battery was charged while the
+ * phone was off. Then it is too low, so after a load take the higher one.
+ *
+ * Neither may contradict what flows now, for any resistance between half and
+ * one and a half of the expected one.
  */
 static int qcom_qg_start_charge(struct qcom_qg_chip *chip, int temp)
 {
-	int i, voltage, ocv, current_ua, best_ua = 0, best = 0;
+	int i, voltage, current_ua, ocv, half, start = 0;
+	unsigned int ms;
 
 	for (i = 0; i < QG_FIFO_LENGTH; i++)
 		if (!qcom_qg_get_average(chip, QG_V_FIFO0_DATA0_REG + 2 * i,
@@ -252,30 +301,35 @@ static int qcom_qg_start_charge(struct qcom_qg_chip *chip, int temp)
 	if (chip->ocv_ms)
 		return 0;
 
-	if (!qcom_qg_get_average(chip, QG_S7_PON_OCV_V_DATA0_REG,
-				 QG_S7_PON_OCV_I_DATA0_REG,
-				 &voltage, &current_ua)) {
-		best = qcom_qg_get_ocv(chip, voltage, current_ua, current_ua);
-		best_ua = current_ua;
-	}
+	if (!qcom_qg_get_voltage(chip, QG_S7_PON_OCV_V_DATA0_REG, &voltage))
+		start = voltage;
 
 	if (!qcom_qg_get_average(chip, QG_S2_NORMAL_AVG_V_DATA0_REG,
 				 QG_S2_NORMAL_AVG_I_DATA0_REG,
 				 &voltage, &current_ua)) {
 		ocv = qcom_qg_get_ocv(chip, voltage, current_ua, current_ua);
-		if (ocv > best) {
-			best = ocv;
-			best_ua = current_ua;
+		if (!start || current_ua > 0 || (current_ua < 0 && ocv > start)) {
+			start = ocv;
+			chip->lag_ua = current_ua;
 		}
 	}
 
-	if (!best)
-		return -ENODATA;
+	if (!qcom_qg_get_running(chip, &voltage, &current_ua, &ms)) {
+		half = (voltage - qcom_qg_get_ocv(chip, voltage, current_ua,
+						  current_ua)) / 2;
+		if (start)
+			start = clamp(start, voltage - max(half, 3 * half),
+				      voltage - min(half, 3 * half));
 
-	chip->lag_ua = best_ua;
-	qcom_qg_correct_charge(chip, best, temp, best_ua, QG_S2_WINDOW_MS);
+		ocv = qcom_qg_get_ocv(chip, voltage, current_ua, chip->lag_ua +
+				      QG_LAG_IN_AVG(current_ua - chip->lag_ua));
+		qcom_qg_correct_charge(chip, ocv, temp, current_ua, ms);
+	}
 
-	return 0;
+	if (start)
+		qcom_qg_correct_charge(chip, start, temp, 0, QG_S2_WINDOW_MS);
+
+	return chip->ocv_ms ? 0 : -ENODATA;
 }
 
 /*
