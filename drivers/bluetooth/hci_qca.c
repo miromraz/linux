@@ -1435,6 +1435,8 @@ static int qca_send_power_pulse(struct hci_uart *hu, bool on)
 	}
 
 	serdev_device_wait_until_sent(hu->serdev, timeout);
+	if (qca_soc_type(hu) == QCA_WCN3988)
+		bt_dev_info(hu->hdev, "QCA pulse %s bytes=%d\n", on ? "on" : "off", ret);
 	hci_uart_set_flow_control(hu, false);
 
 	/* Give to controller time to boot/shutdown */
@@ -2385,6 +2387,8 @@ static int qca_regulator_enable(struct qca_serdev *qcadev)
 	BT_DBG("enabling %d regulators)", power->num_vregs);
 
 	ret = regulator_bulk_enable(power->num_vregs, power->vreg_bulk);
+	if (qcadev->btsoc_type == QCA_WCN3988)
+		dev_info(power->dev, "WCN votes on count=%d rc=%d\n", power->num_vregs, ret);
 	if (ret)
 		return ret;
 
@@ -2400,6 +2404,7 @@ static int qca_regulator_enable(struct qca_serdev *qcadev)
 static void qca_regulator_disable(struct qca_serdev *qcadev)
 {
 	struct qca_power *power;
+	int ret;
 
 	if (!qcadev)
 		return;
@@ -2410,7 +2415,9 @@ static void qca_regulator_disable(struct qca_serdev *qcadev)
 	if (!power->vregs_on)
 		return;
 
-	regulator_bulk_disable(power->num_vregs, power->vreg_bulk);
+	ret = regulator_bulk_disable(power->num_vregs, power->vreg_bulk);
+	if (qcadev->btsoc_type == QCA_WCN3988)
+		dev_info(power->dev, "WCN votes off count=%d rc=%d\n", power->num_vregs, ret);
 	power->vregs_on = false;
 
 	clk_disable_unprepare(qcadev->susclk);
