@@ -49,9 +49,6 @@ static int npu_is_rproc(struct device *dev, const void *data)
  */
 static void npu_tell_cdsp(struct device *npu)
 {
-	struct rpmsg_channel_info info = {
-		.name = "glink_ssr", .src = RPMSG_ADDR_ANY, .dst = RPMSG_ADDR_ANY,
-	};
 	struct device *cdsp, *rproc = NULL, *edge = NULL, *dev = NULL;
 	struct npu_glink_ssr *ssr;
 
@@ -61,7 +58,8 @@ static void npu_tell_cdsp(struct device *npu)
 	if (rproc)
 		edge = device_find_child(rproc, "8300000.remoteproc:glink-edge", device_match_name);
 	if (edge)
-		dev = rpmsg_find_device(edge, &info);
+		dev = device_find_child(edge, "8300000.remoteproc:glink-edge.glink_ssr.-1.-1",
+					device_match_name);
 	ssr = dev ? dev_get_drvdata(dev) : NULL;
 	if (ssr && ssr->dev == dev) {
 		ssr->nb.notifier_call(&ssr->nb, 0, "npu");
