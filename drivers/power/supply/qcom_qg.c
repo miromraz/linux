@@ -82,6 +82,7 @@ struct qcom_qg_chip {
 	int ocv_uv;
 	ktime_t updated;
 	bool valid;
+	bool low;
 	int capacity;
 };
 
@@ -263,6 +264,7 @@ static int qcom_qg_update_charge(struct qcom_qg_chip *chip)
 	int ret, voltage, ocv, current_ua, temp, empty, full;
 	ktime_t now = ktime_get_boottime();
 	unsigned int ms;
+	bool low;
 
 	lockdep_assert_held(&chip->charge_lock);
 
@@ -320,8 +322,20 @@ static int qcom_qg_update_charge(struct qcom_qg_chip *chip)
 
 		qcom_qg_correct_charge(chip, ocv, temp, current_ua, ms);
 
-		/* Whatever was counted, at its minimum voltage it is empty */
-		if (voltage <= info->voltage_min_design_uv)
+		/*
+		 * At the minimum voltage the system can lose its supply at any
+		 * moment, whatever was counted: report an empty battery for as
+		 * long as that lasts. But a heavy load alone lowers the voltage
+		 * that far, and the charge is still there when it ends. Forget
+		 * it only when the open circuit voltage is at the minimum too.
+		 */
+		low = voltage <= info->voltage_min_design_uv;
+		if (low != chip->low)
+			dev_info(chip->dev, "Voltage %s the minimum: %d uV at %d uA\n",
+				 low ? "down to" : "back above", voltage,
+				 current_ua);
+		chip->low = low;
+		if (ocv <= info->voltage_min_design_uv)
 			chip->charge_ppm = empty;
 	}
 
@@ -331,7 +345,8 @@ static int qcom_qg_update_charge(struct qcom_qg_chip *chip)
 	 * 0 is the minimum design voltage and 100 the voltage the charger
 	 * stops at.
 	 */
-	chip->capacity = clamp(div_s64((s64)(chip->charge_ppm - empty) * 100,
+	chip->capacity = chip->low ? 0 :
+			 clamp(div_s64((s64)(chip->charge_ppm - empty) * 100,
 				       full - empty), 0, 100);
 	chip->valid = true;
 
