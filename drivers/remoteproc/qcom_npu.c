@@ -7,7 +7,6 @@
 
 #include <linux/clk.h>
 #include <linux/completion.h>
-#include <linux/delay.h>
 #include <linux/firmware/qcom/qcom_pas.h>
 #include <linux/interconnect.h>
 #include <linux/interrupt.h>
@@ -57,9 +56,8 @@
 #define HFI_POWER_DONE		0x10007
 #define HFI_PROPERTY_DONE	0x10009
 #define HFI_NOTIFY		0x10010
-#define HFI_FW_VERSION		0x1004
 #define HFI_FW_GETCAPS		0x1005
-#define HFI_PARAMS		8	/* what stock asks for */
+#define HFI_PARAMS		8
 #define HFI_QUEUE_TYPE		0x01010000
 #define HFI_LOW_SVS		1
 #define HFI_PRE			1
@@ -93,7 +91,7 @@ struct hfi_table {
 struct hfi_reply {
 	u32 size, type, status, id, flags;
 	u32 property, count, network;
-	u32 params[8];
+	u32 params[HFI_PARAMS];
 };
 
 enum { IRQ_ERROR, IRQ_WDOG, IRQ_IPC, IRQ_GENERAL, NUM_IRQS };
@@ -118,28 +116,9 @@ struct npu {
 	bool fault;
 	bool running;
 	bool irqs_on;
-	u32 id, ipcs;
 };
 
-/*
- * Trial only. Name each step before it runs and leave time to store the
- * line. A start with stop_after=N refuses step N+1 and unwinds.
- */
-static uint stop_after;
-module_param(stop_after, uint, 0600);
-
-static int npu_step(struct npu *npu, unsigned int step, const char *what)
-{
-	if (stop_after && step > stop_after) {
-		dev_info(npu->dev, "step %u not run\n", step);
-		return -ECANCELED;
-	}
-	dev_info(npu->dev, "step %u %s\n", step, what);
-	msleep(300);
-	return 0;
-}
-
-static int npu_hfi_init(struct npu *npu)
+static void npu_hfi_init(struct npu *npu)
 {
 	struct hfi_table table = {
 		.version = 0x87654321,
@@ -150,7 +129,7 @@ static int npu_hfi_init(struct npu *npu)
 		.active = NUM_QUEUES,
 	};
 	u32 offset = sizeof(table);
-	int i, ret;
+	int i;
 
 	for (i = 0; i < NUM_QUEUES; i++) {
 		struct hfi_queue *q = &table.queue[i];
@@ -165,26 +144,16 @@ static int npu_hfi_init(struct npu *npu)
 		offset += q->size;
 	}
 
-	ret = npu_step(npu, 6, "auto ACK in the clock controller");
-	if (ret)
-		return ret;
 	regmap_write(npu->cc, CC_RSC_CTRL, 3);
-	ret = npu_step(npu, 7, "core registers");
-	if (ret)
-		return ret;
 	writel(0, npu->core + FW_STATUS);
 	writel(0, npu->core + HOST_ADDR);
 	writel(0, npu->core + FW_EVENT);
 	writel(HOST_CLK_GATE, npu->core + HOST_STATUS);
 	readl(npu->core + HOST_STATUS);
-	ret = npu_step(npu, 8, "HFI table in TCM");
-	if (ret)
-		return ret;
 	__iowrite32_copy(npu->hfi, &table, sizeof(table) / sizeof(u32));
 	writel(npu->hfi_addr, npu->core + HOST_ADDR);
 	writel(HOST_CLK_GATE | HOST_ADDR_READY, npu->core + HOST_STATUS);
 	readl(npu->core + HOST_STATUS);
-	return 0;
 }
 
 static int npu_ring(struct npu *npu)
@@ -248,7 +217,7 @@ static int npu_queue(struct npu *npu, int index, u32 *packet, bool send)
 
 static int npu_power_notify(struct npu *npu, bool on)
 {
-	u32 cmd[] = { sizeof(u32) * 6, HFI_POWER, ++npu->id, 0,
+	u32 cmd[] = { sizeof(u32) * 6, HFI_POWER, on ? 1 : 3, 0,
 		      on ? HFI_LOW_SVS : U32_MAX, on ? HFI_POST : HFI_PRE };
 	u32 val = readl(npu->core + FW_STATUS);
 	int ret;
@@ -268,136 +237,49 @@ static int npu_power_notify(struct npu *npu, bool on)
 	return READ_ONCE(npu->fault) || (val & FW_PWR_ERROR) ? -EIO : 0;
 }
 
-/* Trial only. Log words of a queue, from byte POS on, never past the queue. */
-static void npu_dump(struct npu *npu, void __iomem *data, u32 size, u32 pos, u32 len)
+static int npu_get_caps(struct npu *npu)
 {
-	u32 w[8], i, j;
-
-	for (i = 0; i < min(len, 256U); i += sizeof(w)) {
-		for (j = 0; j < 8; j++)
-			w[j] = i + 4 * j < len ? readl(data + ((pos + i + 4 * j) % size)) : 0;
-		dev_info(npu->dev, "word %2u: %08x %08x %08x %08x %08x %08x %08x %08x\n",
-			 i / 4, w[0], w[1], w[2], w[3], w[4], w[5], w[6], w[7]);
-	}
-}
-
-static void npu_queue_state(struct npu *npu, int index)
-{
-	struct hfi_queue __iomem *q = &npu->hfi->queue[index];
-
-	dev_info(npu->dev, "queue %d offset=%u type=%#x size=%u rx_req=%u tx_req=%u rd=%u wr=%u\n",
-		 index, readl(&q->offset), readl(&q->type), readl(&q->size),
-		 readl(&q->rx_req), readl(&q->tx_req), readl(&q->rd), readl(&q->wr));
-}
-
-/*
- * Trial only. Log one response before judging it and take it off the queue,
- * whatever it is. A length that makes no sense empties the queue.
- */
-static int npu_receive(struct npu *npu, struct hfi_reply *reply)
-{
-	struct hfi_queue __iomem *q = &npu->hfi->queue[Q_RESPONSE];
-	u32 size = queue_size[Q_RESPONSE], offset = sizeof(*npu->hfi);
-	u32 rd = readl(&q->rd), wr = readl(&q->wr);
-	u32 used = (wr - rd) & (size - 1);
-	void __iomem *data;
-	u32 len, i;
-
-	if (rd == wr)
-		return -EAGAIN;
-
-	for (i = 0; i < Q_RESPONSE; i++)
-		offset += queue_size[i];
-	data = (void __iomem *)npu->hfi + offset;
-
-	npu_queue_state(npu, Q_RESPONSE);
-	if (readl(&q->offset) != offset || readl(&q->size) != size ||
-	    readl(&q->type) != (HFI_QUEUE_TYPE | Q_RESPONSE) ||
-	    rd >= size || wr >= size || !IS_ALIGNED(rd | wr, 4)) {
-		dev_info(npu->dev, "response queue header not as written\n");
-		npu_dump(npu, data, size, 0, 256);
-		return -EPROTO;
-	}
-
-	len = readl(data + rd);
-	if (len < offsetof(struct hfi_reply, property) || len > used || !IS_ALIGNED(len, 4)) {
-		dev_info(npu->dev, "response length %u of %u makes no sense\n", len, used);
-		npu_dump(npu, data, size, rd, used);
-		writel(1, &q->rx_req);
-		writel(wr, &q->rd);
-		return -EBADMSG;
-	}
-
-	npu_dump(npu, data, size, rd, len);
-	memset(reply, 0, sizeof(*reply));
-	for (i = 0; i < min_t(u32, len, sizeof(*reply)); i += 4)
-		((u32 *)reply)[i / 4] = readl(data + ((rd + i) % size));
-
-	writel(len == used, &q->rx_req);
-	writel((rd + len) % size, &q->rd);
-	return readl(&q->tx_req) ? npu_ring(npu) : 0;
-}
-
-/* Trial only. One question; true if the reply is complete and without error. */
-static bool npu_ask(struct npu *npu, u32 property, u32 count, struct hfi_reply *reply)
-{
-	u32 cmd[7 + HFI_PARAMS] = { sizeof(u32) * (7 + count), HFI_GET_PROPERTY, ++npu->id, 0,
-				    property, count, 0 };
-	int ret, i, n;
-
-	/* What is left of an earlier answer must not hide the next one. */
-	for (n = 0; n < 32; n++) {
-		ret = npu_receive(npu, reply);
-		if (ret == -EAGAIN || ret == -EPROTO)
-			break;
-	}
-	ret = npu_queue(npu, Q_APPS, cmd, true);
-	dev_info(npu->dev, "asked id=%u property=%#x room=%u, sent %d\n", cmd[2], property, count, ret);
-	if (ret)
-		return false;
-
-	for (i = 0; i < 100 && !READ_ONCE(npu->fault); i++) {
-		wait_for_completion_timeout(&npu->response, msecs_to_jiffies(20));
-		for (n = 0; n < 32; n++) {
-			ret = npu_receive(npu, reply);
-			if (ret == -EPROTO)
-				return false;
-			if (ret == -EAGAIN)
-				break;
-			if (ret || reply->type != HFI_PROPERTY_DONE || reply->id != cmd[2])
-				continue;
-			dev_info(npu->dev, "answer id=%u status=%#x size=%u count=%u, IPC interrupts %u\n",
-				 reply->id, reply->status, reply->size, reply->count,
-				 READ_ONCE(npu->ipcs));
-			return !reply->status && reply->property == property && !reply->network &&
-			       reply->count && reply->count <= HFI_PARAMS && READ_ONCE(npu->ipcs) &&
-			       reply->size >= offsetof(struct hfi_reply, params) + 4 * reply->count;
-		}
-	}
-	dev_info(npu->dev, "no answer id=%u, IPC interrupts %u\n", cmd[2], READ_ONCE(npu->ipcs));
-	return false;
-}
-
-/*
- * Trial only. Ask like stock, with room for eight words, then for the
- * capabilities, then like the earlier trials. An answer that is not
- * understood is logged and does not end the start.
- */
-static int npu_version(struct npu *npu)
-{
+	/* The parameters are only room for the answer. */
+	u32 cmd[7 + HFI_PARAMS] = { sizeof(cmd), HFI_GET_PROPERTY, 2, 0,
+				    HFI_FW_GETCAPS, HFI_PARAMS, 0 };
+	unsigned long left = msecs_to_jiffies(HFI_TIMEOUT_MS);
 	struct hfi_reply reply;
-	int i;
+	int ret, budget = 32;
 
 	reinit_completion(&npu->response);
-	if (npu_ask(npu, HFI_FW_VERSION, HFI_PARAMS, &reply))
-		dev_info(npu->dev, "HFI version id=2 words=%u first=%#x\n",
-			 reply.count, reply.params[0]);
-	npu_ask(npu, HFI_FW_GETCAPS, HFI_PARAMS, &reply);
-	npu_ask(npu, HFI_FW_VERSION, 0, &reply);
-	for (i = 0; i < NUM_QUEUES; i++)
-		npu_queue_state(npu, i);
+	ret = npu_queue(npu, Q_APPS, cmd, true);
+	if (ret)
+		return ret;
 
-	return READ_ONCE(npu->fault) ? -EIO : 0;
+	while (budget-- > 0) {
+		left = wait_for_completion_timeout(&npu->response, left);
+		if (!left)
+			return -ETIMEDOUT;
+		if (READ_ONCE(npu->fault))
+			return -EIO;
+
+		do {
+			ret = npu_queue(npu, Q_RESPONSE, (u32 *)&reply, false);
+			if (ret == -EAGAIN)
+				break;
+			if (ret)
+				return ret;
+			if (reply.type == HFI_NOTIFY || reply.type == HFI_POWER_DONE)
+				continue;
+			if (reply.type != HFI_PROPERTY_DONE || reply.id != cmd[2] ||
+			    reply.status || reply.size < offsetof(struct hfi_reply, params) ||
+			    reply.property != HFI_FW_GETCAPS || reply.network ||
+			    !reply.count || reply.count > ARRAY_SIZE(reply.params) ||
+			    reply.size != offsetof(struct hfi_reply, params) + 4 * reply.count)
+				return -EPROTO;
+
+			dev_info(npu->dev, "HFI caps words=%u %#x %#x\n",
+				 reply.count, reply.params[0], reply.params[1]);
+			return 0;
+		} while (--budget > 0);
+	}
+
+	return -EPROTO;
 }
 
 static irqreturn_t npu_irq(int irq, void *data)
@@ -406,7 +288,6 @@ static irqreturn_t npu_irq(int irq, void *data)
 	u32 status;
 
 	if (irq == npu->irq[IRQ_IPC]) {
-		WRITE_ONCE(npu->ipcs, npu->ipcs + 1);
 		complete(&npu->response);
 	} else if (irq == npu->irq[IRQ_GENERAL]) {
 		regmap_read(npu->cc, CC_GENERAL_STATUS, &status);
@@ -475,29 +356,21 @@ static int npu_prepare(struct rproc *rproc)
 	if (npu->running)
 		return -EBUSY;
 
-	ret = npu_step(npu, 1, "bandwidth and CX TURBO, the level stock boots at");
-	if (ret)
-		return ret;
 	ret = npu_vote(npu, true);
 	if (ret)
 		goto unvote;
 
+	/* Boot at turbo, npu_start() drops to the level of the OPP. */
 	ret = dev_pm_genpd_set_performance_state(npu->cx, RPMH_REGULATOR_LEVEL_TURBO);
 	if (ret)
 		goto unvote;
 	ret = pm_runtime_resume_and_get(npu->cx);
 	if (ret < 0)
 		goto drop_level;
-	ret = npu_step(npu, 2, "core power domain");
-	if (ret)
-		goto put_cx;
 	ret = pm_runtime_resume_and_get(npu->gdsc);
 	if (ret < 0)
 		goto put_cx;
 
-	ret = npu_step(npu, 3, "CAL clock at XO, CRC bypass");
-	if (ret)
-		goto put_core;
 	/* Program CRC bypass for 16 XO cycles before selecting PLL0. */
 	ret = clk_set_rate(clks[CLK_CAL].clk, 19200000);
 	if (ret)
@@ -507,9 +380,6 @@ static int npu_prepare(struct rproc *rproc)
 		goto put_core;
 	clk_disable_unprepare(clks[CLK_CAL].clk);
 
-	ret = npu_step(npu, 4, "clock rates and PLLs");
-	if (ret)
-		goto put_core;
 	ret = clk_set_rate(clks[CLK_CORE].clk, npu->rates[0]);
 	if (!ret)
 		ret = clk_set_rate(clks[CLK_CAL].clk, npu->rates[1]);
@@ -518,9 +388,6 @@ static int npu_prepare(struct rproc *rproc)
 	if (ret)
 		goto put_core;
 
-	ret = npu_step(npu, 5, "all clocks on");
-	if (ret)
-		goto put_core;
 	ret = clk_bulk_prepare_enable(NUM_CLOCKS, clks);
 	if (ret)
 		goto put_core;
@@ -536,10 +403,8 @@ static int npu_prepare(struct rproc *rproc)
 	dev_info(npu->dev, "clocks on core=%lu cal=%lu dsp=%lu\n",
 		 npu->rates[0], npu->rates[1], npu->rates[2]);
 	WRITE_ONCE(npu->fault, false);
-	ret = npu_hfi_init(npu);
-	if (!ret)
-		return 0;
-	clk_bulk_disable_unprepare(NUM_CLOCKS, clks);
+	npu_hfi_init(npu);
+	return 0;
 
 put_core:
 	pm_runtime_put_sync(npu->gdsc);
@@ -561,8 +426,6 @@ static int npu_unprepare(struct rproc *rproc)
 	if (npu->running)
 		return -EBUSY;
 
-	dev_info(npu->dev, "power off next\n");
-	msleep(300);
 	clk_bulk_disable_unprepare(NUM_CLOCKS, npu->clocks);
 	ret = pm_runtime_put_sync(npu->gdsc);
 	err = pm_runtime_put_sync(npu->cx);
@@ -584,11 +447,7 @@ static int npu_unprepare(struct rproc *rproc)
 static int npu_load(struct rproc *rproc, const struct firmware *fw)
 {
 	struct npu *npu = rproc->priv;
-	int ret;
 
-	ret = npu_step(npu, 9, "PAS init_image, mem_setup, copy the segments");
-	if (ret)
-		return ret;
 	if (qcom_mdt_get_size(fw) != npu->pas->mem_size)
 		return -EINVAL;
 
@@ -619,16 +478,12 @@ static int npu_stop(struct rproc *rproc)
 	struct npu *npu = rproc->priv;
 	int ret, graceful = -EIO;
 
-	dev_info(npu->dev, "stop begins\n");
-	msleep(300);
 	if (npu->irqs_on) {
 		if (!READ_ONCE(npu->fault))
 			graceful = npu_quiesce(npu);
 		npu_irqs(npu, false);
 	}
 
-	dev_info(npu->dev, "PAS shutdown next\n");
-	msleep(300);
 	ret = qcom_pas_shutdown(NPU_PAS_ID);
 	if (ret) {
 		dev_err(npu->dev, "PAS shutdown failed %d, retaining power\n", ret);
@@ -644,35 +499,12 @@ static int npu_stop(struct rproc *rproc)
 	return 0;
 }
 
-/* Report every change of the firmware status, for 60 s at most. */
-static int npu_watch(struct npu *npu)
-{
-	u32 old = ~0, status, cpc = 0;
-	int i;
-
-	for (i = 0; i < 6000; i++) {
-		status = readl(npu->core + FW_STATUS);
-		if (status != old)
-			dev_info(npu->dev, "firmware status %#x after %d ms\n", status, i * 10);
-		if (status & FW_READY)
-			return 0;
-		old = status;
-		msleep(10);
-	}
-	regmap_read(npu->tcsr, TCSR_CPC_POWER, &cpc);
-	dev_err(npu->dev, "firmware not ready, status %#x host %#x event %#x CPC %#x\n",
-		status, readl(npu->core + HOST_STATUS), readl(npu->core + FW_EVENT), cpc);
-	return -ETIMEDOUT;
-}
-
 static int npu_start(struct rproc *rproc)
 {
 	struct npu *npu = rproc->priv;
+	u32 status;
 	int ret;
 
-	ret = npu_step(npu, 10, "PAS auth_and_reset");
-	if (ret)
-		return ret;
 	if (!try_module_get(THIS_MODULE))
 		return -ENODEV;
 
@@ -684,28 +516,18 @@ static int npu_start(struct rproc *rproc)
 	}
 
 	npu->running = true;
-	npu->id = 0;
-	npu->ipcs = 0;
-	dev_info(npu->dev, "auth_and_reset returned 0\n");
-	ret = npu_step(npu, 11, "wait for the firmware");
-	if (ret)
-		goto stop;
-	ret = npu_watch(npu);
+	ret = readl_poll_timeout(npu->core + FW_STATUS, status, status & FW_READY,
+				 1000, 60 * USEC_PER_SEC);
 	if (ret)
 		goto stop;
 
 	dev_info(npu->dev, "PAS 23 firmware ready\n");
-	ret = npu_step(npu, 12, "interrupts on");
-	if (ret)
-		goto stop;
 	npu_irqs(npu, true);
-	ret = npu_step(npu, 13, "power message");
+	ret = npu_power_notify(npu, true);
 	if (!ret)
-		ret = npu_power_notify(npu, true);
+		ret = npu_get_caps(npu);
 	if (!ret)
-		ret = npu_step(npu, 14, "version message");
-	if (!ret)
-		ret = npu_version(npu);
+		ret = dev_pm_genpd_set_performance_state(npu->cx, RPMH_REGULATOR_LEVEL_LOW_SVS);
 	if (!ret)
 		return 0;
 stop:
