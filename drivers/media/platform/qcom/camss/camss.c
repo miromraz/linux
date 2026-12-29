@@ -22,6 +22,8 @@
 #include <linux/slab.h>
 #include <linux/videodev2.h>
 
+#include <kunit/static_stub.h>
+
 #include <media/media-device.h>
 #include <media/v4l2-async.h>
 #include <media/v4l2-device.h>
@@ -5593,6 +5595,89 @@ static const struct media_device_ops camss_media_ops = {
 	.link_notify = v4l2_pipeline_link_notify,
 };
 
+static int camss_icc_set(struct camss *camss, bool on)
+{
+	const struct resources_icc *icc_res = camss->res->icc_res;
+	int i;
+	int ret;
+
+	KUNIT_STATIC_STUB_REDIRECT(camss_icc_set, camss, on);
+
+	for (i = 0; i < camss->res->icc_path_num; i++) {
+		ret = icc_set_bw(camss->icc_path[i],
+				 on ? icc_res[i].icc_bw_tbl.avg : 0,
+				 on ? icc_res[i].icc_bw_tbl.peak : 0);
+		if (ret)
+			return ret;
+	}
+
+	return 0;
+}
+
+/*
+ * TITAN_TOP is shared with the CCI, ICP and motion estimation drivers: any of
+ * them can be the first to switch it on or the last to let it go. The vendor's
+ * CPAS driver votes for the multimedia NoC before it switches the domain on and
+ * until it is off again, whoever the user is. Without the votes the writes of
+ * the VFE can get lost, also in later sessions. So the votes follow the domain.
+ */
+static int camss_genpd_notify(struct notifier_block *nb, unsigned long action,
+			      void *data)
+{
+	struct camss *camss = container_of(nb, struct camss, genpd_nb);
+	int ret;
+
+	switch (action) {
+	case GENPD_NOTIFY_PRE_ON:
+		ret = camss_icc_set(camss, true);
+		if (ret)
+			camss_icc_set(camss, false);
+		return notifier_from_errno(ret);
+	case GENPD_NOTIFY_OFF:
+		ret = camss_icc_set(camss, false);
+		if (ret)
+			dev_err(camss->dev,
+				"failed to remove interconnect votes: %d\n", ret);
+		break;
+	}
+
+	return NOTIFY_OK;
+}
+
+/* Tie the interconnect votes to the power domain of the whole block. */
+static int camss_genpd_votes_init(struct camss *camss)
+{
+	int ret;
+
+	/* Another user may have the domain on already. */
+	ret = camss_icc_set(camss, true);
+	if (ret)
+		goto err_icc;
+
+	camss->genpd_nb.notifier_call = camss_genpd_notify;
+	ret = dev_pm_genpd_add_notifier(camss->genpd, &camss->genpd_nb);
+	if (ret) {
+		camss->genpd_nb.notifier_call = NULL;
+		goto err_icc;
+	}
+
+	/* The votes end with the next power-off: make sure that one comes. */
+	ret = pm_runtime_resume_and_get(camss->genpd);
+	if (ret < 0)
+		goto err_notifier;
+	pm_runtime_put_sync(camss->genpd);
+
+	return 0;
+
+err_notifier:
+	dev_pm_genpd_remove_notifier(camss->genpd);
+	camss->genpd_nb.notifier_call = NULL;
+err_icc:
+	camss_icc_set(camss, false);
+
+	return ret;
+}
+
 static int camss_configure_pd(struct camss *camss)
 {
 	const struct camss_resources *res = camss->res;
@@ -5656,10 +5741,7 @@ static int camss_configure_pd(struct camss *camss)
 	if (!camss->genpd)
 		return -ENODEV;
 
-	/*
-	 * Ordering only: the runtime PM callbacks switch this domain
-	 * themselves, between the interconnect votes.
-	 */
+	/* Ordering only: the runtime PM callbacks switch this domain. */
 	camss->genpd_link = device_link_add(camss->dev, camss->genpd,
 					    DL_FLAG_STATELESS);
 	if (!camss->genpd_link) {
@@ -5667,8 +5749,14 @@ static int camss_configure_pd(struct camss *camss)
 		goto fail_pm;
 	}
 
+	ret = camss_genpd_votes_init(camss);
+	if (ret)
+		goto fail_link;
+
 	return 0;
 
+fail_link:
+	device_link_del(camss->genpd_link);
 fail_pm:
 	dev_pm_domain_detach(camss->genpd, true);
 
@@ -5713,6 +5801,9 @@ static void camss_genpd_cleanup(struct camss *camss)
 		return;
 
 	camss_genpd_subdevice_cleanup(camss);
+
+	if (camss->genpd_nb.notifier_call)
+		dev_pm_genpd_remove_notifier(camss->genpd);
 
 	if (camss->genpd_link)
 		device_link_del(camss->genpd_link);
@@ -6203,23 +6294,6 @@ module_param_named(titan170_pix_direct, camss_titan170_pix_direct, bool, 0444);
 MODULE_PARM_DESC(titan170_pix_direct,
 		 "PIX writes frames into the vb2 buffers (MMAP, DMA-BUF export and import) instead of CPU-copying them from driver frames");
 
-static int camss_icc_set(struct camss *camss, bool on)
-{
-	const struct resources_icc *icc_res = camss->res->icc_res;
-	int i;
-	int ret;
-
-	for (i = 0; i < camss->res->icc_path_num; i++) {
-		ret = icc_set_bw(camss->icc_path[i],
-				 on ? icc_res[i].icc_bw_tbl.avg : 0,
-				 on ? icc_res[i].icc_bw_tbl.peak : 0);
-		if (ret)
-			return ret;
-	}
-
-	return 0;
-}
-
 /*
  * The interconnect votes bracket the CAMSS power domains: they are placed
  * before a domain is switched on and removed after it is off, so the NoC
@@ -6238,8 +6312,11 @@ static int __maybe_unused camss_runtime_suspend(struct device *dev)
 		return ret;
 #endif
 
-	if (camss->genpd)
+	if (camss->genpd) {
+		/* camss_genpd_notify() removes the votes */
 		pm_runtime_put_sync(camss->genpd);
+		return 0;
+	}
 
 	ret = camss_icc_set(camss, false);
 	if (ret)
@@ -6253,34 +6330,37 @@ static int __maybe_unused camss_runtime_resume(struct device *dev)
 	struct camss *camss = dev_get_drvdata(dev);
 	int ret;
 
-	ret = camss_icc_set(camss, true);
-	if (ret)
-		goto err_icc;
-
 	if (camss->genpd) {
+		/* camss_genpd_notify() votes first */
 		ret = pm_runtime_resume_and_get(camss->genpd);
 		if (ret < 0)
+			return ret;
+	} else {
+		ret = camss_icc_set(camss, true);
+		if (ret)
 			goto err_icc;
 	}
 
 #if IS_ENABLED(CONFIG_PM_CLK)
 	ret = pm_clk_resume(dev);
 	if (ret)
-		goto err_genpd;
+		goto err_icc;
 #endif
 
 	return 0;
 
-#if IS_ENABLED(CONFIG_PM_CLK)
-err_genpd:
+err_icc:
 	if (camss->genpd)
 		pm_runtime_put_sync(camss->genpd);
-#endif
-err_icc:
-	camss_icc_set(camss, false);
+	else
+		camss_icc_set(camss, false);
 
 	return ret;
 }
+
+#if IS_ENABLED(CONFIG_VIDEO_QCOM_CAMSS_IFE_KUNIT_TEST)
+#include "camss-genpd-test.c"
+#endif
 
 static const struct dev_pm_ops camss_pm_ops = {
 	SET_SYSTEM_SLEEP_PM_OPS(pm_runtime_force_suspend,
