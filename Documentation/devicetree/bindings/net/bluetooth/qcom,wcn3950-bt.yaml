@@ -19,6 +19,12 @@ properties:
   enable-gpios:
     maxItems: 1
 
+  qcom,slimbus-codec:
+    $ref: /schemas/types.yaml#/definitions/phandle
+    description:
+      Data function of the same radio on the audio SLIMbus. The bus
+      clock must be running when the Bluetooth controller powers up.
+
   swctrl-gpios:
     maxItems: 1
     description: gpio specifier is used to find status
@@ -44,6 +50,13 @@ required:
   - vddxo-supply
 
 allOf:
+  - if:
+      properties:
+        compatible:
+          const: qcom,wcn3950-bt
+    then:
+      properties:
+        qcom,slimbus-codec: false
   - $ref: bluetooth-controller.yaml#
   - $ref: qcom,bluetooth-common.yaml
   - $ref: /schemas/serial/serial-peripheral-props.yaml#
