@@ -2,6 +2,7 @@
 // Copyright (c) 2012-2016, The Linux Foundation. All rights reserved.
 // Copyright (c) 2017-2022 Linaro Limited.
 
+#include <linux/bitmap.h>
 #include <linux/clk.h>
 #include <linux/completion.h>
 #include <linux/i2c.h>
@@ -9,6 +10,7 @@
 #include <linux/io.h>
 #include <linux/interrupt.h>
 #include <linux/module.h>
+#include <linux/mutex.h>
 #include <linux/of.h>
 #include <linux/platform_device.h>
 #include <linux/pm_runtime.h>
@@ -127,6 +129,7 @@ struct cci_master {
 	u8 mode;
 	int status;
 	struct completion irq_complete;
+	DECLARE_BITMAP(started, 128);
 	struct cci *cci;
 };
 
@@ -148,6 +151,9 @@ struct cci {
 	struct clk *cci_clk;
 	struct icc_path *icc_path;
 	struct cci_master master[NUM_MASTERS];
+	struct completion reset_complete;
+	struct mutex xfer_lock;
+	bool reset_first;
 };
 
 static irqreturn_t cci_isr(int irq, void *dev)
@@ -217,6 +223,10 @@ static irqreturn_t cci_isr(int irq, void *dev)
 		writel(CCI_HALT_REQ_I2C_M1_Q0Q1, cci->base + CCI_HALT_REQ);
 		ret = IRQ_HANDLED;
 	}
+
+	/* Do not wake the reset waiter until the old queue wakeups are done. */
+	if (val & CCI_IRQ_STATUS_0_RST_DONE_ACK)
+		complete(&cci->reset_complete);
 
 	return ret;
 }
@@ -382,14 +392,11 @@ static int cci_init(struct cci *cci)
 
 static int cci_reset(struct cci *cci)
 {
-	/*
-	 * we reset the whole controller, here and for implicity use
-	 * master[0].xxx for waiting on it.
-	 */
-	reinit_completion(&cci->master[0].irq_complete);
+	/* A late transfer REPORT must not satisfy a controller reset. */
+	reinit_completion(&cci->reset_complete);
 	writel(CCI_RESET_CMD_MASK, cci->base + CCI_RESET_CMD);
 
-	if (!wait_for_completion_timeout(&cci->master[0].irq_complete,
+	if (!wait_for_completion_timeout(&cci->reset_complete,
 					 CCI_TIMEOUT)) {
 		dev_err(cci->dev, "CCI reset timeout\n");
 		return -ETIMEDOUT;
@@ -398,7 +405,7 @@ static int cci_reset(struct cci *cci)
 	return cci_init(cci);
 }
 
-static int cci_run_queue(struct cci *cci, u8 master, u8 queue)
+static int cci_run_queue(struct cci *cci, u8 master, u8 queue, bool drain)
 {
 	u32 val;
 
@@ -406,14 +413,21 @@ static int cci_run_queue(struct cci *cci, u8 master, u8 queue)
 	writel(val, cci->base + CCI_I2C_Mm_Qn_EXEC_WORD_CNT(master, queue));
 
 	reinit_completion(&cci->master[master].irq_complete);
-	val = BIT(master * 2 + queue);
-	writel(val, cci->base + CCI_QUEUE_START);
+	writel(BIT(master * 2 + queue), cci->base + CCI_QUEUE_START);
 
 	if (!wait_for_completion_timeout(&cci->master[master].irq_complete,
 					 CCI_TIMEOUT)) {
-		dev_err(cci->dev, "master %d queue %d timeout\n",
-			master, queue);
-		cci_reset(cci);
+		u32 irq, count, op;
+		int reset;
+
+		/* Sample before recovery. Never print the command payload. */
+		irq = readl(cci->base + CCI_IRQ_STATUS_0);
+		count = readl(cci->base + CCI_I2C_Mm_Qn_CUR_WORD_CNT(master, queue));
+		op = readl(cci->base + CCI_I2C_Mm_Qn_CUR_CMD(master, queue)) & 0xf;
+		reset = cci_reset(cci);
+		dev_err(cci->dev,
+			"master %d queue %d timeout phase=%s words=%u/%u op=%x pending=%08x reset=%d\n",
+			master, queue, drain ? "drain" : "msg", count, val, op, irq, reset);
 		return -ETIMEDOUT;
 	}
 
@@ -434,7 +448,7 @@ static int cci_validate_queue(struct cci *cci, u8 master, u8 queue)
 	val = CCI_I2C_REPORT | CCI_I2C_REPORT_IRQ_EN;
 	writel(val, cci->base + CCI_I2C_Mm_Qn_LOAD_DATA(master, queue));
 
-	return cci_run_queue(cci, master, queue);
+	return cci_run_queue(cci, master, queue, true);
 }
 
 static int cci_i2c_read(struct cci *cci, u16 master,
@@ -459,7 +473,7 @@ static int cci_i2c_read(struct cci *cci, u16 master,
 	val = CCI_I2C_READ | len << 4;
 	writel(val, cci->base + CCI_I2C_Mm_Qn_LOAD_DATA(master, queue));
 
-	ret = cci_run_queue(cci, master, queue);
+	ret = cci_run_queue(cci, master, queue, false);
 	if (ret < 0)
 		return ret;
 
@@ -525,18 +539,43 @@ static int cci_i2c_write(struct cci *cci, u16 master,
 	val = CCI_I2C_REPORT | CCI_I2C_REPORT_IRQ_EN;
 	writel(val, cci->base + CCI_I2C_Mm_Qn_LOAD_DATA(master, queue));
 
-	return cci_run_queue(cci, master, queue);
+	return cci_run_queue(cci, master, queue, false);
+}
+
+static bool cci_first_read(struct cci_master *master, struct i2c_msg *msgs, int num)
+{
+	return num == 2 && !(msgs[0].flags & I2C_M_RD) && (msgs[1].flags & I2C_M_RD) &&
+	       msgs[0].addr < 128 && msgs[0].addr == msgs[1].addr &&
+	       !test_bit(msgs[0].addr, master->started);
 }
 
 static int cci_xfer(struct i2c_adapter *adap, struct i2c_msg msgs[], int num)
 {
 	struct cci_master *cci_master = i2c_get_adapdata(adap);
 	struct cci *cci = cci_master->cci;
-	int i, ret;
+	bool first = false;
+	int i, ret, pm_ret;
 
-	ret = pm_runtime_get_sync(cci->dev);
+	/* Both adapters share reset and timing registers. */
+	if (cci->reset_first)
+		mutex_lock(&cci->xfer_lock);
+
+	pm_ret = pm_runtime_get_sync(cci->dev);
+	ret = pm_ret;
 	if (ret < 0)
 		goto err;
+
+	/*
+	 * On a52q a sensor can power up after another client has brought
+	 * CCI out of suspend. Give its initial register read a clean bus
+	 * before queuing either message. Never replay a submitted write.
+	 */
+	first = cci->reset_first && cci_first_read(cci_master, msgs, num);
+	if (first && pm_ret > 0) {
+		ret = cci_reset(cci);
+		if (ret)
+			goto err;
+	}
 
 	for (i = 0; i < num; i++) {
 		if (msgs[i].flags & I2C_M_RD)
@@ -548,15 +587,28 @@ static int cci_xfer(struct i2c_adapter *adap, struct i2c_msg msgs[], int num)
 					    msgs[i].addr, msgs[i].buf,
 					    msgs[i].len);
 
+		if (ret == -ETIMEDOUT)
+			dev_err(cci->dev,
+				"master %u request i2c-%d addr=%02x msg=%d/%d len=%u pm_get=%d\n",
+				cci_master->master, adap->nr, msgs[i].addr,
+				i + 1, num, msgs[i].len, pm_ret);
 		if (ret < 0)
 			break;
 	}
 
-	if (!ret)
+	if (!ret) {
+		if (first)
+			set_bit(msgs[0].addr, cci_master->started);
 		ret = num;
+	}
 
 err:
+	if (first)
+		dev_info_ratelimited(cci->dev, "first read master %u addr=%02x active=%d result=%d\n",
+			 cci_master->master, msgs[0].addr, pm_ret, ret);
 	pm_runtime_put_autosuspend(cci->dev);
+	if (cci->reset_first)
+		mutex_unlock(&cci->xfer_lock);
 
 	return ret;
 }
@@ -716,6 +768,9 @@ static int cci_probe(struct platform_device *pdev)
 		return -ENOMEM;
 
 	cci->dev = dev;
+	init_completion(&cci->reset_complete);
+	mutex_init(&cci->xfer_lock);
+	cci->reset_first = of_machine_is_compatible("samsung,a52q");
 	platform_set_drvdata(pdev, cci);
 	cci->data = device_get_match_data(dev);
 	if (!cci->data)
