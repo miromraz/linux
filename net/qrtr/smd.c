@@ -4,6 +4,7 @@
  * Copyright (c) 2013, The Linux Foundation. All rights reserved.
  */
 
+#include <linux/device.h>
 #include <linux/module.h>
 #include <linux/skbuff.h>
 #include <linux/rpmsg.h>
@@ -144,6 +145,7 @@ static int qcom_smd_qrtr_probe(struct rpmsg_device *rpdev)
 
 	qdev->channel = rpdev->ept;
 	qdev->ep.xmit = qcom_smd_qrtr_send;
+	qdev->ep.wakeup_dev = &rpdev->dev;
 
 	rc = qrtr_endpoint_register(&qdev->ep, QRTR_EP_NID_AUTO);
 	if (rc) {
@@ -153,6 +155,9 @@ static int qcom_smd_qrtr_probe(struct rpmsg_device *rpdev)
 		spin_unlock_irqrestore(&qrtr_smd_lock, flags);
 		return rc;
 	}
+
+	/* User space can switch wakeup on for the modem channel */
+	device_set_wakeup_capable(&rpdev->dev, true);
 
 	/*
 	 * Deliver what arrived while we were registering, in order, and only
@@ -188,6 +193,7 @@ static void qcom_smd_qrtr_remove(struct rpmsg_device *rpdev)
 	spin_unlock_irqrestore(&qrtr_smd_lock, flags);
 
 	qrtr_endpoint_unregister(&qdev->ep);
+	device_init_wakeup(&rpdev->dev, false);
 }
 
 static const struct rpmsg_device_id qcom_smd_qrtr_smd_match[] = {

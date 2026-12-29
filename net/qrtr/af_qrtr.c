@@ -5,6 +5,7 @@
  */
 #include <linux/module.h>
 #include <linux/netlink.h>
+#include <linux/device.h>
 #include <linux/qrtr.h>
 #include <linux/termios.h>	/* For TIOCINQ/OUTQ */
 #include <linux/spinlock.h>
@@ -462,6 +463,7 @@ int qrtr_endpoint_post(struct qrtr_endpoint *ep, const void *data, size_t len)
 	size_t size;
 	unsigned int ver;
 	size_t hdrlen;
+	bool wake;
 
 	if (len == 0 || len & 3)
 		return -EINVAL;
@@ -555,10 +557,19 @@ int qrtr_endpoint_post(struct qrtr_endpoint *ep, const void *data, size_t len)
 		if (!ipc)
 			goto err;
 
+		/*
+		 * Check for a frozen userspace reader before giving up the skb.
+		 */
+		wake = ep->wakeup_dev && cb->type == QRTR_TYPE_DATA &&
+		       !ipc->sk.sk_kern_sock;
+
 		if (sock_queue_rcv_skb(&ipc->sk, skb)) {
 			qrtr_port_put(ipc);
 			goto err;
 		}
+
+		if (wake)
+			pm_wakeup_hard_event(ep->wakeup_dev);
 
 		qrtr_port_put(ipc);
 	}
