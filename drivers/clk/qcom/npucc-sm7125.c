@@ -529,8 +529,7 @@ static struct clk_branch npu_cc_xo_clk = {
 		.enable_mask = BIT(0),
 		.hw.init = &(const struct clk_init_data){
 			.name = "npu_cc_xo_clk",
-			.flags = CLK_IS_CRITICAL,
-			.ops = &clk_branch2_ops,
+			.ops = &clk_branch2_aon_ops,
 		},
 	},
 };
@@ -593,7 +592,13 @@ static struct clk_alpha_pll *npu_cc_sm7125_plls[] = {
 	&npu_cc_pll0, &npu_cc_pll1,
 };
 
+static const u32 npu_cc_sm7125_critical_cbcrs[] = {
+	0x1410, /* NPU_CC_XO_CLK */
+};
+
 static const struct qcom_cc_driver_data npu_cc_sm7125_data = {
+	.clk_cbcrs = npu_cc_sm7125_critical_cbcrs,
+	.num_clk_cbcrs = ARRAY_SIZE(npu_cc_sm7125_critical_cbcrs),
 	.alpha_plls = npu_cc_sm7125_plls,
 	.num_alpha_plls = ARRAY_SIZE(npu_cc_sm7125_plls),
 };
