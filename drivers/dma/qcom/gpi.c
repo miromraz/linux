@@ -1088,7 +1088,7 @@ static void gpi_process_events(struct gpii *gpii)
 	struct gchan *gchan;
 	u32 chid, type;
 
-	cntxt_rp = gpi_read_reg(gpii, gpii->ev_ring_rp_lsb_reg);
+	cntxt_rp = readl(gpii->ev_ring_rp_lsb_reg);
 	rp = to_virtual(ev_ring, cntxt_rp);
 
 	do {
@@ -1131,7 +1131,7 @@ static void gpi_process_events(struct gpii *gpii)
 		/* clear pending IEOB events */
 		gpi_write_reg(gpii, gpii->ieob_clr_reg, BIT(0));
 
-		cntxt_rp = gpi_read_reg(gpii, gpii->ev_ring_rp_lsb_reg);
+		cntxt_rp = readl(gpii->ev_ring_rp_lsb_reg);
 		rp = to_virtual(ev_ring, cntxt_rp);
 
 	} while (rp != ev_ring->rp);
@@ -1166,7 +1166,7 @@ static void gpi_mark_stale_events(struct gchan *gchan)
 	u32 cntxt_rp, local_rp;
 	void *ev_rp;
 
-	cntxt_rp = gpi_read_reg(gpii, gpii->ev_ring_rp_lsb_reg);
+	cntxt_rp = readl(gpii->ev_ring_rp_lsb_reg);
 
 	ev_rp = ev_ring->rp;
 	local_rp = (u32)to_physical(ev_ring, ev_rp);
@@ -1179,7 +1179,7 @@ static void gpi_mark_stale_events(struct gchan *gchan)
 		ev_rp += ev_ring->el_size;
 		if (ev_rp >= (ev_ring->base + ev_ring->len))
 			ev_rp = ev_ring->base;
-		cntxt_rp = gpi_read_reg(gpii, gpii->ev_ring_rp_lsb_reg);
+		cntxt_rp = readl(gpii->ev_ring_rp_lsb_reg);
 		local_rp = (u32)to_physical(ev_ring, ev_rp);
 	}
 }
