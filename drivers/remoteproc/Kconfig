@@ -185,6 +185,7 @@ config QCOM_Q6V5_COMMON
 config QCOM_NPU
 	tristate "Qualcomm SM7125 NPU firmware bring-up"
 	depends on ARCH_QCOM && OF && MAILBOX && INTERCONNECT && PM_GENERIC_DOMAINS
+	depends on RPMSG_QCOM_GLINK || RPMSG_QCOM_GLINK=n
 	depends on m
 	select MFD_SYSCON
 	select PM_OPP

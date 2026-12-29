@@ -22,6 +22,7 @@
 #include <linux/pm_runtime.h>
 #include <linux/regmap.h>
 #include <linux/remoteproc.h>
+#include <linux/rpmsg/qcom_glink.h>
 #include <linux/sizes.h>
 #include <linux/soc/qcom/mdt_loader.h>
 
@@ -495,6 +496,8 @@ static int npu_stop(struct rproc *rproc)
 		dev_err(npu->dev, "forced PAS shutdown, handshake %d\n", graceful);
 	else
 		dev_info(npu->dev, "RSC shutdown CPC off PAS stopped\n");
+	/* It must close its GLINK channels to the NPU before the next start. */
+	qcom_glink_ssr_notify_edge("npu", "cdsp");
 	module_put(THIS_MODULE);
 	return 0;
 }
