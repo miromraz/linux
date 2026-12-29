@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0
 /* PIX ring slots and per-stream DS outputs; included by camss-vfe-17x.c */
+#include <kunit/device.h>
 #include <kunit/test.h>
 
 static void pix_direct_slots(struct kunit *test)
@@ -831,14 +832,19 @@ static void pix_companion(struct kunit *test)
 	struct vfe_subdev_resources *res = (void *)vfe->res;
 	struct vfe_line *pd = &vfe->line[VFE_LINE_RDI1], *pix = &vfe->line[VFE_LINE_PIX];
 	struct camss_buffer *bufs = kunit_kcalloc(test, 2, sizeof(*bufs), GFP_KERNEL);
+	struct device *dev = kunit_device_register(test, "camss-companion");
 	int latency = vfe170_cpu_latency_us;
 	unsigned int i;
 
 	KUNIT_ASSERT_NOT_NULL(test, bufs);
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, dev);
+	dev->coherent_dma_mask = DMA_BIT_MASK(32);
+	vfe->camss->dev = dev;
 	kunit_activate_static_stub(test, vfe_line_is_companion, pix_stub_companion);
 	res->hw_ops = &vfe_ops_170;
 	vfe170_cpu_latency_us = -1;
 	pix_format(pix, 1920, 1080, 1920 * 1080 * 3 / 2);
+	pd->video_out.active_fmt.fmt.pix_mp.plane_fmt[0].sizeimage = SZ_4K;
 	for (i = 0; i < 2; i++) {
 		bufs[i].addr[0] = 0x100000 * (i + 1);
 		list_add_tail(&bufs[i].queue, &pd->output.pending_bufs);
@@ -880,6 +886,7 @@ static void pix_companion(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, vfe->stream_count, 1);
 	pd->output.state = VFE_OUTPUT_RESERVED;
 	KUNIT_EXPECT_EQ(test, vfe_enable(pd), -EBUSY);
+	dma_free_coherent(dev, pd->output.spare_size, pd->output.spare, pd->output.spare_addr);
 	vfe170_cpu_latency_us = latency;
 }
 

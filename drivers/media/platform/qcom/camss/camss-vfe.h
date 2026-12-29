@@ -166,6 +166,10 @@ struct vfe_output {
 
 	struct camss_buffer *buf[2];
 	struct camss_buffer *last_buffer;
+	/* gen2: where frames go for which there is no buffer */
+	void *spare;
+	dma_addr_t spare_addr;
+	size_t spare_size;
 	struct list_head pending_bufs;
 
 	unsigned int drop_update_idx;
@@ -173,15 +177,10 @@ struct vfe_output {
 	/* Titan 170 PIX: DMA only ever targets these driver frames */
 	struct vfe_pix_staging pix;
 
-	union {
-		struct {
-			int active_buf;
-			int wait_sof;
-		} gen1;
-		struct {
-			int active_num;
-		} gen2;
-	};
+	struct {
+		int active_buf;
+		int wait_sof;
+	} gen1;
 	enum vfe_output_state state;
 	unsigned int sequence;
 
@@ -338,6 +337,14 @@ void msm_vfe_unregister_entities(struct vfe_device *vfe);
 void vfe_buf_add_pending(struct vfe_output *output, struct camss_buffer *buffer);
 
 struct camss_buffer *vfe_buf_get_pending(struct vfe_output *output);
+
+struct camss_buffer *vfe_buf_next(struct vfe_output *output);
+
+/* What to write to address slot @i of a gen2 write master */
+static inline dma_addr_t vfe_buf_addr(const struct vfe_output *output, int i)
+{
+	return output->buf[i] ? output->buf[i]->addr[0] : output->spare_addr;
+}
 
 int vfe_flush_buffers(struct camss_video *vid, enum vb2_buffer_state state);
 

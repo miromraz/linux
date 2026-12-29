@@ -2311,13 +2311,15 @@ static void vfe_pix_start_companions(struct vfe_device *vfe)
 		struct vfe_line *line = &vfe->line[i];
 		struct vfe_output *output = &line->output;
 
-		if (!line->companion || output->state != VFE_OUTPUT_ON || !output->buf[0])
+		if (!line->companion || output->state != VFE_OUTPUT_ON)
 			continue;
 		vfe_wm_start(vfe, output->wm_idx[0], line);
 		/* both slots, see vfe_enable_output_v2() */
-		for (j = 0; j < ARRAY_SIZE(output->buf); j++)
-			vfe_wm_update(vfe, output->wm_idx[0],
-				      (output->buf[j] ?: output->buf[0])->addr[0], line);
+		for (j = 0; j < ARRAY_SIZE(output->buf); j++) {
+			if (!output->buf[j])
+				output->buf[j] = vfe_buf_get_pending(output);
+			vfe_wm_update(vfe, output->wm_idx[0], vfe_buf_addr(output, j), line);
+		}
 		vfe_reg_update(vfe, line->id);
 	}
 }
@@ -3410,7 +3412,6 @@ static void vfe_isr_wm_done(struct vfe_device *vfe, u8 wm)
 	struct camss_buffer *ready_buf;
 	struct vfe_output *output;
 	unsigned long flags;
-	u32 index;
 	u64 ts = ktime_get_ns();
 
 	spin_lock_irqsave(&vfe->output_lock, flags);
@@ -3422,31 +3423,19 @@ static void vfe_isr_wm_done(struct vfe_device *vfe, u8 wm)
 	}
 	output = &vfe->line[vfe->wm_output_map[wm]].output;
 
-	ready_buf = output->buf[0];
-	if (!ready_buf) {
-		dev_err_ratelimited(vfe->camss->dev,
-				    "Missing ready buf %d!\n", output->state);
-		goto out_unlock;
+	ready_buf = vfe_buf_next(output);
+	if (ready_buf) {
+		ready_buf->vb.vb2_buf.timestamp = ts;
+		ready_buf->vb.sequence = output->sequence;
 	}
+	output->sequence++;
 
-	ready_buf->vb.vb2_buf.timestamp = ts;
-	ready_buf->vb.sequence = output->sequence++;
-
-	index = 0;
-	output->buf[0] = output->buf[1];
-	if (output->buf[0])
-		index = 1;
-
-	output->buf[index] = vfe_buf_get_pending(output);
-
-	if (output->buf[index])
-		vfe_wm_update(vfe, output->wm_idx[0], output->buf[index]->addr[0], line);
-	else
-		output->gen2.active_num--;
+	vfe_wm_update(vfe, output->wm_idx[0], vfe_buf_addr(output, 1), line);
 
 	spin_unlock_irqrestore(&vfe->output_lock, flags);
 
-	vb2_buffer_done(&ready_buf->vb.vb2_buf, VB2_BUF_STATE_DONE);
+	if (ready_buf)
+		vb2_buffer_done(&ready_buf->vb.vb2_buf, VB2_BUF_STATE_DONE);
 
 	return;
 

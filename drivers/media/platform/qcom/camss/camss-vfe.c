@@ -9,6 +9,7 @@
  */
 #include <linux/clk.h>
 #include <linux/completion.h>
+#include <linux/dma-mapping.h>
 #include <linux/interrupt.h>
 #include <linux/iommu.h>
 #include <linux/mutex.h>
@@ -512,7 +513,6 @@ void vfe_buf_done(struct vfe_device *vfe, int wm)
 	struct camss_buffer *ready_buf;
 	struct vfe_output *output;
 	unsigned long flags;
-	u32 index;
 	u64 ts = ktime_get_ns();
 
 	spin_lock_irqsave(&vfe->output_lock, flags);
@@ -524,35 +524,21 @@ void vfe_buf_done(struct vfe_device *vfe, int wm)
 	}
 	output = &vfe->line[vfe->wm_output_map[wm]].output;
 
-	ready_buf = output->buf[0];
-	if (!ready_buf) {
-		dev_err_ratelimited(vfe->camss->dev,
-				    "Missing ready buf %d!\n", output->state);
-		goto out_unlock;
+	ready_buf = vfe_buf_next(output);
+	if (ready_buf) {
+		ready_buf->vb.vb2_buf.timestamp = ts;
+		ready_buf->vb.sequence = output->sequence;
 	}
+	output->sequence++;
 
-	ready_buf->vb.vb2_buf.timestamp = ts;
-	ready_buf->vb.sequence = output->sequence++;
-
-	index = 0;
-	output->buf[0] = output->buf[1];
-	if (output->buf[0])
-		index = 1;
-
-	output->buf[index] = vfe_buf_get_pending(output);
-
-	if (output->buf[index]) {
-		ops->vfe_wm_update(vfe, output->wm_idx[0],
-				   output->buf[index]->addr[0],
-				   line);
-		ops->reg_update(vfe, line->id);
-	} else {
-		output->gen2.active_num--;
-	}
+	ops->vfe_wm_update(vfe, output->wm_idx[0], vfe_buf_addr(output, 1),
+			   line);
+	ops->reg_update(vfe, line->id);
 
 	spin_unlock_irqrestore(&vfe->output_lock, flags);
 
-	vb2_buffer_done(&ready_buf->vb.vb2_buf, VB2_BUF_STATE_DONE);
+	if (ready_buf)
+		vb2_buffer_done(&ready_buf->vb.vb2_buf, VB2_BUF_STATE_DONE);
 
 	return;
 
@@ -569,6 +555,14 @@ int vfe_enable_output_v2(struct vfe_line *line)
 	unsigned long flags;
 	unsigned int frame_skip = 0;
 	unsigned int i;
+
+	/* Freed by vfe_flush_buffers(), also after a failed start */
+	output->spare_size =
+		line->video_out.active_fmt.fmt.pix_mp.plane_fmt[0].sizeimage;
+	output->spare = dma_alloc_coherent(vfe->camss->dev, output->spare_size,
+					   &output->spare_addr, GFP_KERNEL);
+	if (!output->spare)
+		return -ENOMEM;
 
 	sensor_pad = camss_find_sensor_pad(&line->subdev.entity);
 	if (sensor_pad) {
@@ -593,8 +587,6 @@ int vfe_enable_output_v2(struct vfe_line *line)
 		return -EINVAL;
 	}
 
-	WARN_ON(output->gen2.active_num);
-
 	output->state = VFE_OUTPUT_ON;
 
 	output->sequence = 0;
@@ -603,43 +595,14 @@ int vfe_enable_output_v2(struct vfe_line *line)
 
 	ops->vfe_wm_start(vfe, output->wm_idx[0], line);
 
+	/*
+	 * Fill both address slots, see vfe_buf_next(). A slot left at 0 would
+	 * fault the IFE SMMU context bank and wedge all further capture.
+	 */
 	for (i = 0; i < CAMSS_INIT_BUF_COUNT; i++) {
 		output->buf[i] = vfe_buf_get_pending(output);
-		if (!output->buf[i])
-			break;
-		output->gen2.active_num++;
 		ops->vfe_wm_update(vfe, output->wm_idx[0],
-				   output->buf[i]->addr[0], line);
-		ops->reg_update(vfe, line->id);
-	}
-
-	/*
-	 * vfe_wm_start() armed the write master, but its image address is only
-	 * programmed by vfe_wm_update() once a buffer is pulled from the
-	 * pending list. If none was available, disarm the WM again instead of
-	 * leaving it enabled pointing at address 0 - that would fault the IFE
-	 * SMMU context bank on the first frame and wedge all further capture.
-	 */
-	if (!output->gen2.active_num) {
-		ops->vfe_wm_stop(vfe, output->wm_idx[0]);
-		output->state = VFE_OUTPUT_RESERVED;
-		spin_unlock_irqrestore(&vfe->output_lock, flags);
-		return -ENOBUFS;
-	}
-
-	/*
-	 * The write master double-buffers its image address into an internal
-	 * ping/pong pair and consumes one slot per frame. The loop above
-	 * programs one slot per queued buffer, so if only a single buffer was
-	 * available the second slot is left at its reset value of 0. The
-	 * hardware would then DMA a frame to IOVA 0, fault the IFE SMMU context
-	 * bank (TF, WNR) and wedge all further capture. Point the spare slot at
-	 * the same buffer so the master never targets address 0, mirroring the
-	 * gen1 path (vfe_output_init_addrs(): pong_addr = ping_addr).
-	 */
-	if (output->gen2.active_num == 1) {
-		ops->vfe_wm_update(vfe, output->wm_idx[0],
-				   output->buf[0]->addr[0], line);
+				   vfe_buf_addr(output, i), line);
 		ops->reg_update(vfe, line->id);
 	}
 
@@ -653,8 +616,7 @@ int vfe_enable_output_v2(struct vfe_line *line)
  * @vid: Video device structure
  * @buf: Buffer to be enqueued
  *
- * Add an empty buffer - depending on the current number of buffers it will be
- * put in pending buffer queue or directly given to the hardware to be filled.
+ * The next completed frame gives the oldest pending buffer to the hardware.
  *
  * Return 0 on success or a negative error code otherwise
  */
@@ -663,31 +625,10 @@ int vfe_queue_buffer_v2(struct camss_video *vid,
 {
 	struct vfe_line *line = container_of(vid, struct vfe_line, video_out);
 	struct vfe_device *vfe = to_vfe(line);
-	const struct vfe_hw_ops *ops = vfe->res->hw_ops;
-	struct vfe_output *output;
 	unsigned long flags;
 
-	output = &line->output;
-
 	spin_lock_irqsave(&vfe->output_lock, flags);
-
-	if (vfe_line_is_pix(line)) {
-		/*
-		 * The PIX line takes these in queue order: its copy worker
-		 * fills them, or with titan170_pix_direct the write masters
-		 * get them as their address slots come free.
-		 */
-		vfe_buf_add_pending(output, buf);
-	} else if (output->state == VFE_OUTPUT_ON &&
-	    output->gen2.active_num < 2) {
-		output->buf[output->gen2.active_num++] = buf;
-		ops->vfe_wm_update(vfe, output->wm_idx[0],
-				   buf->addr[0], line);
-		ops->reg_update(vfe, line->id);
-	} else {
-		vfe_buf_add_pending(output, buf);
-	}
-
+	vfe_buf_add_pending(&line->output, buf);
 	spin_unlock_irqrestore(&vfe->output_lock, flags);
 
 	return 0;
@@ -872,6 +813,28 @@ void vfe_buf_add_pending(struct vfe_output *output,
 }
 
 /*
+ * vfe_buf_next - Account for a frame that a write master has finished
+ * @output: VFE output
+ *
+ * The write master takes its address from two slots in turn, one per frame,
+ * and does not stop for want of a new one. buf[0] and buf[1] are what the
+ * slots hold, oldest first, NULL for the spare memory. The caller must write
+ * the address of buf[1] to the hardware after every frame, also when nothing is
+ * pending: the slot would keep the buffer that is returned here.
+ *
+ * Return the buffer with the frame, or NULL if it went to the spare memory.
+ */
+struct camss_buffer *vfe_buf_next(struct vfe_output *output)
+{
+	struct camss_buffer *ready = output->buf[0];
+
+	output->buf[0] = output->buf[1];
+	output->buf[1] = vfe_buf_get_pending(output);
+
+	return ready;
+}
+
+/*
  * vfe_buf_flush_pending - Flush all pending buffers.
  * @output: VFE output
  * @state: vb2 buffer state
@@ -916,7 +879,6 @@ static void vfe_disable_output(struct vfe_line *line)
 	spin_lock_irqsave(&vfe->output_lock, flags);
 	for (i = 0; i < output->wm_num; i++)
 		vfe->res->hw_ops->vfe_wm_stop(vfe, output->wm_idx[i]);
-	output->gen2.active_num = 0;
 	spin_unlock_irqrestore(&vfe->output_lock, flags);
 }
 
@@ -1504,6 +1466,7 @@ int vfe_flush_buffers(struct camss_video *vid,
 	struct vfe_device *vfe = to_vfe(line);
 	struct vfe_output *output;
 	unsigned long flags;
+	void *spare;
 
 	output = &line->output;
 
@@ -1523,16 +1486,20 @@ int vfe_flush_buffers(struct camss_video *vid,
 	}
 
 	/*
-	 * Fully reset the output state so no stale buffer pointer or active
-	 * count survives into the next stream-on (e.g. after an abnormal
-	 * teardown), which would otherwise be programmed into the write
-	 * master as a freed/zero DMA address.
+	 * Fully reset the output state so no stale buffer pointer survives into
+	 * the next stream-on (e.g. after an abnormal teardown), which would
+	 * otherwise be programmed into the write master as a freed DMA address.
 	 */
 	output->buf[0] = NULL;
 	output->buf[1] = NULL;
-	output->gen2.active_num = 0;
+	spare = output->spare;
+	output->spare = NULL;
 
 	spin_unlock_irqrestore(&vfe->output_lock, flags);
+
+	if (spare)
+		dma_free_coherent(vfe->camss->dev, output->spare_size, spare,
+				  output->spare_addr);
 
 	return 0;
 }

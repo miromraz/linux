@@ -35,7 +35,7 @@ qcom-camss-objs += \
 		camss-vfe-vbif.o \
 		camss-video.o
 
-qcom-camss-$(CONFIG_VIDEO_QCOM_CAMSS_IFE_KUNIT_TEST) += camss-vfe-ife-test.o
+qcom-camss-$(CONFIG_VIDEO_QCOM_CAMSS_IFE_KUNIT_TEST) += camss-vfe-ife-test.o camss-vfe-slot-test.o
 
 obj-$(CONFIG_VIDEO_QCOM_CAMSS) += qcom-camss.o
 
