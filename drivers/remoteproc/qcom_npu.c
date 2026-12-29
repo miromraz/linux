@@ -349,6 +349,21 @@ static int npu_vote(struct npu *npu, bool enable)
 	return icc_bulk_set_bw(ARRAY_SIZE(npu->paths), npu->paths);
 }
 
+/* Trial only. The registers of the two clock controller PLLs, named ones only. */
+static void npu_plls(struct npu *npu, const char *when)
+{
+	u32 v[10], base;
+	int i;
+	static const u8 regs[] = { 0x00, 0x04, 0x08, 0x0c, 0x10, 0x14, 0x18, 0x24, 0x2c, 0x38 };
+
+	for (base = 0; base <= 0x400; base += 0x400) {
+		for (i = 0; i < ARRAY_SIZE(regs); i++)
+			regmap_read(npu->cc, base + regs[i], &v[i]);
+		dev_info(npu->dev, "PLL%u %s: mode %#x L %#x cal %#x user %#x %#x config %#x %#x status %#x opmode %#x frac %#x\n",
+			 base / 0x400, when, v[0], v[1], v[2], v[3], v[4], v[5], v[6], v[7], v[8], v[9]);
+	}
+}
+
 static int npu_prepare(struct rproc *rproc)
 {
 	struct npu *npu = rproc->priv;
@@ -373,6 +388,7 @@ static int npu_prepare(struct rproc *rproc)
 	if (ret < 0)
 		goto put_cx;
 
+	npu_plls(npu, "before the start");
 	/* Program CRC bypass for 16 XO cycles before selecting PLL0. */
 	ret = clk_set_rate(clks[CLK_CAL].clk, 19200000);
 	if (ret)
@@ -404,6 +420,7 @@ static int npu_prepare(struct rproc *rproc)
 
 	dev_info(npu->dev, "clocks on core=%lu cal=%lu dsp=%lu\n",
 		 npu->rates[0], npu->rates[1], npu->rates[2]);
+	npu_plls(npu, "locked");
 	WRITE_ONCE(npu->fault, false);
 	npu_hfi_init(npu);
 	return 0;
@@ -428,6 +445,7 @@ static int npu_unprepare(struct rproc *rproc)
 	if (npu->running)
 		return -EBUSY;
 
+	npu_plls(npu, "after the stop");
 	clk_bulk_disable_unprepare(NUM_CLOCKS, npu->clocks);
 	ret = pm_runtime_put_sync(npu->gdsc);
 	err = pm_runtime_put_sync(npu->cx);
