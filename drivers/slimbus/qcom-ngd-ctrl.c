@@ -800,7 +800,7 @@ static int qcom_slim_ngd_xfer_msg(struct slim_controller *sctrl,
 	int ret, i;
 	unsigned long time_left;
 	u8 wbuf[SLIM_MSGQ_BUF_LEN];
-	u8 rbuf[SLIM_MSGQ_BUF_LEN];
+	u8 rbuf[SLIM_MSGQ_BUF_LEN] = {};
 	u32 *pbuf;
 	u8 *puc;
 	u8 la = txn->la;
@@ -850,6 +850,11 @@ static int qcom_slim_ngd_xfer_msg(struct slim_controller *sctrl,
 		wbuf[i++] = txn->la;
 		la = SLIM_LA_MGR;
 		wbuf[i++] = txn->msg->wbuf[0];
+		if (!(rbuf[0] & BIT(5))) {
+			dev_err(sctrl->dev, "NGD NACK on port %u\n", wbuf[1]);
+			mutex_unlock(&ctrl->tx_lock);
+			return -EIO;
+		}
 		if (txn->mc != SLIM_USR_MC_DISCONNECT_PORT)
 			wbuf[i++] = txn->msg->wbuf[1];
 
@@ -916,6 +921,11 @@ static int qcom_slim_ngd_xfer_msg(struct slim_controller *sctrl,
 			mutex_unlock(&ctrl->tx_lock);
 			return -ETIMEDOUT;
 		}
+		if (!(rbuf[0] & BIT(5))) {
+			dev_err(sctrl->dev, "NGD NACK on port %u\n", wbuf[1]);
+			mutex_unlock(&ctrl->tx_lock);
+			return -EIO;
+		}
 		if (txn->mc != SLIM_USR_MC_DISCONNECT_PORT)
 			dev_info(sctrl->dev, "NGD connected port %u channel %u\n",
 				 wbuf[1], wbuf[2]);
@@ -948,6 +958,11 @@ static int qcom_slim_ngd_xfer_msg_sync(struct slim_controller *ctrl,
 				txn->mt);
 		ret = -ETIMEDOUT;
 		goto pm_put;
+	}
+	/* ADDR_QUERY has an elemental address reply instead of an ACK. */
+	if (txn->mc != SLIM_USR_MC_ADDR_QUERY && !(txn->msg->rbuf[0] & BIT(5))) {
+		dev_err(ctrl->dev, "NGD NACK on MC %#x\n", txn->mc);
+		return -EIO;
 	}
 	return 0;
 
@@ -1011,7 +1026,7 @@ static int qcom_slim_ngd_enable_stream(struct slim_stream_runtime *rt)
 	struct slim_controller *ctrl = sdev->ctrl;
 	struct slim_val_inf msg =  {0};
 	u8 wbuf[SLIM_MSGQ_BUF_LEN];
-	u8 rbuf[SLIM_MSGQ_BUF_LEN];
+	u8 rbuf[SLIM_MSGQ_BUF_LEN] = {};
 	struct slim_msg_txn txn = {0,};
 	int i, ret;
 
@@ -1111,7 +1126,7 @@ static int qcom_slim_ngd_disable_stream(struct slim_stream_runtime *rt)
 	struct slim_msg_txn txn = { 0 };
 	struct slim_val_inf msg = { 0 };
 	u8 wbuf[SLIM_MSGQ_BUF_LEN];
-	u8 rbuf[SLIM_MSGQ_BUF_LEN];
+	u8 rbuf[SLIM_MSGQ_BUF_LEN] = {};
 	int i, ret;
 
 	txn.mt = SLIM_MSG_MT_DEST_REFERRED_USER;
