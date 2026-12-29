@@ -461,6 +461,29 @@ static void venus_test_shutdown(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, t->inits, 0);
 }
 
+/* The driver of the encoder, or of the decoder, is not loaded */
+static void venus_test_one_codec(struct kunit *test)
+{
+	struct venus_test *t = test->priv;
+	struct device *dec = t->core.dev_dec, *enc = t->core.dev_enc;
+	unsigned int i;
+
+	for (i = 0; i < 2; i++) {
+		t->core.dev_dec = i ? NULL : dec;
+		t->core.dev_enc = i ? enc : NULL;
+		t->inits = 0;
+		venus_event_notify(&t->core, EVT_SYS_ERROR);
+		if (!i)
+			pm_runtime_put_sync(t->core.dev);
+		venus_test_wait(t);
+		KUNIT_EXPECT_EQ(test, t->inits, 1);
+		venus_test_expect_usable(t);
+	}
+
+	t->core.dev_dec = dec;
+	t->core.dev_enc = enc;
+}
+
 static struct kunit_case venus_test_cases[] = {
 	KUNIT_CASE(venus_test_hang),
 	KUNIT_CASE(venus_test_suspend_after_error),
@@ -474,6 +497,7 @@ static struct kunit_case venus_test_cases[] = {
 	KUNIT_CASE(venus_test_dead_at_resume),
 	KUNIT_CASE_SLOW(venus_test_freeze),
 	KUNIT_CASE(venus_test_shutdown),
+	KUNIT_CASE(venus_test_one_codec),
 	{}
 };
 
