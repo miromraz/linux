@@ -217,12 +217,32 @@ static const struct snd_soc_ops sm8250_be_ops = {
 	.prepare = sm8250_snd_prepare,
 };
 
+static int sm8250_sco_init(struct snd_soc_pcm_runtime *rtd)
+{
+	struct snd_soc_dai *cpu = snd_soc_rtd_to_cpu(rtd, 0);
+	unsigned int ntx, nrx, tx, rx;
+	int ret;
+
+	ret = snd_soc_dai_get_channel_map(snd_soc_rtd_to_codec(rtd, 0), &ntx, &tx, &nrx, &rx);
+	if (ret)
+		return ret;
+	if (cpu->id == SLIMBUS_7_RX)
+		return snd_soc_dai_set_channel_map(cpu, 0, NULL, nrx, &rx);
+
+	return snd_soc_dai_set_channel_map(cpu, ntx, &tx, 0, NULL);
+}
+
 static void sm8250_add_be_ops(struct snd_soc_card *card)
 {
 	struct snd_soc_dai_link *link;
 	int i;
 
 	for_each_card_prelinks(card, i, link) {
+		if (link->no_pcm && (link->id == SLIMBUS_7_RX || link->id == SLIMBUS_7_TX)) {
+			/* Keep the frontend mono speech rate and bypass SoundWire. */
+			link->init = sm8250_sco_init;
+			continue;
+		}
 		if (link->no_pcm == 1) {
 			link->init = sm8250_snd_init;
 			link->exit = sm8250_snd_exit;
