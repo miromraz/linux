@@ -894,11 +894,16 @@ void vfe_params_irq(struct vfe_line *line, u64 generation, u32 sequence,
 			goto bad_ack;
 		p->phase = VFE_PARAMS_IDLE;
 		completed = true;
-	} else if (p->phase == VFE_PARAMS_RUP && p->late &&
+	} else if (p->phase == VFE_PARAMS_RUP && p->may_miss &&
 		   (events & (VFE_PARAMS_IRQ_SOF | VFE_PARAMS_IRQ_RUP)) == VFE_PARAMS_IRQ_SOF &&
 		   sequence == p->expected_sequence) {
-		/* A late commit missed this SOF; its RUP must come with the next. */
-		p->late = false;
+		/*
+		 * The commit missed this SOF, its RUP must come with the next.
+		 * Often it ran into the frame, which its result told. But it can
+		 * also end within microseconds of the SOF, before the frame
+		 * counter moves and still too late for the hardware.
+		 */
+		p->may_miss = false;
 		p->expected_sequence++;
 	} else if (p->phase == VFE_PARAMS_RUP &&
 		   (events & (VFE_PARAMS_IRQ_SOF | VFE_PARAMS_IRQ_RUP))) {
@@ -927,12 +932,12 @@ void vfe_params_irq(struct vfe_line *line, u64 generation, u32 sequence,
 
 		if (ret < 0)
 			goto bad_ack;
-		p->late = ret;
+		p->may_miss = true;
 		p->expected_sequence = line->output.pix.sof_sequence;
 		p->phase = VFE_PARAMS_RUP;
 		p->deadline = jiffies + PARAMS_TIMEOUT;
 		params_arm_timeout(line, PARAMS_TIMEOUT);
-		params_trace(line, 3, p->late);	/* result 1: late commit */
+		params_trace(line, 3, ret);	/* result 1: late commit */
 	}
 	goto unlock;
 

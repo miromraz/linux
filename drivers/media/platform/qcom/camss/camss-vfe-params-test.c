@@ -4,7 +4,8 @@
 
 struct params_test {
 	enum vb2_buffer_state state;
-	unsigned int returned, kicked;
+	unsigned int returned, kicked, faults;
+	int commit;
 };
 
 static void params_stub_return(struct vfe_params_buffer *buf, enum vb2_buffer_state state)
@@ -90,8 +91,94 @@ static void params_size_at_upload(struct kunit *test)
 	KUNIT_EXPECT_TRUE(test, list_is_singular(&p->applied));
 }
 
+static int params_stub_commit(struct vfe_line *line, const struct vfe_pix_params *config, u8 bank)
+{
+	struct params_test *t = kunit_get_current_test()->priv;
+
+	return t->commit;
+}
+
+static void params_stub_fault(struct vfe_line *line, u64 generation)
+{
+	struct params_test *t = kunit_get_current_test()->priv;
+
+	t->faults++;
+}
+
+/*
+ * The register update comes with the SOF after the commit, or with the one
+ * after that, whatever the commit said. The buffer gets the sequence of the
+ * frame that has the settings. A second SOF without it, an update without a
+ * SOF and a skipped frame stop the capture.
+ */
+static void params_ack(struct kunit *test)
+{
+	const u32 sof = VFE_PARAMS_IRQ_SOF, both = VFE_PARAMS_IRQ_SOF | VFE_PARAMS_IRQ_RUP;
+	const struct { int commit; u32 event[2]; u32 seq[2]; u32 done, faults; } c[] = {
+		{ 0, { both }, { 7 }, 7, 0 },
+		{ 1, { both }, { 7 }, 7, 0 },
+		{ 0, { sof, both }, { 7, 8 }, 8, 0 },
+		{ 1, { sof, both }, { 7, 8 }, 8, 0 },
+		{ 0, { sof, sof }, { 7, 8 }, 0, 1 },
+		{ 0, { sof, both }, { 7, 9 }, 0, 1 },
+		{ 0, { VFE_PARAMS_IRQ_RUP }, { 7 }, 0, 1 },
+		{ 0, { both }, { 8 }, 0, 1 },
+		{ -EIO, { 0 }, { 0 }, 0, 1 },
+	};
+	struct vfe_device *vfe = kunit_kzalloc(test, sizeof(*vfe), GFP_KERNEL);
+	struct vfe_params_buffer *buf = kunit_kzalloc(test, sizeof(*buf), GFP_KERNEL);
+	struct params_test *t = kunit_kzalloc(test, sizeof(*t), GFP_KERNEL);
+	struct vfe_line *line;
+	struct vfe_params *p;
+	unsigned int i, j;
+
+	KUNIT_ASSERT_NOT_NULL(test, vfe);
+	KUNIT_ASSERT_NOT_NULL(test, buf);
+	KUNIT_ASSERT_NOT_NULL(test, t);
+	test->priv = t;
+	kunit_activate_static_stub(test, params_return, params_stub_return);
+	kunit_activate_static_stub(test, params_kick, params_stub_kick);
+	kunit_activate_static_stub(test, params_arm_timeout, params_stub_arm);
+	kunit_activate_static_stub(test, vfe170_params_commit, params_stub_commit);
+	kunit_activate_static_stub(test, vfe170_params_fault, params_stub_fault);
+
+	spin_lock_init(&vfe->output_lock);
+	line = &vfe->line[VFE_LINE_PIX];
+	line->id = VFE_LINE_PIX;
+	line->output.state = VFE_OUTPUT_ON;
+	line->output.pix.sof_sequence = 7;
+	p = &line->params;
+	p->registered = true;
+	p->streaming = true;
+	init_waitqueue_head(&p->idle);
+	INIT_DELAYED_WORK(&p->timeout_work, params_timeout_work);
+	INIT_LIST_HEAD(&p->pending);
+	INIT_LIST_HEAD(&p->applied);
+
+	for (i = 0; i < ARRAY_SIZE(c); i++) {
+		t->returned = 0;
+		t->faults = 0;
+		t->commit = c[i].commit;
+		p->phase = VFE_PARAMS_READY;
+		list_add_tail(&buf->list, &p->applied);
+		vfe_params_irq(line, 0, 6, 0, VFE_PARAMS_IRQ_END);
+		for (j = 0; j < 2 && c[i].event[j]; j++)
+			vfe_params_irq(line, 0, c[i].seq[j], 0, c[i].event[j]);
+		KUNIT_EXPECT_EQ_MSG(test, t->faults, c[i].faults, "case %u", i);
+		KUNIT_EXPECT_EQ_MSG(test, t->returned, !c[i].faults, "case %u", i);
+		if (c[i].faults) {
+			list_del_init(&buf->list);
+			continue;
+		}
+		KUNIT_EXPECT_EQ_MSG(test, t->state, VB2_BUF_STATE_DONE, "case %u", i);
+		KUNIT_EXPECT_EQ_MSG(test, buf->vb.sequence, c[i].done, "case %u", i);
+		KUNIT_EXPECT_EQ_MSG(test, p->phase, VFE_PARAMS_IDLE, "case %u", i);
+	}
+}
+
 static struct kunit_case params_cases[] = {
 	KUNIT_CASE(params_size_at_upload),
+	KUNIT_CASE(params_ack),
 	{}
 };
 
