@@ -30,6 +30,7 @@ static void pix_fast_clock(struct kunit *test, struct vfe_device *vfe,
 		.line_num = VFE_LINE_PIX + 1,
 	};
 	struct vfe_line *line = &vfe->line[VFE_LINE_PIX];
+	static u32 steps[] = { 360000000, 432000000, 600000000 };
 	u32 limit = 600000000;
 	struct camss_clock clock = { .name = "vfe0", .freq = &limit, .nfreqs = 1 };
 	bool saved_pix = camss_titan170_pix, saved_dual = vfe_dual_ife;
@@ -71,6 +72,17 @@ static void pix_fast_clock(struct kunit *test, struct vfe_device *vfe,
 	}
 	/* The 1440 case must fail before attempting to program the clock. */
 	KUNIT_EXPECT_EQ(test, vfe_set_clock_rates(vfe), -EINVAL);
+
+	/* 60 fps needs 273 MHz on average, but its lines come in bursts */
+	clock.freq = steps;
+	clock.nfreqs = ARRAY_SIZE(steps);
+	line->fmt[MSM_VFE_PAD_SINK].width = 3328;
+	line->fmt[MSM_VFE_PAD_SRC].width = 1920;
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, vfe_pix_split(line, 720000000));
+	rate = vfe_pix_line_clock(line, 720000000);
+	camss_add_clock_margin(&rate);
+	KUNIT_EXPECT_GT(test, rate, 432000000);
+	KUNIT_EXPECT_LT(test, rate, 600000000);
 	vfe_dual_ife = saved_dual;
 	camss_titan170_pix = saved_pix;
 }
