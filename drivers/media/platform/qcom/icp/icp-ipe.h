@@ -195,8 +195,9 @@ static inline u32 icp_ipe_video_ref_size(const struct icp_ipe_video_size *size)
 
 /*
  * Private stock template file, as struct icp_ipe_still. The tables are the
- * striping in the steady state, that of the first frame (no history, same seed
- * base) and the two constant ICA2 grid tables.
+ * striping in the steady state with the refinement of the temporal filter, that
+ * of the first frame (no history, same seed base) and the two constant ICA2 grid
+ * tables.
  */
 struct icp_ipe_video {
 	__le32 magic;

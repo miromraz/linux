@@ -1327,6 +1327,92 @@ static void ipe_m2m_video_fhd(struct kunit *test)
 	ipe_t_video(test, icp_ipe_video_size(1920, 1088), IPE_T_VIDEO_FHD_GOLDEN);
 }
 
+#define IPE_T_LAYOUT_GOLDEN	"qcom-icp-test/ipe-video-layout-golden.bin"
+#define IPE_T_LAYOUT_MAGIC	0x4c565049	/* "IPVL" */
+
+/*
+ * The striping alone, for the settings of all four cameras from bright to dim
+ * light and at both sizes. Per size: width, height, frames, the template; then per
+ * frame a first-frame flag, IpeIQSettings and the striping of stock's own code.
+ */
+static void ipe_m2m_video_layouts(struct kunit *test)
+{
+	struct icp_ipe_iq *iq = kunit_kzalloc(test, sizeof(*iq), GFP_KERNEL);
+	unsigned int frames, frame, kinds[3] = {}, i, p;
+	const struct icp_ipe_video_size *size;
+	struct icp_ipe_config config = {};
+	struct icp_ipe_stripe_info info;
+	const struct firmware *fw;
+	const u8 *at, *end;
+	struct device *dev;
+	u8 *copy, *out;
+	bool first;
+
+	dev = kunit_device_register(test, "icp-ipe-layout-test");
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, dev);
+	KUNIT_ASSERT_NOT_NULL(test, iq);
+	if (firmware_request_nowarn(&fw, IPE_T_LAYOUT_GOLDEN, dev))
+		kunit_skip(test, "no private golden blob");
+	copy = kunit_kmalloc(test, fw->size, GFP_KERNEL);
+	if (copy)
+		memcpy(copy, fw->data, fw->size);
+	at = copy;
+	end = copy + fw->size;
+	release_firmware(fw);
+	out = kunit_kmalloc(test, IPE_T_STRIPES, GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, copy);
+	KUNIT_ASSERT_NOT_NULL(test, out);
+	KUNIT_ASSERT_EQ(test, get_unaligned_le32(at), IPE_T_LAYOUT_MAGIC);
+	iq->video = true;
+	iq->anr_enable = true;
+	iq->tf_enable = true;
+	for (at += 4; at < end;) {
+		config.width = get_unaligned_le32(at);
+		config.height = get_unaligned_le32(at + 4);
+		frames = get_unaligned_le32(at + 8);
+		config.video = (const struct icp_ipe_video *)(at + 12);
+		size = icp_ipe_video_size(config.width, config.height);
+		KUNIT_ASSERT_NOT_NULL(test, size);
+		at += 12 + icp_ipe_video_bytes(size);
+		for (frame = 0; frame < frames; frame++) {
+			const u8 *words = at + 4;
+			const u8 *stock = words + sizeof(struct icp_ipe_iq_settings);
+			const u8 *anr = words + offsetof(struct icp_ipe_iq_settings, anr);
+			const u8 *tf = words + offsetof(struct icp_ipe_iq_settings, tf);
+			const u8 *refinement = words + offsetof(struct icp_ipe_iq_settings,
+								refinement);
+
+			first = get_unaligned_le32(at);
+			for (p = 0; p < 3; p++) {
+				u32 *noise = p ? iq->anr_dc[p - 1].params : iq->anr.params;
+				u32 *temporal = p ? iq->tf_dc[p - 1].params : iq->tf.params;
+
+				for (i = 0; i < ICP_IPE_ANR_PARAMS; i++, anr += 4)
+					noise[i] = get_unaligned_le32(anr);
+				for (i = 0; i < ICP_IPE_TF_PARAMS; i++, tf += 4)
+					temporal[i] = get_unaligned_le32(tf);
+			}
+			for (i = 0; i < ICP_IPE_TF_REFINEMENT; i++)
+				iq->tf.refinement[i] = get_unaligned_le32(refinement + 4 * i);
+			KUNIT_ASSERT_EQ(test, icp_ipe_stripe_build(&config, iq, out, IPE_T_STRIPES,
+								   first, &info), 0);
+			at = stock + info.used_bytes;
+			KUNIT_ASSERT_GE(test, end - at, 0);
+			for (i = 0; i < info.used_bytes; i += 4)
+				if (memcmp(out + i, stock + i, 4))
+					break;
+			KUNIT_EXPECT_EQ_MSG(test, i, info.used_bytes,
+					    "%ux%u frame %u: %#x, stock %#x", config.width,
+					    config.height, frame, get_unaligned_le32(out + i),
+					    get_unaligned_le32(stock + i));
+			kinds[first ? 0 : 1 + !!iq->tf.refinement[0]]++;
+		}
+	}
+	KUNIT_EXPECT_PTR_EQ(test, at, end);
+	for (i = 0; i < ARRAY_SIZE(kinds); i++)
+		KUNIT_EXPECT_GT(test, kinds[i], 0);
+}
+
 /* The output queue picks the size and both queues report it. */
 static void ipe_m2m_video_sizes(struct kunit *test)
 {
@@ -1359,6 +1445,7 @@ static void ipe_m2m_video_sizes(struct kunit *test)
 static struct kunit_case ipe_m2m_test_cases[] = {
 	KUNIT_CASE(ipe_m2m_video_stock),
 	KUNIT_CASE(ipe_m2m_video_fhd),
+	KUNIT_CASE(ipe_m2m_video_layouts),
 	KUNIT_CASE(ipe_m2m_video_sizes),
 	KUNIT_CASE(ipe_m2m_stock),
 	KUNIT_CASE(ipe_m2m_stock_native),

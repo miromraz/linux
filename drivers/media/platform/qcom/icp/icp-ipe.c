@@ -667,6 +667,55 @@ static int icp_ipe_stripe_radial(u8 *data, unsigned int stripes, const struct ic
 }
 
 /*
+ * The striping of one video frame, from the two of the template: the steady state
+ * with the detail refinement of the temporal filter, and a first frame. A frame
+ * with a reference but without refinement (enough light) needs less overlap: its
+ * small passes are those of a first frame, its full pass is that of the steady
+ * state. The words of the full pass come last, in the header and in the stripes.
+ */
+static int icp_ipe_video_stripe_copy(u8 *data, const u8 *steady, unsigned int stripes,
+				     const struct icp_ipe_iq *iq, bool tf_first)
+{
+	const size_t bytes = ICP_IPE_STILL_STRIPE_HEADER + stripes * ICP_IPE_STILL_STRIPE_SIZE;
+	const u8 *first = steady + bytes;
+	unsigned int passes, k, n, i, at;
+	u8 *stripe = data + ICP_IPE_STILL_STRIPE_HEADER;
+
+	passes = get_unaligned_le32(steady + ICP_IPE_STILL_HEADER_PASSES);
+	if (passes != 1 + ARRAY_SIZE(iq->tf_dc) ||
+	    get_unaligned_le32(first + ICP_IPE_STILL_HEADER_PASSES) != passes)
+		return -EINVAL;
+	if (tf_first || iq->tf.refinement[0]) {
+		memcpy(data, tf_first ? first : steady, bytes);
+	} else {
+		memcpy(data, first, bytes);
+		at = 24 + 416 * (passes - 1);
+		n = get_unaligned_le16(steady + at + 408);
+		if (n > stripes || get_unaligned_le16(first + at + 408) != n)
+			return -EINVAL;
+		memcpy(data + at, steady + at, 416);
+		n *= ICP_IPE_STILL_STRIPE_SIZE;
+		memcpy(data + bytes - n, steady + bytes - n, n);
+	}
+	/* The lens shading of the filter: TF words 38 (start), 40 (step) and 39 (line start). */
+	for (k = 0; k < passes; k++) {
+		const u32 *params = k + 1 < passes ? iq->tf_dc[passes - 2 - k].params :
+						     iq->tf.params;
+
+		n = get_unaligned_le16(data + 24 + 416 * k + 408);
+		if (n > stripes)
+			return -EINVAL;
+		stripes -= n;
+		for (i = 0; i < n; i++, stripe += ICP_IPE_STILL_STRIPE_SIZE) {
+			put_unaligned_le32(params[38] + get_unaligned_le16(stripe + 4) * params[40],
+					   stripe + 444);
+			put_unaligned_le32(params[39], stripe + 448);
+		}
+	}
+	return 0;
+}
+
+/*
  * A stock striping, of which @stock holds up to @held stripes. The room is that of the
  * one-pass generator, 41 stripes of 632 bytes, or what stock reserves for a larger size.
  */
@@ -792,7 +841,9 @@ int icp_ipe_stripe_build(const struct icp_ipe_config *config, const struct icp_i
 		if (!data || capacity < info->bytes)
 			return -ENOSPC;
 		memset(data, 0, info->bytes);
-		memcpy(data, video->tables + (tf_first ? info->used_bytes : 0), info->used_bytes);
+		ret = icp_ipe_video_stripe_copy(data, video->tables, size->stripes, iq, tf_first);
+		if (ret)
+			return ret;
 		/*
 		 * Header byte 0 tells the firmware to recalculate. Stock clears
 		 * it when only the ICA2 LUT differs from the previous frame.
