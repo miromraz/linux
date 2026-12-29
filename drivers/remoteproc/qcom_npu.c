@@ -522,6 +522,11 @@ static int npu_start(struct rproc *rproc)
 		goto stop;
 
 	dev_info(npu->dev, "PAS 23 firmware ready\n");
+	/*
+	 * The firmware sets the bit before it is done with its own setup and
+	 * has no later sign. Going on at once resets the SoC.
+	 */
+	usleep_range(10000, 11000);
 	npu_irqs(npu, true);
 	ret = npu_power_notify(npu, true);
 	if (!ret)
