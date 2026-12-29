@@ -25,6 +25,17 @@ enum icp_still_image {
 };
 
 /*
+ * Raws are merged between two BPS jobs (stock's night photo): the raw blocks turn
+ * each frame into a plain raw, black at 0 and one value in 16 bits, and the picture
+ * blocks take the merged one.
+ */
+enum icp_bps_blocks {
+	ICP_BPS_BLOCKS_ALL,
+	ICP_BPS_BLOCKS_RAW,		/* two images: the plain raw is in place of the NV12 */
+	ICP_BPS_BLOCKS_PICTURE,
+};
+
+/*
  * One picture size, as the stock camera configures BPS and IPE for it. The tile
  * layout, the shading grid and the colour order depend on it, so each size has
  * its own template files. The first one is the main sensor's.
@@ -36,6 +47,7 @@ struct icp_still_mode {
 	} image[ICP_BPS_MAX_IMAGES];
 	bool rggb;			/* else GRBG */
 	bool merged;			/* the input is a merged picture, PD10 */
+	enum icp_bps_blocks blocks;
 	const char *bps_fw, *ipe_fw;
 	const char *ipe_fw_no_tf;	/* same capacity as ipe_fw, no temporal filter */
 	const char *bps_fw_no_pnr;	/* bps_fw for ICP_BPS_SET_GIC_SCALE off; NULL: never off */
@@ -53,6 +65,8 @@ extern const struct icp_still_mode icp_still_modes[ICP_STILL_NUM_MODES];
 /* The BPS jobs of a photo merged from several frames; icp_still_mode_*() skip them. */
 extern const struct icp_still_mode icp_bps_mode_frame;	/* noise reduction off, with REG */
 extern const struct icp_still_mode icp_bps_mode_merged;	/* noise reduction only */
+extern const struct icp_still_mode icp_bps_mode_to_plain;	/* ICP_BPS_BLOCKS_RAW */
+extern const struct icp_still_mode icp_bps_mode_from_plain;	/* ICP_BPS_BLOCKS_PICTURE */
 
 /* NULL if there is no such size. */
 const struct icp_still_mode *icp_still_mode_find(u32 width, u32 height);
@@ -64,12 +78,22 @@ static inline u32 icp_still_size(const struct icp_still_mode *mode, enum icp_sti
 {
 	u32 size = mode->image[i].stride * mode->image[i].rows;
 
+	if (mode->blocks == ICP_BPS_BLOCKS_RAW)
+		return size;
 	return i == ICP_STILL_NV12 || i == ICP_STILL_REG ? size * 3 / 2 : size;
 }
 
 static inline unsigned int icp_still_num_images(const struct icp_still_mode *mode)
 {
+	if (mode->blocks == ICP_BPS_BLOCKS_RAW)
+		return ICP_STILL_NV12 + 1;
 	return mode->image[ICP_STILL_REG].stride ? ICP_BPS_MAX_IMAGES : ICP_BPS_NUM_IMAGES;
+}
+
+/* Only these jobs see linearization, shading and green balance. */
+static inline bool icp_bps_raw_blocks(const struct icp_still_mode *mode)
+{
+	return !mode->merged && mode->blocks != ICP_BPS_BLOCKS_PICTURE;
 }
 
 /*
@@ -88,7 +112,7 @@ static inline unsigned int icp_still_num_images(const struct icp_still_mode *mod
 #define ICP_BPS_FRAME_BYTES	464
 #define ICP_BPS_IQ_BYTES	684
 #define ICP_BPS_STRIPE_BYTES	9824
-#define ICP_BPS_MORE_MAX	8648	/* largest icp_still_mode.bps_more */
+#define ICP_BPS_MORE_MAX	10528	/* largest icp_still_mode.bps_more */
 #define ICP_BPS_REG_WORDS	186
 #define ICP_BPS_PROGRAM_BYTES	840	/* with every module on */
 #define ICP_BPS_DMI_AT		0x1d00
@@ -100,7 +124,8 @@ static inline unsigned int icp_still_num_images(const struct icp_still_mode *mod
  * Stock-derived words that cannot live in the kernel tree (IQ policy words,
  * striping output, default register and LUT values). Loaded at run time with
  * request_firmware(), one file per mode; made from stock captures by
- * cameras/bps/make_blobs.py, kernel-r7/r25-native.py and kernel-r7/r27-mfnr.py.
+ * cameras/bps/make_blobs.py, kernel-r7/r25-native.py, kernel-r7/r27-mfnr.py and
+ * cameras/bps/night-kmd/blobs.py.
  * The rest of a larger striping (icp_still_mode.bps_more) follows the structure.
  */
 #define ICP_BPS_TEMPLATE_MAGIC	0x54535042	/* "BPST" */
@@ -141,6 +166,10 @@ struct icp_bps_template {
 #define ICP_BPS_SET_GIC_SCALE	BIT(14)
 #define ICP_BPS_SET_GIC_RADIUS	BIT(15)
 #define ICP_BPS_SET_ALL		GENMASK(15, 0)
+/* What ICP_BPS_BLOCKS_PICTURE has, and ICP_BPS_BLOCKS_RAW has not */
+#define ICP_BPS_SET_PICTURE	(ICP_BPS_SET_WB | ICP_BPS_SET_DEMOSAIC | ICP_BPS_SET_CC | \
+				 ICP_BPS_SET_CST | ICP_BPS_SET_GAMMA | ICP_BPS_SET_GTM | \
+				 ICP_BPS_SET_HNR)
 #define ICP_BPS_OFF_ALL		(ICP_BPS_SET_LIN | ICP_BPS_SET_GTM | ICP_BPS_SET_HNR | \
 				 ICP_BPS_SET_GIC_SCALE)
 

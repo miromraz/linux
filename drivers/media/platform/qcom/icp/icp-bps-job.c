@@ -65,7 +65,8 @@ static_assert(offsetof(struct icp_bps_params, gic_scale) == 3980);
 #define BPS_DMI_GAMMA		9
 #define BPS_DMI_HNR		12
 
-/* Firmware port of the registration image; the others are numbered as the images. */
+/* Firmware ports of these images; the others are numbered as the images. */
+#define BPS_PORT_PLAIN		2
 #define BPS_PORT_REG		7
 
 #define BPS_CDM_REG_CONT	0x03000000U
@@ -74,7 +75,7 @@ static_assert(offsetof(struct icp_bps_params, gic_scale) == 3980);
 
 /* CDM program types with a DMI list; the other modules have registers only. */
 enum {
-	BPS_REGS_ONLY,
+	BPS_REGS_RAW,
 	BPS_LIN = 1,
 	BPS_GIC = 3,
 	BPS_ABF,
@@ -82,6 +83,7 @@ enum {
 	BPS_GTM,
 	BPS_GAMMA,
 	BPS_HNR,
+	BPS_REGS_PICTURE,
 	BPS_PROGRAM_GENERIC = 20
 };
 
@@ -91,8 +93,10 @@ static const struct {
 	u8 type;
 } bps_reg_blocks[] = {
 	{ 0x2268, 46, BPS_ABF }, { 0x1868, 16, BPS_LIN }, { 0x1a68, 10 }, { 0x1aac, 3 },
-	{ 0x1a90, 7 }, { 0x2070, 22, BPS_GIC }, { 0x2668, 7, BPS_LSC }, { 0x2868, 4 },
-	{ 0x2878, 2 }, { 0x2e68, 9 }, { 0x3468, 12 }, { 0x3c68, 48, BPS_HNR },
+	{ 0x1a90, 7 }, { 0x2070, 22, BPS_GIC }, { 0x2668, 7, BPS_LSC },
+	{ 0x2868, 4, BPS_REGS_PICTURE }, { 0x2878, 2, BPS_REGS_PICTURE },
+	{ 0x2e68, 9, BPS_REGS_PICTURE }, { 0x3468, 12, BPS_REGS_PICTURE },
+	{ 0x3c68, 48, BPS_HNR },
 };
 
 static const struct {
@@ -125,7 +129,10 @@ static const struct {
 /* Stock leaves out the registers and tables of a module that is off. */
 static u32 bps_modules_on(const struct icp_still_mode *mode, const u8 *iq)
 {
-	u32 on = BIT(BPS_REGS_ONLY) | BIT(BPS_GIC) | BIT(BPS_ABF) | BIT(BPS_LSC) | BIT(BPS_GAMMA);
+	const u32 raw = BIT(BPS_REGS_RAW) | BIT(BPS_LIN) | BIT(BPS_GIC) | BIT(BPS_ABF) |
+			BIT(BPS_LSC);
+	u32 on = BIT(BPS_REGS_RAW) | BIT(BPS_REGS_PICTURE) | BIT(BPS_GIC) | BIT(BPS_ABF) |
+		 BIT(BPS_LSC) | BIT(BPS_GAMMA);
 
 	/* The raw modules ran on the frames that the picture was merged from. */
 	if (mode->merged)
@@ -136,6 +143,10 @@ static u32 bps_modules_on(const struct icp_still_mode *mode, const u8 *iq)
 		on |= BIT(BPS_GTM);
 	if (get_unaligned_le32(iq + BPS_IQ_HNR))
 		on |= BIT(BPS_HNR);
+	if (mode->blocks == ICP_BPS_BLOCKS_RAW)
+		on &= raw;
+	else if (mode->blocks == ICP_BPS_BLOCKS_PICTURE)
+		on &= ~raw;
 	return on;
 }
 
@@ -362,6 +373,27 @@ const struct icp_still_mode icp_bps_mode_merged = {
 	.bps_fw = "qcom/sm7125/a52q-bps-merged.bin",
 };
 
+/*
+ * BPS profiles 5 and 6 of stock's night photo, with the numbers of its layout code for
+ * the main sensor (cameras/bps/ideal-1227).
+ */
+const struct icp_still_mode icp_bps_mode_to_plain = {
+	.image = { { 4624, 3468, 5792, 3468 }, { 4624, 3468, 9248, 3468 } },
+	.blocks = ICP_BPS_BLOCKS_RAW,
+	.bps_fw = "qcom/sm7125/a52q-bps-to-plain.bin",
+	.bps_fw_no_pnr = "qcom/sm7125/a52q-bps-to-plain-nopnr.bin",
+	.bps_more = 10528,
+};
+
+const struct icp_still_mode icp_bps_mode_from_plain = {
+	.image = {
+		{ 4624, 3468, 9248, 3468 }, { 4624, 3468, 4624, 3468 },
+		{ 1156, 868, 4800, 436 }, { 290, 218, 1344, 112 }, { 74, 56, 384, 28 },
+	},
+	.blocks = ICP_BPS_BLOCKS_PICTURE,
+	.bps_fw = "qcom/sm7125/a52q-bps-from-plain.bin",
+};
+
 const struct icp_still_mode *icp_still_mode_find(u32 width, u32 height)
 {
 	unsigned int i;
@@ -418,8 +450,8 @@ static bool bps_stripes_inside(const struct icp_bps_template *t, u32 bytes)
 int icp_bps_template_check(const struct icp_still_mode *mode, const void *data, size_t size)
 {
 	/* The words belong to the linearization, which a merged picture does not see. */
-	const struct icp_still_plane none = {}, *raw = mode->merged ? &none :
-						       &mode->image[ICP_STILL_RAW];
+	const struct icp_still_plane none = {}, *raw = icp_bps_raw_blocks(mode) ?
+						       &mode->image[ICP_STILL_RAW] : &none;
 	const struct icp_bps_template *t = data;
 
 	if (!data || size != sizeof(*t) + mode->bps_more ||
@@ -438,27 +470,42 @@ bool icp_bps_template_fits(const struct icp_still_mode *mode, const struct icp_b
 			   u32 off)
 {
 	/* A merged picture has no green balance. */
-	return mode->merged ||
+	return !icp_bps_raw_blocks(mode) ||
 	       !!get_unaligned_le32(t->iq + BPS_IQ_PNR) != !!(off & ICP_BPS_SET_GIC_SCALE);
+}
+
+static unsigned int bps_port(const struct icp_still_mode *mode, unsigned int i)
+{
+	if (i == ICP_STILL_NV12 && mode->blocks == ICP_BPS_BLOCKS_RAW)
+		return BPS_PORT_PLAIN;
+	return i == ICP_STILL_REG ? BPS_PORT_REG : i;
 }
 
 void icp_bps_config_io(const struct icp_still_mode *mode, __le32 cfg[ICP_BPS_CONFIG_IO_WORDS])
 {
 	/* 9 ImageDescriptors of 21 words: format, width, height, ..., planes */
 	static const u8 format[ICP_BPS_MAX_IMAGES] = { 2, 20, 10, 10, 10, 20 };
+	const u8 plain = 6;
 	unsigned int i;
 
 	memset(cfg, 0, ICP_BPS_CONFIG_IO_WORDS * sizeof(*cfg));
 	for (i = 0; i < icp_still_num_images(mode); i++) {
 		const struct icp_still_plane *image = &mode->image[i];
 		const bool raw = i == ICP_STILL_RAW && !mode->merged;
-		__le32 *d = cfg + 21 * (i == ICP_STILL_REG ? BPS_PORT_REG : i);
+		__le32 *d = cfg + 21 * bps_port(mode, i);
 
 		d[0] = cpu_to_le32(i == ICP_STILL_RAW && !raw ? 10 : format[i]);
 		d[1] = cpu_to_le32(image->width);
 		d[2] = cpu_to_le32(image->height);
-		d[3] = cpu_to_le32(raw && !mode->rggb);
 		d[13] = cpu_to_le32(image->stride);
+		if (i == ICP_STILL_NV12 && mode->blocks == ICP_BPS_BLOCKS_RAW) {
+			d[0] = cpu_to_le32(plain);
+			d[16] = cpu_to_le32(image->rows);	/* as stock, not in word 14 */
+			continue;
+		}
+		if (i == ICP_STILL_RAW && mode->blocks == ICP_BPS_BLOCKS_PICTURE)
+			d[0] = cpu_to_le32(plain);
+		d[3] = cpu_to_le32(raw && !mode->rggb);
 		d[14] = cpu_to_le32(image->rows);
 		if (i == ICP_STILL_NV12 || i == ICP_STILL_REG) {
 			d[15] = cpu_to_le32(image->stride);
@@ -664,20 +711,34 @@ static int bps_addr_check(u32 iova, u32 size)
 	return 0;
 }
 
+/* An image that the job does not have has no size. */
 static int bps_addrs_check(const struct icp_still_mode *mode, const struct icp_bps_addrs *a)
 {
-	if (bps_addr_check(a->raw, icp_still_size(mode, ICP_STILL_RAW)) ||
-	    bps_addr_check(a->full, icp_still_size(mode, ICP_STILL_NV12)) ||
-	    bps_addr_check(a->ds4, icp_still_size(mode, ICP_STILL_DS4)) ||
-	    bps_addr_check(a->ds16, icp_still_size(mode, ICP_STILL_DS16)) ||
-	    bps_addr_check(a->ds64, icp_still_size(mode, ICP_STILL_DS64)) ||
-	    (icp_still_num_images(mode) > ICP_STILL_REG &&
-	     bps_addr_check(a->reg, icp_still_size(mode, ICP_STILL_REG))) ||
-	    bps_addr_check(a->fw, ICP_BPS_FW_SIZE) ||
-	    bps_addr_check(a->cdm, ICP_BPS_CDM_SIZE) ||
-	    bps_addr_check(a->lut, ICP_BPS_LUT_SIZE) ||
-	    !a->work_size || a->work_size > ICP_BPS_WORK_MAX)
+	const struct {
+		u32 iova, size;
+	} map[] = {
+		{ a->raw, icp_still_size(mode, ICP_STILL_RAW) },
+		{ a->full, icp_still_size(mode, ICP_STILL_NV12) },
+		{ a->ds4, icp_still_size(mode, ICP_STILL_DS4) },
+		{ a->ds16, icp_still_size(mode, ICP_STILL_DS16) },
+		{ a->ds64, icp_still_size(mode, ICP_STILL_DS64) },
+		{ a->reg, icp_still_size(mode, ICP_STILL_REG) },
+		{ a->fw, ICP_BPS_FW_SIZE },
+		{ a->cdm, ICP_BPS_CDM_SIZE },
+		{ a->lut, ICP_BPS_LUT_SIZE },
+	};
+	unsigned int i, j;
+
+	if (!a->work_size || a->work_size > ICP_BPS_WORK_MAX)
 		return -ERANGE;
+	for (i = 0; i < ARRAY_SIZE(map); i++) {
+		if (map[i].size && bps_addr_check(map[i].iova, map[i].size))
+			return -ERANGE;
+		for (j = 0; map[i].size && j < i; j++)
+			if (map[i].iova < map[j].iova + map[j].size &&
+			    map[j].iova < map[i].iova + map[i].size)
+				return -EINVAL;
+	}
 	return 0;
 }
 
@@ -965,11 +1026,15 @@ static void bps_frame(const struct icp_still_mode *mode, __le32 *f, const struct
 	/* Four words per port. */
 	memset(f, 0, ICP_BPS_FRAME_BYTES);
 	f[0] = cpu_to_le32(a->raw);
-	f[4] = cpu_to_le32(a->full);
-	f[5] = cpu_to_le32(a->full + nv12->stride * nv12->rows);
-	f[8] = cpu_to_le32(a->ds4);
-	f[12] = cpu_to_le32(a->ds16);
-	f[16] = cpu_to_le32(a->ds64);
+	if (mode->blocks == ICP_BPS_BLOCKS_RAW) {
+		f[4 * BPS_PORT_PLAIN] = cpu_to_le32(a->full);
+	} else {
+		f[4] = cpu_to_le32(a->full);
+		f[5] = cpu_to_le32(a->full + nv12->stride * nv12->rows);
+		f[8] = cpu_to_le32(a->ds4);
+		f[12] = cpu_to_le32(a->ds16);
+		f[16] = cpu_to_le32(a->ds64);
+	}
 	if (reg->stride) {
 		f[4 * BPS_PORT_REG] = cpu_to_le32(a->reg);
 		f[4 * BPS_PORT_REG + 1] = cpu_to_le32(a->reg + reg->stride * reg->rows);
@@ -1060,6 +1125,10 @@ int icp_bps_build(const struct icp_still_mode *mode,
 	/* The IQ words of modules that a merged picture does not see stay the template's. */
 	off = mode->merged ? 0 : params->off;
 	valid = mode->merged ? 0 : params->valid & ~off;
+	/* Nor do the two halves see each other's. */
+	if (mode->blocks)
+		valid &= mode->blocks == ICP_BPS_BLOCKS_RAW ? ~ICP_BPS_SET_PICTURE :
+							      ICP_BPS_SET_PICTURE;
 
 	fw = out->fw;
 	cdm = out->cdm;
