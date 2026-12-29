@@ -14,3 +14,12 @@
 &cpu5 { compatible = "qcom,kryo465"; };
 &cpu6 { compatible = "qcom,kryo465"; };
 &cpu7 { compatible = "qcom,kryo465"; };
+
+&soc {
+	rng@793000 {
+		compatible = "qcom,sm7125-trng", "qcom,trng";
+		reg = <0x0 0x00793000 0x0 0x1000>;
+		clocks = <&gcc GCC_PRNG_AHB_CLK>;
+		clock-names = "core";
+	};
+};
