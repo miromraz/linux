@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0
 /* Interconnect votes around the switches of TITAN_TOP; included by camss.c */
-#include <kunit/device.h>
+#include <kunit/resource.h>
 #include <kunit/test.h>
 
 struct camss_genpd_ctx {
@@ -41,8 +41,22 @@ static int camss_genpd_fake_off(struct generic_pm_domain *domain)
 	return 0;
 }
 
+KUNIT_DEFINE_ACTION_WRAPPER(camss_genpd_free_device, root_device_unregister,
+			    struct device *);
+
+/* Not kunit_device_register(): a domain takes only devices without a driver. */
+static struct device *camss_genpd_test_device(struct kunit *test, const char *name)
+{
+	struct device *dev = root_device_register(name);
+
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, dev);
+	KUNIT_ASSERT_EQ(test, kunit_add_action_or_reset(test, camss_genpd_free_device, dev), 0);
+	return dev;
+}
+
 static int camss_genpd_test_init(struct kunit *test)
 {
+	static const struct camss_resources res;
 	struct camss_genpd_ctx *ctx = kunit_kzalloc(test, sizeof(*ctx), GFP_KERNEL);
 	struct device *top;
 
@@ -50,12 +64,10 @@ static int camss_genpd_test_init(struct kunit *test)
 	test->priv = ctx;
 	ctx->camss = kunit_kzalloc(test, sizeof(*ctx->camss), GFP_KERNEL);
 	KUNIT_ASSERT_NOT_NULL(test, ctx->camss);
-	ctx->camss->dev = kunit_device_register(test, "camss");
-	top = kunit_device_register(test, "camss-top");
-	ctx->other = kunit_device_register(test, "camss-other");
-	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, ctx->camss->dev);
-	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, top);
-	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, ctx->other);
+	ctx->camss->res = &res;
+	ctx->camss->dev = camss_genpd_test_device(test, "camss");
+	top = camss_genpd_test_device(test, "camss-top");
+	ctx->other = camss_genpd_test_device(test, "camss-other");
 	dev_set_drvdata(ctx->camss->dev, ctx->camss);
 
 	ctx->domain.name = "titan-top-test";
