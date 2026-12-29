@@ -182,6 +182,21 @@ config QCOM_Q6V5_COMMON
 	depends on ARCH_QCOM
 	depends on QCOM_SMEM
 
+config QCOM_NPU
+	tristate "Qualcomm SM7125 NPU firmware bring-up"
+	depends on ARCH_QCOM && OF && MAILBOX && INTERCONNECT && PM_GENERIC_DOMAINS
+	depends on m
+	select MFD_SYSCON
+	select PM_OPP
+	select QCOM_MDT_LOADER
+	select QCOM_PAS
+	select QCOM_SCM
+	help
+	  Load the dedicated NPU firmware on request and query its version
+	  over the shared TCM queues. The processor remains offline until
+	  explicitly started through remoteproc. This experimental module
+	  does not provide inference or network loading.
+
 config QCOM_Q6V5_ADSP
 	tristate "Qualcomm ADSP Peripheral Image Loader"
 	depends on OF && ARCH_QCOM
