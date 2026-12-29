@@ -7,6 +7,9 @@
 
 #include <linux/clk.h>
 #include <linux/completion.h>
+#include <linux/debugfs.h>
+#include <linux/dma-mapping.h>
+#include <linux/iommu.h>
 #include <linux/firmware/qcom/qcom_pas.h>
 #include <linux/interconnect.h>
 #include <linux/interrupt.h>
@@ -161,6 +164,8 @@ struct npu {
 	bool fault;
 	bool running;
 	bool irqs_on;
+	struct npu_net *net;
+	u32 off_tx;
 };
 
 static void npu_hfi_init(struct npu *npu)
@@ -213,7 +218,7 @@ static int npu_ring(struct npu *npu)
 }
 
 /* Offsets are relative to the table. Never follow firmware-owned pointers. */
-static int npu_queue(struct npu *npu, int index, u32 *packet, bool send)
+static int npu_queue_limit(struct npu *npu, int index, u32 *packet, bool send, u32 limit)
 {
 	struct hfi_queue __iomem *q = &npu->hfi->queue[index];
 	u32 size = queue_size[index], offset = sizeof(*npu->hfi);
@@ -248,7 +253,7 @@ static int npu_queue(struct npu *npu, int index, u32 *packet, bool send)
 
 	len = readl(data + rd);
 	if (len < offsetof(struct hfi_reply, property) || len > used ||
-	    len > sizeof(struct hfi_reply) || !IS_ALIGNED(len, 4))
+	    len > limit || !IS_ALIGNED(len, 4))
 		return -EPROTO;
 
 	packet[0] = len;
@@ -260,9 +265,275 @@ static int npu_queue(struct npu *npu, int index, u32 *packet, bool send)
 	return readl(&q->tx_req) ? npu_ring(npu) : 0;
 }
 
+static int npu_queue(struct npu *npu, int index, u32 *packet, bool send)
+{
+	return npu_queue_limit(npu, index, packet, send, sizeof(struct hfi_reply));
+}
+
+/* HACK: one trusted detector fixture, root only. No general userspace ABI. */
+static bool net_trial;
+module_param(net_trial, bool, 0);
+
+static const struct {
+	const char *name;
+	u32 size;
+	u32 id;
+} layout[] = {
+	{ "arena", 0x844f00 }, { "aco", 0x10fc4 },
+	{ "0", 273600, 0 }, { "3018752", 184832, 3018752 },
+	{ "3543040", 102400, 3543040 }, { "3805184", 12800, 3805184 },
+	{ "4067328", 2304, 4067328 }, { "4329472", 1024, 4329472 },
+	{ "4788224", 32, 4788224 }, { "4657152", 11552, 4657152 },
+	{ "4919296", 32, 4919296 },
+};
+
+struct trial_buffer {
+	struct npu *npu;
+	void *cpu;
+	dma_addr_t dma;
+	u32 size;
+	bool filled;
+};
+
+struct npu_net {
+	struct dentry *dir;
+	struct mutex lock;
+	struct trial_buffer buf[ARRAY_SIZE(layout)];
+	u32 addr[ARRAY_SIZE(layout)];
+	u32 reply[1024];
+	u32 handle;
+	enum { FILL, LOADED, EXECUTED, CLOSED } phase;
+};
+
+static bool guards_ok(struct npu_net *net)
+{
+	int i;
+
+	dma_rmb();
+	for (i = 0; i < ARRAY_SIZE(layout); i++) {
+		struct trial_buffer *b = &net->buf[i];
+
+		if (b->cpu && (memchr_inv(b->cpu, 0x5a, PAGE_SIZE) ||
+			       memchr_inv(b->cpu + PAGE_SIZE + b->size, 0x5a, PAGE_SIZE)))
+			return false;
+	}
+	return true;
+}
+
+static void net_free(struct npu *npu)
+{
+	struct npu_net *net = npu->net;
+	int i;
+
+	if (!net)
+		return;
+	if (!guards_ok(net))
+		dev_err(npu->dev, "NPU fault: DMA guard changed\n");
+	else
+		dev_info(npu->dev, "DMA guards intact\n");
+	for (i = 0; i < ARRAY_SIZE(layout); i++) {
+		struct trial_buffer *b = &net->buf[i];
+
+		if (b->cpu)
+			dma_free_coherent(npu->dev, b->size + 2 * PAGE_SIZE, b->cpu, b->dma);
+	}
+	kfree(net);
+	npu->net = NULL;
+}
+
+static int net_exchange(struct npu *npu, u32 *cmd, u32 expected)
+{
+	unsigned long left = msecs_to_jiffies(HFI_TIMEOUT_MS);
+	struct npu_net *net = npu->net;
+	u32 *r = net->reply;
+	int ret, budget = 32;
+
+	net->phase = CLOSED;
+	r[0] = 0;
+	if (READ_ONCE(npu->fault) || !guards_ok(net))
+		return -EIO;
+	dev_info(npu->dev, "network command %u tx %u\n", cmd[1], cmd[2]);
+	npu->off_tx++;
+	reinit_completion(&npu->response);
+	dma_wmb();
+	ret = npu_queue(npu, Q_APPS, cmd, true);
+	if (ret)
+		return ret;
+
+	while (budget--) {
+		if (READ_ONCE(npu->fault))
+			return -EIO;
+		ret = npu_queue_limit(npu, Q_RESPONSE, r, false, sizeof(net->reply));
+		if (ret == -EAGAIN) {
+			left = wait_for_completion_timeout(&npu->response, left);
+			if (!left)
+				return -ETIMEDOUT;
+			continue;
+		}
+		if (ret)
+			return ret;
+		if (r[1] == HFI_NOTIFY || r[1] == HFI_POWER_DONE)
+			continue;
+
+		dev_info(npu->dev, "network reply %#x tx %u status %#x\n", r[1], r[3], r[2]);
+		if (r[1] != expected || r[3] != cmd[2] || r[0] < 24 ||
+		    (cmd[1] != 10 && r[0] != 24))
+			return -EPROTO;
+		if (READ_ONCE(npu->fault) || !guards_ok(net))
+			return -EIO;
+		if (r[2])
+			return -EREMOTEIO;
+		if (cmd[1] == 9) {
+			if (r[5] >> 16 != 1)
+				return -EPROTO;
+			net->handle = r[5];
+			net->phase = LOADED;
+		} else if (r[5] != net->handle) {
+			return -EPROTO;
+		} else if (cmd[1] == 10) {
+			net->phase = EXECUTED;
+		}
+		return 0;
+	}
+	return -EPROTO;
+}
+
+static int net_command(struct npu *npu, u32 *cmd, size_t count)
+{
+	struct npu_net *net = npu->net;
+	int i;
+
+	if (count < 20 || cmd[0] != count || cmd[2] != npu->off_tx || cmd[3])
+		return -EINVAL;
+	if (cmd[1] == 9 && net->phase == FILL && count == 756 &&
+	    cmd[4] == 1 && cmd[5] == 31024 && cmd[6] == net->addr[1] &&
+	    cmd[7] == 38 && cmd[8] == 30) {
+		for (i = 0; i < ARRAY_SIZE(layout); i++)
+			if (!net->buf[i].filled)
+				return -EINVAL;
+		return net_exchange(npu, cmd, 0x10001);
+	}
+	if (net->phase != LOADED && net->phase != EXECUTED)
+		return -EINVAL;
+	if (cmd[4] != net->handle)
+		return -EINVAL;
+	if (cmd[1] == 2 && count == 20)
+		return net_exchange(npu, cmd, 0x10002);
+	if (cmd[1] != 10 || net->phase != LOADED || count != 96 || cmd[5] != 9)
+		return -EINVAL;
+	for (i = 2; i < ARRAY_SIZE(layout); i++)
+		if (cmd[2 * i + 2] != net->addr[i] || cmd[2 * i + 3] != layout[i].id)
+			return -EINVAL;
+	return net_exchange(npu, cmd, 0x10006);
+}
+
+static ssize_t trial_write(struct file *file, const char __user *src, size_t count, loff_t *pos)
+{
+	struct trial_buffer *b = file->private_data;
+	struct npu_net *net = b->npu->net;
+
+	guard(mutex)(&net->lock);
+	if (*pos || net->phase != FILL || count != b->size)
+		return -EINVAL;
+	b->filled = false;
+	if (copy_from_user(b->cpu + PAGE_SIZE, src, count))
+		return -EFAULT;
+	b->filled = true;
+	*pos += count;
+	return count;
+}
+
+static ssize_t trial_read(struct file *file, char __user *dst, size_t count, loff_t *pos)
+{
+	struct trial_buffer *b = file->private_data;
+
+	guard(mutex)(&b->npu->net->lock);
+	dma_rmb();
+	return simple_read_from_buffer(dst, count, pos, b->cpu + PAGE_SIZE, b->size);
+}
+
+static ssize_t command_write(struct file *file, const char __user *src, size_t count, loff_t *pos)
+{
+	struct npu *npu = file->private_data;
+	u32 cmd[189];
+	int ret;
+
+	if (*pos || count > sizeof(cmd))
+		return -EINVAL;
+	if (copy_from_user(cmd, src, count))
+		return -EFAULT;
+	guard(mutex)(&npu->net->lock);
+	ret = net_command(npu, cmd, count);
+	if (ret)
+		return ret;
+	*pos += count;
+	return count;
+}
+
+static ssize_t reply_read(struct file *file, char __user *dst, size_t count, loff_t *pos)
+{
+	struct npu_net *net = file->private_data;
+
+	guard(mutex)(&net->lock);
+	return simple_read_from_buffer(dst, count, pos, net->reply, net->reply[0]);
+}
+
+static ssize_t map_read(struct file *file, char __user *dst, size_t count, loff_t *pos)
+{
+	struct npu_net *net = file->private_data;
+
+	return simple_read_from_buffer(dst, count, pos, net->addr, sizeof(net->addr));
+}
+
+static const struct debugfs_short_fops buffer_ops = { .read = trial_read, .write = trial_write };
+static const struct debugfs_short_fops cmd_ops = { .write = command_write };
+static const struct debugfs_short_fops reply_ops = { .read = reply_read };
+static const struct debugfs_short_fops map_ops = { .read = map_read };
+
+static int net_start(struct npu *npu)
+{
+	struct iommu_domain *domain = iommu_get_domain_for_dev(npu->dev);
+	struct npu_net *net;
+	int i;
+
+	if (!domain || !iommu_is_dma_domain(domain) ||
+	    dma_set_mask_and_coherent(npu->dev, DMA_BIT_MASK(32)))
+		return -ENODEV;
+
+	net = kzalloc(sizeof(*net), GFP_KERNEL);
+	if (!net)
+		return -ENOMEM;
+	npu->net = net;
+	mutex_init(&net->lock);
+	for (i = 0; i < ARRAY_SIZE(layout); i++) {
+		struct trial_buffer *b = &net->buf[i];
+
+		b->npu = npu;
+		b->size = layout[i].size;
+		b->cpu = dma_alloc_coherent(npu->dev, b->size + 2 * PAGE_SIZE,
+					    &b->dma, GFP_KERNEL);
+		if (!b->cpu)
+			return -ENOMEM;
+		memset(b->cpu, 0x5a, b->size + 2 * PAGE_SIZE);
+		if (!IS_ALIGNED(b->dma, PAGE_SIZE) ||
+		    b->dma > U32_MAX - b->size - 2 * PAGE_SIZE + 1)
+			return -ERANGE;
+		net->addr[i] = b->dma + PAGE_SIZE;
+	}
+	net->dir = debugfs_create_dir("a52q-npu-net", NULL);
+	if (IS_ERR(net->dir))
+		return PTR_ERR(net->dir);
+	for (i = 0; i < ARRAY_SIZE(layout); i++)
+		debugfs_create_file(layout[i].name, 0600, net->dir, &net->buf[i], &buffer_ops);
+	debugfs_create_file("addresses", 0400, net->dir, net, &map_ops);
+	debugfs_create_file("reply", 0400, net->dir, net, &reply_ops);
+	debugfs_create_file("command", 0200, net->dir, npu, &cmd_ops);
+	return 0;
+}
+
 static int npu_power_notify(struct npu *npu, bool on)
 {
-	u32 cmd[] = { sizeof(u32) * 6, HFI_POWER, on ? 1 : 3, 0,
+	u32 cmd[] = { sizeof(u32) * 6, HFI_POWER, on ? 1 : npu->off_tx, 0,
 		      on ? HFI_LOW_SVS : U32_MAX, on ? HFI_POST : HFI_PRE };
 	u32 val = readl(npu->core + FW_STATUS);
 	int ret;
@@ -320,6 +591,9 @@ static int npu_get_caps(struct npu *npu)
 
 			dev_info(npu->dev, "HFI caps words=%u %#x %#x\n",
 				 reply.count, reply.params[0], reply.params[1]);
+			if (net_trial && (reply.count != 8 || reply.params[0] != 0x2006 ||
+					  reply.params[1] != 1 || memchr_inv(reply.params + 2, 0, 24)))
+				return -EPROTO;
 			return 0;
 		} while (--budget > 0);
 	}
@@ -523,6 +797,10 @@ static int npu_stop(struct rproc *rproc)
 	struct npu *npu = rproc->priv;
 	int ret, graceful = -EIO;
 
+	if (npu->net) {
+		debugfs_remove(npu->net->dir);
+		npu->net->dir = NULL;
+	}
 	if (npu->irqs_on) {
 		if (!READ_ONCE(npu->fault))
 			graceful = npu_quiesce(npu);
@@ -536,6 +814,7 @@ static int npu_stop(struct rproc *rproc)
 	}
 
 	npu->running = false;
+	net_free(npu);
 	if (graceful || READ_ONCE(npu->fault))
 		dev_err(npu->dev, "forced PAS shutdown, handshake %d\n", graceful);
 	else
@@ -562,6 +841,7 @@ static int npu_start(struct rproc *rproc)
 		return ret;
 	}
 
+	npu->off_tx = 3;
 	npu->running = true;
 	ret = readl_poll_timeout(npu->core + FW_STATUS, status, status & FW_READY,
 				 1000, 60 * USEC_PER_SEC);
@@ -578,6 +858,8 @@ static int npu_start(struct rproc *rproc)
 	ret = npu_power_notify(npu, true);
 	if (!ret)
 		ret = npu_get_caps(npu);
+	if (!ret && net_trial)
+		ret = net_start(npu);
 	if (!ret)
 		return 0;
 stop:
