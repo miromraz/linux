@@ -100,6 +100,7 @@
 #define SLIM_MSG_ASM_FIRST_WORD(l, mt, mc, dt, ad) \
 		((l) | ((mt) << 5) | ((mc) << 8) | ((dt) << 15) | ((ad) << 16))
 
+#define NGD_POWER_RETRIES 3
 #define INIT_MX_RETRIES 10
 #define DEF_RETRY_MS	10
 #define SAT_MAGIC_LSB	0xD9
@@ -1311,6 +1312,26 @@ static int qcom_slim_ngd_setup(struct qcom_slim_ngd_ctrl *ctrl)
 	return 0;
 }
 
+/* The audio service can announce itself before accepting a power vote. */
+static int qcom_slim_ngd_power_vote(struct qcom_slim_ngd_ctrl *ctrl)
+{
+	int ret, attempt;
+
+	for (attempt = 0; attempt <= NGD_POWER_RETRIES; attempt++) {
+		if (!READ_ONCE(ctrl->service_up))
+			return -ESHUTDOWN;
+
+		ret = qcom_slim_qmi_power_request(ctrl, true);
+		if (!ret || !READ_ONCE(ctrl->service_up))
+			return ret;
+
+		/* Match the downstream NGD sequence, including final cleanup. */
+		qcom_slim_qmi_power_request(ctrl, false);
+	}
+
+	return ret;
+}
+
 static int qcom_slim_ngd_power_up(struct qcom_slim_ngd_ctrl *ctrl)
 {
 	enum qcom_slim_ngd_state cur_state = ctrl->state;
@@ -1327,7 +1348,7 @@ static int qcom_slim_ngd_power_up(struct qcom_slim_ngd_ctrl *ctrl)
 
 	if (ctrl->state == QCOM_SLIM_NGD_CTRL_ASLEEP ||
 		ctrl->state == QCOM_SLIM_NGD_CTRL_DOWN) {
-		ret = qcom_slim_qmi_power_request(ctrl, true);
+		ret = qcom_slim_ngd_power_vote(ctrl);
 		if (ret) {
 			dev_err(ctrl->dev, "SLIM QMI power request failed:%d\n",
 					ret);
@@ -1553,7 +1574,7 @@ static int qcom_slim_ngd_qmi_new_server(struct qmi_handle *hdl,
 	qmi->svc_info.sq_node = service->node;
 	qmi->svc_info.sq_port = service->port;
 
-	if (ctrl->service_up)
+	if (READ_ONCE(ctrl->service_up))
 		schedule_work(&ctrl->ngd_up_work);
 	mutex_unlock(&ctrl->ssr_lock);
 
@@ -1640,24 +1661,28 @@ static void qcom_slim_ngd_up_worker(struct work_struct *work)
 
 	/* Audio PD can restart without a new QMI server announcement. */
 	guard(mutex)(&ctrl->ssr_lock);
-	if (ctrl->service_up && ctrl->qmi.svc_info.sq_port)
+	if (READ_ONCE(ctrl->service_up) && ctrl->qmi.svc_info.sq_port)
 		qcom_slim_ngd_enable(ctrl, true);
 }
 
 static int qcom_slim_ngd_ssr_pdr_notify(struct qcom_slim_ngd_ctrl *ctrl,
 					unsigned long action)
 {
+	/* The power-up worker already holds ssr_lock during QMI requests. */
+	if (action == QCOM_SSR_BEFORE_SHUTDOWN || action == SERVREG_SERVICE_STATE_DOWN)
+		WRITE_ONCE(ctrl->service_up, false);
+
 	guard(mutex)(&ctrl->ssr_lock);
 	switch (action) {
 	case QCOM_SSR_BEFORE_SHUTDOWN:
 	case SERVREG_SERVICE_STATE_DOWN:
-		ctrl->service_up = false;
+		WRITE_ONCE(ctrl->service_up, false);
 		if (ctrl->registered)
 			qcom_slim_ngd_down(ctrl);
 		break;
 	case QCOM_SSR_AFTER_POWERUP:
 	case SERVREG_SERVICE_STATE_UP:
-		ctrl->service_up = true;
+		WRITE_ONCE(ctrl->service_up, true);
 		schedule_work(&ctrl->ngd_up_work);
 		break;
 	default:
