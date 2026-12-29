@@ -45,6 +45,7 @@ static int npu_pll_prepare(struct clk_hw *hw)
 {
 	struct clk_alpha_pll *pll = container_of(to_clk_regmap(hw), struct clk_alpha_pll, clkr);
 	struct regmap *regmap = pll->clkr.regmap;
+	unsigned long rate;
 	u32 l, config;
 	int ret;
 
@@ -58,8 +59,9 @@ static int npu_pll_prepare(struct clk_hw *hw)
 		pr_info("%s: configuration lost, L %#x config %#x, writing it again\n",
 			clk_hw_get_name(hw), l, config);
 		clk_fabia_pll_configure(pll, regmap, pll->config);
-		ret = npu_pll_ops.set_rate(hw, clk_hw_get_rate(hw),
-					   clk_hw_get_rate(clk_hw_get_parent(hw)));
+		rate = clk_hw_get_rate(clk_hw_get_parent(hw));
+		if (npu_pll_ops.recalc_rate(hw, rate) != clk_hw_get_rate(hw))
+			ret = npu_pll_ops.set_rate(hw, clk_hw_get_rate(hw), rate);
 		if (ret)
 			return ret;
 	}

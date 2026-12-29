@@ -354,7 +354,8 @@ static void npu_plls(struct npu *npu, const char *when)
 {
 	u32 v[10], base;
 	int i;
-	static const u8 regs[] = { 0x00, 0x04, 0x08, 0x0c, 0x10, 0x14, 0x18, 0x24, 0x2c, 0x38 };
+	static const u32 regs[] = { 0x00, 0x04, 0x08, 0x0c, 0x10, 0x14, 0x18, 0x24, 0x2c, 0x38 };
+	static const u32 cc[] = { 0x11a0, 0x11a4, 0x1100, 0x1104, 0x1010, 0x1014 };
 
 	for (base = 0; base <= 0x400; base += 0x400) {
 		for (i = 0; i < ARRAY_SIZE(regs); i++)
@@ -362,6 +363,10 @@ static void npu_plls(struct npu *npu, const char *when)
 		dev_info(npu->dev, "PLL%u %s: mode %#x L %#x cal %#x user %#x %#x config %#x %#x status %#x opmode %#x frac %#x\n",
 			 base / 0x400, when, v[0], v[1], v[2], v[3], v[4], v[5], v[6], v[7], v[8], v[9]);
 	}
+	for (i = 0; i < ARRAY_SIZE(cc); i++)
+		regmap_read(npu->cc, cc[i], &v[i]);
+	dev_info(npu->dev, "CC %s: CRC %#x %#x cal %#x %#x core %#x %#x\n",
+		 when, v[0], v[1], v[2], v[3], v[4], v[5]);
 }
 
 static int npu_prepare(struct rproc *rproc)
@@ -407,8 +412,10 @@ static int npu_prepare(struct rproc *rproc)
 		goto put_core;
 
 	ret = clk_bulk_prepare_enable(NUM_CLOCKS, clks);
-	if (ret)
+	if (ret) {
+		npu_plls(npu, "not locked");
 		goto put_core;
+	}
 
 	if (clk_get_rate(clks[CLK_CORE].clk) != npu->rates[0] ||
 	    clk_get_rate(clks[CLK_CAL].clk) != npu->rates[1] ||
