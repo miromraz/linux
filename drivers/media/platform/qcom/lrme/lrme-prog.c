@@ -27,12 +27,15 @@
 #define WE_MV_PACKER		0x824
 #define WE_MV_STRIDE		0x828
 
-/* Bytes the fetch engine reads per PD10 row. */
-#define FE_WIDTH		(LRME_WIDTH * 4)
+#define CLC_TAR_PD_UNPACKER	0x0ac
+#define CLC_REF_PD_UNPACKER	0x0b0
+#define CLC_TAR_HEIGHT		0x0b8
+#define CLC_REF_HEIGHT		0x0bc
 
 /*
- * CLC configuration of the 1440x1080 preview, as captured from stock: the
- * same 23 values in all 56 captured requests of two sessions.
+ * CLC configuration as captured from stock: the same 23 values in all 56
+ * captured requests of two sessions of the 1440x1080 preview. The four without
+ * a value here follow the image size, the others do not (read in LRMENode).
  */
 static const struct lrme_reg lrme_clc[] = {
 	{ 0x060, 0x2401 },	/* module: enable, subpel search, REF valid */
@@ -53,16 +56,17 @@ static const struct lrme_reg lrme_clc[] = {
 	{ 0x09c, 0x80 },
 	{ 0x0a0, 0 },		/* downscaler crop */
 	{ 0x0a4, 0 },
-	{ 0x0ac, 0x1680 },	/* TAR PD unpacker */
-	{ 0x0b0, 0x1680 },	/* REF PD unpacker */
+	{ CLC_TAR_PD_UNPACKER },
+	{ CLC_REF_PD_UNPACKER },
 	{ 0x0b4, 0 },		/* software override */
-	{ 0x0b8, LRME_HEIGHT },	/* TAR height */
-	{ 0x0bc, LRME_HEIGHT },	/* REF height */
+	{ CLC_TAR_HEIGHT },
+	{ CLC_REF_HEIGHT },
 };
 
-void lrme_prog_build(struct lrme_reg prog[LRME_PROG_LEN], u32 tar, u32 ref,
-		     u32 vectors)
+void lrme_prog_build(struct lrme_reg prog[LRME_PROG_LEN], u32 width, u32 height,
+		     u32 tar, u32 ref, u32 vectors)
 {
+	const u32 mv_size = lrme_mv_size(width, height);
 	const u32 in[] = { tar, ref };
 	struct lrme_reg *p = prog;
 	unsigned int i;
@@ -71,22 +75,28 @@ void lrme_prog_build(struct lrme_reg prog[LRME_PROG_LEN], u32 tar, u32 ref,
 		const u32 c = FE_CLIENT(i);
 
 		*p++ = (struct lrme_reg){ c + FE_BUFFER_SIZE,
-					  LRME_IN_ROWS << 16 | FE_WIDTH };
+					  round_up(height / 2, 2) << 16 | width * 4 };
 		*p++ = (struct lrme_reg){ c + FE_ADDR, in[i] };
-		*p++ = (struct lrme_reg){ c + FE_STRIDE, LRME_IN_STRIDE };
+		*p++ = (struct lrme_reg){ c + FE_STRIDE, lrme_in_stride(width) };
 		*p++ = (struct lrme_reg){ c + FE_CORE_CFG, 1 };
 		*p++ = (struct lrme_reg){ c + FE_UNPACK_CFG, 0 };	/* PD10 */
 	}
 
 	*p++ = (struct lrme_reg){ WE_MV_CFG, 1 };
 	*p++ = (struct lrme_reg){ WE_MV_ADDR, vectors };
-	*p++ = (struct lrme_reg){ WE_MV_WIDTH, LRME_MV_SIZE };
+	*p++ = (struct lrme_reg){ WE_MV_WIDTH, mv_size };
 	*p++ = (struct lrme_reg){ WE_MV_HEIGHT, 1 };
 	*p++ = (struct lrme_reg){ WE_MV_PACKER, 5 };
-	*p++ = (struct lrme_reg){ WE_MV_STRIDE, LRME_MV_SIZE };
+	*p++ = (struct lrme_reg){ WE_MV_STRIDE, mv_size };
 	*p++ = (struct lrme_reg){ WE_DS2_CFG, 0 };
 	*p++ = (struct lrme_reg){ WE_COMPOSITE_MASK, BIT(1) };
 
-	for (i = 0; i < ARRAY_SIZE(lrme_clc); i++)
-		*p++ = lrme_clc[i];
+	for (i = 0; i < ARRAY_SIZE(lrme_clc); i++) {
+		*p = lrme_clc[i];
+		if (p->off == CLC_TAR_PD_UNPACKER || p->off == CLC_REF_PD_UNPACKER)
+			p->val = width << 4;
+		else if (p->off == CLC_TAR_HEIGHT || p->off == CLC_REF_HEIGHT)
+			p->val = height;
+		p++;
+	}
 }
