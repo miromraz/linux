@@ -69,6 +69,22 @@ static int npu_pll_prepare(struct clk_hw *hw)
 	return clk_alpha_pll_fabia_ops.prepare(hw);
 }
 
+/* The shared RCG operations with a disable that survives a lost configuration. */
+static struct clk_ops npu_rcg_ops;
+
+static void npu_rcg_disable(struct clk_hw *hw)
+{
+	struct clk_rcg2 *rcg = to_clk_rcg2(hw);
+	u32 parked = rcg->parked_cfg;
+
+	/* This reads CFG to restore it later. No rate has 0, that is a lost one. */
+	clk_rcg2_shared_ops.disable(hw);
+	if (!rcg->parked_cfg) {
+		pr_info("%s: configuration lost, keeping %#x\n", clk_hw_get_name(hw), parked);
+		rcg->parked_cfg = parked;
+	}
+}
+
 static const struct clk_div_table even_div_table[] = {
 	{ 0, 1 },
 	{ }
@@ -226,7 +242,7 @@ static struct clk_rcg2 npu_cc_cal_hm0_clk_src = {
 		.parent_data = npu_cc_parent_data,
 		.num_parents = ARRAY_SIZE(npu_cc_parent_data),
 		.flags = CLK_SET_RATE_PARENT,
-		.ops = &clk_rcg2_shared_ops,
+		.ops = &npu_rcg_ops,
 	},
 };
 
@@ -250,7 +266,7 @@ static struct clk_rcg2 npu_cc_core_clk_src = {
 		.parent_data = npu_cc_parent_data,
 		.num_parents = ARRAY_SIZE(npu_cc_parent_data),
 		.flags = CLK_SET_RATE_PARENT,
-		.ops = &clk_rcg2_shared_ops,
+		.ops = &npu_rcg_ops,
 	},
 };
 
@@ -275,7 +291,7 @@ static struct clk_rcg2 npu_dsp_core_clk_src = {
 		.parent_data = npu_dsp_parent_data,
 		.num_parents = ARRAY_SIZE(npu_dsp_parent_data),
 		.flags = CLK_SET_RATE_PARENT,
-		.ops = &clk_rcg2_shared_ops,
+		.ops = &npu_rcg_ops,
 	},
 };
 
@@ -701,6 +717,8 @@ static int __init npu_cc_sm7125_init(void)
 {
 	npu_pll_ops = clk_alpha_pll_fabia_ops;
 	npu_pll_ops.prepare = npu_pll_prepare;
+	npu_rcg_ops = clk_rcg2_shared_ops;
+	npu_rcg_ops.disable = npu_rcg_disable;
 	return platform_driver_register(&npu_cc_sm7125_driver);
 }
 module_init(npu_cc_sm7125_init);
