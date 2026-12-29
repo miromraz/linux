@@ -552,6 +552,11 @@
 	memory-region = <&cdsp_mem>;
 };
 
+&remoteproc_npu {
+	memory-region = <&pil_npu_region>;
+	firmware-name = "qcom/sm7125/npu.mdt";
+};
+
 &sdhc_2 {
 	vmmc-supply = <&vreg_l9c_2p95>;
 	vqmmc-supply = <&vreg_l6c_3p0>;

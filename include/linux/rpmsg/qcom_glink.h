@@ -9,8 +9,10 @@ struct qcom_glink_smem;
 
 #if IS_ENABLED(CONFIG_RPMSG_QCOM_GLINK)
 void qcom_glink_ssr_notify(const char *ssr_name);
+void qcom_glink_ssr_notify_edge(const char *ssr_name, const char *edge);
 #else
 static inline void qcom_glink_ssr_notify(const char *ssr_name) {}
+static inline void qcom_glink_ssr_notify_edge(const char *ssr_name, const char *edge) {}
 #endif
 
 #if IS_ENABLED(CONFIG_RPMSG_QCOM_GLINK_SMEM)

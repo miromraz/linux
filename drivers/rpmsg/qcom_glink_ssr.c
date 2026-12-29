@@ -7,6 +7,7 @@
 #include <linux/completion.h>
 #include <linux/module.h>
 #include <linux/notifier.h>
+#include <linux/of.h>
 #include <linux/rpmsg.h>
 #include <linux/rpmsg/qcom_glink.h>
 #include <linux/remoteproc/qcom_rproc.h>
@@ -55,6 +56,12 @@ struct glink_ssr {
 	struct completion completion;
 };
 
+/* A stopped remoteproc, and the label of the only edge to tell or NULL for all */
+struct glink_ssr_event {
+	const char *ssr_name;
+	const char *edge;
+};
+
 /* Notifier list for all registered glink_ssr instances */
 static BLOCKING_NOTIFIER_HEAD(ssr_notifiers);
 
@@ -64,9 +71,25 @@ static BLOCKING_NOTIFIER_HEAD(ssr_notifiers);
  */
 void qcom_glink_ssr_notify(const char *ssr_name)
 {
-	blocking_notifier_call_chain(&ssr_notifiers, 0, (void *)ssr_name);
+	qcom_glink_ssr_notify_edge(ssr_name, NULL);
 }
 EXPORT_SYMBOL_GPL(qcom_glink_ssr_notify);
+
+/**
+ * qcom_glink_ssr_notify_edge() - notify one GLINK edge about stopped remoteproc
+ * @ssr_name:	name of the remoteproc that has been stopped
+ * @edge:	label of the edge to notify, NULL for all edges
+ *
+ * For a remoteproc that not all others know. Their firmware may crash on an
+ * unknown name.
+ */
+void qcom_glink_ssr_notify_edge(const char *ssr_name, const char *edge)
+{
+	struct glink_ssr_event event = { .ssr_name = ssr_name, .edge = edge };
+
+	blocking_notifier_call_chain(&ssr_notifiers, 0, &event);
+}
+EXPORT_SYMBOL_GPL(qcom_glink_ssr_notify_edge);
 
 static int qcom_glink_ssr_callback(struct rpmsg_device *rpdev,
 				   void *data, int len, void *priv, u32 addr)
@@ -100,9 +123,16 @@ static int qcom_glink_ssr_notifier_call(struct notifier_block *nb,
 					void *data)
 {
 	struct glink_ssr *ssr = container_of(nb, struct glink_ssr, nb);
+	const struct glink_ssr_event *ssr_event = data;
+	const char *ssr_name = ssr_event->ssr_name;
 	struct do_cleanup_msg msg;
-	char *ssr_name = data;
+	const char *label;
 	int ret;
+
+	if (ssr_event->edge &&
+	    (of_property_read_string(ssr->dev->parent->of_node, "label", &label) ||
+	     strcmp(label, ssr_event->edge)))
+		return NOTIFY_DONE;
 
 	ssr->seq_num++;
 	reinit_completion(&ssr->completion);
