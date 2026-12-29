@@ -717,11 +717,11 @@ static int gpi_send_cmd(struct gpii *gpii, struct gchan *gchan,
 static inline void gpi_write_ch_db(struct gchan *gchan,
 				   struct gpi_ring *ring, void *wp)
 {
-	struct gpii *gpii = gchan->gpii;
 	phys_addr_t p_wp;
 
 	p_wp = to_physical(ring, wp);
-	gpi_write_reg(gpii, gchan->ch_cntxt_db_reg, p_wp);
+	/* Publish all TREs before handing them to the device. */
+	writel(p_wp, gchan->ch_cntxt_db_reg);
 }
 
 /* program event ring DB register */
