@@ -131,9 +131,10 @@ struct vfe_params {
 	enum vfe_params_phase phase;
 	unsigned long deadline;
 	u32 expected_sequence;
+	u64 sof_timestamp;
+	u8 sofs;	/* since the commit */
 	u8 active_bank, staged_bank;
 	bool cancelled;
-	bool may_miss;	/* one SOF may still pass without the RUP */
 	bool streaming;
 	bool registered;
 };

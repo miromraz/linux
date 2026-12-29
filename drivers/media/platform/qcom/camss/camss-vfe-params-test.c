@@ -108,20 +108,24 @@ static void params_stub_fault(struct vfe_line *line, u64 generation)
 /*
  * The register update comes with the SOF after the commit, or with the one
  * after that, whatever the commit said. The buffer gets the sequence of the
- * frame that has the settings. A second SOF without it, an update without a
- * SOF and a skipped frame stop the capture.
+ * frame that has the settings, also when the update is seen only after that
+ * SOF. A third SOF, an update before any SOF and a skipped frame stop the
+ * capture.
  */
 static void params_ack(struct kunit *test)
 {
-	const u32 sof = VFE_PARAMS_IRQ_SOF, both = VFE_PARAMS_IRQ_SOF | VFE_PARAMS_IRQ_RUP;
-	const struct { int commit; u32 event[2]; u32 seq[2]; u32 done, faults; } c[] = {
+	const u32 sof = VFE_PARAMS_IRQ_SOF, rup = VFE_PARAMS_IRQ_RUP, both = sof | rup;
+	const struct { int commit; u32 event[3]; u32 seq[3]; u32 done, faults; } c[] = {
 		{ 0, { both }, { 7 }, 7, 0 },
 		{ 1, { both }, { 7 }, 7, 0 },
 		{ 0, { sof, both }, { 7, 8 }, 8, 0 },
 		{ 1, { sof, both }, { 7, 8 }, 8, 0 },
-		{ 0, { sof, sof }, { 7, 8 }, 0, 1 },
+		{ 0, { sof, rup }, { 7, 0 }, 7, 0 },
+		{ 1, { sof, sof, rup }, { 7, 8, 0 }, 8, 0 },
+		{ 0, { sof, sof, sof }, { 7, 8, 9 }, 0, 1 },
+		{ 0, { sof, sof, both }, { 7, 8, 9 }, 0, 1 },
 		{ 0, { sof, both }, { 7, 9 }, 0, 1 },
-		{ 0, { VFE_PARAMS_IRQ_RUP }, { 7 }, 0, 1 },
+		{ 0, { rup }, { 7 }, 0, 1 },
 		{ 0, { both }, { 8 }, 0, 1 },
 		{ -EIO, { 0 }, { 0 }, 0, 1 },
 	};
@@ -162,8 +166,8 @@ static void params_ack(struct kunit *test)
 		p->phase = VFE_PARAMS_READY;
 		list_add_tail(&buf->list, &p->applied);
 		vfe_params_irq(line, 0, 6, 0, VFE_PARAMS_IRQ_END);
-		for (j = 0; j < 2 && c[i].event[j]; j++)
-			vfe_params_irq(line, 0, c[i].seq[j], 0, c[i].event[j]);
+		for (j = 0; j < ARRAY_SIZE(c[i].event) && c[i].event[j]; j++)
+			vfe_params_irq(line, 0, c[i].seq[j], 100 + c[i].seq[j], c[i].event[j]);
 		KUNIT_EXPECT_EQ_MSG(test, t->faults, c[i].faults, "case %u", i);
 		KUNIT_EXPECT_EQ_MSG(test, t->returned, !c[i].faults, "case %u", i);
 		if (c[i].faults) {
@@ -172,6 +176,7 @@ static void params_ack(struct kunit *test)
 		}
 		KUNIT_EXPECT_EQ_MSG(test, t->state, VB2_BUF_STATE_DONE, "case %u", i);
 		KUNIT_EXPECT_EQ_MSG(test, buf->vb.sequence, c[i].done, "case %u", i);
+		KUNIT_EXPECT_EQ_MSG(test, buf->vb.vb2_buf.timestamp, 100 + c[i].done, "case %u", i);
 		KUNIT_EXPECT_EQ_MSG(test, p->phase, VFE_PARAMS_IDLE, "case %u", i);
 	}
 }

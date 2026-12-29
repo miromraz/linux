@@ -894,32 +894,34 @@ void vfe_params_irq(struct vfe_line *line, u64 generation, u32 sequence,
 			goto bad_ack;
 		p->phase = VFE_PARAMS_IDLE;
 		completed = true;
-	} else if (p->phase == VFE_PARAMS_RUP && p->may_miss &&
-		   (events & (VFE_PARAMS_IRQ_SOF | VFE_PARAMS_IRQ_RUP)) == VFE_PARAMS_IRQ_SOF &&
-		   sequence == p->expected_sequence) {
+	} else if (p->phase == VFE_PARAMS_RUP && (events & VFE_PARAMS_IRQ_SOF)) {
 		/*
-		 * The commit missed this SOF, its RUP must come with the next.
-		 * Often it ran into the frame, which its result told. But it can
-		 * also end within microseconds of the SOF, before the frame
-		 * counter moves and still too late for the hardware.
+		 * A commit that ends at the SOF can be too late for that frame,
+		 * whatever its result says. The next SOF takes it.
 		 */
-		p->may_miss = false;
-		p->expected_sequence++;
-	} else if (p->phase == VFE_PARAMS_RUP &&
-		   (events & (VFE_PARAMS_IRQ_SOF | VFE_PARAMS_IRQ_RUP))) {
-		/* The fixed-mode contract requires the next SOF and RUP in the
-		 * same snapshot. A separate/late/missing acknowledgement cannot
-		 * be labelled as an effective frame without more evidence.
-		 */
-		if ((events & (VFE_PARAMS_IRQ_SOF | VFE_PARAMS_IRQ_RUP)) !=
-		    (VFE_PARAMS_IRQ_SOF | VFE_PARAMS_IRQ_RUP) ||
-		    sequence != p->expected_sequence)
+		if (sequence != p->expected_sequence || p->sofs == 2)
 			goto bad_ack;
+		p->expected_sequence++;
+		p->sofs++;
+		p->sof_timestamp = timestamp;
+		completed = events & VFE_PARAMS_IRQ_RUP;
+	} else if (p->phase == VFE_PARAMS_RUP && (events & VFE_PARAMS_IRQ_RUP)) {
+		/*
+		 * The RUP bit rises just after the SOF bit. An interrupt that is
+		 * read between the two shows the SOF alone and the RUP comes
+		 * with the next one. It belongs to the frame that has begun.
+		 */
+		if (!p->sofs)
+			goto bad_ack;
+		completed = true;
+	}
+	if (completed && p->phase == VFE_PARAMS_RUP) {
+		sequence = --p->expected_sequence;
+		timestamp = p->sof_timestamp;
 		p->active = p->staged;
 		p->active_bank = p->staged_bank;
 		p->phase = VFE_PARAMS_IDLE;
 		cancel_delayed_work(&p->timeout_work);
-		completed = true;
 	}
 	if (completed) {
 		params_trace(line, 4, 0);
@@ -932,7 +934,7 @@ void vfe_params_irq(struct vfe_line *line, u64 generation, u32 sequence,
 
 		if (ret < 0)
 			goto bad_ack;
-		p->may_miss = true;
+		p->sofs = 0;
 		p->expected_sequence = line->output.pix.sof_sequence;
 		p->phase = VFE_PARAMS_RUP;
 		p->deadline = jiffies + PARAMS_TIMEOUT;
