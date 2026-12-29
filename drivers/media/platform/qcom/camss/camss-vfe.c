@@ -1109,16 +1109,31 @@ static const struct vfe_split *vfe_pix_split(struct vfe_line *line, u64 pixel_cl
 	return max && rate >= max ? split : NULL;
 }
 
-/* The clock of the PIX line, whether it takes one VFE or two */
+/*
+ * The clock of the PIX line, whether it takes one VFE or two. Two share a
+ * picture because its lines come in bursts, which the average rate does not
+ * show: 3328x1872 needs 273 MHz and never made a picture at 360 MHz. The stock
+ * rule, link speed over the shortest line gap, gives the highest rate for every
+ * sensor mode that takes two, so ask for more than the one below it.
+ */
 static u64 vfe_pix_line_clock(struct vfe_line *line, u64 pixel_clock)
 {
 	const struct vfe_split *split = vfe_pix_split(line, pixel_clock);
+	const struct vfe_device *vfe = to_vfe(line);
 	u32 width = line->fmt[MSM_VFE_PAD_SINK].width;
+	u64 rate;
+	int i;
 
-	if (!IS_ERR_OR_NULL(split))
-		width = max(split->left_last + 1, width - split->right_first);
+	if (IS_ERR_OR_NULL(split))
+		return vfe_pix_clock(line, pixel_clock, width);
 
-	return vfe_pix_clock(line, pixel_clock, width);
+	width = max(split->left_last + 1, width - split->right_first);
+	rate = vfe_pix_clock(line, pixel_clock, width);
+	for (i = 0; i < vfe->nclocks; i++)
+		if (vfe->clock[i].nfreqs > 1 && !strncmp(vfe->clock[i].name, "vfe", 3))
+			rate = max(rate, (u64)vfe->clock[i].freq[vfe->clock[i].nfreqs - 2]);
+
+	return rate;
 }
 
 /*
