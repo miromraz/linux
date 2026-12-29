@@ -786,7 +786,8 @@ static irqreturn_t qcom_slim_ngd_interrupt(int irq, void *d)
 	if ((stat & NGD_INT_MSG_BUF_CONTE) ||
 		(stat & NGD_INT_MSG_TX_INVAL) || (stat & NGD_INT_DEV_ERR) ||
 		(stat & NGD_INT_TX_NACKED_2)) {
-		dev_err(ctrl->dev, "Error Interrupt received 0x%x\n", stat);
+		dev_err(ctrl->dev, "Error Interrupt received %#x nack_mc=%#lx\n",
+			stat, FIELD_GET(GENMASK(26, 20), readl(base + NGD_STATUS)));
 	}
 
 	writel(stat, base + NGD_INT_CLR);
@@ -925,7 +926,7 @@ static int qcom_slim_ngd_xfer_msg(struct slim_controller *sctrl,
 			return -EIO;
 		}
 		if (txn->mc != SLIM_USR_MC_DISCONNECT_PORT)
-			dev_info(sctrl->dev, "NGD connected port %u channel %u\n",
+			dev_dbg(sctrl->dev, "NGD connected port %u channel %u\n",
 				 wbuf[1], wbuf[2]);
 	}
 
@@ -1227,6 +1228,9 @@ static int qcom_slim_ngd_get_laddr(struct slim_controller *ctrl,
 	if (!memcmp(rbuf, failed_ea, 6))
 		return -ENXIO;
 
+	if (memcmp(rbuf, ea, sizeof(*ea)))
+		return -EPROTO;
+
 	*laddr = rbuf[6];
 
 	return ret;
@@ -1318,7 +1322,7 @@ static int qcom_slim_ngd_power_up(struct qcom_slim_ngd_ctrl *ctrl)
 	if (of_machine_is_compatible("samsung,a52q")) {
 		u32 rx = FIELD_GET(GENMASK(9, 2), laddr);
 
-		dev_info_once(ctrl->dev, "QMI 0x301 NGD version %#x queues %u/%u\n",
+		dev_dbg_once(ctrl->dev, "QMI 0x301 NGD version %#x queues %u/%u\n",
 			      ctrl->ver, rx, rx + 1);
 		if (rx != 3)
 			return -EINVAL;

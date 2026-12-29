@@ -4,7 +4,9 @@
  * (The Linux Foundation). Two-device design inspired by Dylan Van Assche's
  * WCN3990 draft, sdm845-mainline/linux merge request 99.
  */
+#include <linux/delay.h>
 #include <linux/module.h>
+#include <linux/pm_runtime.h>
 #include <linux/of.h>
 #include <linux/slimbus.h>
 #include <sound/pcm_params.h>
@@ -22,6 +24,7 @@
 #define WCN_TX_CH	161
 
 struct wcn3988 {
+	struct mutex lock; /* Shared addresses and stream lifetimes */
 	struct slim_device *data;
 	struct slim_device *ifc;
 	struct slim_stream_runtime *stream[2];
@@ -37,20 +40,74 @@ static int wcn_map(const struct snd_soc_dai *dai, unsigned int *ntx,
 	return 0;
 }
 
+/* The manager can reassign both addresses while Bluetooth is off. */
+static int wcn_enumerate(struct wcn3988 *wcn)
+{
+	int ret, major, minor, i;
+
+	slim_report_absent(wcn->data);
+	slim_report_absent(wcn->ifc);
+	for (i = 0; i < 6; i++) {
+		if (i)
+			msleep(20);
+		ret = slim_get_logical_addr(wcn->data);
+		if (!ret)
+			ret = slim_get_logical_addr(wcn->ifc);
+		if (ret != -ENXIO)
+			break;
+	}
+	if (ret)
+		return ret;
+
+	major = slim_readb(wcn->ifc, WCN_REV_MSB);
+	if (major < 0)
+		return major;
+	minor = slim_readb(wcn->ifc, WCN_REV_LSB);
+	if (minor < 0)
+		return minor;
+	dev_dbg(&wcn->data->dev, "WCN data %u interface %u revision %02x.%02x\n",
+		wcn->data->laddr, wcn->ifc->laddr, major, minor);
+	return 0;
+}
+
+/* NGD DMA completion alone cannot distinguish a rejected CHANGE_VALUE. */
+static int wcn_write(struct slim_device *ifc, u16 reg, u8 value)
+{
+	int ret, i;
+
+	for (i = 0; i < 3; i++) {
+		if (i)
+			usleep_range(5000, 5100);
+		ret = slim_writeb(ifc, reg, value);
+		if (!ret) {
+			ret = slim_readb(ifc, reg);
+			if (ret == value)
+				return 0;
+			if (ret >= 0)
+				ret = -EIO;
+		}
+	}
+	dev_err(&ifc->dev, "Cannot verify register %#x: %d\n", reg, ret);
+	return ret;
+}
+
 static int wcn_free(struct snd_pcm_substream *sub, struct snd_soc_dai *dai)
 {
 	struct wcn3988 *wcn = snd_soc_dai_get_drvdata(dai);
-	struct slim_stream_runtime *rt = wcn->stream[sub->stream];
+	struct slim_stream_runtime *rt;
 	int ret, err;
 
+	guard(mutex)(&wcn->lock);
+	rt = wcn->stream[sub->stream];
 	if (!rt)
 		return 0;
 
-	ret = slim_writeb(wcn->ifc, sub->stream ? WCN_TX_CFG : WCN_RX_CFG, 0);
+	ret = wcn_write(wcn->ifc, sub->stream ? WCN_TX_CFG : WCN_RX_CFG, 0);
 	err = slim_stream_disable(rt);
 	slim_stream_unprepare(rt);
 	slim_stream_free(rt);
 	wcn->stream[sub->stream] = NULL;
+	pm_runtime_put_autosuspend(wcn->data->dev.parent);
 	return ret ?: err;
 }
 
@@ -71,31 +128,36 @@ static int wcn_params(struct snd_pcm_substream *sub, struct snd_pcm_hw_params *p
 	struct slim_stream_runtime *rt;
 	int ret;
 
+	guard(mutex)(&wcn->lock);
 	if (wcn->stream[sub->stream])
 		return -EBUSY;
 
-	ret = slim_get_logical_addr(wcn->data);
-	if (ret)
+	ret = pm_runtime_resume_and_get(wcn->data->dev.parent);
+	if (ret < 0)
 		return ret;
-	ret = slim_get_logical_addr(wcn->ifc);
-	if (ret)
-		return ret;
+	if (!wcn->stream[0] && !wcn->stream[1]) {
+		ret = wcn_enumerate(wcn);
+		if (ret)
+			goto put;
+	}
 
 	rt = slim_stream_allocate(wcn->data, rx ? "sco-rx" : "sco-tx");
-	if (IS_ERR(rt))
-		return PTR_ERR(rt);
+	if (IS_ERR(rt)) {
+		ret = PTR_ERR(rt);
+		goto put;
+	}
 
-	ret = slim_writeb(wcn->ifc, rx ? WCN_RX_MULTI : WCN_TX_MULTI, 1);
+	ret = wcn_write(wcn->ifc, rx ? WCN_RX_MULTI : WCN_TX_MULTI, 1);
 	if (ret)
 		goto free;
 	if (!rx) {
-		ret = slim_writeb(wcn->ifc, WCN_TX_RECOVERY, 3);
+		ret = wcn_write(wcn->ifc, WCN_TX_RECOVERY, 3);
 		if (ret)
 			goto free;
 	}
 
 	/* Enable with RX watermark 11 or TX watermark 1. */
-	ret = slim_writeb(wcn->ifc, rx ? WCN_RX_CFG : WCN_TX_CFG, rx ? 0x17 : 3);
+	ret = wcn_write(wcn->ifc, rx ? WCN_RX_CFG : WCN_TX_CFG, rx ? 0x17 : 3);
 	if (ret)
 		goto disable;
 	ret = slim_stream_prepare(rt, &cfg);
@@ -108,13 +170,15 @@ static int wcn_params(struct snd_pcm_substream *sub, struct snd_pcm_hw_params *p
 	}
 
 	wcn->stream[sub->stream] = rt;
-	dev_info(dai->dev, "WCN speech port %u enabled at %u Hz\n", rx ? 16 : 0, cfg.rate);
+	dev_dbg(dai->dev, "WCN speech port %u enabled at %u Hz\n", rx ? 16 : 0, cfg.rate);
 	return 0;
 
 disable:
-	slim_writeb(wcn->ifc, rx ? WCN_RX_CFG : WCN_TX_CFG, 0);
+	wcn_write(wcn->ifc, rx ? WCN_RX_CFG : WCN_TX_CFG, 0);
 free:
 	slim_stream_free(rt);
+put:
+	pm_runtime_put_autosuspend(wcn->data->dev.parent);
 	return ret;
 }
 
@@ -171,7 +235,7 @@ static int wcn_probe(struct slim_device *sl)
 	struct device *dev = &sl->dev;
 	struct device_node *np;
 	struct wcn3988 *wcn;
-	int ret, major, minor;
+	int ret;
 
 	wcn = devm_kzalloc(dev, sizeof(*wcn), GFP_KERNEL);
 	if (!wcn)
@@ -187,16 +251,7 @@ static int wcn_probe(struct slim_device *sl)
 	ret = devm_add_action_or_reset(dev, wcn_put, &wcn->ifc->dev);
 	if (ret)
 		return ret;
-	if (slim_get_logical_addr(sl) || slim_get_logical_addr(wcn->ifc))
-		return -EPROBE_DEFER;
-	major = slim_readb(wcn->ifc, WCN_REV_MSB);
-	if (major < 0)
-		return major;
-	minor = slim_readb(wcn->ifc, WCN_REV_LSB);
-	if (minor < 0)
-		return minor;
-	dev_info(dev, "WCN data %u interface %u revision %02x.%02x\n",
-		 sl->laddr, wcn->ifc->laddr, major, minor);
+	mutex_init(&wcn->lock);
 	slim_set_devicedata(sl, wcn);
 	return devm_snd_soc_register_component(dev, &wcn_component, &wcn_dai, 1);
 }
@@ -210,6 +265,7 @@ MODULE_DEVICE_TABLE(slim, wcn_ids);
 static struct slim_driver wcn_driver = {
 	.driver.name = "wcn3988-sco",
 	.probe = wcn_probe,
+	.probe_offline = true,
 	.id_table = wcn_ids,
 };
 module_slim_driver(wcn_driver);
