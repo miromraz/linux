@@ -52,6 +52,15 @@
 #define QG_OCV_HALF_MA			150
 #define QG_OCV_AVG_MS			(20 * 60 * 1000)
 
+/*
+ * After a step of the current the voltage takes most of the drop over the
+ * internal resistance at once. A fifth of it follows with a time constant of
+ * about one average, so of a new average it has seen 3/8, at its end 5/8.
+ */
+#define QG_LAG_PART			5
+#define QG_LAG_IN_AVG(step)		((step) / 8 * 3)
+#define QG_LAG_AFTER_AVG(step)		((step) / 8 * 5)
+
 /* Charge in parts per million of the cell's capacity */
 #define QG_PPM_PER_PERCENT		10000
 
@@ -80,6 +89,9 @@ struct qcom_qg_chip {
 	int charge_ppm;
 	unsigned int ocv_ms;
 	int ocv_uv;
+	int avg_uv;
+	int avg_ua;
+	int lag_ua;
 	ktime_t updated;
 	bool valid;
 	bool low;
@@ -169,33 +181,40 @@ static int qcom_qg_ocv_to_ppm(struct qcom_qg_chip *chip, int ocv, int temp)
 			     max - min), 0, 100 * QG_PPM_PER_PERCENT);
 }
 
-/* An averaged voltage without the drop over the internal resistance */
-static int qcom_qg_get_ocv(struct qcom_qg_chip *chip, u8 v_reg, u8 i_reg,
-			   int *ocv, int *current_ua)
+/* An averaged voltage and the current that belongs to it */
+static int qcom_qg_get_average(struct qcom_qg_chip *chip, u8 v_reg, u8 i_reg,
+			       int *voltage, int *current_ua)
 {
-	struct power_supply_battery_info *info = chip->batt_info;
 	int ret;
 
-	ret = qcom_qg_get_voltage(chip, v_reg, ocv);
+	ret = qcom_qg_get_voltage(chip, v_reg, voltage);
 	if (ret)
 		return ret;
 
-	ret = qcom_qg_get_current(chip, i_reg, current_ua);
-	if (ret)
-		return ret;
-
-	if (info->factory_internal_resistance_uohm > 0)
-		*ocv -= div_s64((s64)*current_ua *
-				info->factory_internal_resistance_uohm, 1000000);
-
-	return 0;
+	return qcom_qg_get_current(chip, i_reg, current_ua);
 }
 
-/* Move the charge towards what an open circuit voltage seen for ms tells */
+/*
+ * A voltage without the drop over the internal resistance. lag_ua is the
+ * current that the slow part of the resistance has followed so far.
+ */
+static int qcom_qg_get_ocv(struct qcom_qg_chip *chip, int voltage,
+			   int current_ua, int lag_ua)
+{
+	int uohm = max(chip->batt_info->factory_internal_resistance_uohm, 0);
+	s64 ua = (QG_LAG_PART - 1LL) * current_ua + lag_ua;
+
+	return voltage - div_s64(ua * uohm, QG_LAG_PART * 1000000);
+}
+
+/*
+ * Move the charge towards what an open circuit voltage seen for ms tells. The
+ * load that it still recovers from makes it as uncertain as the present one.
+ */
 static void qcom_qg_correct_charge(struct qcom_qg_chip *chip, int ocv, int temp,
 				   int current_ua, unsigned int ms)
 {
-	unsigned int ma = abs(current_ua) / 1000;
+	unsigned int ma = max(abs(current_ua), abs(chip->lag_ua)) / 1000;
 
 	chip->ocv_uv = ocv;
 
@@ -218,33 +237,42 @@ static void qcom_qg_correct_charge(struct qcom_qg_chip *chip, int ocv, int temp,
  */
 static int qcom_qg_start_charge(struct qcom_qg_chip *chip, int temp)
 {
-	int i, ocv, current_ua, best_ua = 0, best = 0;
+	int i, voltage, ocv, current_ua, best_ua = 0, best = 0;
 
 	for (i = 0; i < QG_FIFO_LENGTH; i++)
-		if (!qcom_qg_get_ocv(chip, QG_V_FIFO0_DATA0_REG + 2 * i,
-				     QG_I_FIFO0_DATA0_REG + 2 * i,
-				     &ocv, &current_ua))
+		if (!qcom_qg_get_average(chip, QG_V_FIFO0_DATA0_REG + 2 * i,
+					 QG_I_FIFO0_DATA0_REG + 2 * i,
+					 &voltage, &current_ua)) {
+			chip->lag_ua = current_ua;
+			ocv = qcom_qg_get_ocv(chip, voltage, current_ua,
+					      current_ua);
 			qcom_qg_correct_charge(chip, ocv, temp, current_ua,
 					       QG_S2_WINDOW_MS);
+		}
 	if (chip->ocv_ms)
 		return 0;
 
-	if (!qcom_qg_get_ocv(chip, QG_S7_PON_OCV_V_DATA0_REG,
-			     QG_S7_PON_OCV_I_DATA0_REG, &ocv, &current_ua)) {
-		best = ocv;
+	if (!qcom_qg_get_average(chip, QG_S7_PON_OCV_V_DATA0_REG,
+				 QG_S7_PON_OCV_I_DATA0_REG,
+				 &voltage, &current_ua)) {
+		best = qcom_qg_get_ocv(chip, voltage, current_ua, current_ua);
 		best_ua = current_ua;
 	}
 
-	if (!qcom_qg_get_ocv(chip, QG_S2_NORMAL_AVG_V_DATA0_REG,
-			     QG_S2_NORMAL_AVG_I_DATA0_REG, &ocv, &current_ua) &&
-	    ocv > best) {
-		best = ocv;
-		best_ua = current_ua;
+	if (!qcom_qg_get_average(chip, QG_S2_NORMAL_AVG_V_DATA0_REG,
+				 QG_S2_NORMAL_AVG_I_DATA0_REG,
+				 &voltage, &current_ua)) {
+		ocv = qcom_qg_get_ocv(chip, voltage, current_ua, current_ua);
+		if (ocv > best) {
+			best = ocv;
+			best_ua = current_ua;
+		}
 	}
 
 	if (!best)
 		return -ENODATA;
 
+	chip->lag_ua = best_ua;
 	qcom_qg_correct_charge(chip, best, temp, best_ua, QG_S2_WINDOW_MS);
 
 	return 0;
@@ -261,7 +289,7 @@ static int qcom_qg_update_charge(struct qcom_qg_chip *chip)
 	int voltage_max = info->constant_charge_voltage_max_uv > 0 ?
 			  info->constant_charge_voltage_max_uv :
 			  info->voltage_max_design_uv;
-	int ret, voltage, ocv, current_ua, temp, empty, full;
+	int ret, voltage, ocv, current_ua, step, temp, empty, full;
 	ktime_t now = ktime_get_boottime();
 	unsigned int ms;
 	bool low;
@@ -286,15 +314,12 @@ static int qcom_qg_update_charge(struct qcom_qg_chip *chip)
 	}
 
 	/* Without a first entry the average is still from before the reboot */
-	ret = qcom_qg_get_ocv(chip, QG_V_FIFO0_DATA0_REG, QG_I_FIFO0_DATA0_REG,
-			      &ocv, &current_ua);
+	ret = qcom_qg_get_average(chip, QG_V_FIFO0_DATA0_REG,
+				  QG_I_FIFO0_DATA0_REG, &voltage, &current_ua);
 	if (!ret)
-		ret = qcom_qg_get_ocv(chip, QG_S2_NORMAL_AVG_V_DATA0_REG,
-				      QG_S2_NORMAL_AVG_I_DATA0_REG,
-				      &ocv, &current_ua);
-	if (!ret)
-		ret = qcom_qg_get_voltage(chip, QG_S2_NORMAL_AVG_V_DATA0_REG,
-					  &voltage);
+		ret = qcom_qg_get_average(chip, QG_S2_NORMAL_AVG_V_DATA0_REG,
+					  QG_S2_NORMAL_AVG_I_DATA0_REG,
+					  &voltage, &current_ua);
 	if (ret && ret != -ENODATA)
 		return ret;
 
@@ -311,8 +336,9 @@ static int qcom_qg_update_charge(struct qcom_qg_chip *chip)
 		 */
 		if (ms > 2 * QG_S2_WINDOW_MS) {
 			ms = min(ms, QG_OCV_AVG_MS - QG_S2_WINDOW_MS);
-			if (ocv == chip->ocv_uv)
+			if (voltage == chip->avg_uv && current_ua == chip->avg_ua)
 				ms = 0;
+			chip->lag_ua = current_ua;
 			chip->ocv_ms = min(chip->ocv_ms, QG_OCV_AVG_MS - ms);
 		} else if (info->charge_full_design_uah > 0) {
 			chip->charge_ppm +=
@@ -320,6 +346,16 @@ static int qcom_qg_update_charge(struct qcom_qg_chip *chip)
 					  36LL * info->charge_full_design_uah);
 		}
 
+		/* The same average again tells the same, only for longer */
+		ocv = chip->ocv_uv;
+		if (voltage != chip->avg_uv || current_ua != chip->avg_ua) {
+			step = current_ua - chip->lag_ua;
+			ocv = qcom_qg_get_ocv(chip, voltage, current_ua,
+					      chip->lag_ua + QG_LAG_IN_AVG(step));
+			chip->lag_ua += QG_LAG_AFTER_AVG(step);
+			chip->avg_uv = voltage;
+			chip->avg_ua = current_ua;
+		}
 		qcom_qg_correct_charge(chip, ocv, temp, current_ua, ms);
 
 		/*
