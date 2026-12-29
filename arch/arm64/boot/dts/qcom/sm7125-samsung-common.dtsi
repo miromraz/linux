@@ -778,3 +778,8 @@
 
 	status = "okay";
 };
+&remoteproc_npu {
+	memory-region = <&pil_npu_region>;
+	firmware-name = "qcom/sm7125/npu.mdt";
+};
+
