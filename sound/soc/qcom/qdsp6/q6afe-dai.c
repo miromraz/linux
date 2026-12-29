@@ -444,6 +444,9 @@ static int q6afe_dai_prepare(struct snd_pcm_substream *substream,
 		dev_err(dai->dev, "fail to start AFE port %x\n", dai->id);
 		return rc;
 	}
+	if (dai->id == SLIMBUS_7_RX || dai->id == SLIMBUS_7_TX)
+		dev_info(dai->dev, "AFE %s started at %u Hz\n", dai->driver->name,
+			 dai_data->port_config[dai->id].slim.sample_rate);
 	dai_data->is_port_started[dai->id] = true;
 
 	return 0;
@@ -459,7 +462,7 @@ static int q6slim_set_channel_map(struct snd_soc_dai *dai,
 	struct q6afe_port_config *pcfg = &dai_data->port_config[dai->id];
 	int i;
 
-	if (dai->id & 0x1) {
+	if (dai->driver->capture.channels_min) {
 		/* TX */
 		if (!tx_slot) {
 			pr_err("%s: tx slot not found\n", __func__);
