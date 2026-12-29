@@ -22,6 +22,7 @@
 #include <linux/pm_runtime.h>
 #include <linux/regmap.h>
 #include <linux/remoteproc.h>
+#include <linux/sizes.h>
 #include <linux/soc/qcom/mdt_loader.h>
 
 #include <dt-bindings/power/qcom,rpmhpd.h>
@@ -269,7 +270,7 @@ static int npu_version(struct npu *npu)
 			    reply.size != offsetof(struct hfi_reply, params) + 4 * reply.count)
 				return -EPROTO;
 
-			dev_info(npu->dev, "HFI version id=2 words=%u first=%#x\\n",
+			dev_info(npu->dev, "HFI version id=2 words=%u first=%#x\n",
 				 reply.count, reply.params[0]);
 			return 0;
 		} while (--budget > 0);
@@ -300,7 +301,7 @@ static irqreturn_t npu_irq(int irq, void *data)
 		WRITE_ONCE(npu->fault, true);
 		complete(&npu->response);
 		complete(&npu->shutdown);
-		dev_err_ratelimited(npu->dev, "NPU fault IRQ %d\\n", irq);
+		dev_err_ratelimited(npu->dev, "NPU fault IRQ %d\n", irq);
 	}
 
 	return IRQ_HANDLED;
@@ -395,7 +396,7 @@ static int npu_prepare(struct rproc *rproc)
 		goto put_core;
 	}
 
-	dev_info(npu->dev, "clocks on core=%lu cal=%lu dsp=%lu\\n",
+	dev_info(npu->dev, "clocks on core=%lu cal=%lu dsp=%lu\n",
 		 npu->rates[0], npu->rates[1], npu->rates[2]);
 	WRITE_ONCE(npu->fault, false);
 	npu_hfi_init(npu);
@@ -415,16 +416,28 @@ unvote:
 static int npu_unprepare(struct rproc *rproc)
 {
 	struct npu *npu = rproc->priv;
+	int ret, err;
 
 	qcom_pas_metadata_release(npu->pas);
 	if (npu->running)
 		return -EBUSY;
 
 	clk_bulk_disable_unprepare(NUM_CLOCKS, npu->clocks);
-	pm_runtime_put_sync(npu->gdsc);
-	pm_runtime_put_sync(npu->cx);
-	dev_pm_genpd_set_performance_state(npu->cx, 0);
-	return npu_vote(npu, false);
+	ret = pm_runtime_put_sync(npu->gdsc);
+	err = pm_runtime_put_sync(npu->cx);
+	if (ret >= 0)
+		ret = err;
+	err = dev_pm_genpd_set_performance_state(npu->cx, 0);
+	if (ret >= 0)
+		ret = err;
+	err = npu_vote(npu, false);
+	if (ret >= 0)
+		ret = err;
+	if (ret < 0)
+		dev_err(npu->dev, "power release failed %d\n", ret);
+	else
+		dev_info(npu->dev, "clocks and votes released\n");
+	return ret;
 }
 
 static int npu_load(struct rproc *rproc, const struct firmware *fw)
@@ -469,15 +482,15 @@ static int npu_stop(struct rproc *rproc)
 
 	ret = qcom_pas_shutdown(NPU_PAS_ID);
 	if (ret) {
-		dev_err(npu->dev, "PAS shutdown failed %d, retaining power\\n", ret);
+		dev_err(npu->dev, "PAS shutdown failed %d, retaining power\n", ret);
 		return ret;
 	}
 
 	npu->running = false;
 	if (graceful || READ_ONCE(npu->fault))
-		dev_err(npu->dev, "forced PAS shutdown, handshake %d\\n", graceful);
+		dev_err(npu->dev, "forced PAS shutdown, handshake %d\n", graceful);
 	else
-		dev_info(npu->dev, "RSC shutdown CPC off PAS stopped\\n");
+		dev_info(npu->dev, "RSC shutdown CPC off PAS stopped\n");
 	module_put(THIS_MODULE);
 	return 0;
 }
@@ -504,7 +517,7 @@ static int npu_start(struct rproc *rproc)
 	if (ret)
 		goto stop;
 
-	dev_info(npu->dev, "PAS 23 firmware ready\\n");
+	dev_info(npu->dev, "PAS 23 firmware ready\n");
 	npu_irqs(npu, true);
 	ret = npu_power_notify(npu, true);
 	if (!ret)
@@ -636,7 +649,7 @@ static int npu_probe(struct platform_device *pdev)
 	if (!qcom_pas_is_available())
 		return -EPROBE_DEFER;
 	if (!qcom_pas_supported(NPU_PAS_ID))
-		return dev_err_probe(dev, -ENODEV, "PAS 23 unsupported\\n");
+		return dev_err_probe(dev, -ENODEV, "PAS 23 unsupported\n");
 
 	ret = device_property_read_string(dev, "firmware-name", &firmware);
 	if (ret)
@@ -653,7 +666,7 @@ static int npu_probe(struct platform_device *pdev)
 	init_completion(&npu->shutdown);
 	ret = npu_get_resources(pdev, npu);
 	if (ret)
-		return dev_err_probe(dev, ret, "NPU resources unavailable\\n");
+		return dev_err_probe(dev, ret, "NPU resources unavailable\n");
 
 	for (i = 0; i < NUM_IRQS; i++) {
 		ret = platform_get_irq_byname(pdev, irqs[i]);
@@ -670,7 +683,7 @@ static int npu_probe(struct platform_device *pdev)
 	npu->client.knows_txdone = true;
 	npu->chan = mbox_request_channel(&npu->client, 0);
 	if (IS_ERR(npu->chan))
-		return dev_err_probe(dev, PTR_ERR(npu->chan), "no NPU doorbell\\n");
+		return dev_err_probe(dev, PTR_ERR(npu->chan), "no NPU doorbell\n");
 	ret = devm_add_action_or_reset(dev, npu_free_mbox, npu->chan);
 	if (ret)
 		return ret;
