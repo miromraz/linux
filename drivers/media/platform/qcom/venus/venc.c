@@ -613,6 +613,10 @@ venc_encoder_cmd(struct file *file, void *fh, struct v4l2_encoder_cmd *cmd)
 	if (ret)
 		return ret;
 
+	ret = venc_pm_get(inst);
+	if (ret)
+		return ret;
+
 	mutex_lock(&inst->lock);
 
 	if (cmd->cmd == V4L2_ENC_CMD_STOP &&
@@ -644,6 +648,7 @@ venc_encoder_cmd(struct file *file, void *fh, struct v4l2_encoder_cmd *cmd)
 
 unlock:
 	mutex_unlock(&inst->lock);
+	venc_pm_put(inst, true);
 	return ret;
 }
 
@@ -678,7 +683,7 @@ static const struct v4l2_ioctl_ops venc_ioctl_ops = {
 	.vidioc_encoder_cmd = venc_encoder_cmd,
 };
 
-static int venc_pm_get(struct venus_inst *inst)
+int venc_pm_get(struct venus_inst *inst)
 {
 	struct venus_core *core = inst->core;
 	struct device *dev = core->dev_enc;
@@ -691,7 +696,7 @@ static int venc_pm_get(struct venus_inst *inst)
 	return ret < 0 ? ret : 0;
 }
 
-static int venc_pm_put(struct venus_inst *inst, bool autosuspend)
+int venc_pm_put(struct venus_inst *inst, bool autosuspend)
 {
 	struct venus_core *core = inst->core;
 	struct device *dev = core->dev_enc;
@@ -1703,6 +1708,18 @@ static void venc_vb2_buf_finish(struct vb2_buffer *vb)
 		venc_ts_restore(inst, vb);
 }
 
+static void venc_stop_streaming(struct vb2_queue *q)
+{
+	struct venus_inst *inst = vb2_get_drv_priv(q);
+	int ret;
+
+	/* Without new pictures the hardware is off after the autosuspend delay */
+	ret = venc_pm_get(inst);
+	venus_helper_vb2_stop_streaming(q);
+	if (!ret)
+		venc_pm_put(inst, true);
+}
+
 static void venc_vb2_buf_queue(struct vb2_buffer *vb)
 {
 	struct venus_inst *inst = vb2_get_drv_priv(vb->vb2_queue);
@@ -1735,7 +1752,7 @@ static const struct vb2_ops venc_vb2_ops = {
 	.buf_prepare = venus_helper_vb2_buf_prepare,
 	.buf_finish = venc_vb2_buf_finish,
 	.start_streaming = venc_start_streaming,
-	.stop_streaming = venus_helper_vb2_stop_streaming,
+	.stop_streaming = venc_stop_streaming,
 	.buf_queue = venc_vb2_buf_queue,
 };
 

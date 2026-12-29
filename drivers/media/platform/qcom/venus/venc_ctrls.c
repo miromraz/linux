@@ -84,7 +84,7 @@ static int dynamic_bitrate_update(struct venus_inst *inst, u32 bitrate,
 	return ret;
 }
 
-static int venc_op_s_ctrl(struct v4l2_ctrl *ctrl)
+static int venc_s_ctrl(struct v4l2_ctrl *ctrl)
 {
 	struct venus_inst *inst = ctrl_to_inst(ctrl);
 	struct venc_controls *ctr = &inst->controls.enc;
@@ -402,6 +402,25 @@ static int venc_op_s_ctrl(struct v4l2_ctrl *ctrl)
 	return 0;
 }
 
+static int venc_op_s_ctrl(struct v4l2_ctrl *ctrl)
+{
+	struct venus_inst *inst = ctrl_to_inst(ctrl);
+	int ret;
+
+	/* Only a running stream passes a new value on to the hardware */
+	if (!(inst->streamon_out && inst->streamon_cap))
+		return venc_s_ctrl(ctrl);
+
+	ret = venc_pm_get(inst);
+	if (ret)
+		return ret;
+
+	ret = venc_s_ctrl(ctrl);
+	venc_pm_put(inst, true);
+
+	return ret;
+}
+
 /*
  * A camera hands in the same few buffers in turn. vb2 keeps the mapping of a
  * dma-buf only while it returns to the same slot. With the firmware's 4 slots
@@ -423,7 +442,12 @@ static int venc_op_g_volatile_ctrl(struct v4l2_ctrl *ctrl)
 
 	switch (ctrl->id) {
 	case V4L2_CID_MIN_BUFFERS_FOR_OUTPUT:
+		ret = venc_pm_get(inst);
+		if (ret)
+			return ret;
+
 		ret = venus_helper_get_bufreq(inst, HFI_BUFFER_INPUT, &bufreq);
+		venc_pm_put(inst, true);
 		if (!ret)
 			ctrl->val = max_t(u32, hfi_bufreq_get_count_min(&bufreq, ver),
 					  venc_input_slots(inst));
