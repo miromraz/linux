@@ -365,6 +365,14 @@
 	dai@2 {
 		reg = <2>;
 	};
+
+	dai@3 {
+		reg = <3>;
+	};
+
+	dai@4 {
+		reg = <4>;
+	};
 };
 
 &rmtfs_mem {
@@ -817,6 +825,22 @@
 
 			cpu {
 				sound-dai = <&q6voicedai VOICEMMODE1>;
+			};
+		};
+
+		mm4-dai-link {
+			link-name = "MultiMedia4";
+
+			cpu {
+				sound-dai = <&q6asmdai MSM_FRONTEND_DAI_MULTIMEDIA4>;
+			};
+		};
+
+		mm5-dai-link {
+			link-name = "MultiMedia5";
+
+			cpu {
+				sound-dai = <&q6asmdai MSM_FRONTEND_DAI_MULTIMEDIA5>;
 			};
 		};
 
