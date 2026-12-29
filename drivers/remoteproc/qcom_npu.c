@@ -56,7 +56,8 @@
 #define HFI_POWER_DONE		0x10007
 #define HFI_PROPERTY_DONE	0x10009
 #define HFI_NOTIFY		0x10010
-#define HFI_FW_VERSION		0x1004
+#define HFI_FW_GETCAPS		0x1005
+#define HFI_PARAMS		8
 #define HFI_QUEUE_TYPE		0x01010000
 #define HFI_LOW_SVS		1
 #define HFI_PRE			1
@@ -90,7 +91,7 @@ struct hfi_table {
 struct hfi_reply {
 	u32 size, type, status, id, flags;
 	u32 property, count, network;
-	u32 params[8];
+	u32 params[HFI_PARAMS];
 };
 
 enum { IRQ_ERROR, IRQ_WDOG, IRQ_IPC, IRQ_GENERAL, NUM_IRQS };
@@ -236,9 +237,11 @@ static int npu_power_notify(struct npu *npu, bool on)
 	return READ_ONCE(npu->fault) || (val & FW_PWR_ERROR) ? -EIO : 0;
 }
 
-static int npu_version(struct npu *npu)
+static int npu_get_caps(struct npu *npu)
 {
-	u32 cmd[] = { sizeof(u32) * 7, HFI_GET_PROPERTY, 2, 0, HFI_FW_VERSION, 0, 0 };
+	/* The parameters are only room for the answer. */
+	u32 cmd[7 + HFI_PARAMS] = { sizeof(cmd), HFI_GET_PROPERTY, 2, 0,
+				    HFI_FW_GETCAPS, HFI_PARAMS, 0 };
 	unsigned long left = msecs_to_jiffies(HFI_TIMEOUT_MS);
 	struct hfi_reply reply;
 	int ret, budget = 32;
@@ -265,13 +268,13 @@ static int npu_version(struct npu *npu)
 				continue;
 			if (reply.type != HFI_PROPERTY_DONE || reply.id != cmd[2] ||
 			    reply.status || reply.size < offsetof(struct hfi_reply, params) ||
-			    reply.property != HFI_FW_VERSION || reply.network ||
+			    reply.property != HFI_FW_GETCAPS || reply.network ||
 			    !reply.count || reply.count > ARRAY_SIZE(reply.params) ||
 			    reply.size != offsetof(struct hfi_reply, params) + 4 * reply.count)
 				return -EPROTO;
 
-			dev_info(npu->dev, "HFI version id=2 words=%u first=%#x\n",
-				 reply.count, reply.params[0]);
+			dev_info(npu->dev, "HFI caps words=%u %#x %#x\n",
+				 reply.count, reply.params[0], reply.params[1]);
 			return 0;
 		} while (--budget > 0);
 	}
@@ -521,7 +524,7 @@ static int npu_start(struct rproc *rproc)
 	npu_irqs(npu, true);
 	ret = npu_power_notify(npu, true);
 	if (!ret)
-		ret = npu_version(npu);
+		ret = npu_get_caps(npu);
 	if (!ret)
 		return 0;
 stop:
