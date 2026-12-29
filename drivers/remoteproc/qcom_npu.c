@@ -24,6 +24,7 @@
 #include <linux/pm_runtime.h>
 #include <linux/regmap.h>
 #include <linux/remoteproc.h>
+#include <linux/rpmsg/qcom_glink.h>
 #include <linux/sizes.h>
 #include <linux/soc/qcom/mdt_loader.h>
 
@@ -355,7 +356,7 @@ static void npu_plls(struct npu *npu, const char *when)
 	u32 v[10], base;
 	int i;
 	static const u32 regs[] = { 0x00, 0x04, 0x08, 0x0c, 0x10, 0x14, 0x18, 0x24, 0x2c, 0x38 };
-	static const u32 cc[] = { 0x1100, 0x1104, 0x1010, 0x1014 };
+	static const u32 cc[] = { 0x1100, 0x1104, 0x1010, 0x1014, 0x1004, 0x1410 };
 
 	for (base = 0; base <= 0x400; base += 0x400) {
 		for (i = 0; i < ARRAY_SIZE(regs); i++)
@@ -365,8 +366,8 @@ static void npu_plls(struct npu *npu, const char *when)
 	}
 	for (i = 0; i < ARRAY_SIZE(cc); i++)
 		regmap_read(npu->cc, cc[i], &v[i]);
-	dev_info(npu->dev, "CC %s: cal %#x %#x core %#x %#x\n",
-		 when, v[0], v[1], v[2], v[3]);
+	dev_info(npu->dev, "CC %s: cal %#x %#x core %#x %#x gdsc %#x xo %#x\n",
+		 when, v[0], v[1], v[2], v[3], v[4], v[5]);
 }
 
 static int npu_prepare(struct rproc *rproc)
@@ -522,6 +523,8 @@ static int npu_stop(struct rproc *rproc)
 		dev_err(npu->dev, "forced PAS shutdown, handshake %d\n", graceful);
 	else
 		dev_info(npu->dev, "RSC shutdown CPC off PAS stopped\n");
+	/* The CDSP has a link to the NPU and must close it before the next start. */
+	qcom_glink_ssr_notify("npu");
 	module_put(THIS_MODULE);
 	return 0;
 }
