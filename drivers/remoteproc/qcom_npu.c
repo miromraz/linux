@@ -360,7 +360,7 @@ static int npu_prepare(struct rproc *rproc)
 	if (ret)
 		goto unvote;
 
-	/* Boot at turbo, npu_start() drops to the level of the OPP. */
+	/* Stock runs the NPU at turbo. Low SVS is unproven, even at the lowest rates. */
 	ret = dev_pm_genpd_set_performance_state(npu->cx, RPMH_REGULATOR_LEVEL_TURBO);
 	if (ret)
 		goto unvote;
@@ -526,8 +526,6 @@ static int npu_start(struct rproc *rproc)
 	ret = npu_power_notify(npu, true);
 	if (!ret)
 		ret = npu_get_caps(npu);
-	if (!ret)
-		ret = dev_pm_genpd_set_performance_state(npu->cx, RPMH_REGULATOR_LEVEL_LOW_SVS);
 	if (!ret)
 		return 0;
 stop:
