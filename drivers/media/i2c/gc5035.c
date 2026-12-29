@@ -12,6 +12,7 @@
 #include <linux/pm_runtime.h>
 #include <linux/property.h>
 #include <linux/regulator/consumer.h>
+#include <media/mipi-csi2.h>
 #include <media/media-entity.h>
 #include <media/v4l2-async.h>
 #include <media/v4l2-ctrls.h>
@@ -1627,7 +1628,30 @@ static int gc5035_get_mbus_config(struct v4l2_subdev *sd, unsigned int pad,
 	return 0;
 }
 
+static int gc5035_get_frame_desc(struct v4l2_subdev *sd, unsigned int pad,
+				struct v4l2_mbus_frame_desc *fd)
+{
+	struct gc5035 *s = to_gc5035(sd);
+
+	if (pad)
+		return -EINVAL;
+
+	mutex_lock(&s->mutex);
+	fd->type = V4L2_MBUS_FRAME_DESC_TYPE_CSI2;
+	fd->num_entries = 1;
+	fd->entry[0].stream = 0;
+	fd->entry[0].pixelcode = s->cur_mode->code;
+	fd->entry[0].bus.csi2.vc = 0;
+	fd->entry[0].bus.csi2.dt = MIPI_CSI2_DT_RAW10;
+	fd->entry[0].flags = V4L2_MBUS_FRAME_DESC_FL_LEN_MAX;
+	fd->entry[0].length = s->cur_mode->width * s->cur_mode->height * 10 / 8;
+	mutex_unlock(&s->mutex);
+
+	return 0;
+}
+
 static const struct v4l2_subdev_pad_ops gc5035_pad_ops = {
+	.get_frame_desc = gc5035_get_frame_desc,
 	.enum_mbus_code = gc5035_enum_mbus_code,
 	.enum_frame_size = gc5035_enum_frame_sizes,
 	.get_fmt = gc5035_get_fmt,

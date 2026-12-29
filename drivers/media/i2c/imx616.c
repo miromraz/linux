@@ -17,6 +17,7 @@
 #include <linux/pm_runtime.h>
 #include <linux/regulator/consumer.h>
 
+#include <media/mipi-csi2.h>
 #include <media/v4l2-cci.h>
 #include <media/v4l2-ctrls.h>
 #include <media/v4l2-fwnode.h>
@@ -486,7 +487,30 @@ static int imx616_get_mbus_config(struct v4l2_subdev *sd, unsigned int pad,
 	return 0;
 }
 
+static int imx616_get_frame_desc(struct v4l2_subdev *sd, unsigned int pad,
+				struct v4l2_mbus_frame_desc *fd)
+{
+	struct imx616 *s = to_imx616(sd);
+
+	if (pad)
+		return -EINVAL;
+
+	mutex_lock(&s->lock);
+	fd->type = V4L2_MBUS_FRAME_DESC_TYPE_CSI2;
+	fd->num_entries = 1;
+	fd->entry[0].stream = 0;
+	fd->entry[0].pixelcode = imx616_code(s);
+	fd->entry[0].bus.csi2.vc = 0;
+	fd->entry[0].bus.csi2.dt = MIPI_CSI2_DT_RAW10;
+	fd->entry[0].flags = V4L2_MBUS_FRAME_DESC_FL_LEN_MAX;
+	fd->entry[0].length = s->mode->width * s->mode->height * 10 / 8;
+	mutex_unlock(&s->lock);
+
+	return 0;
+}
+
 static const struct v4l2_subdev_pad_ops imx616_pad_ops = {
+	.get_frame_desc = imx616_get_frame_desc,
 	.enum_mbus_code = imx616_enum_mbus_code,
 	.enum_frame_size = imx616_enum_frame_size,
 	.get_fmt = imx616_get_fmt,
