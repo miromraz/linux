@@ -14,3 +14,16 @@
 &cpu5 { compatible = "qcom,kryo465"; };
 &cpu6 { compatible = "qcom,kryo465"; };
 &cpu7 { compatible = "qcom,kryo465"; };
+
+&gpu_opp_table {
+	opp-800000000 {
+		opp-supported-hw = <0x06>;
+	};
+
+	opp-750000000 {
+		opp-hz = /bits/ 64 <750000000>;
+		opp-level = <RPMH_REGULATOR_LEVEL_TURBO>;
+		opp-peak-kBps = <7216000>;
+		opp-supported-hw = <0x01>;
+	};
+};
