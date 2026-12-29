@@ -297,6 +297,9 @@ static struct qcom_geni_serial_port *get_port_from_line(int line, bool console, 
 		if (!port)
 			return ERR_PTR(-ENOMEM);
 
+		if (max_alias_num == -ENODEV)
+			max_alias_num = -1;
+
 		if (line < 0 || line >= nr_ports)
 			line = ida_alloc_range(&port_ida, max_alias_num + 1,
 					       nr_ports - 1, GFP_KERNEL);
