@@ -4,8 +4,10 @@
  * (The Linux Foundation). Two-device design inspired by Dylan Van Assche's
  * WCN3990 draft, sdm845-mainline/linux merge request 99.
  */
+#include <linux/delay.h>
 #include <linux/module.h>
 #include <linux/of.h>
+#include <linux/pm_runtime.h>
 #include <linux/slimbus.h>
 #include <sound/pcm_params.h>
 #include <sound/soc.h>
@@ -166,37 +168,71 @@ static void wcn_put(void *ptr)
 	put_device(ptr);
 }
 
+static int wcn_enumerate(struct wcn3988 *wcn)
+{
+	struct slim_device *sl = wcn->data;
+	struct device *dev = &sl->dev;
+	unsigned long end = jiffies + 15 * HZ;
+	int data, ifc, major, minor;
+	int attempt = 0;
+
+	/* Match Samsung's initial 20 ms retries, then sample once a second. */
+	do {
+		data = slim_get_logical_addr(sl);
+		ifc = slim_get_logical_addr(wcn->ifc);
+		dev_info(dev, "WCN poll %d data=%d interface=%d\n", ++attempt, data, ifc);
+		if (!data && !ifc)
+			break;
+		if ((data && data != -ENXIO) || (ifc && ifc != -ENXIO) ||
+		    time_after_eq(jiffies, end))
+			return dev_err_probe(dev, data ?: ifc, "WCN address lookup\n");
+		msleep(attempt <= 5 ? 20 : 1000);
+	} while (1);
+
+	major = slim_readb(wcn->ifc, WCN_REV_MSB);
+	if (major < 0)
+		return dev_err_probe(dev, major, "WCN revision MSB\n");
+	minor = slim_readb(wcn->ifc, WCN_REV_LSB);
+	if (minor < 0)
+		return dev_err_probe(dev, minor, "WCN revision LSB\n");
+	dev_info(dev, "WCN data %u interface %u revision %02x.%02x\n",
+		 sl->laddr, wcn->ifc->laddr, major, minor);
+	return 0;
+}
+
 static int wcn_probe(struct slim_device *sl)
 {
 	struct device *dev = &sl->dev;
 	struct device_node *np;
 	struct wcn3988 *wcn;
-	int ret, major, minor;
+	int ret;
+
+	dev_info(dev, "WCN probe\n");
 
 	wcn = devm_kzalloc(dev, sizeof(*wcn), GFP_KERNEL);
 	if (!wcn)
 		return -ENOMEM;
 	np = of_parse_phandle(dev->of_node, "slim-ifc-dev", 0);
 	if (!np)
-		return -EINVAL;
+		return dev_err_probe(dev, -EINVAL, "WCN missing interface phandle\n");
 	wcn->data = sl;
 	wcn->ifc = of_slim_get_device(sl->ctrl, np);
 	of_node_put(np);
-	if (!wcn->ifc)
+	if (!wcn->ifc) {
+		dev_info(dev, "WCN waiting for interface child\n");
 		return -EPROBE_DEFER;
+	}
 	ret = devm_add_action_or_reset(dev, wcn_put, &wcn->ifc->dev);
 	if (ret)
 		return ret;
-	if (slim_get_logical_addr(sl) || slim_get_logical_addr(wcn->ifc))
-		return -EPROBE_DEFER;
-	major = slim_readb(wcn->ifc, WCN_REV_MSB);
-	if (major < 0)
-		return major;
-	minor = slim_readb(wcn->ifc, WCN_REV_LSB);
-	if (minor < 0)
-		return minor;
-	dev_info(dev, "WCN data %u interface %u revision %02x.%02x\n",
-		 sl->laddr, wcn->ifc->laddr, major, minor);
+	ret = pm_runtime_resume_and_get(dev->parent);
+	if (ret < 0)
+		return dev_err_probe(dev, ret, "WCN bus vote\n");
+	ret = wcn_enumerate(wcn);
+	pm_runtime_put_autosuspend(dev->parent);
+	if (ret)
+		return ret;
+
 	slim_set_devicedata(sl, wcn);
 	return devm_snd_soc_register_component(dev, &wcn_component, &wcn_dai, 1);
 }
