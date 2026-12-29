@@ -883,16 +883,17 @@ static void icp_ipe_job_mf_ownership(struct kunit *test)
  * A persistent video session over two frames: the history plan the session
  * uses, the second frame reading the pyramid the first one wrote.
  */
-static void icp_ipe_job_video_chain(struct kunit *test)
+static void ipe_job_video(struct kunit *test, const struct icp_ipe_video_size *size)
 {
-	static const size_t bytes[] = {
-		1440 * 1080 * 3 / 2, 1536 * 1088 * 3 / 2, ICP_IPE_VIDEO_DS4_SIZE,
-		ICP_IPE_VIDEO_DS16_SIZE,
+	const size_t bytes[] = {
+		size->width * size->height * 3 / 2, size->out_stride * size->out_lines * 3 / 2,
+		icp_ipe_video_ds_bytes(&size->ds[0]), icp_ipe_video_ds_bytes(&size->ds[1]),
 	};
 	const struct icp_ipe_requirements requirements = { PAGE_SIZE, PAGE_SIZE };
 	struct icp_ipe_ccm_dma_test state = { .next = ICP_IPE_IMAGE_IOVA + SZ_256M };
-	struct icp_ipe_video *video = kunit_kzalloc(test, sizeof(*video), GFP_KERNEL);
-	struct icp_ipe_config config = { 1440, 1080, 1440, .tf_enable = true };
+	struct icp_ipe_video *video = kunit_kzalloc(test, icp_ipe_video_bytes(size), GFP_KERNEL);
+	struct icp_ipe_config config = { size->width, size->height, size->width,
+					 .tf_enable = true };
 	struct icp_ipe_iq *iq = kunit_kzalloc(test, sizeof(*iq), GFP_KERNEL);
 	struct device *dev = kunit_device_register(test, "ipe-video-dma");
 	struct icp_ipe_job_test_export *image[ARRAY_SIZE(bytes)];
@@ -908,9 +909,13 @@ static void icp_ipe_job_video_chain(struct kunit *test)
 	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, dev);
 	video->magic = cpu_to_le32(ICP_IPE_VIDEO_MAGIC);
 	video->cylpf_base = cpu_to_le32(1);
-	put_unaligned_le32(3, video->stripes + ICP_IPE_STILL_HEADER_PASSES);
-	put_unaligned_le16(9, video->stripes + 24 + 408);
-	memcpy(video->first_stripes, video->stripes, sizeof(video->stripes));
+	video->iq[0] = cpu_to_le32(size->width);
+	video->iq[1] = cpu_to_le32(size->height);
+	put_unaligned_le32(3, video->tables + ICP_IPE_STILL_HEADER_PASSES);
+	put_unaligned_le16(size->stripes, video->tables + ICP_IPE_STILL_HEADER_STRIPES);
+	put_unaligned_le16(size->stripes, video->tables + 24 + 408);
+	memcpy(video->tables + icp_ipe_video_stripe_bytes(size), video->tables,
+	       icp_ipe_video_stripe_bytes(size));
 	config.video = video;
 	iq->video = true;
 	iq->cst_enable = true;
@@ -927,7 +932,7 @@ static void icp_ipe_job_video_chain(struct kunit *test)
 		iq->anr_dc[i].params[0] = 1;
 		iq->tf_dc[i].params[0] = 1;
 		refs[i].iova = ICP_IPE_IMAGE_IOVA + SZ_512M + i * SZ_8M;
-		refs[i].size = PAGE_ALIGN(ICP_IPE_VIDEO_REF_SIZE);
+		refs[i].size = PAGE_ALIGN(icp_ipe_video_ref_size(size));
 	}
 	for (i = 0; i < ARRAY_SIZE(image); i++) {
 		image[i] = icp_ipe_job_test_export_size(test, PAGE_ALIGN(bytes[i]));
@@ -967,11 +972,11 @@ static void icp_ipe_job_video_chain(struct kunit *test)
 		set = &package->frame.data.frame_set[0];
 		in = le32_to_cpu(set->image[ICP_IPE_INPUT_FULL_REF].plane[0]);
 		out = le32_to_cpu(set->image[ICP_IPE_OUTPUT_FULL_REF].plane[0]);
-		KUNIT_EXPECT_EQ(test, out, refs[write].iova + ICP_IPE_VIDEO_REF_Y);
+		KUNIT_EXPECT_EQ(test, out, refs[write].iova + icp_ipe_video_ref_y(size));
 		KUNIT_EXPECT_EQ(test, in, frame ? written : out);
 		KUNIT_EXPECT_EQ(test,
 				le32_to_cpu(set->image[ICP_IPE_INPUT_FULL_REF + 2].plane[0]) -
-				in, ICP_IPE_VIDEO_REF_DS16 - ICP_IPE_VIDEO_REF_Y);
+				in, icp_ipe_video_ref_ds16(size) - icp_ipe_video_ref_y(size));
 		written = out;
 		icp_ipe_job_release(job);
 		job = NULL;
@@ -984,8 +989,30 @@ static void icp_ipe_job_video_chain(struct kunit *test)
 	}
 }
 
+static void icp_ipe_job_video_chain(struct kunit *test)
+{
+	const struct icp_ipe_video_size *size = icp_ipe_video_size(1440, 1080);
+
+	/* The measured layout */
+	KUNIT_EXPECT_EQ(test, icp_ipe_video_ds_bytes(&size->ds[0]), ICP_IPE_VIDEO_DS4_SIZE);
+	KUNIT_EXPECT_EQ(test, icp_ipe_video_ds_bytes(&size->ds[1]), ICP_IPE_VIDEO_DS16_SIZE);
+	KUNIT_EXPECT_EQ(test, icp_ipe_video_ref_y(size), ICP_IPE_VIDEO_REF_Y);
+	KUNIT_EXPECT_EQ(test, icp_ipe_video_ref_meta_c(size), ICP_IPE_VIDEO_REF_META_C);
+	KUNIT_EXPECT_EQ(test, icp_ipe_video_ref_c(size), ICP_IPE_VIDEO_REF_C);
+	KUNIT_EXPECT_EQ(test, icp_ipe_video_ref_ds4(size), ICP_IPE_VIDEO_REF_DS4);
+	KUNIT_EXPECT_EQ(test, icp_ipe_video_ref_ds16(size), ICP_IPE_VIDEO_REF_DS16);
+	KUNIT_EXPECT_EQ(test, icp_ipe_video_ref_size(size), ICP_IPE_VIDEO_REF_SIZE);
+	ipe_job_video(test, size);
+}
+
+static void icp_ipe_job_video_fhd(struct kunit *test)
+{
+	ipe_job_video(test, icp_ipe_video_size(1920, 1088));
+}
+
 static struct kunit_case icp_ipe_job_test_cases[] = {
 	KUNIT_CASE(icp_ipe_job_video_chain),
+	KUNIT_CASE(icp_ipe_job_video_fhd),
 	KUNIT_CASE(icp_ipe_job_still_ownership),
 	KUNIT_CASE(icp_ipe_job_still_stripes),
 	KUNIT_CASE(icp_ipe_job_mf_ownership),

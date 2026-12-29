@@ -59,9 +59,9 @@ struct icp_ipe_config {
 	const struct icp_ipe_still *still;
 	bool twice;	/* still: a picture of twice the width and height comes out */
 	/*
-	 * Non-NULL: the stock preview/video topology, 1440x1080 only: DS4 and
-	 * DS16 inputs, ANR and TF over three levels, ICA2, UBWC TP10 reference
-	 * pyramid. tf_enable is true.
+	 * Non-NULL: the stock preview/video topology in one of the sizes of
+	 * icp_ipe_video_size(): DS4 and DS16 inputs, ANR and TF over three
+	 * levels, ICA2, UBWC TP10 reference pyramid. tf_enable is true.
 	 */
 	const struct icp_ipe_video *video;
 	/*
@@ -123,6 +123,7 @@ struct icp_ipe_still {
 #define ICP_IPE_VIDEO_DS4_SIZE		(1536 * 136)
 #define ICP_IPE_VIDEO_DS16_SIZE		(384 * 36)
 /* One reference pyramid: UBWC TP10 full (meta Y, Y, meta C, C), DS4, DS16. */
+#define ICP_IPE_VIDEO_REF_META_STRIDE	1024
 #define ICP_IPE_VIDEO_REF_META_Y	0
 #define ICP_IPE_VIDEO_REF_Y		0x5000
 #define ICP_IPE_VIDEO_REF_META_C	0x225000
@@ -133,16 +134,87 @@ struct icp_ipe_still {
 /* ICA2: the perspective LUT (per frame) and two constant grid tables. */
 #define ICP_IPE_ICA2_LUT_WORDS		72
 #define ICP_IPE_ICA2_GRID_WORDS		832
-/* Private stock template file, as struct icp_ipe_still. */
+
+/* width, height, stride, lines of a PD10 plane */
+struct icp_ipe_video_ds {
+	u16 width, height, stride, lines;
+};
+
+/*
+ * A picture size of the video node; the output is as large as the input. The
+ * temporal filter's reference is TP10 UBWC. A stripe is a column of the picture
+ * that the hardware processes on its own, counted over the three passes.
+ */
+struct icp_ipe_video_size {
+	u16 width, height;
+	u16 out_stride, out_lines;
+	u16 ref_stride;
+	u16 ref_lines[2], ref_meta_lines[2];	/* luma, chroma */
+	struct icp_ipe_video_ds ds[2];
+	u8 stripes;
+};
+
+const struct icp_ipe_video_size *icp_ipe_video_size(u32 width, u32 height);
+
+static inline u32 icp_ipe_video_ds_bytes(const struct icp_ipe_video_ds *ds)
+{
+	return ds->stride * ds->lines;
+}
+
+/* Offsets in the reference pyramid, as ICP_IPE_VIDEO_REF_*. */
+static inline u32 icp_ipe_video_ref_y(const struct icp_ipe_video_size *size)
+{
+	return ICP_IPE_VIDEO_REF_META_STRIDE * size->ref_meta_lines[0];
+}
+
+static inline u32 icp_ipe_video_ref_meta_c(const struct icp_ipe_video_size *size)
+{
+	return icp_ipe_video_ref_y(size) + size->ref_stride * size->ref_lines[0];
+}
+
+static inline u32 icp_ipe_video_ref_c(const struct icp_ipe_video_size *size)
+{
+	return icp_ipe_video_ref_meta_c(size) +
+	       ICP_IPE_VIDEO_REF_META_STRIDE * size->ref_meta_lines[1];
+}
+
+static inline u32 icp_ipe_video_ref_ds4(const struct icp_ipe_video_size *size)
+{
+	return icp_ipe_video_ref_c(size) + size->ref_stride * size->ref_lines[1];
+}
+
+static inline u32 icp_ipe_video_ref_ds16(const struct icp_ipe_video_size *size)
+{
+	return icp_ipe_video_ref_ds4(size) + icp_ipe_video_ds_bytes(&size->ds[0]);
+}
+
+static inline u32 icp_ipe_video_ref_size(const struct icp_ipe_video_size *size)
+{
+	return icp_ipe_video_ref_ds16(size) + icp_ipe_video_ds_bytes(&size->ds[1]);
+}
+
+/*
+ * Private stock template file, as struct icp_ipe_still. The tables are the
+ * striping in the steady state, that of the first frame (no history, same seed
+ * base) and the two constant ICA2 grid tables.
+ */
 struct icp_ipe_video {
 	__le32 magic;
 	__le32 cylpf_base;
 	__le32 iq[646];
-	/* Steady state, and the first frame (no history): same seed base. */
-	u8 stripes[ICP_IPE_VIDEO_STRIPE_BYTES];
-	u8 first_stripes[ICP_IPE_VIDEO_STRIPE_BYTES];
-	__le32 ica2_grid[2][ICP_IPE_ICA2_GRID_WORDS];
+	u8 tables[];
 };
+
+static inline size_t icp_ipe_video_stripe_bytes(const struct icp_ipe_video_size *size)
+{
+	return ICP_IPE_STILL_STRIPE_HEADER + size->stripes * ICP_IPE_STILL_STRIPE_SIZE;
+}
+
+static inline size_t icp_ipe_video_bytes(const struct icp_ipe_video_size *size)
+{
+	return sizeof(struct icp_ipe_video) + 2 * icp_ipe_video_stripe_bytes(size) +
+	       2 * ICP_IPE_ICA2_GRID_WORDS * sizeof(__le32);
+}
 
 #define ICP_IPE_MF_MAGIC		0x314d5049	/* "IPM1" */
 #define ICP_IPE_MF_WIDTH		4624

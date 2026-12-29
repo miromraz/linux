@@ -133,7 +133,7 @@ static int icp_ipe_job_layout(const struct icp_ipe_config *config,
 			return -E2BIG;
 	}
 	if (config->video) {
-		sizes->luma = ICP_IPE_VIDEO_WIDTH * ICP_IPE_VIDEO_HEIGHT;
+		sizes->luma = config->width * config->height;
 		sizes->chroma = sizes->luma / 2;
 		sizes->image = sizes->luma + sizes->chroma;
 		return 0;
@@ -441,7 +441,8 @@ int icp_ipe_job_prepare_cached(struct device *dma_dev,
 			       u32 request_id, u64 user_arg, struct icp_ipe_job **out)
 {
 	struct dma_buf *images[2 + ICP_IPE_NUM_DS] = { input, output };
-	size_t ds_bytes[ICP_IPE_NUM_DS] = { ICP_IPE_VIDEO_DS4_SIZE, ICP_IPE_VIDEO_DS16_SIZE };
+	size_t ds_bytes[ICP_IPE_NUM_DS] = {};
+	const struct icp_ipe_video_size *video = NULL;
 	unsigned int num_images = 2, num_ds = ICP_IPE_NUM_DS;
 	size_t out_luma, out_image;
 	struct icp_ipe_job_sizes sizes;
@@ -455,8 +456,14 @@ int icp_ipe_job_prepare_cached(struct device *dma_dev,
 		return -EINVAL;
 	if (!!(config->still || config->video) != !!ds)
 		return -EINVAL;
-	if (config->video)
+	if (config->video) {
+		video = icp_ipe_video_size(config->width, config->height);
+		if (!video)
+			return -EINVAL;
 		num_ds = 2;
+		for (i = 0; i < num_ds; i++)
+			ds_bytes[i] = icp_ipe_video_ds_bytes(&video->ds[i]);
+	}
 	if (config->still) {
 		const struct icp_still_mode *mode =
 			icp_still_mode_find(config->width, config->height);
@@ -481,7 +488,7 @@ int icp_ipe_job_prepare_cached(struct device *dma_dev,
 	job = icp_ipe_job_alloc(dma_dev, config, requirements, iq, &sizes);
 	if (IS_ERR(job))
 		return PTR_ERR(job);
-	out_luma = config->video ? ICP_IPE_VIDEO_OUT_STRIDE * ICP_IPE_VIDEO_OUT_HEIGHT :
+	out_luma = video ? video->out_stride * video->out_lines :
 				   sizes.luma << 2 * config->twice;
 	out_image = config->video || config->twice ? out_luma * 3 / 2 : sizes.image;
 	deadline = jiffies + msecs_to_jiffies(1000);
@@ -548,7 +555,7 @@ int icp_ipe_job_prepare_cached(struct device *dma_dev,
 
 		job->buffers.tf_first = !reference_input;
 		for (i = 0; i < 2; i++) {
-			if (ref[i]->size < ICP_IPE_VIDEO_REF_SIZE) {
+			if (ref[i]->size < icp_ipe_video_ref_size(video)) {
 				ret = -ENOSPC;
 				goto fail;
 			}

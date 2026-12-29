@@ -1149,6 +1149,7 @@ static void ipe_m2m_templates(struct kunit *test)
 }
 
 #define IPE_T_VIDEO_GOLDEN	"qcom-icp-test/ipe-video-golden.bin"
+#define IPE_T_VIDEO_FHD_GOLDEN	"qcom-icp-test/ipe-video-fhd-golden.bin"
 #define IPE_T_VIDEO_MAGIC	0x32565049
 
 /*
@@ -1156,14 +1157,23 @@ static void ipe_m2m_templates(struct kunit *test)
  * and one reference history: every program register and table, nothing more,
  * IpeIQSettings, the striping and CONFIG_IO equal stock, and each frame reads
  * the reference pyramid the previous one wrote.
+ *
+ * No recording at the stabiliser's size was captured: that file is the preview
+ * session with the picture sizes put in and the striping and grid tables
+ * calculated from that by stock's own code.
  */
-static void ipe_m2m_video_stock(struct kunit *test)
+static void ipe_t_video(struct kunit *test, const struct icp_ipe_video_size *size,
+			const char *name)
 {
-	static const u32 dims[] = { 1440 * 1080, 1440 * 1080 / 2, 1536 * 1088, 1536 * 1088 / 2 };
+	const u32 dims[] = {
+		size->width * size->height, size->width * size->height / 2,
+		size->out_stride * size->out_lines, size->out_stride * size->out_lines / 2,
+	};
 	struct icp_ipe_frame_buffers *b = kunit_kzalloc(test, sizeof(*b), GFP_KERNEL);
 	struct ipe_t_emitted *e = kunit_kzalloc(test, sizeof(*e), GFP_KERNEL);
 	struct icp_ipe_config_io *io = kunit_kzalloc(test, sizeof(*io), GFP_KERNEL);
-	struct icp_ipe_video *tmpl = kunit_kzalloc(test, sizeof(*tmpl), GFP_KERNEL);
+	const size_t tmpl_bytes = icp_ipe_video_bytes(size);
+	struct icp_ipe_video *tmpl = kunit_kzalloc(test, tmpl_bytes, GFP_KERNEL);
 	const struct icp_ipe_requirements requirements = {
 		.scratch_bytes = SZ_1M, .cdm_bytes = SZ_64K,
 	};
@@ -1183,7 +1193,7 @@ static void ipe_m2m_video_stock(struct kunit *test)
 	KUNIT_ASSERT_NOT_NULL(test, tmpl);
 	dev = kunit_device_register(test, "icp-ipe-video-test");
 	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, dev);
-	if (firmware_request_nowarn(&fw, IPE_T_VIDEO_GOLDEN, dev))
+	if (firmware_request_nowarn(&fw, name, dev))
 		kunit_skip(test, "no private golden blob");
 	copy = kunit_kmalloc(test, fw->size, GFP_KERNEL);
 	if (copy)
@@ -1194,9 +1204,9 @@ static void ipe_m2m_video_stock(struct kunit *test)
 	KUNIT_ASSERT_NOT_NULL(test, copy);
 	KUNIT_ASSERT_EQ(test, get_unaligned_le32(p), IPE_T_VIDEO_MAGIC);
 	n = get_unaligned_le32(p + 4);
-	KUNIT_ASSERT_EQ(test, get_unaligned_le32(p + 8), sizeof(*tmpl));
-	memcpy(tmpl, p + 12, sizeof(*tmpl));
-	p += 12 + sizeof(*tmpl);
+	KUNIT_ASSERT_EQ(test, get_unaligned_le32(p + 8), tmpl_bytes);
+	memcpy(tmpl, p + 12, tmpl_bytes);
+	p += 12 + tmpl_bytes;
 
 	ipe_t_buffer(test, &b->package, &iova, sizeof(struct icp_ipe_frame_package), true);
 	ipe_t_buffer(test, &b->iq, &iova, sizeof(struct icp_ipe_iq_settings), true);
@@ -1208,17 +1218,17 @@ static void ipe_m2m_video_stock(struct kunit *test)
 		ipe_t_buffer(test, &b->input[i], &iova, dims[i], false);
 		ipe_t_buffer(test, &b->output[i], &iova, dims[2 + i], false);
 	}
-	ipe_t_buffer(test, &b->ds[0], &iova, ICP_IPE_VIDEO_DS4_SIZE, false);
-	ipe_t_buffer(test, &b->ds[1], &iova, ICP_IPE_VIDEO_DS16_SIZE, false);
+	ipe_t_buffer(test, &b->ds[0], &iova, icp_ipe_video_ds_bytes(&size->ds[0]), false);
+	ipe_t_buffer(test, &b->ds[1], &iova, icp_ipe_video_ds_bytes(&size->ds[1]), false);
 	for (i = 0; i < 2; i++)
-		ipe_t_buffer(test, &refs[i], &iova, ICP_IPE_VIDEO_REF_SIZE, false);
+		ipe_t_buffer(test, &refs[i], &iova, icp_ipe_video_ref_size(size), false);
 
 	ctx = ipe_m2m_ctx(test);
 	ctx->iq.video = true;
 	icp_ipe_tf_history_reset(&history);
 	for (frame = 0; frame < n; frame++) {
 		const struct icp_ipe_config config = {
-			.width = 1440, .height = 1080, .stride = 1440,
+			.width = size->width, .height = size->height, .stride = size->width,
 			.tf_enable = true, .video = tmpl,
 		};
 		const struct icp_ipe_frame_set *set;
@@ -1307,8 +1317,49 @@ static void ipe_m2m_video_stock(struct kunit *test)
 	KUNIT_EXPECT_PTR_EQ(test, p, end);
 }
 
+static void ipe_m2m_video_stock(struct kunit *test)
+{
+	ipe_t_video(test, icp_ipe_video_size(1440, 1080), IPE_T_VIDEO_GOLDEN);
+}
+
+static void ipe_m2m_video_fhd(struct kunit *test)
+{
+	ipe_t_video(test, icp_ipe_video_size(1920, 1088), IPE_T_VIDEO_FHD_GOLDEN);
+}
+
+/* The output queue picks the size and both queues report it. */
+static void ipe_m2m_video_sizes(struct kunit *test)
+{
+	struct icp_ipe_m2m *m2m = kunit_kzalloc(test, sizeof(*m2m), GFP_KERNEL);
+	struct icp_m2m_ctx *ctx = kunit_kzalloc(test, sizeof(*ctx), GFP_KERNEL);
+	const struct icp_ipe_video_size *size = icp_ipe_video_size(1920, 1088);
+	struct v4l2_format f = { .type = V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE };
+
+	KUNIT_ASSERT_NOT_NULL(test, m2m);
+	KUNIT_ASSERT_NOT_NULL(test, ctx);
+	m2m->video = true;
+	ctx->m2m = m2m;
+	icp_m2m_set_video_size(ctx, size);
+	icp_m2m_fill_video_fmt(ctx, size, &f);
+	KUNIT_EXPECT_EQ(test, f.fmt.pix_mp.num_planes, 3);
+	KUNIT_EXPECT_EQ(test, f.fmt.pix_mp.plane_fmt[0].sizeimage, 3133440);
+	KUNIT_EXPECT_EQ(test, f.fmt.pix_mp.plane_fmt[1].bytesperline, 1920);
+	KUNIT_EXPECT_EQ(test, f.fmt.pix_mp.plane_fmt[1].sizeimage, 261120);
+	KUNIT_EXPECT_EQ(test, f.fmt.pix_mp.plane_fmt[2].sizeimage, 20736);
+	KUNIT_EXPECT_EQ(test, icp_m2m_queue_size(ctx, f.type, 1), 261120);
+	f.type = V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE;
+	icp_m2m_fill_video_fmt(ctx, size, &f);
+	KUNIT_EXPECT_EQ(test, f.fmt.pix_mp.num_planes, 1);
+	KUNIT_EXPECT_EQ(test, f.fmt.pix_mp.width, 1920);
+	KUNIT_EXPECT_EQ(test, f.fmt.pix_mp.height, 1088);
+	KUNIT_EXPECT_EQ(test, f.fmt.pix_mp.plane_fmt[0].sizeimage, 1920 * 1088 * 3 / 2);
+	KUNIT_EXPECT_EQ(test, icp_m2m_queue_size(ctx, f.type, 0), 1920 * 1088 * 3 / 2);
+}
+
 static struct kunit_case ipe_m2m_test_cases[] = {
 	KUNIT_CASE(ipe_m2m_video_stock),
+	KUNIT_CASE(ipe_m2m_video_fhd),
+	KUNIT_CASE(ipe_m2m_video_sizes),
 	KUNIT_CASE(ipe_m2m_stock),
 	KUNIT_CASE(ipe_m2m_stock_native),
 	KUNIT_CASE(ipe_m2m_stock_full),

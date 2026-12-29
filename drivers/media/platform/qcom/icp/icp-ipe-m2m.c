@@ -13,7 +13,8 @@
  * private stock template of that size.
  *
  * A third one, built the same way, runs the stock preview/video frame: NV12,
- * DS4, DS16 in, temporal filter with a per-stream reference pyramid.
+ * DS4, DS16 in, temporal filter with a per-stream reference pyramid. It has two
+ * sizes: the viewfinder and the unwarped FHD recording.
  *
  * A fourth one merges several frames into one picture for a photo, one frame per
  * job; <linux/qcom-icp-bps.h> lists its jobs, each a pair of pixel formats.
@@ -45,17 +46,16 @@
 #define ICP_M2M_VIDEO_NAME	"qcom-icp-ipe-video"
 #define ICP_M2M_MFNR_NAME	"qcom-icp-ipe-mfnr"
 #define ICP_M2M_VIDEO_FW	"qcom/sm7125/a52q-ipe-video.bin"
+#define ICP_M2M_VIDEO_FHD_FW	"qcom/sm7125/a52q-ipe-video-fhd.bin"
 #define ICP_M2M_MFNR_FW		"qcom/sm7125/a52q-ipe-mfnr.bin"
 #define ICP_M2M_FINAL_TWICE_FW	"qcom/sm7125/a52q-ipe-mfnr-final-9248x6936.bin"
 #define ICP_M2M_FINAL_FW	"qcom/sm7125/a52q-ipe-mfnr-final.bin"
 #define ICP_M2M_PLANES		(1 + ICP_IPE_NUM_DS)
+#define ICP_M2M_VIDEO_PLANES	3	/* NV12, DS4, DS16 */
 
-/* The pyramid planes of the video node after its NV12 one. */
-static const struct {
-	u32 bytesperline, sizeimage;
-} icp_m2m_video_planes[] = {
-	{ 1536, ICP_IPE_VIDEO_DS4_SIZE },
-	{ 384, ICP_IPE_VIDEO_DS16_SIZE },
+/* The input sizes of the video node, the default one first. */
+static const struct v4l2_frmsize_discrete icp_m2m_video_sizes[] = {
+	{ ICP_IPE_VIDEO_WIDTH, ICP_IPE_VIDEO_HEIGHT }, { 1920, 1088 },
 };
 
 /* The formats of the MFNR node: OUTPUT, then CAPTURE. */
@@ -241,15 +241,27 @@ static unsigned int icp_m2m_planes(struct icp_m2m_ctx *ctx, enum v4l2_buf_type t
 	}
 	if (!icp_m2m_mplane(ctx->m2m) || !V4L2_TYPE_IS_OUTPUT(type))
 		return 1;
-	return ctx->m2m->video ? 1 + ARRAY_SIZE(icp_m2m_video_planes) : ICP_M2M_PLANES;
+	return ctx->m2m->video ? ICP_M2M_VIDEO_PLANES : ICP_M2M_PLANES;
+}
+
+/* Video node only */
+static const struct icp_ipe_video_size *icp_m2m_video_size(struct icp_m2m_ctx *ctx)
+{
+	return icp_ipe_video_size(ctx->fmt.width, ctx->fmt.height);
+}
+
+static u32 icp_m2m_video_out_size(const struct icp_ipe_video_size *size)
+{
+	return size->out_stride * size->out_lines * 3 / 2;
 }
 
 static u32 icp_m2m_plane_size(struct icp_m2m_ctx *ctx, unsigned int plane)
 {
 	if (!plane)
 		return ctx->fmt.sizeimage;
-	return ctx->m2m->video ? icp_m2m_video_planes[plane - 1].sizeimage :
-				 icp_still_size(ctx->mode, ICP_STILL_NV12 + plane);
+	return ctx->m2m->video ?
+		icp_ipe_video_ds_bytes(&icp_m2m_video_size(ctx)->ds[plane - 1]) :
+		icp_still_size(ctx->mode, ICP_STILL_NV12 + plane);
 }
 
 static const struct icp_ipe_mf_layout *icp_m2m_mf_layout(enum icp_ipe_mf_job job,
@@ -283,18 +295,49 @@ static int icp_m2m_still_enum_framesizes(struct file *file, void *priv,
 
 	if ((fsize->pixel_format != V4L2_PIX_FMT_NV12 &&
 	     fsize->pixel_format != V4L2_PIX_FMT_QCOM_BPS_PYR) ||
-	    fsize->index >= (ctx->m2m->video ? 1 : ICP_STILL_NUM_MODES))
+	    fsize->index >= (ctx->m2m->video ? ARRAY_SIZE(icp_m2m_video_sizes) :
+					       ICP_STILL_NUM_MODES))
 		return -EINVAL;
 	fsize->type = V4L2_FRMSIZE_TYPE_DISCRETE;
+	if (ctx->m2m->video) {
+		fsize->discrete = icp_m2m_video_sizes[fsize->index];
+		return 0;
+	}
 	size = &icp_still_modes[fsize->index].image[ICP_STILL_NV12];
-	fsize->discrete.width = ctx->m2m->video ? ctx->fmt.width : size->width;
-	fsize->discrete.height = ctx->m2m->video ? ctx->fmt.height : size->height;
+	fsize->discrete.width = size->width;
+	fsize->discrete.height = size->height;
 	return 0;
 }
 
-#define ICP_M2M_VIDEO_OUT_SIZE	(ICP_IPE_VIDEO_OUT_STRIDE * ICP_IPE_VIDEO_OUT_HEIGHT * 3 / 2)
+static void icp_m2m_fill_video_fmt(struct icp_m2m_ctx *ctx, const struct icp_ipe_video_size *size,
+				   struct v4l2_format *f)
+{
+	struct v4l2_pix_format_mplane *pix = &f->fmt.pix_mp;
+	unsigned int i;
 
-/* mode is NULL for the video node, which has one size. */
+	memset(pix, 0, sizeof(*pix));
+	pix->field = V4L2_FIELD_NONE;
+	pix->colorspace = V4L2_COLORSPACE_JPEG;
+	pix->num_planes = icp_m2m_planes(ctx, f->type);
+	if (!V4L2_TYPE_IS_OUTPUT(f->type)) {
+		pix->pixelformat = V4L2_PIX_FMT_NV12;
+		pix->width = size->width;
+		pix->height = size->out_lines;
+		pix->plane_fmt[0].bytesperline = size->out_stride;
+		pix->plane_fmt[0].sizeimage = icp_m2m_video_out_size(size);
+		return;
+	}
+	pix->pixelformat = V4L2_PIX_FMT_QCOM_BPS_PYR;
+	pix->width = size->width;
+	pix->height = size->height;
+	pix->plane_fmt[0].bytesperline = size->width;
+	pix->plane_fmt[0].sizeimage = size->width * size->height * 3 / 2;
+	for (i = 1; i < pix->num_planes; i++) {
+		pix->plane_fmt[i].bytesperline = size->ds[i - 1].stride;
+		pix->plane_fmt[i].sizeimage = icp_ipe_video_ds_bytes(&size->ds[i - 1]);
+	}
+}
+
 static void icp_m2m_fill_still_fmt(struct icp_m2m_ctx *ctx, const struct icp_still_mode *mode,
 				   struct v4l2_format *f)
 {
@@ -302,24 +345,16 @@ static void icp_m2m_fill_still_fmt(struct icp_m2m_ctx *ctx, const struct icp_sti
 	unsigned int i;
 
 	memset(pix, 0, sizeof(*pix));
-	pix->width = mode ? mode->image[ICP_STILL_NV12].width : ctx->fmt.width;
-	pix->height = mode ? mode->image[ICP_STILL_NV12].height : ctx->fmt.height;
+	pix->width = mode->image[ICP_STILL_NV12].width;
+	pix->height = mode->image[ICP_STILL_NV12].height;
 	pix->pixelformat = V4L2_TYPE_IS_OUTPUT(f->type) ? V4L2_PIX_FMT_QCOM_BPS_PYR :
 							  V4L2_PIX_FMT_NV12;
 	pix->field = V4L2_FIELD_NONE;
 	pix->colorspace = V4L2_COLORSPACE_JPEG;
 	pix->num_planes = icp_m2m_planes(ctx, f->type);
 	for (i = 0; i < pix->num_planes; i++) {
-		pix->plane_fmt[i].bytesperline =
-			mode ? mode->image[ICP_STILL_NV12 + i].stride :
-			i ? icp_m2m_video_planes[i - 1].bytesperline : ctx->fmt.bytesperline;
-		pix->plane_fmt[i].sizeimage = mode ? icp_still_size(mode, ICP_STILL_NV12 + i) :
-						     icp_m2m_plane_size(ctx, i);
-	}
-	if (!mode && !V4L2_TYPE_IS_OUTPUT(f->type)) {
-		pix->height = ICP_IPE_VIDEO_OUT_HEIGHT;
-		pix->plane_fmt[0].bytesperline = ICP_IPE_VIDEO_OUT_STRIDE;
-		pix->plane_fmt[0].sizeimage = ICP_M2M_VIDEO_OUT_SIZE;
+		pix->plane_fmt[i].bytesperline = mode->image[ICP_STILL_NV12 + i].stride;
+		pix->plane_fmt[i].sizeimage = icp_still_size(mode, ICP_STILL_NV12 + i);
 	}
 }
 
@@ -327,11 +362,23 @@ static void icp_m2m_fill_picture_fmt(struct icp_m2m_ctx *ctx, bool twice, struct
 {
 	struct v4l2_pix_format_mplane *pix = &f->fmt.pix_mp;
 
+	if (ctx->m2m->video) {
+		icp_m2m_fill_video_fmt(ctx, icp_m2m_video_size(ctx), f);
+		return;
+	}
 	icp_m2m_fill_still_fmt(ctx, ctx->mode, f);
 	pix->width <<= twice;
 	pix->height <<= twice;
 	pix->plane_fmt[0].bytesperline <<= twice;
 	pix->plane_fmt[0].sizeimage <<= 2 * twice;
+}
+
+static void icp_m2m_set_video_size(struct icp_m2m_ctx *ctx, const struct icp_ipe_video_size *size)
+{
+	ctx->fmt.width = size->width;
+	ctx->fmt.height = size->height;
+	ctx->fmt.bytesperline = size->width;
+	ctx->fmt.sizeimage = size->width * size->height * 3 / 2;
 }
 
 static void icp_m2m_set_still_mode(struct icp_m2m_ctx *ctx, const struct icp_still_mode *mode)
@@ -388,9 +435,17 @@ static int icp_m2m_still_try_fmt_out(struct file *file, void *priv, struct v4l2_
 {
 	struct icp_m2m_ctx *ctx = icp_m2m_file2ctx(file);
 
-	icp_m2m_fill_still_fmt(ctx, ctx->m2m->video ? NULL :
-			       icp_still_mode_nearest(f->fmt.pix_mp.width, f->fmt.pix_mp.height,
-						      true, true), f);
+	if (ctx->m2m->video) {
+		const struct icp_ipe_video_size *size =
+			icp_ipe_video_size(f->fmt.pix_mp.width, f->fmt.pix_mp.height);
+
+		if (!size)
+			size = icp_ipe_video_size(ICP_IPE_VIDEO_WIDTH, ICP_IPE_VIDEO_HEIGHT);
+		icp_m2m_fill_video_fmt(ctx, size, f);
+		return 0;
+	}
+	icp_m2m_fill_still_fmt(ctx, icp_still_mode_nearest(f->fmt.pix_mp.width,
+							   f->fmt.pix_mp.height, true, true), f);
 	return 0;
 }
 
@@ -402,12 +457,16 @@ static int icp_m2m_still_s_fmt_out(struct file *file, void *priv, struct v4l2_fo
 	icp_m2m_still_try_fmt_out(file, priv, f);
 	mode = ctx->m2m->video ? NULL : icp_still_mode_find(f->fmt.pix_mp.width,
 							    f->fmt.pix_mp.height);
-	if (mode == ctx->mode && !ctx->twice)
+	if (ctx->m2m->video ? f->fmt.pix_mp.width == ctx->fmt.width : mode == ctx->mode && !ctx->twice)
 		return 0;
 	if (vb2_is_busy(v4l2_m2m_get_vq(ctx->fh.m2m_ctx, f->type)) ||
 	    vb2_is_busy(v4l2_m2m_get_vq(ctx->fh.m2m_ctx, V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE)))
 		return -EBUSY;
-	icp_m2m_set_still_mode(ctx, mode);
+	if (ctx->m2m->video)
+		icp_m2m_set_video_size(ctx, icp_ipe_video_size(f->fmt.pix_mp.width,
+							       f->fmt.pix_mp.height));
+	else
+		icp_m2m_set_still_mode(ctx, mode);
 	return 0;
 }
 
@@ -602,7 +661,7 @@ static const void *icp_m2m_template(struct icp_m2m_ctx *ctx)
 {
 	struct icp_ipe_m2m *m2m = ctx->m2m;
 	const char *name = m2m->video ? ICP_M2M_VIDEO_FW : ICP_M2M_MFNR_FW;
-	size_t size = m2m->video ? sizeof(struct icp_ipe_video) : sizeof(struct icp_ipe_mf);
+	size_t size = sizeof(struct icp_ipe_mf);
 	unsigned int i = 0;
 	void *data;
 
@@ -623,6 +682,13 @@ static const void *icp_m2m_template(struct icp_m2m_ctx *ctx)
 		} else if (ctx->mode->ipe_fw_no_tf && !ctx->job_iq.tf_enable) {
 			i += 2 * (ICP_STILL_NUM_MODES + 1);
 			name = ctx->mode->ipe_fw_no_tf;
+		}
+	}
+	if (m2m->video) {
+		size = icp_ipe_video_bytes(icp_m2m_video_size(ctx));
+		if (ctx->fmt.width != ICP_IPE_VIDEO_WIDTH) {
+			i = 1;
+			name = ICP_M2M_VIDEO_FHD_FW;
 		}
 	}
 	if (!m2m->tmpl[i]) {
@@ -665,7 +731,7 @@ static u32 icp_m2m_queue_size(struct icp_m2m_ctx *ctx, unsigned int type, unsign
 	if (ctx->m2m->mfnr)
 		return icp_m2m_mf_layout(ctx->mf_job, type, plane)->size;
 	if (ctx->m2m->video && !V4L2_TYPE_IS_OUTPUT(type))
-		return ICP_M2M_VIDEO_OUT_SIZE;
+		return icp_m2m_video_out_size(icp_m2m_video_size(ctx));
 	if (ctx->twice && !V4L2_TYPE_IS_OUTPUT(type))
 		return 4 * ctx->fmt.sizeimage;
 	return icp_m2m_plane_size(ctx, plane);
@@ -1379,11 +1445,6 @@ static int icp_m2m_open(struct file *file)
 	v4l2_fh_init(&ctx->fh, video_devdata(file));
 	ctx->fmt.width = 2016;
 	ctx->fmt.height = 1512;
-	if (m2m->video) {
-		ctx->fmt.bytesperline = ICP_IPE_VIDEO_WIDTH;
-		ctx->fmt.width = ICP_IPE_VIDEO_WIDTH;
-		ctx->fmt.height = ICP_IPE_VIDEO_HEIGHT;
-	}
 	/* The controls of all TF passes count, unlike in a still. */
 	ctx->iq.video = m2m->video || m2m->mfnr;
 	icp_m2m_prepare_format(&ctx->fmt);
@@ -1391,7 +1452,8 @@ static int icp_m2m_open(struct file *file)
 	if (m2m->still || m2m->mfnr)
 		icp_m2m_set_still_mode(ctx, &icp_still_modes[0]);
 	else if (m2m->video)
-		ctx->fmt.sizeimage = ctx->fmt.width * ctx->fmt.height * 3 / 2;
+		icp_m2m_set_video_size(ctx, icp_ipe_video_size(ICP_IPE_VIDEO_WIDTH,
+							       ICP_IPE_VIDEO_HEIGHT));
 	ret = icp_m2m_setup_ctrls(ctx);
 	if (ret)
 		goto free;
@@ -1534,6 +1596,7 @@ MODULE_FIRMWARE("qcom/sm7125/a52q-ipe-still-4624x3468-9248x6936.bin");
 MODULE_FIRMWARE("qcom/sm7125/a52q-ipe-still-3264x2448-6528x4896.bin");
 MODULE_FIRMWARE(ICP_M2M_FINAL_TWICE_FW);
 MODULE_FIRMWARE(ICP_M2M_VIDEO_FW);
+MODULE_FIRMWARE(ICP_M2M_VIDEO_FHD_FW);
 MODULE_FIRMWARE(ICP_M2M_MFNR_FW);
 MODULE_FIRMWARE(ICP_M2M_FINAL_FW);
 
