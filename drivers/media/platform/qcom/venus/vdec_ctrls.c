@@ -46,7 +46,7 @@ static int vdec_op_s_ctrl(struct v4l2_ctrl *ctrl)
 	return 0;
 }
 
-static int vdec_op_g_volatile_ctrl(struct v4l2_ctrl *ctrl)
+static int vdec_g_volatile_ctrl(struct v4l2_ctrl *ctrl)
 {
 	struct venus_inst *inst = ctrl_to_inst(ctrl);
 	struct vdec_controls *ctr = &inst->controls.dec;
@@ -86,6 +86,21 @@ static int vdec_op_g_volatile_ctrl(struct v4l2_ctrl *ctrl)
 	}
 
 	return 0;
+}
+
+static int vdec_op_g_volatile_ctrl(struct v4l2_ctrl *ctrl)
+{
+	struct venus_inst *inst = ctrl_to_inst(ctrl);
+	int ret;
+
+	ret = vdec_pm_get(inst);
+	if (ret)
+		return ret;
+
+	ret = vdec_g_volatile_ctrl(ctrl);
+	vdec_pm_put(inst, true);
+
+	return ret;
 }
 
 static const struct v4l2_ctrl_ops vdec_ctrl_ops = {

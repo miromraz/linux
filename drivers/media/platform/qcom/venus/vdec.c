@@ -556,6 +556,10 @@ vdec_decoder_cmd(struct file *file, void *fh, struct v4l2_decoder_cmd *cmd)
 	if (ret)
 		return ret;
 
+	ret = vdec_pm_get(inst);
+	if (ret)
+		return ret;
+
 	mutex_lock(&inst->lock);
 
 	if (cmd->cmd == V4L2_DEC_CMD_STOP) {
@@ -596,6 +600,7 @@ vdec_decoder_cmd(struct file *file, void *fh, struct v4l2_decoder_cmd *cmd)
 
 unlock:
 	mutex_unlock(&inst->lock);
+	vdec_pm_put(inst, true);
 	return ret;
 }
 
@@ -627,7 +632,7 @@ static const struct v4l2_ioctl_ops vdec_ioctl_ops = {
 	.vidioc_decoder_cmd = vdec_decoder_cmd,
 };
 
-static int vdec_pm_get(struct venus_inst *inst)
+int vdec_pm_get(struct venus_inst *inst)
 {
 	struct venus_core *core = inst->core;
 	struct device *dev = core->dev_dec;
@@ -640,7 +645,7 @@ static int vdec_pm_get(struct venus_inst *inst)
 	return ret;
 }
 
-static int vdec_pm_put(struct venus_inst *inst, bool autosuspend)
+int vdec_pm_put(struct venus_inst *inst, bool autosuspend)
 {
 	struct venus_core *core = inst->core;
 	struct device *dev = core->dev_dec;

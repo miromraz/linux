@@ -9,5 +9,7 @@
 struct venus_inst;
 
 int vdec_ctrl_init(struct venus_inst *inst);
+int vdec_pm_get(struct venus_inst *inst);
+int vdec_pm_put(struct venus_inst *inst, bool autosuspend);
 
 #endif
