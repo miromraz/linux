@@ -402,6 +402,18 @@ static int venc_op_s_ctrl(struct v4l2_ctrl *ctrl)
 	return 0;
 }
 
+/*
+ * A camera hands in the same few buffers in turn. vb2 keeps the mapping of a
+ * dma-buf only while it returns to the same slot. With the firmware's 4 slots
+ * none does, and mapping each picture anew costs more than the 4 ms between two
+ * at 240 fps. 16 slots are a multiple of the usual ring sizes. 8 keep the memory
+ * of allocated pictures in bounds above 1080p.
+ */
+static u32 venc_input_slots(const struct venus_inst *inst)
+{
+	return inst->width * inst->height > 1920 * 1088 ? 8 : 16;
+}
+
 static int venc_op_g_volatile_ctrl(struct v4l2_ctrl *ctrl)
 {
 	struct venus_inst *inst = ctrl_to_inst(ctrl);
@@ -413,7 +425,8 @@ static int venc_op_g_volatile_ctrl(struct v4l2_ctrl *ctrl)
 	case V4L2_CID_MIN_BUFFERS_FOR_OUTPUT:
 		ret = venus_helper_get_bufreq(inst, HFI_BUFFER_INPUT, &bufreq);
 		if (!ret)
-			ctrl->val = hfi_bufreq_get_count_min(&bufreq, ver);
+			ctrl->val = max_t(u32, hfi_bufreq_get_count_min(&bufreq, ver),
+					  venc_input_slots(inst));
 		break;
 	default:
 		return -EINVAL;
@@ -517,7 +530,7 @@ int venc_ctrl_init(struct venus_inst *inst)
 		0, V4L2_MPEG_VIDEO_VP8_PROFILE_0);
 
 	v4l2_ctrl_new_std(&inst->ctrl_handler, &venc_ctrl_ops,
-			  V4L2_CID_MIN_BUFFERS_FOR_OUTPUT, 4, 11, 1, 4);
+			  V4L2_CID_MIN_BUFFERS_FOR_OUTPUT, 4, VB2_MAX_FRAME, 1, 4);
 
 	v4l2_ctrl_new_std(&inst->ctrl_handler, &venc_ctrl_ops,
 		V4L2_CID_MPEG_VIDEO_BITRATE, BITRATE_MIN, BITRATE_MAX,
