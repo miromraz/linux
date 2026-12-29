@@ -318,6 +318,7 @@ struct smb_init_register {
  * @batt_derate:	Pack is outside the fast charge temperature window
  * @batt_uv:		Last battery voltage from the fuel gauge, 0 if unknown
  * @timer_expired:	The charger's safety timer has ended the charge
+ * @stopped:		Polls in a row that found the charger off without a reason
  * @batt_limit_work:	Worker to update the limits below
  * @limit_celsius:	Bounds of the battery temperature ranges, NULL without limits
  * @limit_uv:		Upper bounds of the battery voltage ranges
@@ -354,6 +355,7 @@ struct smb_chip {
 
 	int batt_uv;
 	bool timer_expired;
+	unsigned int stopped;
 	struct delayed_work batt_limit_work;
 	u32 *limit_celsius;
 	u32 *limit_uv;
@@ -899,6 +901,51 @@ static void smb5_watch_safety_timer(struct smb_chip *chip)
 	power_supply_changed(chip->chg_psy);
 }
 
+/* Trial only: what does the charger say when it is off, but Linux lets it run? */
+static void smb5_log_stop(struct smb_chip *chip)
+{
+	static const u8 regs[] = {
+		BATTERY_CHARGER_STATUS_1, BATTERY_CHARGER_STATUS_2,
+		0x0b, /* enabled stages */
+		BATTERY_CHARGER_STATUS_7, CHARGING_ENABLE_CMD,
+		0x43, /* pause command */
+		0xa0, 0xa2, /* safety timers: enable, fast charge time */
+	};
+	u8 val[ARRAY_SIZE(regs)];
+	unsigned int stat;
+	bool allowed;
+	int i, online = 0;
+
+	scoped_guard(mutex, &chip->fcc_lock)
+		allowed = chip->fcc_limit_ua && !chip->input_off &&
+			  chip->cooling_state < SMB_COOLING_MAX_STATE;
+
+	if (smb_get_prop_usb_online(chip, &online))
+		return;
+
+	for (i = 0; i < ARRAY_SIZE(regs); i++) {
+		if (regmap_read(chip->regmap, chip->base + regs[i], &stat))
+			return;
+		val[i] = stat;
+	}
+
+	stat = val[0] & BATTERY_CHARGER_STATUS_MASK;
+	if (!online || !allowed ||
+	    (stat != SMB5_PAUSE_CHARGE && stat != SMB5_DISABLE_CHARGE)) {
+		if (chip->stopped > 1)
+			dev_info(chip->dev, "No longer stopped: online %d, allowed %d, status %*ph\n",
+				 online, allowed, (int)sizeof(val), val);
+		chip->stopped = 0;
+		return;
+	}
+
+	/* The first poll after the start of a charge can be too early */
+	if (++chip->stopped == 2)
+		dev_info(chip->dev, "Stopped by itself: limit %u uA, battery %d uV, status %*ph\n",
+			 READ_ONCE(chip->fcc_limit_ua), READ_ONCE(chip->batt_uv),
+			 (int)sizeof(val), val);
+}
+
 /*
  * With battery limits this always runs, so that charging starts with a valid
  * current whenever an input appears. Without them it only keeps the battery
@@ -925,8 +972,10 @@ static void smb_batt_limit_work(struct work_struct *work)
 			return;
 	}
 
-	if (chip->gen == SMB5)
+	if (chip->gen == SMB5) {
 		smb5_watch_safety_timer(chip);
+		smb5_log_stop(chip);
+	}
 
 	schedule_delayed_work(&chip->batt_limit_work,
 			      msecs_to_jiffies(BATT_LIMIT_POLL_MS));
