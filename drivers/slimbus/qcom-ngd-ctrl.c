@@ -800,7 +800,7 @@ static int qcom_slim_ngd_xfer_msg(struct slim_controller *sctrl,
 	int ret, i;
 	unsigned long time_left;
 	u8 wbuf[SLIM_MSGQ_BUF_LEN];
-	u8 rbuf[SLIM_MSGQ_BUF_LEN];
+	u8 rbuf[SLIM_MSGQ_BUF_LEN] = {};
 	u32 *pbuf;
 	u8 *puc;
 	u8 la = txn->la;
@@ -850,6 +850,11 @@ static int qcom_slim_ngd_xfer_msg(struct slim_controller *sctrl,
 		wbuf[i++] = txn->la;
 		la = SLIM_LA_MGR;
 		wbuf[i++] = txn->msg->wbuf[0];
+		if (!(rbuf[0] & BIT(5))) {
+			dev_err(sctrl->dev, "NGD NACK on port %u\n", wbuf[1]);
+			mutex_unlock(&ctrl->tx_lock);
+			return -EIO;
+		}
 		if (txn->mc != SLIM_USR_MC_DISCONNECT_PORT)
 			wbuf[i++] = txn->msg->wbuf[1];
 
@@ -916,6 +921,14 @@ static int qcom_slim_ngd_xfer_msg(struct slim_controller *sctrl,
 			mutex_unlock(&ctrl->tx_lock);
 			return -ETIMEDOUT;
 		}
+		if (!(rbuf[0] & BIT(5))) {
+			dev_err(sctrl->dev, "NGD NACK on port %u\n", wbuf[1]);
+			mutex_unlock(&ctrl->tx_lock);
+			return -EIO;
+		}
+		if (txn->mc != SLIM_USR_MC_DISCONNECT_PORT)
+			dev_info(sctrl->dev, "NGD connected port %u channel %u\n",
+				 wbuf[1], wbuf[2]);
 	}
 
 	mutex_unlock(&ctrl->tx_lock);
@@ -945,6 +958,11 @@ static int qcom_slim_ngd_xfer_msg_sync(struct slim_controller *ctrl,
 				txn->mt);
 		ret = -ETIMEDOUT;
 		goto pm_put;
+	}
+	/* ADDR_QUERY has an elemental address reply instead of an ACK. */
+	if (txn->mc != SLIM_USR_MC_ADDR_QUERY && !(txn->msg->rbuf[0] & BIT(5))) {
+		dev_err(ctrl->dev, "NGD NACK on MC %#x\n", txn->mc);
+		return -EIO;
 	}
 	return 0;
 
@@ -1008,7 +1026,7 @@ static int qcom_slim_ngd_enable_stream(struct slim_stream_runtime *rt)
 	struct slim_controller *ctrl = sdev->ctrl;
 	struct slim_val_inf msg =  {0};
 	u8 wbuf[SLIM_MSGQ_BUF_LEN];
-	u8 rbuf[SLIM_MSGQ_BUF_LEN];
+	u8 rbuf[SLIM_MSGQ_BUF_LEN] = {};
 	struct slim_msg_txn txn = {0,};
 	int i, ret;
 
@@ -1027,7 +1045,13 @@ static int qcom_slim_ngd_enable_stream(struct slim_stream_runtime *rt)
 		if (txn.msg->num_bytes == 0) {
 			int exp = 0, coef = 0;
 
-			wbuf[txn.msg->num_bytes++] = sdev->laddr;
+			/* Samsung btfm_slim uses LPCM for WCN speech. */
+			if (sdev->e_addr.manf_id == 0x217 &&
+			    sdev->e_addr.prod_code == 0x220 &&
+			    (rt->rate == 8000 || rt->rate == 16000))
+				port->ch.data_fmt = SLIM_CH_DATA_FMT_LPCM_AUDIO;
+			wbuf[txn.msg->num_bytes++] = (port->ch.data_fmt << 5) |
+						     (sdev->laddr & SLIM_CHAN_CTRL_LADDR);
 			wbuf[txn.msg->num_bytes] = rt->bps >> 2 |
 						   (port->ch.aux_fmt << 6);
 
@@ -1102,7 +1126,7 @@ static int qcom_slim_ngd_disable_stream(struct slim_stream_runtime *rt)
 	struct slim_msg_txn txn = { 0 };
 	struct slim_val_inf msg = { 0 };
 	u8 wbuf[SLIM_MSGQ_BUF_LEN];
-	u8 rbuf[SLIM_MSGQ_BUF_LEN];
+	u8 rbuf[SLIM_MSGQ_BUF_LEN] = {};
 	int i, ret;
 
 	txn.mt = SLIM_MSG_MT_DEST_REFERRED_USER;
@@ -1235,13 +1259,19 @@ static int qcom_slim_ngd_exit_dma(struct qcom_slim_ngd_ctrl *ctrl)
 	return 0;
 }
 
-static void qcom_slim_ngd_setup(struct qcom_slim_ngd_ctrl *ctrl)
+static int qcom_slim_ngd_setup(struct qcom_slim_ngd_ctrl *ctrl)
 {
 	u32 cfg = readl_relaxed(ctrl->ngd->base);
+	int ret;
 
 	if (ctrl->state == QCOM_SLIM_NGD_CTRL_DOWN ||
-		ctrl->state == QCOM_SLIM_NGD_CTRL_ASLEEP)
-		qcom_slim_ngd_init_dma(ctrl);
+		ctrl->state == QCOM_SLIM_NGD_CTRL_ASLEEP) {
+		ret = qcom_slim_ngd_init_dma(ctrl);
+		if (ret) {
+			qcom_slim_ngd_exit_dma(ctrl);
+			return ret;
+		}
+	}
 
 	/* By default enable message queues */
 	cfg |= NGD_CFG_RX_MSGQ_EN;
@@ -1252,6 +1282,7 @@ static void qcom_slim_ngd_setup(struct qcom_slim_ngd_ctrl *ctrl)
 		cfg |= NGD_CFG_ENABLE;
 
 	writel_relaxed(cfg, ctrl->ngd->base);
+	return 0;
 }
 
 static int qcom_slim_ngd_power_up(struct qcom_slim_ngd_ctrl *ctrl)
@@ -1282,7 +1313,18 @@ static int qcom_slim_ngd_power_up(struct qcom_slim_ngd_ctrl *ctrl)
 	/* Version info in 16 MSbits */
 	ctrl->ver >>= 16;
 
+	if (of_machine_is_compatible("samsung,a52q") && !ctrl->ver)
+		return dev_err_probe(ctrl->dev, -ENODEV, "Unexpected legacy NGD layout\n");
+
 	laddr = readl_relaxed(ngd->base + NGD_STATUS);
+	if (of_machine_is_compatible("samsung,a52q")) {
+		u32 rx = FIELD_GET(GENMASK(9, 2), laddr);
+
+		dev_info_once(ctrl->dev, "QMI 0x301 NGD version %#x queues %u/%u\n",
+			      ctrl->ver, rx, rx + 1);
+		if (rx != 3)
+			return -EINVAL;
+	}
 	if (laddr & NGD_LADDR) {
 		/*
 		 * external MDM restart case where ADSP itself was active framer
@@ -1292,8 +1334,7 @@ static int qcom_slim_ngd_power_up(struct qcom_slim_ngd_ctrl *ctrl)
 			dev_info(ctrl->dev, "Subsys restart: ADSP active framer\n");
 			return 0;
 		}
-		qcom_slim_ngd_setup(ctrl);
-		return 0;
+		return qcom_slim_ngd_setup(ctrl);
 	}
 
 	/*
@@ -1307,7 +1348,9 @@ static int qcom_slim_ngd_power_up(struct qcom_slim_ngd_ctrl *ctrl)
 
 	writel_relaxed(rx_msgq|SLIM_RX_MSGQ_TIMEOUT_VAL,
 				ngd->base + NGD_RX_MSGQ_CFG);
-	qcom_slim_ngd_setup(ctrl);
+	ret = qcom_slim_ngd_setup(ctrl);
+	if (ret)
+		return ret;
 
 	time_left = wait_for_completion_timeout(&ctrl->reconf, HZ);
 	if (!time_left) {
@@ -1411,7 +1454,7 @@ static int qcom_slim_ngd_runtime_resume(struct device *dev)
 		ctrl->state = QCOM_SLIM_NGD_CTRL_AWAKE;
 	}
 
-	return 0;
+	return ret;
 }
 
 static int qcom_slim_ngd_enable(struct qcom_slim_ngd_ctrl *ctrl, bool enable)
@@ -1428,9 +1471,13 @@ static int qcom_slim_ngd_enable(struct qcom_slim_ngd_ctrl *ctrl, bool enable)
 		complete(&ctrl->qmi.qmi_comp);
 		if (!pm_runtime_enabled(ctrl->ctrl.dev) ||
 			 !pm_runtime_suspended(ctrl->ctrl.dev))
-			qcom_slim_ngd_runtime_resume(ctrl->ctrl.dev);
+			ret = qcom_slim_ngd_runtime_resume(ctrl->ctrl.dev);
 		else
-			pm_runtime_resume(ctrl->ctrl.dev);
+			ret = pm_runtime_resume(ctrl->ctrl.dev);
+		if (ret < 0) {
+			qcom_slim_qmi_exit(ctrl);
+			return ret;
+		}
 
 		pm_runtime_mark_last_busy(ctrl->ctrl.dev);
 		pm_runtime_put(ctrl->ctrl.dev);
