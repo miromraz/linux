@@ -328,25 +328,31 @@ int icp_bps_session_process(struct icp_ipe_session *session,
 		ret = bytes;
 		goto unlock;
 	}
-	icp_bps_vote(icp, true);
+	if (!icp->bps_frames++)
+		icp_bps_vote(icp, true);
 	dma_wmb();
+	icp_frame_begin(session);
 	ret = icp_transaction_reply(icp, packet, bytes, ICP_HFI_MSG_IPEBPS_ASYNC_INDIRECT_ACK,
 				    ICP_HFI_OP_BPS_FRAME_PROCESS, session->cookie, cookie,
 				    NULL, NULL, &session->frame_submitted);
+	mutex_lock(&icp->session_lock);
+	icp->bps_frames--;
 	if (ret && session->frame_submitted) {
 		icp_fail(icp, ret);
 		dev_err(icp->dev, "BPS frame %u failed: %d\n", request_id, ret);
-		goto unlock;
+	} else if (!icp->bps_frames) {
+		icp_bps_vote(icp, false);
 	}
-	icp_bps_vote(icp, false);
-	if (ret)
-		goto unlock;
-	dma_rmb();
-	completed = true;
-	session->frame_submitted = false;
-	ret = icp_bps_images_unmap(session);
-	if (ret)
-		goto unlock;
+	if (!ret) {
+		dma_rmb();
+		completed = true;
+		session->frame_submitted = false;
+		ret = icp_bps_images_unmap(session);
+		if (!ret)
+			icp_bps_images_put(bps);
+	}
+	icp_frame_end(session);
+	goto unlock;
 release:
 	icp_bps_images_put(bps);
 unlock:

@@ -38,6 +38,10 @@ struct icp_session_test_context {
 	u32 frame_request, mf_iova, mf_last;
 	u32 next_handle, handle_type, fail_opcode;
 	enum icp_session_test_failure failure;
+	struct completion held_frame;
+	u8 held[80];
+	unsigned int held_bytes;
+	bool hold_frame;
 	bool stale_first, fail_alloc, fail_release;
 	int responder_error;
 	unsigned int pm_suspends;
@@ -276,7 +280,7 @@ static int icp_session_test_responder(void *data)
 
 			put_unaligned_le64(cookie2 - 1, reply + offset);
 			icp_receive(icp, reply, bytes);
-			if (!READ_ONCE(icp->waiting))
+			if (list_empty_careful(&icp->waiters))
 				goto bad_command;
 			ctx->stale_replies++;
 			put_unaligned_le64(cookie2, reply + offset);
@@ -305,6 +309,12 @@ static int icp_session_test_responder(void *data)
 			/* Park the fake consumer with one free word before FRAME publish. */
 			WRITE_ONCE(queue->read_idx, cpu_to_le32((write + 1) % ICP_CMD_WORDS));
 			WRITE_ONCE(ctx->ring_full, true);
+		}
+		if (ctx->hold_frame && opcode == ICP_HFI_OP_IPE_FRAME_PROCESS) {
+			memcpy(ctx->held, reply, bytes);
+			ctx->held_bytes = bytes;
+			complete(&ctx->held_frame);
+			continue;
 		}
 		icp_receive(icp, reply, bytes);
 	}
@@ -380,7 +390,9 @@ static struct icp_session_test_context *icp_session_test_init(struct kunit *test
 	mutex_init(&icp->session_lock);
 	mutex_init(&icp->command_lock);
 	spin_lock_init(&icp->reply_lock);
-	init_completion(&icp->reply);
+	INIT_LIST_HEAD(&icp->waiters);
+	init_waitqueue_head(&icp->idle);
+	init_completion(&ctx->held_frame);
 	INIT_LIST_HEAD(&icp->sessions);
 	icp->buffer_ops = &icp_session_test_buffer_ops;
 	icp->hfi_ready = true;
@@ -586,23 +598,24 @@ static struct icp_session_test_context *icp_process_test_init(struct kunit *test
 	return ctx;
 }
 
-static struct icp_a5 *icp_dispatch_test_init(struct kunit *test)
+static struct icp_a5 *icp_dispatch_test_init(struct kunit *test, struct icp_waiter *waiter)
 {
 	struct icp_a5 *icp = kunit_kzalloc(test, sizeof(*icp), GFP_KERNEL);
 
 	KUNIT_ASSERT_NOT_NULL(test, icp);
 	spin_lock_init(&icp->reply_lock);
-	init_completion(&icp->reply);
-	icp->waiting = true;
-	icp->expected_type = ICP_HFI_MSG_SYS_PING_ACK;
-	icp->expected_cookie = 0x1234567800000002ULL;
-	icp->result = -ETIMEDOUT;
+	INIT_LIST_HEAD(&icp->waiters);
+	*waiter = (struct icp_waiter) {
+		.type = ICP_HFI_MSG_SYS_PING_ACK, .cookie1 = 0x1234567800000002ULL,
+	};
+	icp_waiter_add(icp, waiter);
 	return icp;
 }
 
 static void icp_dispatch_stale_cookie(struct kunit *test)
 {
-	struct icp_a5 *icp = icp_dispatch_test_init(test);
+	struct icp_waiter waiter;
+	struct icp_a5 *icp = icp_dispatch_test_init(test, &waiter);
 	struct icp_hfi_ping ack = {
 		.size = cpu_to_le32(sizeof(ack)),
 		.type = cpu_to_le32(ICP_HFI_MSG_SYS_PING_ACK),
@@ -610,68 +623,104 @@ static void icp_dispatch_stale_cookie(struct kunit *test)
 	};
 
 	icp_receive(icp, &ack, sizeof(ack));
-	KUNIT_EXPECT_FALSE(test, completion_done(&icp->reply));
-	KUNIT_EXPECT_TRUE(test, icp->waiting);
-	ack.user_data = cpu_to_le64(icp->expected_cookie);
+	KUNIT_EXPECT_FALSE(test, completion_done(&waiter.done));
+	KUNIT_EXPECT_FALSE(test, list_empty(&icp->waiters));
+	ack.user_data = cpu_to_le64(waiter.cookie1);
 	icp_receive(icp, &ack, sizeof(ack));
-	KUNIT_EXPECT_TRUE(test, completion_done(&icp->reply));
-	KUNIT_EXPECT_FALSE(test, icp->waiting);
-	KUNIT_EXPECT_EQ(test, icp->result, 0);
+	KUNIT_EXPECT_TRUE(test, completion_done(&waiter.done));
+	KUNIT_EXPECT_TRUE(test, list_empty(&icp->waiters));
+	KUNIT_EXPECT_EQ(test, waiter.result, 0);
 }
 
 static void icp_dispatch_fault_cancels(struct kunit *test)
 {
-	struct icp_a5 *icp = icp_dispatch_test_init(test);
+	struct icp_waiter waiter;
+	struct icp_a5 *icp = icp_dispatch_test_init(test, &waiter);
 	struct icp_hfi_ping ack = {
 		.size = cpu_to_le32(sizeof(ack)),
 		.type = cpu_to_le32(ICP_HFI_MSG_SYS_PING_ACK),
-		.user_data = cpu_to_le64(icp->expected_cookie),
+		.user_data = cpu_to_le64(waiter.cookie1),
 	};
 
 	icp_fail(icp, -EFAULT);
-	KUNIT_EXPECT_TRUE(test, completion_done(&icp->reply));
-	KUNIT_EXPECT_FALSE(test, icp->waiting);
-	KUNIT_EXPECT_EQ(test, icp->result, -EFAULT);
+	KUNIT_EXPECT_TRUE(test, completion_done(&waiter.done));
+	KUNIT_EXPECT_TRUE(test, list_empty(&icp->waiters));
+	KUNIT_EXPECT_EQ(test, waiter.result, -EFAULT);
 	icp_receive(icp, &ack, sizeof(ack));
-	KUNIT_EXPECT_EQ(test, icp->result, -EFAULT);
+	KUNIT_EXPECT_EQ(test, waiter.result, -EFAULT);
 	KUNIT_EXPECT_EQ(test, atomic_read(&icp->fault), -EFAULT);
 }
 
 static void icp_dispatch_malformed_reply(struct kunit *test)
 {
-	struct icp_a5 *icp = icp_dispatch_test_init(test);
+	struct icp_waiter waiter;
+	struct icp_a5 *icp = icp_dispatch_test_init(test, &waiter);
 	struct icp_hfi_ping ack = {
 		.size = cpu_to_le32(sizeof(ack) - 4),
 		.type = cpu_to_le32(ICP_HFI_MSG_SYS_PING_ACK),
-		.user_data = cpu_to_le64(icp->expected_cookie),
+		.user_data = cpu_to_le64(waiter.cookie1),
 	};
 
 	icp_receive(icp, &ack, sizeof(ack));
-	KUNIT_EXPECT_TRUE(test, completion_done(&icp->reply));
-	KUNIT_EXPECT_EQ(test, icp->result, -EPROTO);
+	KUNIT_EXPECT_TRUE(test, completion_done(&waiter.done));
+	KUNIT_EXPECT_EQ(test, waiter.result, -EPROTO);
 	KUNIT_EXPECT_EQ(test, atomic_read(&icp->fault), -EPROTO);
 }
 
 static void icp_dispatch_timeout_race(struct kunit *test)
 {
-	struct icp_a5 *icp = icp_dispatch_test_init(test);
+	struct icp_waiter waiter;
+	struct icp_a5 *icp = icp_dispatch_test_init(test, &waiter);
 	struct icp_hfi_ping ack = {
 		.size = cpu_to_le32(sizeof(ack)),
 		.type = cpu_to_le32(ICP_HFI_MSG_SYS_PING_ACK),
-		.user_data = cpu_to_le64(icp->expected_cookie),
+		.user_data = cpu_to_le64(waiter.cookie1),
 	};
 
-	icp_expire(icp);
+	icp_expire(icp, &waiter);
 	icp_receive(icp, &ack, sizeof(ack));
-	KUNIT_EXPECT_EQ(test, icp->result, -ETIMEDOUT);
+	KUNIT_EXPECT_EQ(test, waiter.result, -ETIMEDOUT);
 	KUNIT_EXPECT_EQ(test, atomic_read(&icp->fault), -ETIMEDOUT);
 	/* A reply that already won must not be poisoned by a late timeout. */
-	icp->waiting = true;
+	icp_waiter_add(icp, &waiter);
 	atomic_set(&icp->fault, 0);
 	icp_receive(icp, &ack, sizeof(ack));
-	icp_expire(icp);
-	KUNIT_EXPECT_EQ(test, icp->result, 0);
+	icp_expire(icp, &waiter);
+	KUNIT_EXPECT_EQ(test, waiter.result, 0);
 	KUNIT_EXPECT_EQ(test, atomic_read(&icp->fault), 0);
+}
+
+/* Two commands wait at once: replies come in any order, a fault ends both. */
+static void icp_dispatch_two_waiters(struct kunit *test)
+{
+	struct icp_waiter first, second = {
+		.type = ICP_HFI_MSG_SYS_PING_ACK, .cookie1 = 0x1234567800000003ULL,
+	};
+	struct icp_a5 *icp = icp_dispatch_test_init(test, &first);
+	struct icp_hfi_ping ack = {
+		.size = cpu_to_le32(sizeof(ack)),
+		.type = cpu_to_le32(ICP_HFI_MSG_SYS_PING_ACK),
+		.user_data = cpu_to_le64(second.cookie1),
+	};
+
+	icp_waiter_add(icp, &second);
+	icp_receive(icp, &ack, sizeof(ack));
+	KUNIT_EXPECT_TRUE(test, completion_done(&second.done));
+	KUNIT_EXPECT_EQ(test, second.result, 0);
+	KUNIT_EXPECT_FALSE(test, completion_done(&first.done));
+	ack.user_data = cpu_to_le64(first.cookie1);
+	icp_receive(icp, &ack, sizeof(ack));
+	KUNIT_EXPECT_TRUE(test, completion_done(&first.done));
+	KUNIT_EXPECT_EQ(test, first.result, 0);
+	KUNIT_EXPECT_TRUE(test, list_empty(&icp->waiters));
+
+	icp_waiter_add(icp, &first);
+	icp_waiter_add(icp, &second);
+	icp_expire(icp, &second);
+	KUNIT_EXPECT_TRUE(test, completion_done(&first.done));
+	KUNIT_EXPECT_EQ(test, first.result, -ETIMEDOUT);
+	KUNIT_EXPECT_EQ(test, second.result, -ETIMEDOUT);
+	KUNIT_EXPECT_EQ(test, atomic_read(&icp->fault), -ETIMEDOUT);
 }
 
 static const struct icp_ipe_config icp_session_test_config = {
@@ -1499,6 +1548,62 @@ static void icp_process_roundtrip_with_stale_frame(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, ctx->responder_error, 0);
 }
 
+struct icp_process_test_job {
+	struct work_struct work;
+	struct icp_session_test_context *ctx;
+	struct icp_ipe_session *session;
+	struct icp_ipe_process_status status;
+	int ret;
+};
+
+static void icp_process_test_run(struct work_struct *work)
+{
+	struct icp_process_test_job *job = container_of(work, struct icp_process_test_job, work);
+
+	job->ret = icp_ipe_session_process(job->session, job->ctx->image[0].caller,
+					   job->ctx->image[1].caller, job->ctx->frame_request,
+					   &job->status);
+}
+
+/* While the firmware owns one session's frame, another session opens and closes. */
+static void icp_process_frame_leaves_others_running(struct kunit *test)
+{
+	struct icp_session_test_context *ctx = icp_process_test_init(test);
+	struct icp_ipe_requirements requirements;
+	struct icp_ipe_session *other = NULL;
+	struct icp_process_test_job job = { .ctx = ctx, .ret = -EINPROGRESS };
+	unsigned long held;
+
+	if (!ctx)
+		return;
+	KUNIT_ASSERT_EQ(test, icp_initialize(&ctx->icp), 0);
+	KUNIT_ASSERT_EQ(test, icp_ipe_session_create(ctx->icp.dev, &job.session), 0);
+	KUNIT_ASSERT_EQ(test, icp_ipe_session_configure(job.session, &icp_process_test_config,
+		&requirements), 0);
+	ctx->hold_frame = true;
+	INIT_WORK_ONSTACK(&job.work, icp_process_test_run);
+	queue_work(system_dfl_wq, &job.work);
+	held = wait_for_completion_timeout(&ctx->held_frame, HZ / 2);
+	KUNIT_EXPECT_NE(test, held, 0);
+	if (held) {
+		KUNIT_EXPECT_EQ(test, ctx->icp.frames, 1);
+		KUNIT_EXPECT_EQ(test, icp_ipe_session_create(ctx->icp.dev, &other), 0);
+		if (other)
+			KUNIT_EXPECT_EQ(test, icp_ipe_session_destroy(other), 0);
+		KUNIT_EXPECT_EQ(test, job.ret, -EINPROGRESS);
+		icp_receive(&ctx->icp, ctx->held, ctx->held_bytes);
+	}
+	flush_work(&job.work);
+	destroy_work_on_stack(&job.work);
+	KUNIT_EXPECT_EQ(test, job.ret, 0);
+	KUNIT_EXPECT_TRUE(test, job.status.frame_completed);
+	KUNIT_EXPECT_FALSE(test, job.status.dma_retained);
+	KUNIT_EXPECT_EQ(test, ctx->icp.frames, 0);
+	icp_process_test_close_images(ctx);
+	KUNIT_EXPECT_EQ(test, icp_ipe_session_destroy(job.session), 0);
+	KUNIT_EXPECT_EQ(test, ctx->responder_error, 0);
+}
+
 static void icp_process_tf_first_history_reset(struct kunit *test)
 {
 	struct icp_session_test_context *ctx = icp_process_test_init(test);
@@ -1797,7 +1902,8 @@ static struct icp_halt_test_context *icp_halt_test_init(struct kunit *test, cons
 	icp->sierra = (void __iomem *)kunit_kzalloc(test, SZ_4K, GFP_KERNEL);
 	KUNIT_ASSERT_NOT_NULL(test, icp->sierra);
 	spin_lock_init(&icp->reply_lock);
-	init_completion(&icp->reply);
+	INIT_LIST_HEAD(&icp->waiters);
+	init_waitqueue_head(&icp->idle);
 	icp->started = true;
 	icp->hfi_ready = true;
 	icp->pc_disabled = true;
@@ -2674,6 +2780,7 @@ static struct kunit_case icp_dispatch_cases[] = {
 	KUNIT_CASE(icp_dispatch_fault_cancels),
 	KUNIT_CASE(icp_dispatch_malformed_reply),
 	KUNIT_CASE(icp_dispatch_timeout_race),
+	KUNIT_CASE(icp_dispatch_two_waiters),
 	KUNIT_CASE(icp_session_roundtrip),
 	KUNIT_CASE(icp_session_destroy_suspend_success),
 	KUNIT_CASE(icp_session_destroy_suspend_busy),
@@ -2706,6 +2813,7 @@ static struct kunit_case icp_dispatch_cases[] = {
 	KUNIT_CASE(icp_initialize_ping_failure_has_no_pc_proof),
 	KUNIT_CASE(icp_process_rejects_unqualified_pc_policy),
 	KUNIT_CASE(icp_process_roundtrip_with_stale_frame),
+	KUNIT_CASE(icp_process_frame_leaves_others_running),
 	KUNIT_CASE(icp_process_tf_first_history_reset),
 	KUNIT_CASE(icp_process_nested_error_quarantines),
 	KUNIT_CASE(icp_process_timeout_quarantines),

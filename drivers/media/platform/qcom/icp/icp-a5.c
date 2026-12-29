@@ -211,6 +211,18 @@ struct icp_ipe_session {
 	u32 handle;
 	u32 work_pixels;
 	bool configured, closed, dead, firmware_mapped, pm_held, frame_submitted;
+	bool running;	/* between icp_frame_begin() and icp_frame_end() */
+};
+
+/* One command waiting for its reply; on icp_a5.waiters until it has a result. */
+struct icp_waiter {
+	struct list_head list;
+	struct completion done;
+	u32 type, opcode;
+	u64 cookie1, cookie2;
+	int result;
+	struct icp_hfi_session_result session;
+	struct icp_hfi_frame_result frame;
 };
 
 struct icp_a5 {
@@ -245,19 +257,15 @@ struct icp_a5 {
 	struct mutex session_lock;
 	struct list_head sessions;
 	unsigned int active_sessions;
+	/* Frames the firmware owns while session_lock is dropped, see icp_frame_begin() */
+	unsigned int frames, bps_frames;
+	wait_queue_head_t idle;
 	bool removing, system_suspending;
 
 	struct mutex command_lock;
 	spinlock_t reply_lock;
-	struct completion reply;
-	bool waiting;
-	u32 expected_type;
-	u64 expected_cookie, serial;
-	u64 expected_cookie2;
-	u32 expected_opcode;
-	struct icp_hfi_session_result session_result;
-	struct icp_hfi_frame_result frame_result;
-	int result;
+	struct list_head waiters;	/* under reply_lock */
+	u64 serial;
 	atomic_t fault;
 	struct list_head quarantine;
 	struct icp_ipe_m2m *m2m, *still_m2m, *video_m2m, *mfnr_m2m;
@@ -291,21 +299,31 @@ static void icp_session_free(struct icp_ipe_session *session)
 	module_put(THIS_MODULE);
 }
 
+/* The waiter may be gone once reply_lock is released: complete under it. */
+static void icp_waiter_finish(struct icp_waiter *waiter, int result)
+{
+	list_del_init(&waiter->list);
+	waiter->result = result;
+	complete(&waiter->done);
+}
+
+/* A fault ends every command, whichever it came from. Called with reply_lock held. */
+static void icp_fail_locked(struct icp_a5 *icp, int error)
+{
+	struct icp_waiter *waiter, *next;
+
+	atomic_cmpxchg(&icp->fault, 0, error);
+	list_for_each_entry_safe(waiter, next, &icp->waiters, list)
+		icp_waiter_finish(waiter, error);
+}
+
 static void icp_fail(struct icp_a5 *icp, int error)
 {
 	unsigned long flags;
-	bool wake = false;
 
-	atomic_cmpxchg(&icp->fault, 0, error);
 	spin_lock_irqsave(&icp->reply_lock, flags);
-	if (icp->waiting) {
-		icp->waiting = false;
-		icp->result = error;
-		wake = true;
-	}
+	icp_fail_locked(icp, error);
 	spin_unlock_irqrestore(&icp->reply_lock, flags);
-	if (wake)
-		complete(&icp->reply);
 }
 
 #ifdef CONFIG_VIDEO_QCOM_ICP_REPLAY
@@ -320,11 +338,31 @@ static inline void icp_replay_unregister(struct icp_a5 *icp) { }
 #define icp_replay_waiting(icp)	NULL
 #endif
 
+static int icp_reply_match(struct icp_a5 *icp, struct icp_waiter *waiter, const void *packet,
+			   size_t size)
+{
+	if (icp_replay_waiting(icp))
+#ifdef CONFIG_VIDEO_QCOM_ICP_REPLAY
+		return icp_replay_match(packet, size, waiter->type, waiter->opcode,
+					waiter->cookie1, waiter->cookie2, icp->replay_rc);
+#else
+		return -EINVAL;
+#endif
+	if (waiter->opcode == ICP_HFI_OP_IPE_FRAME_PROCESS)
+		return icp_hfi_match_frame_response(packet, size, waiter->cookie1,
+						    waiter->cookie2, &waiter->frame);
+	if (waiter->cookie2)
+		return icp_hfi_match_session_response(packet, size, waiter->type,
+						      waiter->opcode, waiter->cookie1,
+						      waiter->cookie2, &waiter->session);
+	return icp_hfi_match_response(packet, size, waiter->type, waiter->cookie1);
+}
+
 static void icp_receive(struct icp_a5 *icp, const void *packet, size_t size)
 {
 	const struct icp_hfi_pkt_hdr *header = packet;
+	struct icp_waiter *waiter;
 	unsigned long flags;
-	bool wake = false;
 	int ret;
 
 	if (le32_to_cpu(header->type) == ICP_HFI_MSG_EVENT_NOTIFY) {
@@ -332,36 +370,16 @@ static void icp_receive(struct icp_a5 *icp, const void *packet, size_t size)
 		return;
 	}
 	spin_lock_irqsave(&icp->reply_lock, flags);
-	if (icp->waiting) {
-		if (icp_replay_waiting(icp))
-#ifdef CONFIG_VIDEO_QCOM_ICP_REPLAY
-			ret = icp_replay_match(packet, size, icp->expected_type,
-					       icp->expected_opcode, icp->expected_cookie,
-					       icp->expected_cookie2, icp->replay_rc);
-#else
-			ret = -EINVAL;
-#endif
-		else if (icp->expected_opcode == ICP_HFI_OP_IPE_FRAME_PROCESS)
-			ret = icp_hfi_match_frame_response(packet, size, icp->expected_cookie,
-						      icp->expected_cookie2, &icp->frame_result);
-		else if (icp->expected_cookie2)
-			ret = icp_hfi_match_session_response(packet, size, icp->expected_type,
-							icp->expected_opcode, icp->expected_cookie,
-							icp->expected_cookie2, &icp->session_result);
-		else
-			ret = icp_hfi_match_response(packet, size, icp->expected_type,
-						     icp->expected_cookie);
-		if (ret != -EAGAIN) {
-			icp->waiting = false;
-			icp->result = ret;
-			wake = true;
-			if (ret)
-				atomic_cmpxchg(&icp->fault, 0, ret);
-		}
+	list_for_each_entry(waiter, &icp->waiters, list) {
+		ret = icp_reply_match(icp, waiter, packet, size);
+		if (ret == -EAGAIN)
+			continue;
+		icp_waiter_finish(waiter, ret);
+		if (ret)
+			icp_fail_locked(icp, ret);
+		break;
 	}
 	spin_unlock_irqrestore(&icp->reply_lock, flags);
-	if (wake)
-		complete(&icp->reply);
 }
 
 /* A firmware log line: a header, then text that need not end in NUL. */
@@ -418,7 +436,7 @@ static irqreturn_t icp_irq_thread(int irq, void *data)
 	return IRQ_HANDLED;
 }
 
-/* The command mutex serializes the host producer and its one outstanding reply. */
+/* The command mutex serializes the host producer. */
 static int icp_send(struct icp_a5 *icp, const void *packet, size_t bytes)
 {
 	int ret;
@@ -432,17 +450,25 @@ static int icp_send(struct icp_a5 *icp, const void *packet, size_t bytes)
 	return ret;
 }
 
+static void icp_waiter_add(struct icp_a5 *icp, struct icp_waiter *waiter)
+{
+	unsigned long flags;
+
+	init_completion(&waiter->done);
+	waiter->result = -ETIMEDOUT;
+	spin_lock_irqsave(&icp->reply_lock, flags);
+	list_add_tail(&waiter->list, &icp->waiters);
+	spin_unlock_irqrestore(&icp->reply_lock, flags);
+}
+
 /* A reply racing the timeout owns the same state transition under reply_lock. */
-static void icp_expire(struct icp_a5 *icp)
+static void icp_expire(struct icp_a5 *icp, struct icp_waiter *waiter)
 {
 	unsigned long flags;
 
 	spin_lock_irqsave(&icp->reply_lock, flags);
-	if (icp->waiting) {
-		icp->waiting = false;
-		icp->result = -ETIMEDOUT;
-		atomic_cmpxchg(&icp->fault, 0, -ETIMEDOUT);
-	}
+	if (!list_empty(&waiter->list))
+		icp_fail_locked(icp, -ETIMEDOUT);
 	spin_unlock_irqrestore(&icp->reply_lock, flags);
 }
 
@@ -451,44 +477,38 @@ static int icp_transaction_reply(struct icp_a5 *icp, const void *packet, size_t 
 				 struct icp_hfi_session_result *result,
 				 struct icp_hfi_frame_result *frame_result, bool *published)
 {
-	unsigned long flags;
+	struct icp_waiter waiter = {
+		.type = reply_type, .opcode = opcode, .cookie1 = cookie1, .cookie2 = cookie2,
+	};
 	int ret;
 
 	if (published)
 		*published = false;
 	mutex_lock(&icp->command_lock);
 	ret = atomic_read(&icp->fault);
-	if (ret)
-		goto unlock;
-	reinit_completion(&icp->reply);
-	spin_lock_irqsave(&icp->reply_lock, flags);
-	icp->expected_type = reply_type;
-	icp->expected_opcode = opcode;
-	icp->expected_cookie = cookie1;
-	icp->expected_cookie2 = cookie2;
-	icp->result = -ETIMEDOUT;
-	icp->waiting = true;
-	spin_unlock_irqrestore(&icp->reply_lock, flags);
+	if (ret) {
+		mutex_unlock(&icp->command_lock);
+		return ret;
+	}
+	icp_waiter_add(icp, &waiter);
 	ret = icp_send(icp, packet, bytes);
+	if (published)
+		*published = !ret;
+	mutex_unlock(&icp->command_lock);
 	if (ret)
 		icp_fail(icp, ret);
-	else {
-		if (published)
-			*published = true;
-		if (!wait_for_completion_timeout(&icp->reply, msecs_to_jiffies(1000)))
-			icp_expire(icp);
-	}
-	spin_lock_irqsave(&icp->reply_lock, flags);
-	ret = icp->result;
-	spin_unlock_irqrestore(&icp->reply_lock, flags);
+	else if (!wait_for_completion_timeout(&waiter.done, msecs_to_jiffies(1000)))
+		icp_expire(icp, &waiter);
+	/* Off the list now, and the lock orders the result before this read. */
+	spin_lock_irq(&icp->reply_lock);
+	ret = waiter.result;
+	spin_unlock_irq(&icp->reply_lock);
 	if (!ret)
 		ret = atomic_read(&icp->fault);
 	if (!ret && result)
-		*result = icp->session_result;
+		*result = waiter.session;
 	if (!ret && frame_result)
-		*frame_result = icp->frame_result;
-unlock:
-	mutex_unlock(&icp->command_lock);
+		*frame_result = waiter.frame;
 	return ret;
 }
 
@@ -569,7 +589,7 @@ static unsigned long icp_ipe_rate(const struct icp_soc *soc, u64 pixels)
 	return soc->ipe_rates[i];
 }
 
-/* Called with session_lock held; changes the rate only between frames. */
+/* Called with session_lock held. A frame of another session may be running. */
 static int icp_ipe_set_rate(struct icp_a5 *icp)
 {
 	struct icp_ipe_session *session;
@@ -1035,6 +1055,47 @@ static void icp_drop_session_pm(struct icp_a5 *icp)
 	}
 }
 
+/* The caller holds the device lock, so no new frame starts, but not session_lock. */
+static void icp_frames_drain(struct icp_a5 *icp)
+{
+	wait_event(icp->idle, !READ_ONCE(icp->frames));
+}
+
+/*
+ * A frame waits for the firmware without the locks, so that it can run the
+ * frame of another session meanwhile: a viewfinder does not stop for a photo.
+ * The caller holds the device lock and session_lock. Until icp_frame_end() no
+ * path that stops the hardware or releases a session's memory gets past
+ * icp_frames_drain().
+ */
+static void icp_frame_begin(struct icp_ipe_session *session)
+{
+	struct icp_a5 *icp = session->icp;
+
+	session->running = true;
+	WRITE_ONCE(icp->frames, icp->frames + 1);
+	mutex_unlock(&icp->session_lock);
+	device_unlock(icp->dev);
+}
+
+/*
+ * Called with session_lock held, once the session's state is settled. Returns
+ * with the device lock too: a fault may need icp_recover().
+ */
+static void icp_frame_end(struct icp_ipe_session *session)
+{
+	struct icp_a5 *icp = session->icp;
+
+	WRITE_ONCE(icp->frames, icp->frames - 1);
+	mutex_unlock(&icp->session_lock);
+	wake_up_all(&icp->idle);
+	device_lock(icp->dev);
+	mutex_lock(&icp->session_lock);
+	/* From here the locks protect the session from icp_ipe_session_destroy(). */
+	WRITE_ONCE(session->running, false);
+	wake_up_all(&icp->idle);
+}
+
 /*
  * After a failure of the firmware or of a frame: end every session and collapse
  * the hardware, as the vendor's recovery does, so that the next open boots the
@@ -1048,6 +1109,10 @@ static void icp_recover(struct icp_a5 *icp)
 	if (!icp->started || icp->wedged || !fault)
 		return;
 	dev_err(icp->dev, "ICP failed: %d; ending all sessions and restarting it\n", fault);
+	mutex_unlock(&icp->session_lock);
+	/* The fault has woken them all. */
+	icp_frames_drain(icp);
+	mutex_lock(&icp->session_lock);
 	icp_drop_session_pm(icp);
 	mutex_unlock(&icp->session_lock);
 	ret = pm_runtime_suspend(icp->dev);
@@ -1356,25 +1421,26 @@ prepare:
 		goto unlock;
 	}
 	dma_wmb();
+	icp_frame_begin(session);
 	ret = icp_transaction_reply(icp, packet, bytes, ICP_HFI_MSG_IPEBPS_ASYNC_INDIRECT_ACK,
 				     ICP_HFI_OP_IPE_FRAME_PROCESS, session->cookie, cookie,
 				     NULL, &result, &session->frame_submitted);
+	mutex_lock(&icp->session_lock);
 	if (!ret)
 		ret = icp_ipe_job_result_validate(session->job, &result);
 	if (ret && session->frame_submitted) {
 		icp_fail(icp, ret);
 		dev_err(icp->dev, "IPE frame %u failed: %d\n", request_id, ret);
-		goto unlock;
+	} else if (!ret) {
+		/* The matched successful firmware completion follows engine idle events. */
+		completed = true;
+		session->frame_submitted = false;
+		icp_ipe_job_release(session->job);
+		session->job = NULL;
+		if (session->format.tf_enable)
+			icp_ipe_tf_history_complete(&session->tf_history);
 	}
-	if (ret)
-		goto unlock;
-	/* The matched successful firmware completion follows engine idle events. */
-	completed = true;
-	session->frame_submitted = false;
-	icp_ipe_job_release(session->job);
-	session->job = NULL;
-	if (session->format.tf_enable)
-		icp_ipe_tf_history_complete(&session->tf_history);
+	icp_frame_end(session);
 unlock:
 	/* On success the session and its job are gone from the hardware. */
 	icp_recover(icp);
@@ -1459,6 +1525,7 @@ int icp_ipe_session_destroy(struct icp_ipe_session *session)
 	/* The consumed session may hold the last reference after provider unbind. */
 	kref_get(&icp->reference);
 	__module_get(THIS_MODULE);
+	wait_event(icp->idle, !READ_ONCE(session->running));
 	device_lock(dev);
 	mutex_lock(&icp->session_lock);
 	if (!icp->removing && !session->dead) {
@@ -1885,6 +1952,9 @@ static int icp_system_suspend(struct device *dev)
 		return 0;
 	mutex_lock(&icp->session_lock);
 	icp->system_suspending = true;
+	mutex_unlock(&icp->session_lock);
+	icp_frames_drain(icp);
+	mutex_lock(&icp->session_lock);
 	icp_drop_session_pm(icp);
 	mutex_unlock(&icp->session_lock);
 	ret = pm_runtime_force_suspend(dev);
@@ -2133,7 +2203,8 @@ static int icp_probe(struct platform_device *pdev)
 	icp->buffer_ops = &icp_config_ops;
 	mutex_init(&icp->command_lock);
 	spin_lock_init(&icp->reply_lock);
-	init_completion(&icp->reply);
+	INIT_LIST_HEAD(&icp->waiters);
+	init_waitqueue_head(&icp->idle);
 	INIT_LIST_HEAD(&icp->quarantine);
 	platform_set_drvdata(pdev, icp);
 	ret = icp_get_resources(icp, pdev);
@@ -2235,6 +2306,9 @@ static void icp_remove(struct platform_device *pdev)
 	icp_hw_test_cancel(&pdev->dev);
 	mutex_lock(&icp->session_lock);
 	icp->removing = true;
+	mutex_unlock(&icp->session_lock);
+	icp_frames_drain(icp);
+	mutex_lock(&icp->session_lock);
 	icp_drop_session_pm(icp);
 	mutex_unlock(&icp->session_lock);
 	pm_runtime_barrier(icp->dev);
@@ -2256,6 +2330,9 @@ static void icp_shutdown(struct platform_device *pdev)
 	icp_hw_test_cancel(&pdev->dev);
 	mutex_lock(&icp->session_lock);
 	icp->removing = true;
+	mutex_unlock(&icp->session_lock);
+	icp_frames_drain(icp);
+	mutex_lock(&icp->session_lock);
 	icp_drop_session_pm(icp);
 	mutex_unlock(&icp->session_lock);
 	pm_runtime_barrier(icp->dev);
