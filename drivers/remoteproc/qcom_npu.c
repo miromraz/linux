@@ -24,11 +24,56 @@
 #include <linux/pm_runtime.h>
 #include <linux/regmap.h>
 #include <linux/remoteproc.h>
-#include <linux/rpmsg/qcom_glink.h>
+#include <linux/rpmsg.h>
 #include <linux/sizes.h>
 #include <linux/soc/qcom/mdt_loader.h>
 
 #include <dt-bindings/power/qcom,rpmhpd.h>
+
+/* Trial only: the first members of struct glink_ssr in drivers/rpmsg/qcom_glink_ssr.c. */
+struct npu_glink_ssr {
+	struct device *dev;
+	struct rpmsg_endpoint *ept;
+	struct notifier_block nb;
+};
+
+static int npu_is_rproc(struct device *dev, const void *data)
+{
+	return dev->class && !strcmp(dev->class->name, "remoteproc");
+}
+
+/*
+ * Trial only. The CDSP has a GLINK edge to the NPU and must close it before
+ * the next start. qcom_glink_ssr_notify() tells every processor and the modem
+ * crashes on the name, so call the one notifier of the CDSP edge.
+ */
+static void npu_tell_cdsp(struct device *npu)
+{
+	struct rpmsg_channel_info info = {
+		.name = "glink_ssr", .src = RPMSG_ADDR_ANY, .dst = RPMSG_ADDR_ANY,
+	};
+	struct device *cdsp, *rproc = NULL, *edge = NULL, *dev = NULL;
+	struct npu_glink_ssr *ssr;
+
+	cdsp = bus_find_device_by_name(&platform_bus_type, NULL, "8300000.remoteproc");
+	if (cdsp)
+		rproc = device_find_child(cdsp, NULL, npu_is_rproc);
+	if (rproc)
+		edge = device_find_child(rproc, "8300000.remoteproc:glink-edge", device_match_name);
+	if (edge)
+		dev = rpmsg_find_device(edge, &info);
+	ssr = dev ? dev_get_drvdata(dev) : NULL;
+	if (ssr && ssr->dev == dev) {
+		ssr->nb.notifier_call(&ssr->nb, 0, "npu");
+		dev_info(npu, "CDSP told\n");
+	} else {
+		dev_err(npu, "no CDSP link\n");
+	}
+	put_device(dev);
+	put_device(edge);
+	put_device(rproc);
+	put_device(cdsp);
+}
 
 #define NPU_PAS_ID		23
 #define HFI_OFFSET		0x18000
@@ -523,8 +568,7 @@ static int npu_stop(struct rproc *rproc)
 		dev_err(npu->dev, "forced PAS shutdown, handshake %d\n", graceful);
 	else
 		dev_info(npu->dev, "RSC shutdown CPC off PAS stopped\n");
-	/* The CDSP has a link to the NPU and must close it before the next start. */
-	qcom_glink_ssr_notify("npu");
+	npu_tell_cdsp(npu->dev);
 	module_put(THIS_MODULE);
 	return 0;
 }

@@ -79,7 +79,7 @@ static void npu_rcg_disable(struct clk_hw *hw)
 
 	/* This reads CFG to restore it later. No rate has 0, that is a lost one. */
 	clk_rcg2_shared_ops.disable(hw);
-	if (!rcg->parked_cfg) {
+	if (!rcg->parked_cfg && parked) {
 		pr_info("%s: configuration lost, keeping %#x\n", clk_hw_get_name(hw), parked);
 		rcg->parked_cfg = parked;
 	}
