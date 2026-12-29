@@ -1336,15 +1336,15 @@ static int qcom_slim_ngd_setup(struct qcom_slim_ngd_ctrl *ctrl)
 /* A52 trial only. SC7180 pinctrl has no mux readback API. Resolve
  * each single-pin group and read only its CTL and IO in the west tile.
  */
-static void a52q_slim_pins(struct qcom_slim_ngd_ctrl *ctrl, const char *phase)
+static int a52q_slim_pins(struct qcom_slim_ngd_ctrl *ctrl, const char *phase, char *buf)
 {
 	struct device_node *np;
 	struct pinctrl_dev *pctl;
 	struct resource west;
-	int tile, pin;
+	int tile, pin, len = 0;
 
 	if (!ctrl->trace)
-		return;
+		return -ENODEV;
 
 	np = of_find_compatible_node(NULL, NULL, "qcom,sc7180-pinctrl");
 	if (!np)
@@ -1356,10 +1356,11 @@ static void a52q_slim_pins(struct qcom_slim_ngd_ctrl *ctrl, const char *phase)
 
 	for (pin = 49; pin <= 50; pin++) {
 		const char *group = pin == 49 ? "gpio49" : "gpio50";
+		unsigned int high = 0, flips = 0, prev = 0;
 		const unsigned int *pins;
 		unsigned int count;
 		void __iomem *regs;
-		u32 cfg, io;
+		u32 cfg, io, i;
 
 		if (pinctrl_get_group_pins(pctl, group, &pins, &count) ||
 		    count != 1 || *pins != pin || resource_size(&west) < pin * 0x1000 + 8)
@@ -1369,18 +1370,50 @@ static void a52q_slim_pins(struct qcom_slim_ngd_ctrl *ctrl, const char *phase)
 		if (!regs)
 			goto missing;
 		cfg = readl(regs);
-		io = readl(regs + 4);
+		for (i = 0; i < 512; i++) {
+			/* Vary sample spacing to reduce coherent undersampling. */
+			ndelay(37 * (i % 13));
+			io = readl(regs + 4) & BIT(0);
+			high += io;
+			flips += i && io != prev;
+			prev = io;
+		}
 		iounmap(regs);
-		dev_info(ctrl->dev, "NGD pin %s %s mux=%lu ctl=%#x io=%#x\n",
-			 phase, group, FIELD_GET(GENMASK(5, 2), cfg), cfg, io);
+		dev_info(ctrl->dev, "NGD pin %s %s mux=%lu ctl=%#x low=%u high=%u flips=%u\n",
+			 phase, group, FIELD_GET(GENMASK(5, 2), cfg), cfg, i - high, high, flips);
+		if (buf)
+			len += sysfs_emit_at(buf, len, "%s %lu %u %u %u\n", group,
+					     FIELD_GET(GENMASK(5, 2), cfg), i - high, high, flips);
 	}
 	of_node_put(np);
-	return;
+	return len;
 
 missing:
 	of_node_put(np);
 	dev_warn(ctrl->dev, "NGD pin %s read unavailable\n", phase);
+	return -ENODEV;
 }
+
+static ssize_t pin_samples_show(struct device *dev, struct device_attribute *attr, char *buf)
+{
+	struct qcom_slim_ngd_ctrl *ctrl = dev_get_drvdata(dev);
+	int ret;
+
+	if (pm_runtime_get_if_active(dev) <= 0)
+		return -EAGAIN;
+	ret = a52q_slim_pins(ctrl, "held", buf);
+	pm_runtime_put_autosuspend(dev);
+	return ret;
+}
+static DEVICE_ATTR_RO(pin_samples);
+
+static struct attribute *a52q_attrs[] = {
+	&dev_attr_pin_samples.attr,
+	NULL,
+};
+static const struct attribute_group a52q_group = {
+	.attrs = a52q_attrs,
+};
 
 static int qcom_slim_ngd_power_up(struct qcom_slim_ngd_ctrl *ctrl)
 {
@@ -1406,7 +1439,7 @@ static int qcom_slim_ngd_power_up(struct qcom_slim_ngd_ctrl *ctrl)
 		}
 	}
 
-	a52q_slim_pins(ctrl, "power");
+	a52q_slim_pins(ctrl, "power", NULL);
 	ctrl->ver = readl_relaxed(ctrl->base);
 	/* Version info in 16 MSbits */
 	ctrl->ver >>= 16;
@@ -1475,10 +1508,14 @@ static void qcom_slim_ngd_notify_slaves(struct qcom_slim_ngd_ctrl *ctrl)
 		}
 
 		ret = slim_get_logical_addr(sbdev);
-		if (ctrl->trace)
+		if (ctrl->trace) {
 			dev_info(ctrl->dev, "NGD initial %s rc=%d\n", dev_name(&sbdev->dev), ret);
-		else if (ret)
+			/* The radio will reset before the trial codec loads. */
+			if (!ret && !sbdev->dev.driver)
+				slim_report_absent(sbdev);
+		} else if (ret) {
 			dev_err(ctrl->dev, "Failed to get logical address\n");
+		}
 		put_device(&sbdev->dev);
 	}
 }
@@ -1818,8 +1855,13 @@ static int qcom_slim_ngd_probe(struct platform_device *pdev)
 	ctrl->ctrl.dev = dev;
 
 	platform_set_drvdata(pdev, ctrl);
+	if (ctrl->trace) {
+		ret = devm_device_add_group(dev, &a52q_group);
+		if (ret)
+			return ret;
+	}
 	pm_runtime_use_autosuspend(dev);
-	pm_runtime_set_autosuspend_delay(dev, 100);
+	pm_runtime_set_autosuspend_delay(dev, ctrl->trace ? 5000 : 100);
 	pm_runtime_set_suspended(dev);
 	pm_runtime_enable(dev);
 	pm_runtime_get_noresume(dev);
@@ -1863,7 +1905,7 @@ static int qcom_slim_ngd_ctrl_probe(struct platform_device *pdev)
 		return ret;
 
 	ctrl->dev = dev;
-	a52q_slim_pins(ctrl, "probe");
+	a52q_slim_pins(ctrl, "probe", NULL);
 	ctrl->framer.rootfreq = SLIM_ROOT_FREQ >> 3;
 	ctrl->framer.superfreq =
 		ctrl->framer.rootfreq / SLIM_CL_PER_SUPERFRAME_DIV8;
@@ -1973,7 +2015,7 @@ static int __maybe_unused qcom_slim_ngd_runtime_suspend(struct device *dev)
 	if (!ctrl->qmi.handle)
 		return 0;
 
-	a52q_slim_pins(ctrl, "idle");
+	a52q_slim_pins(ctrl, "idle", NULL);
 	ret = qcom_slim_qmi_power_request(ctrl, false);
 	if (ret && ret != -EBUSY)
 		dev_info(ctrl->dev, "slim resource not idle:%d\n", ret);
