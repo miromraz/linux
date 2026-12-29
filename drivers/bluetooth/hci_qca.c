@@ -2144,6 +2144,10 @@ static int qca_check_address(struct device *dev, void *unused)
 	ret = slim_get_logical_addr(sl);
 	dev_info(dev, "WCN setup index=%u rc=%d la=%u\n",
 		 sl->e_addr.dev_index, ret, ret ? 0 : sl->laddr);
+	if (!ret && sl->e_addr.dev_index == 1) {
+		ret = device_attach(dev);
+		dev_info(dev, "WCN codec attach rc=%d\n", ret);
+	}
 	return 0;
 }
 
@@ -3002,12 +3006,95 @@ static void hciqca_coredump(struct device *dev)
 }
 #endif
 
+/* Trial only. Observe UART sleep before and at the first IFD read. */
+static bool qca_trial_asleep(struct qca_data *qca)
+{
+	guard(spinlock_irqsave)(&qca->hci_ibs_lock);
+	return !test_bit(QCA_IBS_DISABLED, &qca->flags) &&
+	       qca->tx_ibs_state == HCI_IBS_TX_ASLEEP &&
+	       qca->rx_ibs_state == HCI_IBS_RX_ASLEEP;
+}
+
+static int qca_trial_ifd(struct device *dev, const void *unused)
+{
+	return dev->bus == &slimbus_bus && !to_slim_device(dev)->e_addr.dev_index;
+}
+
+static ssize_t slim_trial_store(struct device *dev, struct device_attribute *attr,
+				const char *buf, size_t count)
+{
+	struct qca_serdev *qcadev = dev_get_drvdata(dev);
+	struct device *ifd __free(put_device) = NULL;
+	bool wake = sysfs_streq(buf, "wake");
+	int i, rc, cmd = 0, hi = 0, lo = 0;
+	struct slim_device *sl;
+	struct qca_data *qca;
+	struct hci_dev *hdev;
+	bool asleep, ack;
+	u8 tx, rx;
+	u64 acks;
+
+	if (!wake && !sysfs_streq(buf, "quiet"))
+		return -EINVAL;
+
+	guard(mutex)(&qcadev->bind_lock);
+	hdev = qcadev->serdev_hu.hdev;
+	qca = qcadev->serdev_hu.priv;
+	if (!qcadev->slim || !hdev || !qca || !test_bit(HCI_UP, &hdev->flags))
+		return -ENODEV;
+	ifd = device_find_child(qcadev->slim, NULL, qca_trial_ifd);
+	if (!ifd)
+		return -ENODEV;
+	sl = to_slim_device(ifd);
+
+	for (i = 0; i < 40 && !qca_trial_asleep(qca); i++)
+		msleep(100);
+
+	rc = pm_runtime_resume_and_get(qcadev->slim);
+	if (rc < 0)
+		return rc;
+
+	slim_report_absent(sl);
+	rc = slim_get_logical_addr(sl);
+	asleep = qca_trial_asleep(qca);
+	acks = READ_ONCE(qca->ibs_recv_wacks);
+	if (wake)
+		cmd = hci_cmd_sync_status(hdev, HCI_OP_READ_LOCAL_VERSION,
+					  0, NULL, HCI_CMD_TIMEOUT);
+
+	scoped_guard(spinlock_irqsave, &qca->hci_ibs_lock) {
+		tx = qca->tx_ibs_state;
+		rx = qca->rx_ibs_state;
+		ack = qca->ibs_recv_wacks != acks;
+	}
+	dev_info(dev, "WCN trial begin %s\n", wake ? "wake" : "quiet");
+	if (!rc) {
+		hi = slim_readb(sl, 0x801);
+		if (hi >= 0)
+			lo = slim_readb(sl, 0x802);
+		rc = hi < 0 ? hi : min(lo, 0);
+	}
+	dev_info(dev, "WCN trial %s asleep=%d cmd=%d ack=%d tx=%u rx=%u rc=%d rev=%02x.%02x\n",
+		 wake ? "wake" : "quiet", asleep, cmd, ack, tx, rx, rc,
+		 rc ? 0 : hi, rc ? 0 : lo);
+	pm_runtime_put_autosuspend(qcadev->slim);
+	return count;
+}
+static DEVICE_ATTR_WO(slim_trial);
+
+static struct attribute *qca_trial_attrs[] = {
+	&dev_attr_slim_trial.attr,
+	NULL,
+};
+ATTRIBUTE_GROUPS(qca_trial);
+
 static struct serdev_device_driver qca_serdev_driver = {
 	.probe = qca_serdev_probe,
 	.remove = qca_serdev_remove,
 	.shutdown = qca_serdev_shutdown,
 	.driver = {
 		.name = "hci_uart_qca",
+		.dev_groups = qca_trial_groups,
 		.of_match_table = of_match_ptr(qca_bluetooth_of_match),
 		.acpi_match_table = ACPI_PTR(qca_bluetooth_acpi_match),
 		.pm = &qca_pm_ops,

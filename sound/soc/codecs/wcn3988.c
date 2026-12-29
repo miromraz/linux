@@ -239,6 +239,10 @@ static int wcn_probe(struct slim_device *sl)
 	struct wcn3988 *wcn;
 	int ret;
 
+	/* The trial UART retries attachment once it has powered the radio. */
+	if (!sl->is_laddr_valid)
+		return -ENODEV;
+
 	wcn = devm_kzalloc(dev, sizeof(*wcn), GFP_KERNEL);
 	if (!wcn)
 		return -ENOMEM;
@@ -260,7 +264,7 @@ static int wcn_probe(struct slim_device *sl)
 	ret = wcn_enumerate(wcn);
 	pm_runtime_put_autosuspend(dev->parent);
 	if (ret)
-		return dev_err_probe(dev, ret, "WCN enumeration failed\n");
+		dev_warn(dev, "WCN setup revision rc=%d\n", ret);
 	mutex_init(&wcn->lock);
 	slim_set_devicedata(sl, wcn);
 	return devm_snd_soc_register_component(dev, &wcn_component, &wcn_dai, 1);
