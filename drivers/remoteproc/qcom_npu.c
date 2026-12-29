@@ -7,12 +7,10 @@
 
 #include <linux/clk.h>
 #include <linux/completion.h>
-#include <linux/delay.h>
 #include <linux/firmware/qcom/qcom_pas.h>
 #include <linux/interconnect.h>
 #include <linux/interrupt.h>
 #include <linux/iopoll.h>
-#include <linux/ktime.h>
 #include <linux/mailbox_client.h>
 #include <linux/mfd/syscon.h>
 #include <linux/module.h>
@@ -24,7 +22,7 @@
 #include <linux/pm_runtime.h>
 #include <linux/regmap.h>
 #include <linux/remoteproc.h>
-#include <linux/rpmsg.h>
+#include <linux/rpmsg/qcom_glink.h>
 #include <linux/sizes.h>
 #include <linux/soc/qcom/mdt_loader.h>
 
@@ -44,10 +42,10 @@ static int npu_is_rproc(struct device *dev, const void *data)
 
 /*
  * Trial only. The CDSP has a GLINK edge to the NPU and must close it before
- * the next start. qcom_glink_ssr_notify() tells every processor and the modem
- * crashes on the name, so call the one notifier of the CDSP edge.
+ * the next start. The kernel of the trial image has no
+ * qcom_glink_ssr_notify_edge(), so call the one notifier of the CDSP edge.
  */
-static void npu_tell_cdsp(struct device *npu)
+static void npu_notify_edge(const char *ssr_name, const char *label)
 {
 	struct device *cdsp, *rproc = NULL, *edge = NULL, *dev = NULL;
 	struct npu_glink_ssr *ssr;
@@ -62,16 +60,17 @@ static void npu_tell_cdsp(struct device *npu)
 					device_match_name);
 	ssr = dev ? dev_get_drvdata(dev) : NULL;
 	if (ssr && ssr->dev == dev) {
-		ssr->nb.notifier_call(&ssr->nb, 0, "npu");
-		dev_info(npu, "CDSP told\n");
+		ssr->nb.notifier_call(&ssr->nb, 0, (void *)ssr_name);
+		pr_info("9900000.remoteproc: CDSP told\n");
 	} else {
-		dev_err(npu, "no CDSP link\n");
+		pr_err("9900000.remoteproc: no CDSP link\n");
 	}
 	put_device(dev);
 	put_device(edge);
 	put_device(rproc);
 	put_device(cdsp);
 }
+#define qcom_glink_ssr_notify_edge npu_notify_edge
 
 #define NPU_PAS_ID		23
 #define HFI_OFFSET		0x18000
@@ -393,26 +392,6 @@ static int npu_vote(struct npu *npu, bool enable)
 	return icc_bulk_set_bw(ARRAY_SIZE(npu->paths), npu->paths);
 }
 
-/* Trial only. The registers of the two clock controller PLLs, named ones only. */
-static void npu_plls(struct npu *npu, const char *when)
-{
-	u32 v[10], base;
-	int i;
-	static const u32 regs[] = { 0x00, 0x04, 0x08, 0x0c, 0x10, 0x14, 0x18, 0x24, 0x2c, 0x38 };
-	static const u32 cc[] = { 0x1100, 0x1104, 0x1010, 0x1014, 0x1004, 0x1410 };
-
-	for (base = 0; base <= 0x400; base += 0x400) {
-		for (i = 0; i < ARRAY_SIZE(regs); i++)
-			regmap_read(npu->cc, base + regs[i], &v[i]);
-		dev_info(npu->dev, "PLL%u %s: mode %#x L %#x cal %#x user %#x %#x config %#x %#x status %#x opmode %#x frac %#x\n",
-			 base / 0x400, when, v[0], v[1], v[2], v[3], v[4], v[5], v[6], v[7], v[8], v[9]);
-	}
-	for (i = 0; i < ARRAY_SIZE(cc); i++)
-		regmap_read(npu->cc, cc[i], &v[i]);
-	dev_info(npu->dev, "CC %s: cal %#x %#x core %#x %#x gdsc %#x xo %#x\n",
-		 when, v[0], v[1], v[2], v[3], v[4], v[5]);
-}
-
 static int npu_prepare(struct rproc *rproc)
 {
 	struct npu *npu = rproc->priv;
@@ -437,7 +416,6 @@ static int npu_prepare(struct rproc *rproc)
 	if (ret < 0)
 		goto put_cx;
 
-	npu_plls(npu, "before the start");
 	/* Program CRC bypass for 16 XO cycles before selecting PLL0. */
 	ret = clk_set_rate(clks[CLK_CAL].clk, 19200000);
 	if (ret)
@@ -456,10 +434,8 @@ static int npu_prepare(struct rproc *rproc)
 		goto put_core;
 
 	ret = clk_bulk_prepare_enable(NUM_CLOCKS, clks);
-	if (ret) {
-		npu_plls(npu, "not locked");
+	if (ret)
 		goto put_core;
-	}
 
 	if (clk_get_rate(clks[CLK_CORE].clk) != npu->rates[0] ||
 	    clk_get_rate(clks[CLK_CAL].clk) != npu->rates[1] ||
@@ -471,7 +447,6 @@ static int npu_prepare(struct rproc *rproc)
 
 	dev_info(npu->dev, "clocks on core=%lu cal=%lu dsp=%lu\n",
 		 npu->rates[0], npu->rates[1], npu->rates[2]);
-	npu_plls(npu, "locked");
 	WRITE_ONCE(npu->fault, false);
 	npu_hfi_init(npu);
 	return 0;
@@ -496,7 +471,6 @@ static int npu_unprepare(struct rproc *rproc)
 	if (npu->running)
 		return -EBUSY;
 
-	npu_plls(npu, "after the stop");
 	clk_bulk_disable_unprepare(NUM_CLOCKS, npu->clocks);
 	ret = pm_runtime_put_sync(npu->gdsc);
 	err = pm_runtime_put_sync(npu->cx);
@@ -566,34 +540,10 @@ static int npu_stop(struct rproc *rproc)
 		dev_err(npu->dev, "forced PAS shutdown, handshake %d\n", graceful);
 	else
 		dev_info(npu->dev, "RSC shutdown CPC off PAS stopped\n");
-	npu_tell_cdsp(npu->dev);
+	/* It must close its GLINK channels to the NPU before the next start. */
+	qcom_glink_ssr_notify_edge("npu", "cdsp");
 	module_put(THIS_MODULE);
 	return 0;
-}
-
-/*
- * Trial only. Wait after the firmware reported ready and log each change of
- * its status, read as often as before.
- */
-static uint settle_ms = 300;
-module_param(settle_ms, uint, 0600);
-
-static void npu_settle(struct npu *npu)
-{
-	ktime_t start = ktime_get();
-	u32 old = 0, status;
-	s64 us;
-
-	do {
-		status = readl(npu->core + FW_STATUS);
-		us = ktime_us_delta(ktime_get(), start);
-		if (status != old)
-			dev_info(npu->dev, "status %#x at %lld us\n", status, us);
-		old = status;
-		if (us < settle_ms * USEC_PER_MSEC)
-			usleep_range(500, 1000);
-	} while (us < settle_ms * USEC_PER_MSEC);
-	dev_info(npu->dev, "settled %u ms\n", settle_ms);
 }
 
 static int npu_start(struct rproc *rproc)
@@ -613,22 +563,21 @@ static int npu_start(struct rproc *rproc)
 	}
 
 	npu->running = true;
-	dev_info(npu->dev, "mark released\n");
 	ret = readl_poll_timeout(npu->core + FW_STATUS, status, status & FW_READY,
 				 1000, 60 * USEC_PER_SEC);
 	if (ret)
 		goto stop;
 
 	dev_info(npu->dev, "PAS 23 firmware ready\n");
-	npu_settle(npu);
-	dev_info(npu->dev, "mark interrupts\n");
+	/*
+	 * The firmware sets the bit before it is done with its own setup and
+	 * has no later sign. Going on at once resets the SoC.
+	 */
+	usleep_range(10000, 11000);
 	npu_irqs(npu, true);
-	dev_info(npu->dev, "mark power message\n");
 	ret = npu_power_notify(npu, true);
-	dev_info(npu->dev, "mark question, power message %d\n", ret);
 	if (!ret)
 		ret = npu_get_caps(npu);
-	dev_info(npu->dev, "mark started %d\n", ret);
 	if (!ret)
 		return 0;
 stop:
