@@ -534,10 +534,14 @@ static int icp_bps_buf_prepare(struct vb2_buffer *vb)
 	unsigned int i, num, first = icp_bps_images(ctx->mode, vb->vb2_queue->type, &num);
 
 	/* The engine addresses every plane from the start of its buffer. */
-	for (i = 0; i < vb->num_planes; i++)
-		if (vb2_plane_size(vb, i) < icp_still_size(ctx->mode, first + i) ||
-		    vb->planes[i].data_offset)
+	for (i = 0; i < vb->num_planes; i++) {
+		unsigned int size = icp_still_size(ctx->mode, first + i);
+
+		if (vb2_plane_size(vb, i) < size || vb->planes[i].data_offset)
 			return -EINVAL;
+		if (V4L2_TYPE_IS_OUTPUT(vb->type) && vb2_get_plane_payload(vb, i) < size)
+			return -EINVAL;
+	}
 	return 0;
 }
 
