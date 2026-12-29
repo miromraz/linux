@@ -53,6 +53,7 @@ enum smb_generation {
 #define SMB2_BAT_TEMP_STATUS_HOT_SOFT_LIMIT_BIT	BIT(3)
 #define SMB2_BAT_TEMP_STATUS_COLD_SOFT_LIMIT_BIT	BIT(2)
 #define SMB2_BAT_TEMP_STATUS_TOO_HOT_BIT		BIT(1)
+#define SMB5_CHARGER_ERROR_STATUS_SFT_EXPIRE_BIT	BIT(2)
 #define SMB5_CHARGER_ERROR_STATUS_BAT_OV_BIT		BIT(1)
 #define SMB2_BAT_TEMP_STATUS_TOO_COLD_BIT		BIT(0)
 
@@ -316,6 +317,7 @@ struct smb_init_register {
  * @batt_therm_chan:	Pack thermistor channel, NULL if the board has none
  * @batt_derate:	Pack is outside the fast charge temperature window
  * @batt_uv:		Last battery voltage from the fuel gauge, 0 if unknown
+ * @timer_expired:	The charger's safety timer has ended the charge
  * @batt_limit_work:	Worker to update the limits below
  * @limit_celsius:	Bounds of the battery temperature ranges, NULL without limits
  * @limit_uv:		Upper bounds of the battery voltage ranges
@@ -351,6 +353,7 @@ struct smb_chip {
 	bool batt_derate;
 
 	int batt_uv;
+	bool timer_expired;
 	struct delayed_work batt_limit_work;
 	u32 *limit_celsius;
 	u32 *limit_uv;
@@ -866,6 +869,36 @@ static unsigned int smb5_sleep_limit_ua(struct smb_chip *chip)
 	return limit_ua;
 }
 
+/* Return 1 when the safety timer has ended the charge, else 0 or -errno */
+static int smb5_safety_timer_expired(struct smb_chip *chip)
+{
+	u32 stat;
+	int rc;
+
+	rc = regmap_read(chip->regmap, chip->base + BATTERY_CHARGER_STATUS_2,
+			 &stat);
+	if (rc < 0) {
+		dev_err(chip->dev, "Couldn't read charger status 2 rc=%d\n", rc);
+		return rc;
+	}
+
+	return !!(stat & SMB5_CHARGER_ERROR_STATUS_SFT_EXPIRE_BIT);
+}
+
+/* Otherwise this looks like any other pause, and nothing says how it ends */
+static void smb5_watch_safety_timer(struct smb_chip *chip)
+{
+	int expired = smb5_safety_timer_expired(chip);
+
+	if (expired < 0 || expired == chip->timer_expired)
+		return;
+
+	chip->timer_expired = expired;
+	if (expired)
+		dev_warn(chip->dev, "Safety timer expired, not charging\n");
+	power_supply_changed(chip->chg_psy);
+}
+
 /*
  * With battery limits this always runs, so that charging starts with a valid
  * current whenever an input appears. Without them it only keeps the battery
@@ -891,6 +924,9 @@ static void smb_batt_limit_work(struct work_struct *work)
 		if (!usb_online)
 			return;
 	}
+
+	if (chip->gen == SMB5)
+		smb5_watch_safety_timer(chip);
 
 	schedule_delayed_work(&chip->batt_limit_work,
 			      msecs_to_jiffies(BATT_LIMIT_POLL_MS));
@@ -1192,7 +1228,7 @@ static int smb_get_iio_chan(struct smb_chip *chip, struct iio_channel *chan,
 
 static int smb5_get_prop_health(struct smb_chip *chip, int *val)
 {
-	int rc;
+	int rc, expired;
 	unsigned int stat;
 
 	rc = smbx_ov_status(chip);
@@ -1212,10 +1248,16 @@ static int smb5_get_prop_health(struct smb_chip *chip, int *val)
 		return rc;
 	}
 
+	expired = smb5_safety_timer_expired(chip);
+	if (expired < 0)
+		return expired;
+
 	if (stat & SMB5_BAT_TEMP_STATUS_TOO_COLD_BIT)
 		*val = POWER_SUPPLY_HEALTH_COLD;
 	else if (stat & SMB5_BAT_TEMP_STATUS_TOO_HOT_BIT)
 		*val = POWER_SUPPLY_HEALTH_OVERHEAT;
+	else if (expired)
+		*val = POWER_SUPPLY_HEALTH_SAFETY_TIMER_EXPIRE;
 	else if (stat & SMB5_BAT_TEMP_STATUS_COLD_SOFT_BIT)
 		*val = POWER_SUPPLY_HEALTH_COOL;
 	else if (stat & SMB5_BAT_TEMP_STATUS_HOT_SOFT_BIT)
