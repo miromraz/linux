@@ -15,6 +15,10 @@
 	qcom,board-id = <0x22 0x6>;
 };
 
+&gpu_zap_shader {
+	firmware-name = "qcom/sm7125/samsung/a52q/a615_zap.mbn";
+};
+
 &reserved_memory {
 	/* Samsung hypervisor log, heap and read-only buffer pool */
 	memory@b0200000 {
