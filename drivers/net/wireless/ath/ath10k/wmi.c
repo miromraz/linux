@@ -2834,6 +2834,10 @@ void ath10k_wmi_event_chan_info(struct ath10k *ar, struct sk_buff *skb)
 		break;
 	}
 
+	/* WCN3990 firmware can report a scan event without a channel. */
+	if (!ch_info_param.freq)
+		goto exit;
+
 	if (test_bit(ATH10K_FW_FEATURE_SINGLE_CHAN_INFO_PER_CHANNEL,
 		     ar->running_fw->fw_file.fw_features))
 		ath10k_wmi_event_chan_info_unpaired(ar, &ch_info_param);
