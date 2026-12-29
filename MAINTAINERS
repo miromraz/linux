@@ -4905,6 +4905,7 @@ T:	git git://git.kernel.org/pub/scm/linux/kernel/git/bluetooth/bluetooth.git
 T:	git git://git.kernel.org/pub/scm/linux/kernel/git/bluetooth/bluetooth-next.git
 F:	Documentation/ABI/testing/sysfs-bus-pci-drivers-btintel_pcie
 F:	Documentation/devicetree/bindings/net/bluetooth/
+F:	Documentation/devicetree/bindings/sound/qcom,wcn3988.yaml
 F:	drivers/bluetooth/
 
 BLUETOOTH SUBSYSTEM
@@ -22748,6 +22749,7 @@ F:	Documentation/devicetree/bindings/sound/qcom,*
 F:	drivers/soc/qcom/apr.c
 F:	drivers/soundwire/qcom.c
 F:	include/dt-bindings/sound/qcom,wcd93*
+F:	include/linux/soc/qcom/wcn3988.h
 F:	sound/soc/codecs/lpass-*.*
 F:	sound/soc/codecs/msm8916-wcd-analog.c
 F:	sound/soc/codecs/msm8916-wcd-digital.c
@@ -22756,6 +22758,7 @@ F:	sound/soc/codecs/pm4125.*
 F:	sound/soc/codecs/wcd-clsh-v2.*
 F:	sound/soc/codecs/wcd-mbhc-v2.*
 F:	sound/soc/codecs/wcd93*.*
+F:	sound/soc/codecs/wcn3988.c
 F:	sound/soc/codecs/wsa88*.*
 F:	sound/soc/qcom/
 

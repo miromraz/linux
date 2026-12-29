@@ -85,14 +85,21 @@ EXPORT_SYMBOL_GPL(slim_alloc_txn_tid);
  *
  * @ctrl: Controller handle
  * @txn: transaction whose tid should be freed
+ *
+ * Return: true if the caller cancelled the transaction before its reply.
  */
-void slim_free_txn_tid(struct slim_controller *ctrl, struct slim_msg_txn *txn)
+bool slim_free_txn_tid(struct slim_controller *ctrl, struct slim_msg_txn *txn)
 {
 	unsigned long flags;
+	bool pending;
 
 	spin_lock_irqsave(&ctrl->txn_lock, flags);
-	idr_remove(&ctrl->tid_idr, txn->tid);
+	pending = idr_find(&ctrl->tid_idr, txn->tid) == txn;
+	if (pending)
+		idr_remove(&ctrl->tid_idr, txn->tid);
 	spin_unlock_irqrestore(&ctrl->txn_lock, flags);
+
+	return pending;
 }
 EXPORT_SYMBOL_GPL(slim_free_txn_tid);
 
@@ -126,16 +133,18 @@ int slim_do_transfer(struct slim_controller *ctrl, struct slim_msg_txn *txn)
 		 txn->mc <= SLIM_MSG_MC_RECONFIGURE_NOW))
 		clk_pause_msg = true;
 
+	txn->tid = 0;
 	if (!clk_pause_msg) {
 		ret = pm_runtime_get_sync(ctrl->dev);
+		if (ret < 0)
+			goto slim_xfer_err;
 		if (ctrl->sched.clk_state != SLIM_CLK_ACTIVE) {
 			dev_err(ctrl->dev, "ctrl wrong state:%d, ret:%d\n",
 				ctrl->sched.clk_state, ret);
+			ret = -EHOSTDOWN;
 			goto slim_xfer_err;
 		}
 	}
-	/* Initialize tid to invalid value */
-	txn->tid = 0;
 	need_tid = slim_tid_txn(txn->mt, txn->mc);
 
 	if (need_tid) {
@@ -148,17 +157,13 @@ int slim_do_transfer(struct slim_controller *ctrl, struct slim_msg_txn *txn)
 	}
 
 	ret = ctrl->xfer_msg(ctrl, txn);
-	if (ret == -ETIMEDOUT) {
-		slim_free_txn_tid(ctrl, txn);
-	} else if (!ret && need_tid && !txn->msg->comp) {
+	if (!ret && need_tid && !txn->msg->comp) {
 		unsigned long ms = txn->rl + HZ;
 
 		time_left = wait_for_completion_timeout(txn->comp,
 							msecs_to_jiffies(ms));
-		if (!time_left) {
+		if (!time_left)
 			ret = -ETIMEDOUT;
-			slim_free_txn_tid(ctrl, txn);
-		}
 	}
 
 	if (ret)
@@ -166,7 +171,7 @@ int slim_do_transfer(struct slim_controller *ctrl, struct slim_msg_txn *txn)
 			txn->mt, txn->mc, txn->la, ret);
 
 slim_xfer_err:
-	if (!clk_pause_msg && (txn->tid == 0  || ret == -ETIMEDOUT)) {
+	if (!clk_pause_msg && (!txn->tid || (ret && slim_free_txn_tid(ctrl, txn)))) {
 		/*
 		 * remove runtime-pm vote if this was TX only, or
 		 * if there was error during this transaction

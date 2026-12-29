@@ -24,7 +24,10 @@
 #include <linux/device.h>
 #include <linux/gpio/consumer.h>
 #include <linux/module.h>
+#include <linux/component.h>
 #include <linux/of.h>
+#include <linux/pm_runtime.h>
+#include <linux/soc/qcom/wcn3988.h>
 #include <linux/acpi.h>
 #include <linux/platform_device.h>
 #include <linux/pwrseq/consumer.h>
@@ -150,6 +153,7 @@ struct qca_data {
 	bool rx_vote;		/* Clock must be on for RX */
 	struct timer_list tx_idle_timer;
 	u32 tx_idle_delay;
+	bool speech_active;
 	struct timer_list wake_retrans_timer;
 	u32 wake_retrans;
 	struct workqueue_struct *workqueue;
@@ -221,6 +225,9 @@ struct qca_power {
 
 struct qca_serdev {
 	struct hci_uart	 serdev_hu;
+	struct device *slim;
+	struct wcn3988_audio audio;
+	struct mutex bind_lock; /* Serializes SLIMbus rebind with system sleep */
 	struct gpio_desc *bt_en;
 	struct gpio_desc *sw_ctrl;
 	struct clk	 *susclk;
@@ -485,6 +492,8 @@ static void hci_ibs_tx_idle_timeout(struct timer_list *t)
 
 	switch (qca->tx_ibs_state) {
 	case HCI_IBS_TX_AWAKE:
+		if (qca->speech_active)
+			break;
 		/* TX_IDLE, go to SLEEP */
 		if (send_hci_ibs_cmd(HCI_IBS_SLEEP_IND, hu) < 0) {
 			BT_ERR("Failed to send SLEEP to device");
@@ -1942,7 +1951,7 @@ static int qca_configure_hfp_offload(struct hci_dev *hdev)
 	return 0;
 }
 
-static int qca_setup(struct hci_uart *hu)
+static int qca_setup_uart(struct hci_uart *hu)
 {
 	struct hci_dev *hdev = hu->hdev;
 	struct qca_data *qca = hu->priv;
@@ -2125,6 +2134,28 @@ out:
 	return ret;
 }
 
+/* WCN3988 samples the audio bus during power-up, before firmware download. */
+static int qca_setup(struct hci_uart *hu)
+{
+	struct qca_serdev *qcadev;
+	int ret;
+
+	qcadev = hu->serdev ? serdev_device_get_drvdata(hu->serdev) : NULL;
+	if (!qcadev || !qcadev->slim)
+		return qca_setup_uart(hu);
+
+	qcadev->audio.set_online(qcadev->audio.codec, false);
+	ret = pm_runtime_resume_and_get(qcadev->slim);
+	if (ret < 0)
+		return ret;
+
+	ret = qca_setup_uart(hu);
+	if (!ret)
+		qcadev->audio.set_online(qcadev->audio.codec, true);
+	pm_runtime_put_autosuspend(qcadev->slim);
+	return ret;
+}
+
 static const struct hci_uart_proto qca_proto = {
 	.id		= HCI_UART_QCA,
 	.name		= "QCA",
@@ -2165,6 +2196,7 @@ static const struct qca_device_data qca_soc_data_wcn3950 __maybe_unused = {
 
 static const struct qca_device_data qca_soc_data_wcn3988 __maybe_unused = {
 	.soc_type = QCA_WCN3988,
+	.capabilities = QCA_CAP_HFP_HW_OFFLOAD | QCA_CAP_WIDEBAND_SPEECH,
 	.vregs = (struct qca_vreg []) {
 		{ "vddio", 15000  },
 		{ "vddxo", 80000  },
@@ -2264,6 +2296,10 @@ static void qca_power_off(struct hci_uart *hu)
 	bool sw_ctrl_state;
 	struct qca_power *power;
 
+	qcadev = hu->serdev ? serdev_device_get_drvdata(hu->serdev) : NULL;
+	if (qcadev && qcadev->slim)
+		qcadev->audio.set_online(qcadev->audio.codec, false);
+
 	/* From this point we go into power off state. But serial port may
 	 * still be open, stop queueing the IBS data.
 	 */
@@ -2292,7 +2328,6 @@ static void qca_power_off(struct hci_uart *hu)
 	if (!hu->serdev)
 		return;
 
-	qcadev = serdev_device_get_drvdata(hu->serdev);
 	power = qcadev->bt_power;
 
 	switch (soc_type) {
@@ -2445,10 +2480,138 @@ static int qca_init_regulators(struct qca_power *qca,
 	return 0;
 }
 
+static int qca_register(struct qca_serdev *qcadev, bool power_ctrl_enabled)
+{
+	const struct qca_device_data *data;
+	struct hci_dev *hdev;
+	int err;
+
+	data = device_get_match_data(&qcadev->serdev_hu.serdev->dev);
+	err = hci_uart_register_device(&qcadev->serdev_hu, &qca_proto);
+	if (err) {
+		BT_ERR("serdev registration failed");
+		return err;
+	}
+
+	hdev = qcadev->serdev_hu.hdev;
+
+	if (power_ctrl_enabled) {
+		hci_set_quirk(hdev, HCI_QUIRK_NON_PERSISTENT_SETUP);
+		hdev->shutdown = qca_hci_shutdown;
+	}
+
+	/* qca_suspend() only puts the IBS link to sleep, power stays on */
+	if (data && (data->soc_type == QCA_WCN3950 ||
+		     data->soc_type == QCA_WCN3988 ||
+		     data->soc_type == QCA_WCN3990 ||
+		     data->soc_type == QCA_WCN3991 ||
+		     data->soc_type == QCA_WCN3998))
+		hci_set_quirk(hdev, HCI_QUIRK_ADV_IN_SUSPEND);
+
+	if (data) {
+		/* Wideband speech support must be set per driver since it can't
+		 * be queried via hci. Same with the valid le states quirk.
+		 */
+		if (data->capabilities & QCA_CAP_WIDEBAND_SPEECH)
+			hci_set_quirk(hdev,
+				      HCI_QUIRK_WIDEBAND_SPEECH_SUPPORTED);
+
+		if (!(data->capabilities & QCA_CAP_VALID_LE_STATES))
+			hci_set_quirk(hdev, HCI_QUIRK_BROKEN_LE_STATES);
+
+		if (data->capabilities & QCA_CAP_HFP_HW_OFFLOAD)
+			qcadev->support_hfp_hw_offload = true;
+	}
+
+	return 0;
+}
+
+/* Called with the codec stream lock held, including during power-off. */
+static int qca_speech_hold(struct device *dev, bool enable)
+{
+	struct qca_serdev *qcadev = dev_get_drvdata(dev);
+	struct qca_data *qca = qcadev->serdev_hu.priv;
+	struct hci_dev *hdev = qcadev->serdev_hu.hdev;
+	int ret;
+
+	if (!qca || !hdev)
+		return -ENODEV;
+
+	scoped_guard(spinlock_irqsave, &qca->hci_ibs_lock) {
+		if (!enable) {
+			qca->speech_active = false;
+			if (qca->tx_ibs_state == HCI_IBS_TX_AWAKE)
+				mod_timer(&qca->tx_idle_timer, jiffies +
+					  msecs_to_jiffies(qca->tx_idle_delay));
+			return 0;
+		}
+		if (!test_bit(HCI_UP, &hdev->flags) ||
+		    test_bit(QCA_IBS_DISABLED, &qca->flags) ||
+		    test_bit(QCA_SUSPENDING, &qca->flags))
+			return -EHOSTDOWN;
+
+		qca->speech_active = true;
+		if (qca->tx_ibs_state == HCI_IBS_TX_AWAKE)
+			return 0;
+	}
+
+	/* Shutdown takes the request lock before draining the codec. */
+	if (!mutex_trylock(&hdev->req_lock))
+		return -EBUSY;
+	ret = __hci_cmd_sync_status(hdev, HCI_OP_READ_LOCAL_VERSION,
+				    0, NULL, HCI_CMD_TIMEOUT);
+	hci_req_sync_unlock(hdev);
+	if (ret)
+		return ret < 0 ? ret : -EIO;
+
+	guard(spinlock_irqsave)(&qca->hci_ibs_lock);
+	return qca->tx_ibs_state == HCI_IBS_TX_AWAKE ? 0 : -EHOSTDOWN;
+}
+
+static int qca_slim_bind(struct device *dev)
+{
+	struct qca_serdev *qcadev = dev_get_drvdata(dev);
+	int ret;
+
+	guard(mutex)(&qcadev->bind_lock);
+	qcadev->audio.uart = dev;
+	qcadev->audio.hold = qca_speech_hold;
+	ret = component_bind_all(dev, &qcadev->audio);
+	if (ret)
+		return ret;
+
+	qcadev->slim = qcadev->audio.codec->parent;
+	ret = qca_register(qcadev, true);
+	if (ret) {
+		component_unbind_all(dev, &qcadev->audio);
+		qcadev->slim = NULL;
+		qcadev->serdev_hu = (struct hci_uart){ .serdev = to_serdev_device(dev) };
+	}
+	return ret;
+}
+
+/* A restarted DSP needs a new radio power-up under the new manager. */
+static void qca_slim_unbind(struct device *dev)
+{
+	struct qca_serdev *qcadev = dev_get_drvdata(dev);
+
+	guard(mutex)(&qcadev->bind_lock);
+	component_unbind_all(dev, &qcadev->audio);
+	hci_uart_unregister_device(&qcadev->serdev_hu);
+	qcadev->slim = NULL;
+	qcadev->serdev_hu = (struct hci_uart){ .serdev = to_serdev_device(dev) };
+}
+
+static const struct component_master_ops qca_slim_ops = {
+	.bind = qca_slim_bind,
+	.unbind = qca_slim_unbind,
+};
+
 static int qca_serdev_probe(struct serdev_device *serdev)
 {
 	struct qca_serdev *qcadev;
-	struct hci_dev *hdev;
+	struct component_match *match = NULL;
+	struct device_node *np, *bus;
 	const struct qca_device_data *data;
 	int err;
 	bool power_ctrl_enabled = true;
@@ -2457,6 +2620,7 @@ static int qca_serdev_probe(struct serdev_device *serdev)
 	if (!qcadev)
 		return -ENOMEM;
 
+	mutex_init(&qcadev->bind_lock);
 	qcadev->serdev_hu.serdev = serdev;
 	data = device_get_match_data(&serdev->dev);
 	serdev_device_set_drvdata(serdev, qcadev);
@@ -2597,50 +2761,36 @@ static int qca_serdev_probe(struct serdev_device *serdev)
 			return PTR_ERR(qcadev->susclk);
 		}
 	}
-	
-	err = hci_uart_register_device(&qcadev->serdev_hu, &qca_proto);
-	if (err) {
-		BT_ERR("serdev registration failed");
-		return err;
+
+	if (!IS_ENABLED(CONFIG_SND_SOC_WCN3988) || qcadev->btsoc_type != QCA_WCN3988 ||
+	    !of_property_present(serdev->dev.of_node, "qcom,slimbus-codec"))
+		return qca_register(qcadev, power_ctrl_enabled);
+
+	np = of_parse_phandle(serdev->dev.of_node, "qcom,slimbus-codec", 0);
+	if (!np)
+		return -EINVAL;
+	bus = of_get_parent(np);
+	if (!bus) {
+		of_node_put(np);
+		return -EINVAL;
 	}
-
-	hdev = qcadev->serdev_hu.hdev;
-
-	if (power_ctrl_enabled) {
-		hci_set_quirk(hdev, HCI_QUIRK_NON_PERSISTENT_SETUP);
-		hdev->shutdown = qca_hci_shutdown;
-	}
-
-	/* qca_suspend() only puts the IBS link to sleep, power stays on */
-	if (data && (data->soc_type == QCA_WCN3950 ||
-		     data->soc_type == QCA_WCN3988 ||
-		     data->soc_type == QCA_WCN3990 ||
-		     data->soc_type == QCA_WCN3991 ||
-		     data->soc_type == QCA_WCN3998))
-		hci_set_quirk(hdev, HCI_QUIRK_ADV_IN_SUSPEND);
-
-	if (data) {
-		/* Wideband speech support must be set per driver since it can't
-		 * be queried via hci. Same with the valid le states quirk.
-		 */
-		if (data->capabilities & QCA_CAP_WIDEBAND_SPEECH)
-			hci_set_quirk(hdev,
-				      HCI_QUIRK_WIDEBAND_SPEECH_SUPPORTED);
-
-		if (!(data->capabilities & QCA_CAP_VALID_LE_STATES))
-			hci_set_quirk(hdev, HCI_QUIRK_BROKEN_LE_STATES);
-
-		if (data->capabilities & QCA_CAP_HFP_HW_OFFLOAD)
-			qcadev->support_hfp_hw_offload = true;
-	}
-
-	return 0;
+	component_match_add_release(&serdev->dev, &match, component_release_of,
+				    component_compare_of, bus);
+	component_match_add_release(&serdev->dev, &match, component_release_of,
+				    component_compare_of, np);
+	return component_master_add_with_match(&serdev->dev, &qca_slim_ops, match);
 }
 
 static void qca_serdev_remove(struct serdev_device *serdev)
 {
 	struct qca_serdev *qcadev = serdev_device_get_drvdata(serdev);
 	struct qca_power *power = qcadev->bt_power;
+
+	if (IS_ENABLED(CONFIG_SND_SOC_WCN3988) && qcadev->btsoc_type == QCA_WCN3988 &&
+	    of_property_present(serdev->dev.of_node, "qcom,slimbus-codec")) {
+		component_master_del(&serdev->dev, &qca_slim_ops);
+		return;
+	}
 
 	switch (qcadev->btsoc_type) {
 	case QCA_WCN3988:
@@ -2716,14 +2866,23 @@ static int __maybe_unused qca_suspend(struct device *dev)
 	struct serdev_device *serdev = to_serdev_device(dev);
 	struct qca_serdev *qcadev = serdev_device_get_drvdata(serdev);
 	struct hci_uart *hu = &qcadev->serdev_hu;
-	struct qca_data *qca = hu->priv;
+	struct qca_data *qca;
 	unsigned long flags;
 	bool tx_pending = false;
 	int ret = 0;
 	u8 cmd;
 	unsigned long wait_timeout = 0;
 
-	set_bit(QCA_SUSPENDING, &qca->flags);
+	guard(mutex)(&qcadev->bind_lock);
+	qca = hu->priv;
+	if (!qca)
+		return 0;
+
+	scoped_guard(spinlock_irqsave, &qca->hci_ibs_lock) {
+		if (qca->speech_active)
+			return -EBUSY;
+		set_bit(QCA_SUSPENDING, &qca->flags);
+	}
 
 	/* if BT SoC is running with default firmware then it does not
 	 * support in-band sleep
@@ -2830,9 +2989,12 @@ static int __maybe_unused qca_resume(struct device *dev)
 	struct serdev_device *serdev = to_serdev_device(dev);
 	struct qca_serdev *qcadev = serdev_device_get_drvdata(serdev);
 	struct hci_uart *hu = &qcadev->serdev_hu;
-	struct qca_data *qca = hu->priv;
+	struct qca_data *qca;
 
-	clear_bit(QCA_SUSPENDING, &qca->flags);
+	guard(mutex)(&qcadev->bind_lock);
+	qca = hu->priv;
+	if (qca)
+		clear_bit(QCA_SUSPENDING, &qca->flags);
 
 	return 0;
 }
@@ -2876,9 +3038,11 @@ static void hciqca_coredump(struct device *dev)
 	struct serdev_device *serdev = to_serdev_device(dev);
 	struct qca_serdev *qcadev = serdev_device_get_drvdata(serdev);
 	struct hci_uart *hu = &qcadev->serdev_hu;
-	struct hci_dev  *hdev = hu->hdev;
+	struct hci_dev *hdev;
 
-	if (hdev->dump.coredump)
+	guard(mutex)(&qcadev->bind_lock);
+	hdev = hu->hdev;
+	if (hdev && hdev->dump.coredump)
 		hdev->dump.coredump(hdev);
 }
 #endif

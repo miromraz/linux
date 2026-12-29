@@ -331,6 +331,14 @@
 };
 
 &q6afedai {
+	dai@cd {
+		reg = <SLIMBUS_7_RX>;
+	};
+
+	dai@ce {
+		reg = <SLIMBUS_7_TX>;
+	};
+
 	dai@113 {
 		reg = <RX_CODEC_DMA_RX_0>;
 	};
@@ -357,6 +365,14 @@
 	dai@2 {
 		reg = <2>;
 	};
+
+	dai@3 {
+		reg = <3>;
+	};
+
+	dai@4 {
+		reg = <4>;
+	};
 };
 
 &rmtfs_mem {
@@ -364,6 +380,7 @@
 };
 
 &bluetooth {
+	qcom,slimbus-codec = <&wcn_sco>;
 	firmware-name = "sm7125/a52q/apnv11.bin";
 };
 
@@ -813,6 +830,54 @@
 
 			cpu {
 				sound-dai = <&q6voicedai VOICEMMODE1>;
+			};
+		};
+
+		mm4-dai-link {
+			link-name = "MultiMedia4";
+
+			cpu {
+				sound-dai = <&q6asmdai MSM_FRONTEND_DAI_MULTIMEDIA4>;
+			};
+		};
+
+		mm5-dai-link {
+			link-name = "MultiMedia5";
+
+			cpu {
+				sound-dai = <&q6asmdai MSM_FRONTEND_DAI_MULTIMEDIA5>;
+			};
+		};
+
+		sco-playback-dai-link {
+			link-name = "SLIMBUS_7_RX";
+
+			cpu {
+				sound-dai = <&q6afedai SLIMBUS_7_RX>;
+			};
+
+			platform {
+				sound-dai = <&q6routing>;
+			};
+
+			codec {
+				sound-dai = <&wcn_sco>;
+			};
+		};
+
+		sco-capture-dai-link {
+			link-name = "SLIMBUS_7_TX";
+
+			cpu {
+				sound-dai = <&q6afedai SLIMBUS_7_TX>;
+			};
+
+			platform {
+				sound-dai = <&q6routing>;
+			};
+
+			codec {
+				sound-dai = <&wcn_sco>;
 			};
 		};
 
@@ -1266,4 +1331,30 @@
 
 &wifi {
 	qcom,calibration-variant = "samsung_a52q";
+};
+
+&slim {
+	status = "okay";
+
+	slim@1 {
+		reg = <1>;
+		#address-cells = <2>;
+		#size-cells = <0>;
+
+		wcn_ifc: ifd@0,0 {
+			compatible = "slim217,220";
+			reg = <0 0>;
+		};
+
+		wcn_sco: codec@1,0 {
+			compatible = "slim217,220";
+			reg = <1 0>;
+			slim-ifc-dev = <&wcn_ifc>;
+			#sound-dai-cells = <0>;
+		};
+	};
+};
+
+&slimbam {
+	status = "okay";
 };
