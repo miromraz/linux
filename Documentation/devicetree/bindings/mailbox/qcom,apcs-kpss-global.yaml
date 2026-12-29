@@ -80,6 +80,9 @@ properties:
     deprecated: true
 
   '#mbox-cells':
+    description: |
+      Channel number. On SC7180 the second 32-bit doorbell register
+      starts at channel 32. Channels 0 through 31 select the first.
     const: 1
 
   '#clock-cells':
