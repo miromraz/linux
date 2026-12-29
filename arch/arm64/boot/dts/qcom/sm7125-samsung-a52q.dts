@@ -106,3 +106,8 @@
 		max-speed = <3200000>;
 	};
 };
+
+&vreg_l8c_1p8 {
+	/* The ADSP probes sensors without an AP-side regulator consumer. */
+	regulator-always-on;
+};
