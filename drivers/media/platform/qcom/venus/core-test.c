@@ -169,12 +169,13 @@ static struct platform_driver venus_test_driver = {
 };
 
 static struct device *venus_test_device(struct kunit *test, const char *name,
-					void *data)
+					struct device *parent, void *data)
 {
 	struct platform_device *pdev;
 
 	pdev = kunit_platform_device_alloc(test, name, PLATFORM_DEVID_NONE);
 	KUNIT_ASSERT_NOT_NULL(test, pdev);
+	pdev->dev.parent = parent;
 	platform_set_drvdata(pdev, data);
 	KUNIT_ASSERT_EQ(test, kunit_platform_device_add(test, pdev), 0);
 	pm_runtime_enable(&pdev->dev);
@@ -215,12 +216,13 @@ static int venus_test_init(struct kunit *test)
 	kunit_activate_static_stub(test, hfi_reinit, venus_test_nop);
 
 	KUNIT_ASSERT_EQ(test, kunit_platform_driver_register(test, &venus_test_driver), 0);
-	core->dev = venus_test_device(test, "venus-core-test", core);
-	core->dev_dec = venus_test_device(test, "venus-dec-test", NULL);
-	core->dev_enc = venus_test_device(test, "venus-enc-test", NULL);
+	core->dev = venus_test_device(test, "venus-core-test", NULL, core);
 	KUNIT_ASSERT_PTR_EQ(test, core->dev->driver, &venus_test_driver.driver);
 	KUNIT_ASSERT_EQ(test, pm_runtime_get_sync(core->dev), 0);
 	KUNIT_ASSERT_EQ(test, t->power, 1);
+	/* Adding a child resumes the parent, so only now */
+	core->dev_dec = venus_test_device(test, "venus-dec-test", core->dev, NULL);
+	core->dev_enc = venus_test_device(test, "venus-enc-test", core->dev, NULL);
 
 	test->priv = t;
 	return 0;
@@ -484,6 +486,36 @@ static void venus_test_one_codec(struct kunit *test)
 	t->core.dev_enc = enc;
 }
 
+/*
+ * A codec device that waits for its autosuspend keeps the core, its parent, on.
+ * A restart of the firmware needs a core that was off.
+ */
+static void venus_test_autosuspend(struct kunit *test)
+{
+	struct venus_test *t = test->priv;
+	struct device *codec[] = { t->core.dev_dec, t->core.dev_enc };
+	unsigned int i;
+
+	for (i = 0; i < ARRAY_SIZE(codec); i++) {
+		pm_runtime_set_autosuspend_delay(codec[i], 60000);
+		pm_runtime_use_autosuspend(codec[i]);
+		KUNIT_ASSERT_EQ(test, pm_runtime_resume_and_get(codec[i]), 0);
+		pm_runtime_put_autosuspend(codec[i]);
+	}
+	pm_runtime_put_sync(t->core.dev);
+	KUNIT_ASSERT_EQ(test, t->power, 1);
+	KUNIT_ASSERT_EQ(test, t->power_ons, 1);
+
+	venus_event_notify(&t->core, EVT_SYS_ERROR);
+	venus_test_wait(t);
+	KUNIT_EXPECT_EQ(test, t->inits, 1);
+	KUNIT_EXPECT_EQ(test, t->power_ons, 2);
+	venus_test_expect_usable(t);
+
+	for (i = 0; i < ARRAY_SIZE(codec); i++)
+		pm_runtime_dont_use_autosuspend(codec[i]);
+}
+
 static struct kunit_case venus_test_cases[] = {
 	KUNIT_CASE(venus_test_hang),
 	KUNIT_CASE(venus_test_suspend_after_error),
@@ -498,6 +530,7 @@ static struct kunit_case venus_test_cases[] = {
 	KUNIT_CASE_SLOW(venus_test_freeze),
 	KUNIT_CASE(venus_test_shutdown),
 	KUNIT_CASE(venus_test_one_codec),
+	KUNIT_CASE(venus_test_autosuspend),
 	{}
 };
 
