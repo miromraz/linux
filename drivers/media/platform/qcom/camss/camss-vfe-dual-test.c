@@ -448,6 +448,21 @@ static void dual_frames(struct kunit *test)
 	cancel_work_sync(&st->ring[VFE_PIX_RING_STATS].copy_work);
 }
 
+/* Every write master is off and no interrupt but the reset's is left */
+static void dual_quiet(struct kunit *test, struct vfe_device *vfe)
+{
+	unsigned int k, n;
+
+	for (k = 0; k < 2; k++) {
+		for (n = 0; n < VFE170_NUM_BUS_CLIENTS; n++)
+			KUNIT_EXPECT_EQ(test, readl(vfe[k].base + VFE_BUS_WM_CFG(n)), 0);
+		KUNIT_EXPECT_EQ(test, readl(vfe[k].base + VFE_IRQ_MASK_0), MASK_0_RESET_ACK);
+		KUNIT_EXPECT_EQ(test, readl(vfe[k].base + VFE_IRQ_MASK_1), 0);
+		for (n = 0; n < VFE_BUS_IRQ_BANKS; n++)
+			KUNIT_EXPECT_EQ(test, readl(vfe[k].base + VFE_BUS_IRQ_MASK(n)), 0);
+	}
+}
+
 /* An error of either half stops both, at once, and is reported once */
 static void dual_faults(struct kunit *test)
 {
@@ -458,7 +473,7 @@ static void dual_faults(struct kunit *test)
 		{ 0, 0, 0, STATUS2_DUAL_COMP_ERROR },
 		{ 0, 0, 0, STATUS2_DUAL_COMP_OVERWRITE },
 	};
-	unsigned int i, h, k, n;
+	unsigned int i, h, n;
 
 	for (h = 0; h < 2; h++)
 		for (i = 0; i < ARRAY_SIZE(t); i++) {
@@ -470,21 +485,38 @@ static void dual_faults(struct kunit *test)
 					 t[i].bus2);
 			KUNIT_EXPECT_EQ_MSG(test, pix_faults, 1, "half %u, case %u", h, i);
 			KUNIT_EXPECT_TRUE(test, st->faulted);
-			for (k = 0; k < 2; k++) {
-				for (n = 0; n < VFE170_NUM_BUS_CLIENTS; n++)
-					KUNIT_EXPECT_EQ(test, readl(vfe[k].base +
-							VFE_BUS_WM_CFG(n)), 0);
-				KUNIT_EXPECT_EQ(test, readl(vfe[k].base + VFE_IRQ_MASK_0),
-						MASK_0_RESET_ACK);
-				KUNIT_EXPECT_EQ(test, readl(vfe[k].base + VFE_IRQ_MASK_1), 0);
-				KUNIT_EXPECT_EQ(test, readl(vfe[k].base +
-						VFE_BUS_IRQ_MASK(2)), 0);
-			}
+			dual_quiet(test, vfe);
 			/* a frame that ends all the same is not delivered */
 			dual_irq(vfe, 0, 0, 0, 0, 3);
 			KUNIT_EXPECT_EQ(test, st->ring[VFE_PIX_RING_IMAGE].nready, 0);
 			kunit_deactivate_static_stub(test, vfe_pix_frame_alloc);
 		}
+}
+
+/* So does a frame count out of step, at a SOF or at a done, and a failed upload */
+static void dual_out_of_step(struct kunit *test)
+{
+	struct vfe_device *vfe;
+	struct vfe_line *line;
+	unsigned int i;
+
+	for (i = 0; i < 3; i++) {
+		vfe = dual_stream(test, 2);
+		line = &vfe->line[VFE_LINE_PIX];
+		dual_count(vfe, 1, 1);
+		dual_irq(vfe, 0, STATUS_0_CAMIF_SOF, 0, 0, 0);
+		KUNIT_EXPECT_NE(test, readl(vfe->base + VFE_BUS_WM_CFG(VFE_PIX_WM_Y)), 0);
+		KUNIT_EXPECT_EQ(test, pix_faults, 0);
+		dual_count(vfe, 4, 4);
+		if (i == 2)
+			vfe170_params_fault(line, line->output.pix.generation);
+		else
+			dual_irq(vfe, 0, i ? 0 : STATUS_0_CAMIF_SOF, 0, 0, i ? 3 : 0);
+		KUNIT_EXPECT_EQ(test, pix_faults, 1);
+		KUNIT_EXPECT_TRUE(test, line->output.pix.faulted);
+		dual_quiet(test, vfe);
+		kunit_deactivate_static_stub(test, vfe_pix_frame_alloc);
+	}
 }
 
 static int dual_reset_ret[2];
@@ -708,6 +740,7 @@ static struct kunit_case dual_cases[] = {
 	KUNIT_CASE(dual_stats),
 	KUNIT_CASE(dual_frames),
 	KUNIT_CASE(dual_faults),
+	KUNIT_CASE(dual_out_of_step),
 	KUNIT_CASE(dual_stop),
 	KUNIT_CASE(dual_borrow),
 	{}

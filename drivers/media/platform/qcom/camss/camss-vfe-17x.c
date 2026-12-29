@@ -2529,10 +2529,22 @@ static int vfe_pix_enable(struct vfe_line *line)
 	return 0;
 }
 
-/* Fail closed, see vfe_pix_error(). Locked; true if this started the fault. */
-static bool vfe_pix_fault_locked(struct vfe_output *output)
+/*
+ * vfe_pix_fault_locked - Fail closed
+ *
+ * Locked. Return true if this started the fault. Nothing follows the
+ * hardware from here, so stop all write masters, which would otherwise fill
+ * the last two buffers over and over and raise an overwrite error for every
+ * frame. PIX owns the whole VFE: that takes in the companions and a stale
+ * unexpected client. Suppress all further data and error interrupts, some of
+ * which are level triggered. RESET_ACK and all DMA mappings stay until the
+ * normal stop confirms the reset. A picture split over two IFEs stops in both.
+ */
+static bool vfe_pix_fault_locked(struct vfe_device *vfe)
 {
+	struct vfe_output *output = &vfe->line[VFE_LINE_PIX].output;
 	struct vfe_pix_staging *st = &output->pix;
+	struct vfe_device *hw;
 	unsigned int i;
 
 	if (!vfe_pix_delivering(output))
@@ -2541,6 +2553,18 @@ static bool vfe_pix_fault_locked(struct vfe_output *output)
 	st->faulted = true;
 	for (i = 0; i < VFE_PIX_RINGS; i++)
 		st->ring[i].nready = st->ring[i].nheld = 0;
+
+	vfe_for_each_half(hw, vfe) {
+		for (i = 0; i < VFE170_NUM_BUS_CLIENTS; i++)
+			writel_relaxed(0, hw->base + VFE_BUS_WM_CFG(i));
+		writel_relaxed(MASK_0_RESET_ACK, hw->base + VFE_IRQ_MASK_0);
+		writel_relaxed(0, hw->base + VFE_IRQ_MASK_1);
+		for (i = 0; i < VFE_BUS_IRQ_BANKS; i++)
+			writel_relaxed(0, hw->base + VFE_BUS_IRQ_MASK(i));
+		/* all of it before the read that flushes it */
+		wmb();
+		readl(hw->base + VFE_IRQ_MASK_1);
+	}
 	return true;
 }
 
@@ -2553,7 +2577,7 @@ void vfe170_params_fault(struct vfe_line *line, u64 generation)
 	KUNIT_STATIC_STUB_REDIRECT(vfe170_params_fault, line, generation);
 	spin_lock_irqsave(&vfe->output_lock, flags);
 	if (line->output.pix.generation == generation)
-		fault = vfe_pix_fault_locked(&line->output);
+		fault = vfe_pix_fault_locked(vfe);
 	spin_unlock_irqrestore(&vfe->output_lock, flags);
 	if (fault) {
 		vfe_pix_signal_fault(line);
@@ -2783,7 +2807,7 @@ static bool vfe_pix_frame_start(struct vfe_device *vfe, u32 count, u64 ts)
 				    vfe_pix_wm_last(vfe, VFE_PIX_WM_C),
 				    count);
 	if (st->tok.valid || (u8)count != vfe_pix_expected_frame_count(sequence))
-		fault = vfe_pix_fault_locked(output);
+		fault = vfe_pix_fault_locked(vfe);
 	/* This SOF confirms completions held with a next-frame count. */
 	for (i = 0; i < VFE_PIX_RINGS; i++)
 		if (st->ring[i].nheld && vfe_pix_delivering(output)) {
@@ -2882,7 +2906,7 @@ static void vfe_pix_frame_irq(struct vfe_device *vfe, bool sof, bool done,
 		if ((u8)vfe_pix_diag_frame_count(vfe->twin) == (u8)diag_frm_cnt)
 			st->drift = 0;
 		else if (++st->drift > VFE_PIX_MAX_DRIFT)
-			fault |= vfe_pix_fault_locked(output);
+			fault |= vfe_pix_fault_locked(vfe);
 	}
 
 	/* The frame after the token has already started counting. */
@@ -2892,7 +2916,7 @@ static void vfe_pix_frame_irq(struct vfe_device *vfe, bool sof, bool done,
 	late = sof && (done || stats_done) && !st->tok.valid &&
 	       (u8)diag_frm_cnt == vfe_pix_expected_frame_count(st->sof_sequence);
 	if (sof && (done || stats_done) && !next && !late)
-		fault |= vfe_pix_fault_locked(output);
+		fault |= vfe_pix_fault_locked(vfe);
 
 	if (sof)
 		sequence = st->sof_sequence;
@@ -2905,7 +2929,7 @@ static void vfe_pix_frame_irq(struct vfe_device *vfe, bool sof, bool done,
 
 		if (!tok.valid || !(st->pending_rings & BIT(VFE_PIX_RING_IMAGE)) ||
 		    (u8)diag_frm_cnt != vfe_pix_expected_frame_count(tok.sequence + next))
-			fault |= vfe_pix_fault_locked(output);
+			fault |= vfe_pix_fault_locked(vfe);
 		st->pending_rings &= ~BIT(VFE_PIX_RING_IMAGE);
 		st->tok.valid = st->pending_rings != 0;
 
@@ -2929,7 +2953,7 @@ static void vfe_pix_frame_irq(struct vfe_device *vfe, bool sof, bool done,
 		if (!stats->ops || !tok.valid ||
 		    !(st->pending_rings & BIT(VFE_PIX_RING_STATS)) ||
 		    (u8)diag_frm_cnt != vfe_pix_expected_frame_count(tok.sequence + next))
-			fault |= vfe_pix_fault_locked(output);
+			fault |= vfe_pix_fault_locked(vfe);
 		st->pending_rings &= ~BIT(VFE_PIX_RING_STATS);
 		st->tok.valid = st->pending_rings != 0;
 		if (stats->ops) {
@@ -2991,15 +3015,13 @@ static void vfe_pix_frame_irq(struct vfe_device *vfe, bool sof, bool done,
  *
  * The legacy CAMIF error marks the current frame bad. Titan170 fatal top
  * errors or bus overflow/violation/composite errors invalidate the address
- * association: stop all write masters and fail the queues. Suppress further
- * data/error interrupts, retaining RESET_ACK and all DMA mappings until the
- * normal stop confirms reset. An unconfirmed reset retains the allocations.
- * An error in one half of a picture, reported by @from, takes both halves down.
+ * association: vfe_pix_fault_locked() and fail the queues. An unconfirmed
+ * reset retains the allocations. An error in one half of a picture, reported
+ * by @from, takes both halves down.
  */
 static void vfe_pix_error(struct vfe_device *vfe, const struct vfe_device *from,
 			  u32 status0, u32 status1, u32 bus_status0)
 {
-	struct vfe_device *hw;
 	struct vfe_line *line = &vfe->line[VFE_LINE_PIX];
 	struct vfe_output *output = &line->output;
 	struct vfe_pix_staging *st = &output->pix;
@@ -3014,23 +3036,7 @@ static void vfe_pix_error(struct vfe_device *vfe, const struct vfe_device *from,
 		if ((bus_status0 & VFE_PIX_BUS_FAULT) ||
 		    (status0 & VFE170_PIX_TOP_ERROR0) ||
 		    (status1 & VFE170_PIX_TOP_ERROR1))
-			fault = vfe_pix_fault_locked(output);
-		if (fault) {
-			/* PIX owns the whole VFE. Stop all clients, including a stale
-			 * unexpected one, and suppress a level-triggered error storm.
-			 * Keep every mapping until the normal confirmed-reset teardown.
-			 */
-			vfe_for_each_half(hw, vfe) {
-				for (i = 0; i < VFE170_NUM_BUS_CLIENTS; i++)
-					writel_relaxed(0, hw->base + VFE_BUS_WM_CFG(i));
-				writel_relaxed(MASK_0_RESET_ACK, hw->base + VFE_IRQ_MASK_0);
-				writel_relaxed(0, hw->base + VFE_IRQ_MASK_1);
-				for (i = 0; i < VFE_BUS_IRQ_BANKS; i++)
-					writel_relaxed(0, hw->base + VFE_BUS_IRQ_MASK(i));
-				wmb();
-				readl(hw->base + VFE_IRQ_MASK_1);
-			}
-		}
+			fault = vfe_pix_fault_locked(vfe);
 	}
 	spin_unlock_irqrestore(&vfe->output_lock, flags);
 
