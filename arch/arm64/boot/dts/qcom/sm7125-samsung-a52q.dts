@@ -2,17 +2,24 @@
 /*
  * SM7125 Samsung Galaxy A52 (a52q) specific device tree source
  *
+ * Copyright (c) 2021, The Linux Foundation. All rights reserved.
  * Copyright (c) 2026, Erikas Bitovtas. All rights reserved.
  */
 
 /dts-v1/;
 
+#include <dt-bindings/interrupt-controller/arm-gic.h>
 #include "sm7125-samsung-common.dtsi"
 
 / {
 	model = "Samsung Galaxy A52";
 	compatible = "samsung,a52q", "qcom,sm7125";
 	qcom,board-id = <0x22 0x6>;
+
+	aliases {
+		bluetooth0 = &bluetooth;
+		serial1 = &uart3;
+	};
 };
 
 &{/gpio-keys/button-vol-up} {
@@ -27,6 +34,10 @@
 	firmware-name = "qcom/sm7125/samsung/a52q/a615_zap.mbn";
 };
 
+&qupv3_id_0 {
+	status = "okay";
+};
+
 &reserved_memory {
 	/* Samsung hypervisor log, heap and read-only buffer pool */
 	memory@b0200000 {
@@ -37,4 +48,54 @@
 
 &rmtfs_mem {
 	reg = <0x0 0xf4f00000 0x0 0x202000>;
+};
+
+&tlmm {
+	qup_uart3_sleep: qup-uart3-sleep-state {
+		cts-pins {
+			pins = "gpio38";
+			function = "gpio";
+			bias-pull-down;
+		};
+
+		rts-pins {
+			pins = "gpio39";
+			function = "gpio";
+			bias-pull-down;
+		};
+
+		tx-pins {
+			pins = "gpio40";
+			function = "gpio";
+			bias-pull-up;
+		};
+
+		rx-pins {
+			pins = "gpio41";
+			function = "gpio";
+			bias-pull-up;
+		};
+	};
+};
+
+&uart3 {
+	/delete-property/ interrupts;
+	interrupts-extended = <&intc GIC_SPI 604 IRQ_TYPE_LEVEL_HIGH>,
+			      <&tlmm 41 IRQ_TYPE_EDGE_FALLING>;
+
+	pinctrl-names = "default", "sleep";
+	pinctrl-1 = <&qup_uart3_sleep>;
+
+	status = "okay";
+
+	bluetooth: bluetooth {
+		compatible = "qcom,wcn3988-bt";
+
+		vddio-supply = <&vreg_l10a_1p8>;
+		vddxo-supply = <&vreg_l1c_1p8>;
+		vddrf-supply = <&vreg_l2c_1p3>;
+		vddch0-supply = <&vreg_l10c_3p3>;
+
+		max-speed = <3200000>;
+	};
 };
