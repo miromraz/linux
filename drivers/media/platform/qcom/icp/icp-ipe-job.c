@@ -22,17 +22,6 @@
 #include "icp-ipe-stripe.h"
 #include "icp.h"
 
-enum icp_ipe_job_work {
-	ICP_IPE_JOB_PACKAGE,
-	ICP_IPE_JOB_IQ,
-	ICP_IPE_JOB_STRIPES,
-	ICP_IPE_JOB_SCRATCH,
-	ICP_IPE_JOB_CDM,
-	ICP_IPE_JOB_IQ_PROGRAM,
-	ICP_IPE_JOB_DISPLAY,
-	ICP_IPE_JOB_WORK_COUNT,
-};
-
 struct icp_ipe_job_sizes {
 	size_t work[ICP_IPE_JOB_WORK_COUNT];
 	size_t luma;
@@ -44,6 +33,7 @@ static const struct icp_ipe_buffer icp_ipe_job_no_reference;
 
 struct icp_ipe_job {
 	struct device *dma_dev;
+	struct icp_ipe_work own;	/* only of a job without a cache */
 	struct icp_ipe_frame_buffers buffers;
 	/*
 	 * Input, output and the still pyramid, or the images of a multi-frame job.
@@ -272,6 +262,21 @@ static int icp_ipe_job_import_cached(struct device *dev, struct icp_ipe_import_c
 	return 0;
 }
 
+void icp_ipe_work_release(struct icp_ipe_work *work)
+{
+	struct icp_ipe_buffer *buffer;
+	unsigned int i;
+
+	for (i = ICP_IPE_JOB_WORK_COUNT; i; i--) {
+		buffer = &work->buffer[i - 1];
+		if (buffer->vaddr)
+			dma_free_coherent(work->dma_dev, buffer->size, buffer->vaddr,
+					  buffer->iova);
+	}
+	put_device(work->dma_dev);
+	memset(work, 0, sizeof(*work));
+}
+
 void icp_ipe_import_cache_release(struct icp_ipe_import_cache *cache)
 {
 	unsigned int i;
@@ -279,6 +284,7 @@ void icp_ipe_import_cache_release(struct icp_ipe_import_cache *cache)
 	for (i = 0; i < ARRAY_SIZE(cache->entry); i++)
 		icp_ipe_job_import_put(&cache->entry[i]);
 	cache->clock = 0;
+	icp_ipe_work_release(&cache->work);
 }
 
 static int icp_ipe_job_add_region(struct icp_ipe_job *job, u64 iova, size_t size)
@@ -306,22 +312,11 @@ static int icp_ipe_job_add_region(struct icp_ipe_job *job, u64 iova, size_t size
 
 void icp_ipe_job_release(struct icp_ipe_job *job)
 {
-	struct icp_ipe_buffer *buffer;
 	unsigned int i;
 
 	if (!job)
 		return;
-	for (i = ICP_IPE_JOB_WORK_COUNT; i; i--) {
-		buffer = icp_ipe_job_work_buffer(job, i - 1);
-		if (!buffer->vaddr)
-			continue;
-		/* The display buffer's size is that of its luma plane once split. */
-		dma_free_coherent(job->dma_dev,
-				  i - 1 == ICP_IPE_JOB_DISPLAY ?
-				  PAGE_ALIGN(ICP_IPE_STILL_DISPLAY_WIDTH *
-					     ICP_IPE_STILL_DISPLAY_HEIGHT * 3 / 2) : buffer->size,
-				  buffer->vaddr, buffer->iova);
-	}
+	icp_ipe_work_release(&job->own);
 	for (i = ARRAY_SIZE(job->image); i; i--)
 		icp_ipe_job_import_put(&job->image[i - 1]);
 	put_device(job->dma_dev);
@@ -353,24 +348,58 @@ static struct icp_ipe_job *icp_ipe_job_alloc(struct device *dma_dev,
 	return job;
 }
 
-static int icp_ipe_job_alloc_work(struct icp_ipe_job *job, const struct icp_ipe_job_sizes *sizes)
+static int icp_ipe_work_alloc(struct icp_ipe_work *work, struct device *dma_dev,
+			      const struct icp_ipe_job_sizes *sizes)
 {
 	struct icp_ipe_buffer *buffer;
 	dma_addr_t iova;
 	unsigned int i;
+
+	for (i = 0; i < ARRAY_SIZE(sizes->work); i++)
+		if (work->buffer[i].size < sizes->work[i])
+			break;
+	if (i == ARRAY_SIZE(sizes->work))
+		return 0;
+	if (work->mapped)
+		return -ESTALE;
+	icp_ipe_work_release(work);
+	work->dma_dev = get_device(dma_dev);
+	for (i = 0; i < ARRAY_SIZE(sizes->work); i++) {
+		if (!sizes->work[i])
+			continue;
+		buffer = &work->buffer[i];
+		buffer->vaddr = dma_alloc_coherent(dma_dev, sizes->work[i], &iova, GFP_KERNEL);
+		if (!buffer->vaddr) {
+			icp_ipe_work_release(work);
+			return -ENOMEM;
+		}
+		buffer->iova = iova;
+		buffer->size = sizes->work[i];
+		memset(buffer->vaddr, 0, buffer->size);
+	}
+	return 0;
+}
+
+static int icp_ipe_job_get_work(struct icp_ipe_job *job, struct icp_ipe_work *work,
+				const struct icp_ipe_job_sizes *sizes)
+{
+	struct icp_ipe_buffer *buffer;
+	unsigned int i;
 	int ret;
 
+	ret = icp_ipe_work_alloc(work, job->dma_dev, sizes);
+	if (ret)
+		return ret;
 	for (i = 0; i < ARRAY_SIZE(sizes->work); i++) {
 		if (!sizes->work[i])
 			continue;
 		buffer = icp_ipe_job_work_buffer(job, i);
-		buffer->vaddr = dma_alloc_coherent(job->dma_dev, sizes->work[i], &iova, GFP_KERNEL);
-		if (!buffer->vaddr)
-			return -ENOMEM;
-		buffer->iova = iova;
-		buffer->size = sizes->work[i];
-		memset(buffer->vaddr, 0, buffer->size);
-		ret = icp_ipe_job_add_region(job, iova, buffer->size);
+		*buffer = work->buffer[i];
+		/* The rest is written by the firmware or the engine before it is read. */
+		if (i == ICP_IPE_JOB_PACKAGE || i == ICP_IPE_JOB_IQ ||
+		    i == ICP_IPE_JOB_STRIPES || i == ICP_IPE_JOB_IQ_PROGRAM)
+			memset(buffer->vaddr, 0, buffer->size);
+		ret = icp_ipe_job_add_region(job, buffer->iova, buffer->size);
 		if (ret)
 			return ret;
 	}
@@ -381,6 +410,7 @@ int icp_ipe_job_prepare_mf(struct device *dma_dev,
 			   const struct icp_ipe_config *config,
 			   const struct icp_ipe_requirements *requirements,
 			   const struct icp_ipe_iq *iq, struct dma_buf *const *images,
+			   struct icp_ipe_import_cache *cache,
 			   u32 request_id, u64 user_arg, struct icp_ipe_job **out)
 {
 	const unsigned long deadline = jiffies + msecs_to_jiffies(1000);
@@ -404,7 +434,7 @@ int icp_ipe_job_prepare_mf(struct device *dma_dev,
 	job = icp_ipe_job_alloc(dma_dev, config, requirements, iq, &sizes);
 	if (IS_ERR(job))
 		return PTR_ERR(job);
-	ret = icp_ipe_job_alloc_work(job, &sizes);
+	ret = icp_ipe_job_get_work(job, cache ? &cache->work : &job->own, &sizes);
 	for (i = 0; !ret && i < ports->images; i++) {
 		struct icp_ipe_job_import *image = &job->image[i];
 		const size_t size = ports->image[i].layout->size;
@@ -507,7 +537,7 @@ int icp_ipe_job_prepare_cached(struct device *dma_dev,
 		if (ret)
 			goto fail;
 	}
-	ret = icp_ipe_job_alloc_work(job, &sizes);
+	ret = icp_ipe_job_get_work(job, cache ? &cache->work : &job->own, &sizes);
 	if (ret)
 		goto fail;
 	if (config->still) {
@@ -642,13 +672,6 @@ int icp_ipe_job_prepare(struct device *dma_dev,
 u32 icp_ipe_job_frame_iova(const struct icp_ipe_job *job)
 {
 	return job->buffers.package.iova;
-}
-
-const struct icp_ipe_job_region *icp_ipe_job_regions(const struct icp_ipe_job *job,
-						 unsigned int *count)
-{
-	*count = job->num_regions;
-	return job->regions;
 }
 
 static bool icp_ipe_job_contains(const struct icp_ipe_buffer *buffer, u64 address, u64 size)

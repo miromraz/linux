@@ -835,25 +835,25 @@ static void icp_ipe_job_mf_ownership(struct kunit *test)
 		state.calls = 0;
 		state.fail_call = i;
 		KUNIT_EXPECT_EQ(test, icp_ipe_job_prepare_mf(dev, &config, &requirements, NULL,
-							     images, 1, 0, &job), -ENOMEM);
+							     images, NULL, 1, 0, &job), -ENOMEM);
 	}
 	state.fail_call = 0;
 	for (i = 0; i < ports->images; i++) {
 		image[i]->map_error = -EIO;
 		KUNIT_EXPECT_EQ(test, icp_ipe_job_prepare_mf(dev, &config, &requirements, NULL,
-							     images, 1, 0, &job), -EIO);
+							     images, NULL, 1, 0, &job), -EIO);
 		image[i]->map_error = 0;
 		/* A buffer for one picture only, and one that is a page short. */
 		images[i] = i ? images[0] : images[1];
 		KUNIT_EXPECT_EQ(test, icp_ipe_job_prepare_mf(dev, &config, &requirements, NULL,
-							     images, 1, 0, &job), -EINVAL);
+							     images, NULL, 1, 0, &job), -EINVAL);
 		images[i] = NULL;
 		KUNIT_EXPECT_EQ(test, icp_ipe_job_prepare_mf(dev, &config, &requirements, NULL,
-							     images, 1, 0, &job), -EINVAL);
+							     images, NULL, 1, 0, &job), -EINVAL);
 		images[i] = image[i]->caller;
 		image[i]->length -= PAGE_SIZE;
 		KUNIT_EXPECT_NE(test, icp_ipe_job_prepare_mf(dev, &config, &requirements, NULL,
-							     images, 1, 0, &job), 0);
+							     images, NULL, 1, 0, &job), 0);
 		image[i]->length += PAGE_SIZE;
 	}
 	/* The one-frame entry does not take this job. */
@@ -862,7 +862,7 @@ static void icp_ipe_job_mf_ownership(struct kunit *test)
 	KUNIT_EXPECT_NULL(test, job);
 	KUNIT_EXPECT_EQ(test, state.allocations, state.frees);
 	KUNIT_ASSERT_EQ(test, icp_ipe_job_prepare_mf(dev, &config, &requirements, NULL, images,
-						     2, 0, &job), 0);
+						     NULL, 2, 0, &job), 0);
 	KUNIT_EXPECT_EQ(test, job->num_regions, 5 + ports->images);
 	KUNIT_EXPECT_EQ(test, icp_ipe_frame_validate(&config, &requirements, &job->buffers, NULL),
 			0);
@@ -889,12 +889,13 @@ static void ipe_job_video(struct kunit *test, const struct icp_ipe_video_size *s
 		size->width * size->height * 3 / 2, size->out_stride * size->out_lines * 3 / 2,
 		icp_ipe_video_ds_bytes(&size->ds[0]), icp_ipe_video_ds_bytes(&size->ds[1]),
 	};
-	const struct icp_ipe_requirements requirements = { PAGE_SIZE, PAGE_SIZE };
+	struct icp_ipe_requirements requirements = { PAGE_SIZE, PAGE_SIZE };
 	struct icp_ipe_ccm_dma_test state = { .next = ICP_IPE_IMAGE_IOVA + SZ_256M };
 	struct icp_ipe_video *video = kunit_kzalloc(test, icp_ipe_video_bytes(size), GFP_KERNEL);
 	struct icp_ipe_config config = { size->width, size->height, size->width,
 					 .tf_enable = true };
 	struct icp_ipe_iq *iq = kunit_kzalloc(test, sizeof(*iq), GFP_KERNEL);
+	struct icp_ipe_import_cache *cache = kunit_kzalloc(test, sizeof(*cache), GFP_KERNEL);
 	struct device *dev = kunit_device_register(test, "ipe-video-dma");
 	struct icp_ipe_job_test_export *image[ARRAY_SIZE(bytes)];
 	struct icp_ipe_tf_history history;
@@ -906,6 +907,7 @@ static void ipe_job_video(struct kunit *test, const struct icp_ipe_video_size *s
 
 	KUNIT_ASSERT_NOT_NULL(test, video);
 	KUNIT_ASSERT_NOT_NULL(test, iq);
+	KUNIT_ASSERT_NOT_NULL(test, cache);
 	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, dev);
 	video->magic = cpu_to_le32(ICP_IPE_VIDEO_MAGIC);
 	video->cylpf_base = cpu_to_le32(1);
@@ -961,8 +963,11 @@ static void ipe_job_video(struct kunit *test, const struct icp_ipe_video_size *s
 		ret = icp_ipe_job_prepare_cached(dev, &config, &requirements,
 				iq, image[0]->caller, image[1]->caller,
 				read == ICP_IPE_TF_REFERENCE_CURRENT ? NULL : &refs[read],
-				&refs[write], ds, NULL, 0, frame + 1, 0, &job);
+				&refs[write], ds, cache, 0, frame + 1, 0, &job);
 		KUNIT_ASSERT_EQ(test, ret, 0);
+		/* The next frame starts with the same memory, whatever this one left. */
+		KUNIT_EXPECT_EQ(test, state.allocations, 6);
+		KUNIT_EXPECT_EQ(test, state.frees, 0);
 		/* Seven work buffers less the display, four images, one or two pyramids. */
 		KUNIT_EXPECT_EQ(test, job->num_regions, frame ? 12 : 11);
 		KUNIT_EXPECT_EQ(test, job->buffers.tf_first, !frame);
@@ -978,10 +983,30 @@ static void ipe_job_video(struct kunit *test, const struct icp_ipe_video_size *s
 				le32_to_cpu(set->image[ICP_IPE_INPUT_FULL_REF + 2].plane[0]) -
 				in, icp_ipe_video_ref_ds16(size) - icp_ipe_video_ref_y(size));
 		written = out;
+		for (i = 0; i < ICP_IPE_JOB_WORK_COUNT; i++)
+			if (cache->work.buffer[i].vaddr)
+				memset(cache->work.buffer[i].vaddr, 0xa5,
+				       cache->work.buffer[i].size);
 		icp_ipe_job_release(job);
 		job = NULL;
 		icp_ipe_tf_history_complete(&history);
 	}
+	/* Memory the firmware maps is not replaced by a larger one. */
+	requirements.scratch_bytes += PAGE_SIZE;
+	cache->work.mapped = true;
+	KUNIT_EXPECT_EQ(test, icp_ipe_job_prepare_cached(dev, &config, &requirements, iq,
+			image[0]->caller, image[1]->caller, NULL, &refs[0], ds, cache, 0, 4, 0,
+			&job), -ESTALE);
+	KUNIT_EXPECT_EQ(test, state.frees, 0);
+	cache->work.mapped = false;
+	KUNIT_ASSERT_EQ(test, icp_ipe_job_prepare_cached(dev, &config, &requirements, iq,
+			image[0]->caller, image[1]->caller, NULL, &refs[0], ds, cache, 0, 4, 0,
+			&job), 0);
+	KUNIT_EXPECT_EQ(test, state.allocations, 12);
+	KUNIT_EXPECT_EQ(test, state.frees, 6);
+	icp_ipe_job_release(job);
+	KUNIT_EXPECT_EQ(test, state.frees, 6);
+	icp_ipe_import_cache_release(cache);
 	KUNIT_EXPECT_EQ(test, state.allocations, state.frees);
 	for (i = 0; i < ARRAY_SIZE(image); i++) {
 		KUNIT_EXPECT_EQ(test, image[i]->attached, image[i]->detached);

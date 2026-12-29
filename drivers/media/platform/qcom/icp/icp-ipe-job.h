@@ -32,6 +32,26 @@ struct icp_ipe_job_import {
 	u64 used;
 };
 
+enum icp_ipe_job_work {
+	ICP_IPE_JOB_PACKAGE,
+	ICP_IPE_JOB_IQ,
+	ICP_IPE_JOB_STRIPES,
+	ICP_IPE_JOB_SCRATCH,
+	ICP_IPE_JOB_CDM,
+	ICP_IPE_JOB_IQ_PROGRAM,
+	ICP_IPE_JOB_DISPLAY,
+	ICP_IPE_JOB_WORK_COUNT,
+};
+
+/* Coherent firmware and engine work memory of one job at a time. */
+struct icp_ipe_work {
+	struct device *dma_dev;
+	struct icp_ipe_buffer buffer[ICP_IPE_JOB_WORK_COUNT];
+	bool mapped;	/* maybe by the firmware: neither replace nor free it */
+};
+
+void icp_ipe_work_release(struct icp_ipe_work *work);
+
 /*
  * Imports kept across frames, keyed by (dma_buf, direction), as stock
  * cam_smmu keeps a mapping from CAM_REQ_MGR_MAP_BUF until RELEASE_BUF or
@@ -40,6 +60,7 @@ struct icp_ipe_job_import {
  * cache only where the owning session's job is released (or none exists),
  * never while a frame may still access it. No per-frame cache maintenance is
  * done: CPU access must use the DMA-BUF begin/end_cpu_access protocol.
+ * The work memory is kept in the same way, so the firmware maps it only once.
  * ponytail: LRU over a fixed array; buffers freed while streaming stay pinned
  * until eviction or stream stop (a vb2 buf_cleanup hook would release them).
  */
@@ -47,6 +68,7 @@ struct icp_ipe_job_import {
 struct icp_ipe_import_cache {
 	struct icp_ipe_job_import entry[ICP_IPE_IMPORT_CACHE_SIZE];
 	u64 clock;
+	struct icp_ipe_work work;
 };
 
 void icp_ipe_import_cache_release(struct icp_ipe_import_cache *cache);
@@ -60,7 +82,7 @@ int icp_ipe_job_import_map(struct device *dev, struct dma_buf *dmabuf,
 			   unsigned long deadline, struct icp_ipe_job_import *image);
 void icp_ipe_job_import_put(struct icp_ipe_job_import *image);
 
-/* Page-aligned extents owned by the job, for the private firmware MEM_MAP. */
+/* Page-aligned extents of the job. No two of them may overlap. */
 struct icp_ipe_job_region {
 	u32 iova;
 	u32 size;
@@ -101,6 +123,8 @@ int icp_ipe_job_prepare_tf(struct device *dma_dev,
 /*
  * As above; ds holds the DS4, DS16 and DS64 images of a still (config->still),
  * NULL otherwise. The images named in keep (ICP_IPE_KEEP_*, icp.h) are borrowed from cache.
+ * So is the work memory; without a cache the job has its own. -ESTALE: the firmware must
+ * unmap the kept work memory first, because this job needs more.
  */
 int icp_ipe_job_prepare_cached(struct device *dma_dev,
 			       const struct icp_ipe_config *config,
@@ -115,16 +139,15 @@ int icp_ipe_job_prepare_cached(struct device *dma_dev,
 /*
  * A job of a photo merged from several frames (config->mf): images are the
  * separate dma-bufs in the order of icp_ipe_mf_ports[config->mf_job]. All of them
- * are mapped for this job only.
+ * are mapped for this job only. The work memory is that of cache, as above.
  */
 int icp_ipe_job_prepare_mf(struct device *dma_dev,
 			   const struct icp_ipe_config *config,
 			   const struct icp_ipe_requirements *requirements,
 			   const struct icp_ipe_iq *iq, struct dma_buf *const *images,
+			   struct icp_ipe_import_cache *cache,
 			   u32 request_id, u64 user_arg, struct icp_ipe_job **out);
 u32 icp_ipe_job_frame_iova(const struct icp_ipe_job *job);
-const struct icp_ipe_job_region *icp_ipe_job_regions(const struct icp_ipe_job *job,
-						 unsigned int *count);
 /* Validate returned work-memory ownership only; never dereference device data. */
 int icp_ipe_job_result_validate(const struct icp_ipe_job *job,
 				const struct icp_hfi_frame_result *result);

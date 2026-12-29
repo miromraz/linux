@@ -207,7 +207,6 @@ struct icp_ipe_session {
 	bool is_bps;
 	/* Kept image imports; released with the job's owner, see icp-ipe-job.h. */
 	struct icp_ipe_import_cache imports;
-	unsigned int job_mapped;
 	u64 cookie;
 	u32 handle;
 	u32 work_pixels;
@@ -1006,7 +1005,6 @@ static int icp_retire_sessions(struct icp_a5 *icp)
 		session->firmware_mapped = false;
 		icp_ipe_job_release(session->job);
 		session->job = NULL;
-		session->job_mapped = 0;
 		icp_ipe_import_cache_release(&session->imports);
 		icp_session_tf_free(session);
 		icp_bps_release(session);
@@ -1229,29 +1227,33 @@ unlock:
 	return ret;
 }
 
-static int icp_session_job_map(struct icp_ipe_session *session, bool map)
+/*
+ * The firmware reads and writes only the work memory, and maps it once, as stock maps
+ * its command buffers for the stream. The images are for the engine alone.
+ */
+static int icp_session_work_map(struct icp_ipe_session *session, bool map)
 {
-	const struct icp_ipe_job_region *regions;
+	struct icp_ipe_work *work = &session->imports.work;
 	/* struct icp_hfi_mem_map, with one start and length per region. */
-	__le32 regions_map[ICP_HFI_MEM_MAP_WORDS(ICP_IPE_JOB_MAX_REGIONS)] = {};
-	unsigned int count, i;
+	__le32 regions[ICP_HFI_MEM_MAP_WORDS(ICP_IPE_JOB_WORK_COUNT)] = {};
+	unsigned int count = 0, i;
 	int ret;
 
-	regions = icp_ipe_job_regions(session->job, &count);
-	if (!map && !session->job_mapped)
+	if (work->mapped == map)
 		return 0;
-	regions_map[2] = cpu_to_le32(count);
-	for (i = 0; i < count; i++) {
-		regions_map[3 + 2 * i] = cpu_to_le32(regions[i].iova);
-		regions_map[4 + 2 * i] = cpu_to_le32(regions[i].size);
+	for (i = 0; i < ARRAY_SIZE(work->buffer); i++) {
+		if (!work->buffer[i].size)
+			continue;
+		regions[3 + 2 * count] = cpu_to_le32(work->buffer[i].iova);
+		regions[4 + 2 * count++] = cpu_to_le32(work->buffer[i].size);
 	}
+	regions[2] = cpu_to_le32(count);
 	/* A lost MAP reply still leaves these extents potentially FW-owned. */
-	if (map)
-		session->job_mapped = count;
+	work->mapped = true;
 	ret = icp_session_command(session, map ? ICP_HFI_OP_MEM_MAP : ICP_HFI_OP_MEM_UNMAP,
-				  regions_map, ICP_HFI_MEM_MAP_WORDS(count) * sizeof(__le32), NULL);
-	if (!ret && !map)
-		session->job_mapped = 0;
+				  regions, ICP_HFI_MEM_MAP_WORDS(count) * sizeof(__le32), NULL);
+	if (!ret)
+		work->mapped = map;
 	return ret;
 }
 
@@ -1321,19 +1323,25 @@ static int icp_session_process(struct icp_ipe_session *session, struct dma_buf *
 		if (reference_read != ICP_IPE_TF_REFERENCE_CURRENT)
 			reference_input = &session->tf_reference[reference_read];
 	}
+prepare:
 	if (images)
 		ret = icp_ipe_job_prepare_mf(&icp->context->dev, &session->format,
-					     &session->requirements, iq, images, request_id, 0,
-					     &session->job);
+					     &session->requirements, iq, images,
+					     &session->imports, request_id, 0, &session->job);
 	else
 		ret = icp_ipe_job_prepare_cached(&icp->context->dev, &session->format,
 						 &session->requirements, iq, input, output,
 						 reference_input, reference_output, ds,
 						 &session->imports, keep, request_id, 0,
 						 &session->job);
+	if (ret == -ESTALE && session->imports.work.mapped) {
+		ret = icp_session_work_map(session, false);
+		if (!ret)
+			goto prepare;
+	}
 	if (ret)
 		goto unlock;
-	ret = icp_session_job_map(session, true);
+	ret = icp_session_work_map(session, true);
 	if (ret)
 		goto unlock;
 	ret = icp_session_cookie(icp, &cookie);
@@ -1363,9 +1371,6 @@ static int icp_session_process(struct icp_ipe_session *session, struct dma_buf *
 	/* The matched successful firmware completion follows engine idle events. */
 	completed = true;
 	session->frame_submitted = false;
-	ret = icp_session_job_map(session, false);
-	if (ret)
-		goto unlock;
 	icp_ipe_job_release(session->job);
 	session->job = NULL;
 	if (session->format.tf_enable)
@@ -1460,8 +1465,8 @@ int icp_ipe_session_destroy(struct icp_ipe_session *session)
 		ret = icp_session_command(session, session->is_bps ?
 					  ICP_HFI_OP_BPS_ABORT : ICP_HFI_OP_IPE_ABORT,
 					  abort, sizeof(abort), NULL);
-		if (!ret && session->job)
-			ret = icp_session_job_map(session, false);
+		if (!ret)
+			ret = icp_session_work_map(session, false);
 		if (!ret && session->bps)
 			ret = icp_bps_images_unmap(session);
 		if (!ret && session->bps)
