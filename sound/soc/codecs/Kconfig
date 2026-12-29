@@ -2464,6 +2464,14 @@ config SND_SOC_WCD_CLASSH
 config SND_SOC_WCD_COMMON
 	tristate
 
+config SND_SOC_WCN3988
+	tristate "Qualcomm WCN3988 SLIMbus speech codec"
+	depends on SLIMBUS
+	help
+	  Enable mono Bluetooth speech over the SLIMbus connection between
+	  the Qualcomm audio DSP and WCN3988. This supports 8 and 16 kHz
+	  PCM streams for narrowband and wideband headset calls.
+
 config SND_SOC_WCD9335
 	tristate "WCD9335 Codec"
 	depends on SLIMBUS
