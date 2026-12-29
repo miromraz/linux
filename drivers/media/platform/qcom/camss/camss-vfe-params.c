@@ -606,9 +606,37 @@ int vfe_params_parse(struct vfe_pix_params *config, const void *data, size_t siz
 	return ret;
 }
 
+/*
+ * With two IFEs the driver places every grid and mesh in each half itself, a
+ * focus window has to fit into one of them and the zoom window has to be in
+ * the middle: stock's crops hold for nothing else.
+ */
+static int params_check_halves(const struct vfe_pix_params *config,
+			       const struct vfe_half *half, u32 w)
+{
+	static const u16 placed[] = { 0x6d8, 0x6dc, 0xbc8, 0xbcc, 0xbe4, 0xbe8 };
+	unsigned int i, j;
+	bool right;
+
+	if (config->crop[2] && abs_diff(2U * config->crop[0] + config->crop[2], w) > 8)
+		return -ERANGE;
+	if (config->mask & VFE_PARAMS_BF)
+		for (i = 0; i < ARRAY_SIZE(config->bf_roi); i++)
+			if (!vfe_half_window(half, w, config->bf_roi[i] >> 41 & 0x1fff,
+					     (config->bf_roi[i] >> 14 & 0xfff) + 1, &right))
+				return -ERANGE;
+	if (config->mask & VFE_PARAMS_IQ)
+		for (i = 0; i < config->iq.nregs; i++)
+			for (j = 0; j < ARRAY_SIZE(placed); j++)
+				if (config->iq.reg[i][0] == placed[j])
+					return -EPERM;
+	return 0;
+}
+
 static int params_check_size(const struct vfe_pix_params *config,
 			     const struct vfe_line *line)
 {
+	const struct vfe_half *half = &to_vfe(line)->half;
 	const struct v4l2_mbus_framefmt *src = &line->fmt[MSM_VFE_PAD_SRC];
 	u32 w = line->fmt[MSM_VFE_PAD_SINK].width;
 	u32 h = line->fmt[MSM_VFE_PAD_SINK].height;
@@ -626,7 +654,7 @@ static int params_check_size(const struct vfe_pix_params *config,
 	if (config->crop[2] && !vfe_pix_place(w, h, src->width, src->height, config->crop,
 					      &sw, &sh, &x, &y))
 		return -ERANGE;
-	return 0;
+	return half->side == VFE_WHOLE ? 0 : params_check_halves(config, half, w);
 }
 
 static void params_return(struct vfe_params_buffer *buf, enum vb2_buffer_state state)
@@ -818,14 +846,16 @@ int vfe_params_take(struct vfe_line *line, struct vfe_pix_params *config)
 {
 	struct vfe_params *p = &line->params;
 	struct vfe_params_buffer *buf;
+	int ret;
 
 	vfe_params_defaults(config);
 	if (!p->registered)
 		return 0;
 	if (p->streaming && !list_empty(&p->pending)) {
 		buf = list_first_entry(&p->pending, struct vfe_params_buffer, list);
-		if (params_check_size(&buf->config, line))
-			return -ERANGE;
+		ret = params_check_size(&buf->config, line);
+		if (ret)
+			return ret;
 		*config = buf->config;
 		list_move_tail(&buf->list, &p->applied);
 	}

@@ -538,20 +538,20 @@ const struct csid_format_info *csid_get_fmt_entry(const struct csid_format_info 
  * csid_set_clock_rates - Calculate and set clock rates on CSID module
  * @csiphy: CSID device
  */
-static int csid_set_clock_rates(struct csid_device *csid)
+static int csid_set_clock_rates(struct csid_device *csid, struct csid_device *src)
 {
 	struct device *dev = csid->camss->dev;
 	const struct csid_format_info *fmt;
-	const bool cphy = (csid->phy.phy_sel == CSID_PHY_SEL_CPHY);
+	const bool cphy = (src->phy.phy_sel == CSID_PHY_SEL_CPHY);
 
 	s64 link_freq;
 	int i, j;
 	int ret;
 
 	fmt = csid_get_fmt_entry(csid->res->formats->formats, csid->res->formats->nformats,
-				 csid->fmt[MSM_CSIPHY_PAD_SINK].code);
+				 src->fmt[MSM_CSIPHY_PAD_SINK].code);
 
-	link_freq = camss_get_link_freq(&csid->subdev.entity, fmt->bpp, csid->phy.lane_cnt, cphy);
+	link_freq = camss_get_link_freq(&src->subdev.entity, fmt->bpp, src->phy.lane_cnt, cphy);
 	if (link_freq < 0)
 		link_freq = 0;
 
@@ -699,6 +699,62 @@ u32 csid_src_pad_code(struct csid_device *csid, u32 sink_code,
 }
 
 /*
+ * csid_power_on - Power up and reset the CSID module, its VFE being up
+ * @csid: CSID device
+ * @src: CSID whose sensor it receives: @csid, or the one that borrows it
+ */
+static int csid_power_on(struct csid_device *csid, struct csid_device *src)
+{
+	struct device *dev = csid->camss->dev;
+	int ret;
+
+	ret = pm_runtime_resume_and_get(dev);
+	if (ret < 0)
+		return ret;
+
+	ret = regulator_bulk_enable(csid->num_supplies, csid->supplies);
+	if (ret < 0)
+		goto err_pm;
+
+	ret = csid_set_clock_rates(csid, src);
+	if (ret < 0)
+		goto err_supplies;
+
+	ret = camss_enable_clocks(csid->nclocks, csid->clock, dev);
+	if (ret < 0)
+		goto err_supplies;
+
+	csid->phy.need_vc_update = true;
+
+	enable_irq(csid->irq);
+
+	ret = csid->res->hw_ops->reset(csid);
+	if (ret < 0) {
+		disable_irq(csid->irq);
+		camss_disable_clocks(csid->nclocks, csid->clock);
+		goto err_supplies;
+	}
+
+	csid->res->hw_ops->hw_version(csid);
+
+	return 0;
+
+err_supplies:
+	regulator_bulk_disable(csid->num_supplies, csid->supplies);
+err_pm:
+	pm_runtime_put_sync(dev);
+	return ret;
+}
+
+static void csid_power_off(struct csid_device *csid)
+{
+	disable_irq(csid->irq);
+	camss_disable_clocks(csid->nclocks, csid->clock);
+	regulator_bulk_disable(csid->num_supplies, csid->supplies);
+	pm_runtime_put_sync(csid->camss->dev);
+}
+
+/*
  * csid_set_power - Power on/off CSID module
  * @sd: CSID V4L2 subdevice
  * @on: Requested power state
@@ -709,8 +765,7 @@ static int csid_set_power(struct v4l2_subdev *sd, int on)
 {
 	struct csid_device *csid = v4l2_get_subdevdata(sd);
 	struct camss *camss = csid->camss;
-	struct device *dev = camss->dev;
-	int ret = 0;
+	int ret;
 
 	if (on) {
 		/*
@@ -722,60 +777,59 @@ static int csid_set_power(struct v4l2_subdev *sd, int on)
 		if (ret < 0)
 			return ret;
 
-		ret = pm_runtime_resume_and_get(dev);
+		ret = csid_power_on(csid, csid);
 		if (ret < 0)
-			goto err_vfe;
+			csid->res->parent_dev_ops->put(camss, csid->id);
 
-		ret = regulator_bulk_enable(csid->num_supplies,
-					    csid->supplies);
-		if (ret < 0) {
-			goto err_pm;
-		}
-
-		ret = csid_set_clock_rates(csid);
-		if (ret < 0) {
-			regulator_bulk_disable(csid->num_supplies,
-					       csid->supplies);
-			goto err_pm;
-		}
-
-		ret = camss_enable_clocks(csid->nclocks, csid->clock, dev);
-		if (ret < 0) {
-			regulator_bulk_disable(csid->num_supplies,
-					       csid->supplies);
-			goto err_pm;
-		}
-
-		csid->phy.need_vc_update = true;
-
-		enable_irq(csid->irq);
-
-		ret = csid->res->hw_ops->reset(csid);
-		if (ret < 0) {
-			disable_irq(csid->irq);
-			camss_disable_clocks(csid->nclocks, csid->clock);
-			regulator_bulk_disable(csid->num_supplies,
-					       csid->supplies);
-			goto err_pm;
-		}
-
-		csid->res->hw_ops->hw_version(csid);
-	} else {
-		disable_irq(csid->irq);
-		camss_disable_clocks(csid->nclocks, csid->clock);
-		regulator_bulk_disable(csid->num_supplies,
-				       csid->supplies);
-		pm_runtime_put_sync(dev);
-		csid->res->parent_dev_ops->put(camss, csid->id);
+		return ret;
 	}
 
-	return ret;
-
-err_pm:
-	pm_runtime_put_sync(dev);
-err_vfe:
+	csid_power_off(csid);
 	csid->res->parent_dev_ops->put(camss, csid->id);
-	return ret;
+
+	return 0;
+}
+
+/*
+ * msm_csid_twin_get - Have a second CSID receive the right half of the picture
+ * @camss: CAMSS device
+ * @id: CSID that is linked to the sensor and keeps the left half
+ * @twin_id: the second one, whose VFE vfe_twin_get() has just powered
+ * @split: columns of the two halves
+ */
+int msm_csid_twin_get(struct camss *camss, u8 id, u8 twin_id,
+		      const struct vfe_split *split)
+{
+	struct csid_device *csid = &camss->csid[id];
+	struct csid_device *twin = &camss->csid[twin_id];
+	int ret;
+
+	/* only a CSIPHY reaches both */
+	if (csid->testgen.enabled || csid->tpg_linked) {
+		dev_err(camss->dev, "CSID%u: no test pattern with two CSIDs\n", id);
+		return -EINVAL;
+	}
+
+	ret = csid_power_on(twin, csid);
+	if (ret < 0)
+		return ret;
+
+	csid->half = (struct vfe_half) { VFE_LEFT, split->left_last, split->right_first };
+	twin->half = (struct vfe_half) { VFE_RIGHT, split->left_last, split->right_first };
+	csid->twin = twin;
+
+	return 0;
+}
+
+void msm_csid_twin_put(struct camss *camss, u8 id)
+{
+	struct csid_device *csid = &camss->csid[id];
+	struct csid_device *twin = csid->twin;
+
+	csid->twin = NULL;
+	memset(&csid->half, 0, sizeof(csid->half));
+	memset(&twin->half, 0, sizeof(twin->half));
+	csid_power_off(twin);
 }
 
 /*
@@ -836,6 +890,10 @@ static int csid_set_stream(struct v4l2_subdev *sd, int enable)
 		csid->pix_streaming = false;
 		csid->res->hw_ops->configure_stream(csid, 0);
 		csid->phy.need_vc_update = true;
+		if (csid->twin_held) {
+			csid->twin_held = false;
+			vfe_twin_put(&csid->camss->vfe[csid->id]);
+		}
 		return 0;
 	}
 
@@ -844,6 +902,11 @@ static int csid_set_stream(struct v4l2_subdev *sd, int enable)
 		csid->res->hw_ops->configure_stream(csid, 0);
 		csid->phy.need_vc_update = true;
 	} else if (csid->phy.need_vc_update) {
+		/* the VFE may stop first, but both CSIDs halt together */
+		if (enable && csid->twin) {
+			vfe_twin_hold(&csid->camss->vfe[csid->id]);
+			csid->twin_held = true;
+		}
 		csid->res->hw_ops->configure_stream(csid, enable);
 		csid->phy.need_vc_update = false;
 		csid->pix_streaming = enable && csid->res->has_ipp &&

@@ -62,7 +62,7 @@ static void stats_stock_profiles(struct kunit *test)
 		KUNIT_EXPECT_EQ(test, val[2], rec[i].tl_size);
 	}
 	KUNIT_EXPECT_NULL(test, vfe_stock_stats_find(4624, 3468, MEDIA_BUS_FMT_SRGGB10_1X10));
-	KUNIT_EXPECT_NULL(test, vfe_stock_stats_find(2000, 1128, MEDIA_BUS_FMT_SGRBG10_1X10));
+	KUNIT_EXPECT_NULL(test, vfe_stock_stats_find(2304, 1728, MEDIA_BUS_FMT_SGRBG10_1X10));
 }
 
 /*
@@ -73,6 +73,7 @@ static void stats_sizes_not_recorded(struct kunit *test)
 {
 	static const struct { u16 width, height, recorded; u32 code; } sizes[] = {
 		{ 3328, 1872, 4624, MEDIA_BUS_FMT_SGRBG10_1X10 },
+		{ 2000, 1128, 4624, MEDIA_BUS_FMT_SGRBG10_1X10 },
 		{ 4000, 2256, 4000, MEDIA_BUS_FMT_SGRBG10_1X10 },
 		{ 3264, 1836, 3264, MEDIA_BUS_FMT_SRGGB10_1X10 },
 	};

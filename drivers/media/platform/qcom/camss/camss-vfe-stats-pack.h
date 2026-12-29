@@ -50,6 +50,7 @@ static const struct vfe_stock_stats vfe_stock_stats[] __maybe_unused = {
 	{ 4624, 3468, MEDIA_BUS_FMT_SGRBG10_1X10, 0x3f9d, true },
 	{ 4624, 2604, MEDIA_BUS_FMT_SGRBG10_1X10, 0x3f9d, true },
 	{ 3328, 1872, MEDIA_BUS_FMT_SGRBG10_1X10, 0x3f9d, true },
+	{ 2000, 1128, MEDIA_BUS_FMT_SGRBG10_1X10, 0x3f9d, true },
 	/* ultra-wide, S5K3L6 */
 	{ 4000, 3000, MEDIA_BUS_FMT_SGRBG10_1X10, 0x3fff },
 	{ 4000, 2256, MEDIA_BUS_FMT_SGRBG10_1X10, 0x3fff },

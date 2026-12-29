@@ -19,6 +19,8 @@
 #include <media/v4l2-mediabus.h>
 #include <media/v4l2-subdev.h>
 
+#include "camss-vfe-split.h"
+
 #define MSM_CSID_PAD_SINK 0
 #define MSM_CSID_PAD_FIRST_SRC 1
 #define MSM_CSID_PADS_NUM 5
@@ -180,6 +182,10 @@ struct csid_device {
 	struct completion reset_complete;
 	struct csid_testgen_config testgen;
 	bool tpg_linked;
+	/* the borrowed CSID while two make the picture, see vfe_twin_get() */
+	struct csid_device *twin;
+	struct vfe_half half;	/* what this one lets through */
+	bool twin_held;		/* until the pixel path is halted */
 	struct csid_phy_config phy;
 	/* companion ports whose video node streams, and PIX itself */
 	struct mutex stream_lock;
@@ -231,6 +237,11 @@ int msm_csid_port_vc(struct csid_device *csid, u8 port);
 bool msm_csid_pad_is_companion(const struct media_pad *pad);
 
 void msm_csid_companion_stream(const struct media_pad *pad, bool on);
+
+int msm_csid_twin_get(struct camss *camss, u8 id, u8 twin_id,
+		      const struct vfe_split *split);
+
+void msm_csid_twin_put(struct camss *camss, u8 id);
 
 void msm_csid_get_csid_id(struct media_entity *entity, u8 *id);
 

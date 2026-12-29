@@ -110,13 +110,14 @@ static void pix_restore_param(void *val)
 	camss_titan170_pix = !!val;
 }
 
-/* A powered VFE with a PIX line over plain memory, and no DMA API */
+/* Two powered VFEs with a PIX line over plain memory, and no DMA API */
 static struct vfe_device *pix_test_vfe(struct kunit *test)
 {
-	struct vfe_device *vfe = kunit_kzalloc(test, sizeof(*vfe), GFP_KERNEL);
+	struct vfe_device *vfe = kunit_kcalloc(test, 2, sizeof(*vfe), GFP_KERNEL);
 	struct camss *camss = kunit_kzalloc(test, sizeof(*camss), GFP_KERNEL);
-	void *regs = kunit_kzalloc(test, SZ_64K, GFP_KERNEL);
+	void *regs = kunit_kzalloc(test, 2 * SZ_64K, GFP_KERNEL);
 	struct vfe_subdev_resources *res = kunit_kzalloc(test, sizeof(*res), GFP_KERNEL);
+	struct vfe_device *hw;
 	unsigned int i;
 
 	KUNIT_ASSERT_NOT_NULL(test, res);
@@ -130,17 +131,21 @@ static struct vfe_device *pix_test_vfe(struct kunit *test)
 				(void *)(unsigned long)camss_titan170_pix));
 	res->has_pix = true;
 	camss_titan170_pix = true;
-	vfe->res = res;
-	vfe->camss = camss;
-	vfe->base = (void __iomem *)regs;
-	spin_lock_init(&vfe->output_lock);
-	mutex_init(&vfe->stream_lock);
-	for (i = 0; i < ARRAY_SIZE(vfe->wm_output_map); i++)
-		vfe->wm_output_map[i] = VFE_LINE_NONE;
-	for (i = 0; i < ARRAY_SIZE(vfe->line); i++) {
-		vfe->line[i].id = i;
-		INIT_LIST_HEAD(&vfe->line[i].output.pending_bufs);
-		INIT_LIST_HEAD(&vfe->line[i].subdev.entity.links);
+	camss->vfe = vfe;
+	for (hw = vfe; hw < vfe + 2; hw++) {
+		hw->id = hw - vfe;
+		hw->res = res;
+		hw->camss = camss;
+		hw->base = (void __iomem *)(regs + hw->id * SZ_64K);
+		spin_lock_init(&hw->output_lock);
+		mutex_init(&hw->stream_lock);
+		for (i = 0; i < ARRAY_SIZE(hw->wm_output_map); i++)
+			hw->wm_output_map[i] = VFE_LINE_NONE;
+		for (i = 0; i < ARRAY_SIZE(hw->line); i++) {
+			hw->line[i].id = i;
+			INIT_LIST_HEAD(&hw->line[i].output.pending_bufs);
+			INIT_LIST_HEAD(&hw->line[i].subdev.entity.links);
+		}
 	}
 	return vfe;
 }
@@ -461,7 +466,8 @@ static void pix_stats_container(struct kunit *test)
 	struct vfe_pix_frame *frame = kunit_kzalloc(test, sizeof(*frame), GFP_KERNEL);
 	struct vfe_pix_ring *ring = kunit_kzalloc(test, sizeof(*ring), GFP_KERNEL);
 	struct camss_buffer *buf = kunit_kzalloc(test, sizeof(*buf), GFP_KERNEL);
-	struct vfe_line *line = kunit_kzalloc(test, sizeof(*line), GFP_KERNEL);
+	struct vfe_device *vfe = pix_test_vfe(test);
+	struct vfe_line *line = &vfe->line[VFE_LINE_PIX];
 	struct vb2_queue *q = kunit_kzalloc(test, sizeof(*q), GFP_KERNEL);
 	struct vb2_buffer *vb;
 	unsigned int i, m;
@@ -472,7 +478,6 @@ static void pix_stats_container(struct kunit *test)
 	KUNIT_ASSERT_NOT_NULL(test, frame);
 	KUNIT_ASSERT_NOT_NULL(test, ring);
 	KUNIT_ASSERT_NOT_NULL(test, buf);
-	KUNIT_ASSERT_NOT_NULL(test, line);
 	KUNIT_ASSERT_NOT_NULL(test, q);
 	pix_stats_all_on(test);
 	size = vfe_stats_payload_size();
@@ -500,7 +505,7 @@ static void pix_stats_container(struct kunit *test)
 		line->stats.bg_mbus_code = MEDIA_BUS_FMT_SGRBG10_1X10;
 		line->stats.bg_geometry = vfe_3a_geometry(4624, h, VFE_BG_COLS, VFE_BG_ROWS);
 		line->stats.stock = vfe_stock_stats_find(4624, h, MEDIA_BUS_FMT_SGRBG10_1X10);
-		KUNIT_ASSERT_EQ(test, vfe_bhist_copy(NULL, ring, frame, buf), 0);
+		KUNIT_ASSERT_EQ(test, vfe_bhist_copy(vfe, ring, frame, buf), 0);
 		KUNIT_EXPECT_EQ(test, vb2_get_plane_payload(vb, 0), 8 + head->data_size);
 
 		for (i = 0; i < ARRAY_SIZE(types); i++) {
@@ -548,7 +553,7 @@ static void pix_stats_container(struct kunit *test)
 	line->stats.bg_mbus_code = MEDIA_BUS_FMT_SRGGB10_1X10;
 	line->stats.bg_geometry = vfe_3a_geometry(3264, 2448, VFE_BG_COLS, VFE_BG_ROWS);
 	line->stats.stock = vfe_stock_stats_find(3264, 2448, MEDIA_BUS_FMT_SRGGB10_1X10);
-	KUNIT_ASSERT_EQ(test, vfe_bhist_copy(NULL, ring, frame, buf), 0);
+	KUNIT_ASSERT_EQ(test, vfe_bhist_copy(vfe, ring, frame, buf), 0);
 	size = 8 + ((struct vfe_bhist_buffer *)dst)->data_size;
 	KUNIT_EXPECT_EQ(test, size, full);
 	{
@@ -580,6 +585,7 @@ static void pix_stats_modes(struct kunit *test)
 		{ 4624, 3468, MEDIA_BUS_FMT_SGRBG10_1X10, 0x00470047, 0x13f },
 		{ 4624, 2604, MEDIA_BUS_FMT_SGRBG10_1X10, 0x00350047, 0x13f },
 		{ 3328, 1872, MEDIA_BUS_FMT_SGRBG10_1X10, 0x00250033, 0x13f },
+		{ 2000, 1128, MEDIA_BUS_FMT_SGRBG10_1X10, 0x0015001d, 0x13f },
 		{ 4000, 3000, MEDIA_BUS_FMT_SGRBG10_1X10, 0x003d003d, 0x11b },
 		{ 4000, 2256, MEDIA_BUS_FMT_SGRBG10_1X10, 0x002d003d, 0x11b },
 		{ 3264, 2448, MEDIA_BUS_FMT_SRGGB10_1X10, 0x00310031, 0x11b },

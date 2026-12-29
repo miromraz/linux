@@ -336,6 +336,18 @@ MODULE_PARM_DESC(titan170_cpu_latency_us,
 #define		DEBUG_STATUS_CFG_STATUS0(n)	BIT(n)
 #define		DEBUG_STATUS_CFG_STATUS1(n)	BIT(8 + (n))
 
+/*
+ * Groups that are done when both IFEs have written them (cam_vfe_bus_ver2.c):
+ * the masks are the same in both, only the master reports.
+ */
+#define VFE_BUS_DUAL_MASTER_COMP_CFG		(0x2028)
+#define		DUAL_MASTER_COMP_INTRA(n)	(1 << (n) * 2)
+#define VFE_BUS_DUAL_COMP_MASK(n)		(0x202c + (n) * 4)
+#define VFE_BUS_WM_ADDR_SYNC_CFG		(0x207c)
+#define		ADDR_SYNC_SLAVE(n)		BIT(n)
+#define		ADDR_SYNC_INTRA(n)		(1 << ((n) * 2 + 8))
+#define VFE_BUS_WM_ADDR_SYNC_MASK(n)		(0x2088 + (n) * 4)
+
 #define VFE_BUS_WM_ADDR_SYNC_FRAME_HEADER	(0x2080)
 
 #define VFE_BUS_WM_ADDR_SYNC_NO_SYNC		(0x2084)
@@ -461,7 +473,7 @@ static void vfe_bus_common_init(struct vfe_device *vfe)
 	writel_relaxed(0x0, vfe->base + VFE_BUS_WM_TEST_BUS_CTRL);
 
 	/* if addr_no_sync has default value then config the addr no sync reg */
-	val = WM_ADDR_NO_SYNC_DEFAULT_VAL;
+	val = WM_ADDR_NO_SYNC_DEFAULT_VAL & ~vfe->sync_wms;
 	writel_relaxed(val, vfe->base + VFE_BUS_WM_ADDR_SYNC_NO_SYNC);
 }
 
@@ -559,6 +571,36 @@ static void vfe_reg_update(struct vfe_device *vfe, enum vfe_line_id line_id)
 	wmb();
 }
 
+/*
+ * vfe_pix_group - Write masters whose frame completes as one, over both IFEs
+ *
+ * One IFE uses a plain composite group. Two share a dual group of the same
+ * number and switch to the next address together. Locked, with @wms still off.
+ */
+static void vfe_pix_group(struct vfe_device *vfe, unsigned int n, u32 wms)
+{
+	if (vfe->half.side == VFE_WHOLE) {
+		writel_relaxed(wms, vfe->base + VFE_BUS_COMP_MASK(n));
+		return;
+	}
+	writel_relaxed(wms, vfe->base + VFE_BUS_DUAL_COMP_MASK(n));
+	writel_relaxed(wms, vfe->base + VFE_BUS_WM_ADDR_SYNC_MASK(n));
+	vfe_reg_set(vfe, VFE_BUS_WM_ADDR_SYNC_CFG, ADDR_SYNC_INTRA(n) |
+		    (vfe->half.side == VFE_RIGHT ? ADDR_SYNC_SLAVE(n) : 0));
+	if (vfe->half.side == VFE_LEFT)
+		vfe_reg_set(vfe, VFE_BUS_DUAL_MASTER_COMP_CFG,
+			    DUAL_MASTER_COMP_INTRA(n));
+	vfe->sync_wms |= wms;
+	writel_relaxed(WM_ADDR_NO_SYNC_DEFAULT_VAL & ~vfe->sync_wms,
+		       vfe->base + VFE_BUS_WM_ADDR_SYNC_NO_SYNC);
+}
+
+static void vfe_pix_group_stop(struct vfe_device *vfe, unsigned int n)
+{
+	writel_relaxed(0, vfe->base + (vfe->half.side == VFE_WHOLE ?
+				       VFE_BUS_COMP_MASK(n) : VFE_BUS_DUAL_COMP_MASK(n)));
+}
+
 static inline void vfe_reg_update_clear(struct vfe_device *vfe,
 					enum vfe_line_id line_id)
 {
@@ -573,6 +615,24 @@ static void vfe_enable_irq_common(struct vfe_device *vfe)
 	writel_relaxed(~0u, vfe->base + VFE_BUS_IRQ_MASK(0));
 	writel_relaxed(~0u, vfe->base + VFE_BUS_IRQ_MASK(1));
 	writel_relaxed(~0u, vfe->base + VFE_BUS_IRQ_MASK(2));
+}
+
+/*
+ * The right half of a picture: errors only. The left one reports its frames,
+ * and nothing else runs on a borrowed VFE.
+ */
+static void vfe_enable_irq_borrowed(struct vfe_device *vfe)
+{
+	writel_relaxed(MASK_0_RESET_ACK | VFE170_PIX_TOP_ERROR0,
+		       vfe->base + VFE_IRQ_MASK_0);
+	writel_relaxed(VFE170_PIX_TOP_ERROR1 | MASK_1_CAMIF_ERROR,
+		       vfe->base + VFE_IRQ_MASK_1);
+	writel_relaxed(STATUS0_COMP_ERROR | STATUS0_COMP_OVERWRITE |
+		       STATUS0_OVERFLOW | STATUS0_VIOLATION,
+		       vfe->base + VFE_BUS_IRQ_MASK(0));
+	writel_relaxed(0, vfe->base + VFE_BUS_IRQ_MASK(1));
+	writel_relaxed(STATUS2_DUAL_COMP_ERROR | STATUS2_DUAL_COMP_OVERWRITE,
+		       vfe->base + VFE_BUS_IRQ_MASK(2));
 }
 
 /*
@@ -682,8 +742,10 @@ static const struct vfe_pix_bayer *vfe_pix_find_bayer(u32 code)
 	return NULL;
 }
 
-static void vfe_pix_scale_dir(struct vfe_device *vfe, u32 reg, u32 in, u32 out)
+static void vfe_pix_scale_dir(struct vfe_device *vfe, u32 reg, u32 in, u32 out,
+			      const struct vfe_half *half, u32 org, u32 last)
 {
+	u32 count, start, pad;
 	u32 ratio = in / out;
 	u32 reso = ratio < 4 ? 3 : ratio < 8 ? 2 : ratio < 16 ? 1 : 0;
 	u32 phase = div_u64((u64)in << (reso + SCALE_INTERP_SHIFT), out);
@@ -691,19 +753,26 @@ static void vfe_pix_scale_dir(struct vfe_device *vfe, u32 reg, u32 in, u32 out)
 	writel_relaxed((in - 1) | (out - 1) << 16, vfe->base + reg + SCALE_IMAGE_SIZE);
 	writel_relaxed(phase | reso << SCALE_PHASE_INTERP_RESO,
 		       vfe->base + reg + SCALE_PHASE);
-	writel_relaxed(0, vfe->base + reg + SCALE_STRIPE_0);
-	writel_relaxed(0, vfe->base + reg + SCALE_STRIPE_1);
-	/* single stripe: no skip, no padding, input size n-1 */
-	writel_relaxed(in - 1, vfe->base + reg + SCALE_PAD);
+	/* single stripe: all zero, no skip, no padding, input size n-1 */
+	vfe_half_scale(half, in, out, org, last, phase, reso + SCALE_INTERP_SHIFT,
+		       &count, &start, &pad);
+	writel_relaxed(count, vfe->base + reg + SCALE_STRIPE_0);
+	writel_relaxed(start, vfe->base + reg + SCALE_STRIPE_1);
+	writel_relaxed(pad, vfe->base + reg + SCALE_PAD);
 }
 
+/* @sub: 1 for luma, 2 for chroma, of the @out_w x @out_h luma picture */
 static void vfe_pix_scale(struct vfe_device *vfe, u32 base, u32 in_w, u32 in_h,
-			  u32 out_w, u32 out_h)
+			  u32 out_w, u32 out_h, u32 sub)
 {
+	static const struct vfe_half whole;
+
 	writel_relaxed(SCALE_CFG_H_MN_EN | SCALE_CFG_V_MN_EN,
 		       vfe->base + base + SCALE_CFG);
-	vfe_pix_scale_dir(vfe, base + SCALE_H, in_w, out_w);
-	vfe_pix_scale_dir(vfe, base + SCALE_V, in_h, out_h);
+	vfe_pix_scale_dir(vfe, base + SCALE_H, in_w, out_w / sub, &vfe->half,
+			  vfe_half_origin(&vfe->half, in_w, out_w) / sub,
+			  vfe_half_scale_last(&vfe->half, in_w, out_w));
+	vfe_pix_scale_dir(vfe, base + SCALE_V, in_h, out_h / sub, &whole, 0, 0);
 }
 
 /* 10-bit pipeline to 8-bit output, window of @width x @height at (@x, @y) */
@@ -831,10 +900,14 @@ static void vfe_pix_lsc_lut(struct vfe_device *vfe,
 static void vfe_pix_lsc_registers(struct vfe_device *vfe,
 				const struct vfe_pix_params *config, u8 bank)
 {
+	u32 lsc[ARRAY_SIZE(config->lsc)];
 	unsigned int i;
 
-	for (i = 0; i < ARRAY_SIZE(config->lsc); i++)
-		writel_relaxed(config->lsc[i] | (!i ? bank << 16 : 0),
+	memcpy(lsc, config->lsc, sizeof(lsc));
+	vfe_half_mesh(&vfe->half, (lsc[1] & 0xffff) + 1, (lsc[3] & 0xfff) + 1,
+		      &lsc[7], &lsc[8]);
+	for (i = 0; i < ARRAY_SIZE(lsc); i++)
+		writel_relaxed(lsc[i] | (!i ? bank << 16 : 0),
 			       vfe->base + VFE_ROLLOFF_CFG + 4 * i);
 }
 
@@ -933,6 +1006,27 @@ static void vfe_pix_iq_readback(struct vfe_device *vfe, const struct vfe_iq_repl
 	readl(vfe->base + VFE_DMI_CFG);
 }
 
+static u32 vfe_pix_cols(struct vfe_cols cols)
+{
+	return vfe_pix_crop(cols.first, cols.len);
+}
+
+/*
+ * vfe_pix_place(), and the columns of it that this IFE makes. Two IFEs have
+ * their window in the middle, where the stock crops hold: vfe_params checked.
+ */
+static void vfe_pix_place_half(struct vfe_device *vfe, u32 w, u32 h, u32 ow, u32 oh,
+			       const u16 crop[4], u32 *sw, u32 *sh, u32 *y,
+			       struct vfe_half_out *out)
+{
+	u32 x;
+
+	vfe_pix_place(w, h, ow, oh, crop, sw, sh, &x, y);
+	if (vfe->half.side != VFE_WHOLE)
+		vfe_split_place(w, crop[2] ?: min(w, h * ow / oh), ow, sw, &x);
+	vfe_half_output(&vfe->half, w, *sw, x, ow, out);
+}
+
 /*
  * Single-stripe MN scale covering the source pad at one ratio for both
  * directions, chroma 4:2:0; the output crop takes the window. These, with the
@@ -941,12 +1035,15 @@ static void vfe_pix_iq_readback(struct vfe_device *vfe, const struct vfe_iq_repl
 static void vfe_pix_window(struct vfe_device *vfe, u32 w, u32 h, u32 ow, u32 oh,
 			   const u16 crop[4], bool ds)
 {
+	struct vfe_half_out out;
 	u32 sw, sh, x, y;
 	unsigned int c;
 
-	vfe_pix_place(w, h, ow, oh, crop, &sw, &sh, &x, &y);
-	vfe_pix_scale(vfe, VFE_SCALE_VID_Y, w, h, sw, sh);
-	vfe_pix_scale(vfe, VFE_SCALE_VID_CBCR, w, h, sw / 2, sh / 2);
+	vfe_pix_place_half(vfe, w, h, ow, oh, crop, &sw, &sh, &y, &out);
+	x = out.full.first;
+	ow = out.full.len;
+	vfe_pix_scale(vfe, VFE_SCALE_VID_Y, w, h, sw, sh, 1);
+	vfe_pix_scale(vfe, VFE_SCALE_VID_CBCR, w, h, sw, sh, 2);
 
 	/* chroma is interleaved CbCr: ow samples per line, oh / 2 lines */
 	vfe_pix_out_rnd_clamp(vfe, VFE_FULL_OUT_Y, x, y, ow, oh, false);
@@ -954,8 +1051,17 @@ static void vfe_pix_window(struct vfe_device *vfe, u32 w, u32 h, u32 ow, u32 oh,
 	for (c = 0; ds && c < 2; c++) {
 		writel_relaxed(vfe_pix_crop(y >> c, oh >> c),
 			       vfe->base + VFE_DS_CROP(0, c) + DS_CROP_PRE_LINE);
-		writel_relaxed(vfe_pix_crop(x, ow),
+		writel_relaxed(vfe_pix_cols(out.ds_in[0]),
 			       vfe->base + VFE_DS_CROP(0, c) + DS_CROP_PRE_PIXEL);
+		if (vfe->half.side == VFE_WHOLE)
+			continue;
+		/* where the halves meet in the pyramid moves with the zoom */
+		writel_relaxed(vfe_pix_cols(out.ds[0]),
+			       vfe->base + VFE_DS_CROP(0, c) + DS_CROP_PIXEL);
+		writel_relaxed(vfe_pix_cols(out.ds_in[1]),
+			       vfe->base + VFE_DS_CROP(1, c) + DS_CROP_PRE_PIXEL);
+		writel_relaxed(vfe_pix_cols(out.ds[1]),
+			       vfe->base + VFE_DS_CROP(1, c) + DS_CROP_PIXEL);
 	}
 }
 
@@ -969,14 +1075,18 @@ static void vfe_pix_config(struct vfe_device *vfe, const struct vfe_pix_bayer *b
 	for (i = 0; i < 5; i++)
 		writel_relaxed(~0u, vfe->base + VFE_MODULE_CGC_OVERRIDE(i));
 
-	writel_relaxed(bayer->core_pattern, vfe->base + VFE_CORE_CFG);
+	/* the right half switches its registers when the left one does */
+	writel_relaxed(bayer->core_pattern | (vfe->half.side == VFE_RIGHT ?
+					      CFG_COMPOSITE_REG_UPDATE_EN : 0),
+		       vfe->base + VFE_CORE_CFG);
 
 	/* CAMIF: whole frame, no subsampling */
 	writel_relaxed(CMD_CLEAR_CAMIF_STATUS, vfe->base + VFE_CAMIF_CMD);
 	writel_relaxed(0xf | 0xf << 8, vfe->base + VFE_CAMIF_SKIP_PERIOD);
 	writel_relaxed(1, vfe->base + VFE_CAMIF_IRQ_SUBSAMPLE_PATTERN);
 	writel_relaxed(0x00140014, vfe->base + VFE_CAMIF_EPOCH_IRQ);
-	writel_relaxed(w - 1, vfe->base + VFE_CAMIF_RAW_CROP_WIDTH_CFG);
+	writel_relaxed(vfe_half_width(&vfe->half, w) - 1,
+		       vfe->base + VFE_CAMIF_RAW_CROP_WIDTH_CFG);
 	writel_relaxed(h - 1, vfe->base + VFE_CAMIF_RAW_CROP_HEIGHT_CFG);
 	writel_relaxed(CFG_VFE_OUTPUT_EN | CFG_BUS_OUTPUT_EN | CFG_RAW_CROP_EN,
 		       vfe->base + VFE_CAMIF_CFG);
@@ -1142,11 +1252,12 @@ static size_t vfe_pix_layout(u32 ow, u32 oh, u32 bpl, u32 sizeimage,
 	return end;
 }
 
-static void vfe_pix_ds_config(struct vfe_device *vfe, u32 ow, u32 oh,
-			      u32 x, u32 y, const struct vfe_pix_ds ds[2])
+static void vfe_pix_ds_config(struct vfe_device *vfe, u32 oh, u32 y,
+			      const struct vfe_half_out *out,
+			      const struct vfe_pix_ds ds[2])
 {
 	/* Stage inputs: the video output, then the DS4 output. */
-	const u32 in_w[2] = { ow, ds[0].w }, in_h[2] = { oh, ds[0].h };
+	const u32 in_h[2] = { oh, ds[0].h };
 	/* Stock flush pace counts 3 and 15; R2PD pack mode 0. */
 	const u32 pace[2] = { 3 << 8, 15 << 8 };
 	unsigned int n, c;
@@ -1161,19 +1272,20 @@ static void vfe_pix_ds_config(struct vfe_device *vfe, u32 ow, u32 oh,
 			base = VFE_DS_CROP(n, c);
 			writel_relaxed(vfe_pix_crop(n ? 0 : y >> c, in_h[n] >> c),
 				       vfe->base + base + DS_CROP_PRE_LINE);
-			writel_relaxed(vfe_pix_crop(n ? 0 : x, in_w[n]),
+			writel_relaxed(vfe_pix_cols(out->ds_in[n]),
 				       vfe->base + base + DS_CROP_PRE_PIXEL);
 			writel_relaxed(OUT_CROP_EN | OUT_ROUND_EN | OUT_CLAMP_EN,
 				       vfe->base + base + DS_CROP_RND_CLAMP);
 			writel_relaxed((ds[n].h >> c) - 1, vfe->base + base + DS_CROP_LINE);
-			writel_relaxed(ds[n].w - 1, vfe->base + base + DS_CROP_PIXEL);
+			writel_relaxed(vfe_pix_cols(out->ds[n]),
+				       vfe->base + base + DS_CROP_PIXEL);
 			/* 10-bit PD10 output: no round-off bits, clamp 1023 */
 			writel_relaxed(1023 << OUT_CLAMP_MAX_SHIFT, vfe->base + base + DS_CROP_CLAMP);
 			writel_relaxed((c ? OUT_ROUND_INTERLEAVED : 0) | OUT_ROUND_PATTERN(3),
 				       vfe->base + base + DS_CROP_ROUNDING);
 		}
-		vfe_pix_wm_config(vfe, VFE_PIX_WM_DS(n), ds[n].bytes, ds[n].h / 2,
-				  ds[n].stride);
+		vfe_pix_wm_config(vfe, VFE_PIX_WM_DS(n), ALIGN(out->ds[n].len * 4, 16),
+				  ds[n].h / 2, ds[n].stride);
 		writel_relaxed(PACKER_FMT_PLAIN_128,
 			       vfe->base + VFE_BUS_WM_PACKER_CFG(VFE_PIX_WM_DS(n)));
 		writel_relaxed(ds[n].stride * ds[n].lines,
@@ -1186,77 +1298,96 @@ static void vfe_pix_ds_config(struct vfe_device *vfe, u32 ow, u32 oh,
 static void vfe_pix_queue_addr(struct vfe_device *vfe, struct vfe_pix_ring *ring,
 			       u8 idx)
 {
-	dma_addr_t y = ring->frame[idx].dma;
+	const struct vfe_pix_staging *st = &ring->line->output.pix;
+	struct vfe_device *hw;
 
-	writel_relaxed(y, vfe->base + VFE_BUS_WM_IMAGE_ADDR(VFE_PIX_WM_Y));
-	writel_relaxed(y + ring->line->output.pix.c_offset,
-		       vfe->base + VFE_BUS_WM_IMAGE_ADDR(VFE_PIX_WM_C));
-	trace_camss_pix_addr(vfe->id, ring->line->output.pix.generation,
-			     VFE_PIX_WM_Y, idx, y);
-	trace_camss_pix_addr(vfe->id, ring->line->output.pix.generation,
-			     VFE_PIX_WM_C, idx, y + ring->line->output.pix.c_offset);
-	if (ring->line->output.pix.ds_offset[0]) {
-		writel_relaxed(y + ring->line->output.pix.ds_offset[0],
-			       vfe->base + VFE_BUS_WM_IMAGE_ADDR(VFE_PIX_WM_DS(0)));
-		writel_relaxed(y + ring->line->output.pix.ds_offset[1],
-			       vfe->base + VFE_BUS_WM_IMAGE_ADDR(VFE_PIX_WM_DS(1)));
+	vfe_for_each_half(hw, vfe) {
+		dma_addr_t y = ring->frame[idx].dma + hw->half_offset[0];
+
+		writel_relaxed(y, hw->base + VFE_BUS_WM_IMAGE_ADDR(VFE_PIX_WM_Y));
+		writel_relaxed(y + st->c_offset,
+			       hw->base + VFE_BUS_WM_IMAGE_ADDR(VFE_PIX_WM_C));
+		trace_camss_pix_addr(hw->id, st->generation, VFE_PIX_WM_Y, idx, y);
+		trace_camss_pix_addr(hw->id, st->generation, VFE_PIX_WM_C, idx,
+				     y + st->c_offset);
+		if (!st->ds_offset[0])
+			continue;
+		y = ring->frame[idx].dma;
+		writel_relaxed(y + st->ds_offset[0] + hw->half_offset[1],
+			       hw->base + VFE_BUS_WM_IMAGE_ADDR(VFE_PIX_WM_DS(0)));
+		writel_relaxed(y + st->ds_offset[1] + hw->half_offset[2],
+			       hw->base + VFE_BUS_WM_IMAGE_ADDR(VFE_PIX_WM_DS(1)));
 	}
 }
 
 static void vfe_pix_image_stop(struct vfe_device *vfe, struct vfe_pix_ring *ring)
 {
-	writel_relaxed(0, vfe->base + VFE_BUS_WM_CFG(VFE_PIX_WM_Y));
-	writel_relaxed(0, vfe->base + VFE_BUS_WM_CFG(VFE_PIX_WM_C));
-	writel_relaxed(0, vfe->base + VFE_BUS_WM_CFG(VFE_PIX_WM_DS(0)));
-	writel_relaxed(0, vfe->base + VFE_BUS_WM_CFG(VFE_PIX_WM_DS(1)));
+	struct vfe_device *hw;
+
+	vfe_for_each_half(hw, vfe) {
+		writel_relaxed(0, hw->base + VFE_BUS_WM_CFG(VFE_PIX_WM_Y));
+		writel_relaxed(0, hw->base + VFE_BUS_WM_CFG(VFE_PIX_WM_C));
+		writel_relaxed(0, hw->base + VFE_BUS_WM_CFG(VFE_PIX_WM_DS(0)));
+		writel_relaxed(0, hw->base + VFE_BUS_WM_CFG(VFE_PIX_WM_DS(1)));
+	}
 }
 
 /* Stats are a frame-mode PLAIN64 stream, not NV12 scanlines. */
-static void vfe_bhist_queue_addr(struct vfe_device *vfe, struct vfe_pix_ring *ring,
-			       u8 idx)
+static void vfe_bhist_queue_half(struct vfe_device *vfe, u32 generation,
+				 dma_addr_t dma, u8 idx)
 {
-	writel_relaxed(ring->frame[idx].dma,
+	writel_relaxed(dma,
 		       vfe->base + VFE_BUS_WM_IMAGE_ADDR(VFE_STATS_WM));
-	trace_camss_pix_addr(vfe->id, ring->line->output.pix.generation,
-			     VFE_STATS_WM, idx, ring->frame[idx].dma);
+	trace_camss_pix_addr(vfe->id, generation,
+			     VFE_STATS_WM, idx, dma);
 	if (vfe_stats_has_bg())
-		writel_relaxed(ring->frame[idx].dma + VFE_STATS_DMA_SIZE,
+		writel_relaxed(dma + VFE_STATS_DMA_SIZE,
 			       vfe->base + VFE_BUS_WM_IMAGE_ADDR(VFE_BG_WM));
 	if (vfe_stats_has_bg())
-		trace_camss_pix_addr(vfe->id, ring->line->output.pix.generation,
-				     VFE_BG_WM, idx, ring->frame[idx].dma + VFE_STATS_DMA_SIZE);
+		trace_camss_pix_addr(vfe->id, generation,
+				     VFE_BG_WM, idx, dma + VFE_STATS_DMA_SIZE);
 	if (vfe170_3a) {
-		writel_relaxed(ring->frame[idx].dma + VFE_HDR_BE_OFFSET,
+		writel_relaxed(dma + VFE_HDR_BE_OFFSET,
 			       vfe->base + VFE_BUS_WM_IMAGE_ADDR(VFE_HDR_BE_WM));
-		writel_relaxed(ring->frame[idx].dma + VFE_HDR_BHIST_OFFSET,
+		writel_relaxed(dma + VFE_HDR_BHIST_OFFSET,
 			       vfe->base + VFE_BUS_WM_IMAGE_ADDR(VFE_HDR_BHIST_WM));
-		trace_camss_pix_addr(vfe->id, ring->line->output.pix.generation,
-			VFE_HDR_BE_WM, idx, ring->frame[idx].dma + VFE_HDR_BE_OFFSET);
-		trace_camss_pix_addr(vfe->id, ring->line->output.pix.generation,
-			VFE_HDR_BHIST_WM, idx, ring->frame[idx].dma + VFE_HDR_BHIST_OFFSET);
+		trace_camss_pix_addr(vfe->id, generation,
+			VFE_HDR_BE_WM, idx, dma + VFE_HDR_BE_OFFSET);
+		trace_camss_pix_addr(vfe->id, generation,
+			VFE_HDR_BHIST_WM, idx, dma + VFE_HDR_BHIST_OFFSET);
 	}
 	if (vfe170_tlbg) {
-		writel_relaxed(ring->frame[idx].dma + VFE_TL_BG_OFFSET,
+		writel_relaxed(dma + VFE_TL_BG_OFFSET,
 			       vfe->base + VFE_BUS_WM_IMAGE_ADDR(VFE_TL_BG_WM));
-		trace_camss_pix_addr(vfe->id, ring->line->output.pix.generation,
-			VFE_TL_BG_WM, idx, ring->frame[idx].dma + VFE_TL_BG_OFFSET);
+		trace_camss_pix_addr(vfe->id, generation,
+			VFE_TL_BG_WM, idx, dma + VFE_TL_BG_OFFSET);
 	}
 	if (vfe170_bf) {
-		writel_relaxed(ring->frame[idx].dma + vfe_stats_bf_dma(),
+		writel_relaxed(dma + vfe_stats_bf_dma(),
 			       vfe->base + VFE_BUS_WM_IMAGE_ADDR(VFE_BF_WM));
-		trace_camss_pix_addr(vfe->id, ring->line->output.pix.generation,
-			VFE_BF_WM, idx, ring->frame[idx].dma + vfe_stats_bf_dma());
+		trace_camss_pix_addr(vfe->id, generation,
+			VFE_BF_WM, idx, dma + vfe_stats_bf_dma());
 	}
 	if (vfe170_rs) {
-		writel_relaxed(ring->frame[idx].dma + vfe_stats_rs_offset(),
+		writel_relaxed(dma + vfe_stats_rs_offset(),
 			       vfe->base + VFE_BUS_WM_IMAGE_ADDR(VFE_RS_WM));
-		trace_camss_pix_addr(vfe->id, ring->line->output.pix.generation,
-			VFE_RS_WM, idx, ring->frame[idx].dma + vfe_stats_rs_offset());
-	}
+		trace_camss_pix_addr(vfe->id, generation,
+			VFE_RS_WM, idx, dma + vfe_stats_rs_offset());
+	}}
 
+/* The right half's tables lie behind the left one's, see vfe_stats_join() */
+static void vfe_bhist_queue_addr(struct vfe_device *vfe, struct vfe_pix_ring *ring,
+				 u8 idx)
+{
+	struct vfe_device *hw;
+
+	vfe_for_each_half(hw, vfe)
+		vfe_bhist_queue_half(hw, ring->line->output.pix.generation,
+				     ring->frame[idx].dma +
+				     (hw == vfe ? 0 : vfe_stats_dma_size()), idx);
 }
 
-static void vfe_bhist_stop(struct vfe_device *vfe, struct vfe_pix_ring *ring)
+static void vfe_bhist_stop_half(struct vfe_device *vfe)
 {
 	writel_relaxed(0, vfe->base + VFE_BUS_WM_CFG(VFE_STATS_WM));
 	if (vfe_stats_has_bg())
@@ -1271,8 +1402,109 @@ static void vfe_bhist_stop(struct vfe_device *vfe, struct vfe_pix_ring *ring)
 		writel_relaxed(0, vfe->base + VFE_BUS_WM_CFG(VFE_BF_WM));
 	if (vfe170_rs)
 		writel_relaxed(0, vfe->base + VFE_BUS_WM_CFG(VFE_RS_WM));
-	writel_relaxed(0, vfe->base + VFE_BUS_COMP_MASK(VFE_STATS_COMP_GRP));
+	vfe_pix_group_stop(vfe, VFE_STATS_COMP_GRP);
 	writel_relaxed(0, vfe->base + VFE_MODULE_STATS_EN);
+}
+
+static void vfe_bhist_stop(struct vfe_device *vfe, struct vfe_pix_ring *ring)
+{
+	struct vfe_device *hw;
+
+	vfe_for_each_half(hw, vfe)
+		vfe_bhist_stop_half(hw);
+}
+
+/*
+ * Each half fills its tables without gaps, @n of a row's @cols cells on the
+ * left. Make them whole in the left one's place, from the last row up.
+ */
+static void vfe_stats_join_rows(void *left, const void *right, u32 n, u32 cols,
+				u32 rows, size_t cell)
+{
+	while (rows--) {
+		void *row = left + rows * cols * cell;
+
+		memmove(row, left + rows * n * cell, n * cell);
+		memcpy(row + n * cell, right + rows * (cols - n) * cell,
+		       (cols - n) * cell);
+	}
+}
+
+/* 25 bit counters; the halves count no pixel twice */
+static void vfe_stats_join_bins(__le32 *left, const __le32 *right, unsigned int n)
+{
+	while (n--)
+		left[n] = cpu_to_le32((le32_to_cpu(left[n]) & GENMASK(24, 0)) +
+				      (le32_to_cpu(right[n]) & GENMASK(24, 0)));
+}
+
+/*
+ * Focus regions carry their window's number in bits 54..61 of the second
+ * word. Each half has its own only, the rest of its table is zero: see
+ * vfe_stats_recycle().
+ */
+static void vfe_stats_join_bf(void *left, const void *right)
+{
+	__le64 all[VFE_BF_REGIONS][4] = {};
+	const __le64 *half[2] = { left + 8, right + 8 };
+	unsigned int i, h, id;
+
+	for (h = 0; h < 2; h++)
+		for (i = 0; i < VFE_BF_REGIONS; i++) {
+			const __le64 *r = half[h] + i * 4;
+
+			id = le64_to_cpu(r[1]) >> 54 & 0xff;
+			if ((r[0] || r[1]) && id < VFE_BF_REGIONS)
+				memcpy(all[id], r, sizeof(all[id]));
+		}
+	memcpy(left + 8, all, sizeof(all));
+}
+
+/* The tables of two IFEs as one IFE would have written them */
+static void vfe_stats_join(const struct vfe_half *half, void *left,
+			   const struct vfe_stats *stats)
+{
+	const void *right = left + vfe_stats_dma_size();
+	u32 w = stats->width, n;
+
+	vfe_stats_join_bins(left, right, VFE_STATS_BINS);
+	if (!stats->stock)
+		return;
+	n = vfe_half_left_cells(half, w / VFE_BG_COLS, VFE_SPLIT_MARGIN_BG);
+	vfe_stats_join_rows(left + VFE_STATS_DMA_SIZE, right + VFE_STATS_DMA_SIZE,
+			    n, VFE_BG_COLS, VFE_BG_ROWS, 24);
+	vfe_stats_join_rows(left + VFE_HDR_BE_OFFSET, right + VFE_HDR_BE_OFFSET,
+			    n, VFE_BG_COLS, VFE_BG_ROWS, 24);
+	vfe_stats_join_bins(left + VFE_HDR_BHIST_OFFSET, right + VFE_HDR_BHIST_OFFSET,
+			    VFE_HDR_BHIST_DMA_SIZE / 4);
+	if (vfe170_tlbg)
+		vfe_stats_join_rows(left + VFE_TL_BG_OFFSET, right + VFE_TL_BG_OFFSET,
+				    vfe_half_left_cells(half, w / VFE_TL_BG_COLS,
+							VFE_SPLIT_MARGIN_BG),
+				    VFE_TL_BG_COLS, VFE_TL_BG_ROWS, 24);
+	if (vfe_stats_has_bf(stats->stock))
+		vfe_stats_join_bf(left + vfe_stats_bf_dma(), right + vfe_stats_bf_dma());
+	if (vfe_stats_has_rs(stats->stock))
+		vfe_stats_join_rows(left + vfe_stats_rs_offset(),
+				    right + vfe_stats_rs_offset(),
+				    vfe_half_left_cells(half, w / VFE_RS_COLS,
+							VFE_SPLIT_MARGIN_RS),
+				    VFE_RS_COLS, vfe_stats_rs_rows(stats->height), 2);
+}
+
+/*
+ * Before the hardware gets a frame back: a half with fewer focus windows than
+ * the last time must not show old ones. The CPU's writes reach memory with
+ * vfe_pix_frame_to_device().
+ */
+static void vfe_stats_recycle(struct vfe_device *vfe, struct vfe_pix_frame *f)
+{
+	size_t bf = vfe_stats_bf_dma(), len = 8 + VFE_BF_REGIONS * 32;
+
+	if (!vfe->twin || !vfe170_bf)
+		return;
+	memset(f->cpu + bf, 0, len);
+	memset(f->cpu + vfe_stats_dma_size() + bf, 0, len);
 }
 
 static void vfe_bg_serialize(struct camss_stats_awb_bg *dst, const u8 *src,
@@ -1337,6 +1569,8 @@ static int vfe_bhist_copy(struct vfe_device *vfe, struct vfe_pix_ring *ring,
 		size -= sizeof(struct camss_stats_rs) - rs_size;
 	}
 	tail = (void *)dst + size;
+	if (vfe->twin)
+		vfe_stats_join(&vfe->half, frame->cpu, stats);
 	memset(dst, 0, size);
 	dst->version = V4L2_ISP_VERSION_V1;
 	dst->data_size = size - 8;
@@ -1414,15 +1648,26 @@ static const struct vfe_pix_ring_ops vfe_bhist_ops = {
 	.copy = vfe_bhist_copy,
 };
 
-/* ROI and gamma LUTs of one bank */
-static void vfe_bf_lut(struct vfe_device *vfe, const u64 *rois, u8 bank)
+/* ROI and gamma LUTs of one bank, @w the width of the whole picture */
+static void vfe_bf_lut(struct vfe_device *vfe, const u64 *rois, u32 w, u8 bank)
 {
-	unsigned int i;
+	const struct vfe_half *half = &vfe->half;
+	u64 own[VFE_BF_REGIONS] = {};
+	unsigned int i, n = 0;
+	bool right;
+
+	/* two IFEs: each its own windows, numbered as they were, without gaps */
+	for (i = 0; i < VFE_BF_REGIONS; i++) {
+		vfe_half_window(half, w, rois[i] >> 41 & 0x1fff,
+				(rois[i] >> 14 & 0xfff) + 1, &right);
+		if (half->side == VFE_WHOLE || right == (half->side == VFE_RIGHT))
+			own[n++] = rois[i] - ((u64)vfe_half_first(half) << 41);
+	}
 
 	writel(DMI_CFG_AUTO_INC_EN | (0x40 + bank), vfe->base + VFE_DMI_CFG);
 	writel(0, vfe->base + VFE_DMI_ADDR);
 	for (i = 0; i < VFE_BF_ROI_ENTRIES; i++) {
-		u64 roi = !i || i > VFE_BF_REGIONS ? 0 : rois[i - 1];
+		u64 roi = !i || i > VFE_BF_REGIONS ? 0 : own[i - 1];
 
 		vfe_dmi64_write(vfe, lower_32_bits(roi), upper_32_bits(roi));
 	}
@@ -1449,17 +1694,18 @@ static void vfe_bf_registers(struct vfe_device *vfe,
 /* Static stock BF profile: ROI and gamma LUTs in bank 0, registers, WM14. */
 static void vfe_bf_config(struct vfe_device *vfe, u32 w, u32 h)
 {
+	u32 half = vfe_half_width(&vfe->half, w);
 	u64 rois[VFE_BF_REGIONS];
 	unsigned int i;
 
 	for (i = 0; i < VFE_BF_REGIONS; i++)
 		rois[i] = vfe_stats_pack_bf_roi(i, w, h);
-	vfe_bf_lut(vfe, rois, 0);
+	vfe_bf_lut(vfe, rois, w, 0);
 	for (i = 0; i < ARRAY_SIZE(vfe_bf_stock); i++)
 		writel_relaxed(vfe_bf_stock[i].val, vfe->base + vfe_bf_stock[i].off);
 	writel_relaxed((w / 2 - 1) | (w / 4 - 1) << 16, vfe->base + 0xb94);
-	writel_relaxed(w / 2 - 1, vfe->base + 0xba4);
-	writel_relaxed((w - 128) | (h - 32) << 16, vfe->base + 0xca8);
+	writel_relaxed(half / 2 - 1, vfe->base + 0xba4);
+	writel_relaxed((half - 128) | (h - 32) << 16, vfe->base + 0xca8);
 	vfe_pix_wm_config(vfe, VFE_BF_WM, 0, 0, VFE_BF_DMA_SIZE);
 	writel_relaxed(0xa, vfe->base + VFE_BUS_WM_PACKER_CFG(VFE_BF_WM));
 	writel_relaxed(VFE_BF_DMA_SIZE,
@@ -1468,9 +1714,10 @@ static void vfe_bf_config(struct vfe_device *vfe, u32 w, u32 h)
 
 static void vfe_rs_config(struct vfe_device *vfe, u32 w, u32 h)
 {
-	u32 grid[3];
+	u32 grid[3], first = 0, cols = VFE_RS_COLS;
 
-	vfe_stats_pack_grid(0, 0, VFE_RS_COLS, vfe_stats_rs_rows(h),
+	vfe_half_grid(&vfe->half, w / VFE_RS_COLS, VFE_SPLIT_MARGIN_RS, &first, &cols);
+	vfe_stats_pack_grid(first, 0, cols, vfe_stats_rs_rows(h),
 			    w / VFE_RS_COLS, vfe_stats_rs_region_height(h), grid);
 	writel_relaxed(grid[0], vfe->base + 0xbec);
 	writel_relaxed(grid[1], vfe->base + 0xbf0);
@@ -1490,6 +1737,8 @@ static void vfe_bhist_config(struct vfe_device *vfe, u32 w, u32 h,
 			     const struct vfe_bg_geometry *bg,
 			     const struct vfe_stock_stats *stock)
 {
+	struct vfe_cols hist = vfe_half_hist(&vfe->half, w);
+	u32 first = bg->left, cols = VFE_BG_COLS;
 	unsigned int i, sel;
 	u32 grid[3], high;
 
@@ -1513,19 +1762,21 @@ static void vfe_bhist_config(struct vfe_device *vfe, u32 w, u32 h,
 	/* Stock profile preserves nonuniform BHIST and the shared colour path. */
 	writel_relaxed(stock ? vfe_stats_3a_cfg(w, h) : BIT(4),
 		       vfe->base + VFE_STATS_CFG);
-	writel_relaxed(0, vfe->base + VFE_BHIST_OFFSET);
-	writel_relaxed((w / 2 - 1) | (h / 2 - 1) << 16,
+	writel_relaxed(hist.first, vfe->base + VFE_BHIST_OFFSET);
+	writel_relaxed((hist.len / 2 - 1) | (h / 2 - 1) << 16,
 		       vfe->base + VFE_BHIST_COUNT);
 	vfe_pix_wm_config(vfe, VFE_STATS_WM, 0, 0, VFE_STATS_DMA_SIZE);
 	writel_relaxed(0xa, vfe->base + VFE_BUS_WM_PACKER_CFG(VFE_STATS_WM));
 	writel_relaxed(VFE_STATS_DMA_SIZE,
 		       vfe->base + VFE_BUS_WM_FRAME_INC(VFE_STATS_WM));
+	/* two IFEs: only with the stock profile, whose grids start at 0 */
+	vfe_half_grid(&vfe->half, w / VFE_BG_COLS, VFE_SPLIT_MARGIN_BG, &first, &cols);
 	if (vfe_stats_has_bg()) {
 		/* Immutable Bayer-even grid, also used by metadata serialization.
 		 * Normal R/B/Gr/Gb statistics, no Y, no saturation, no shift.
 		 * REA stock calls: seven words at 0xbc8, one at c14 and cb0.
 		 */
-		vfe_stats_pack_grid(bg->left, bg->top, VFE_BG_COLS, VFE_BG_ROWS,
+		vfe_stats_pack_grid(first, bg->top, cols, VFE_BG_ROWS,
 				    bg->width, bg->height, grid);
 		high = (stock ? VFE_STOCK_AWB_BG_HIGH : 0x3fff) * 0x10001;
 		writel_relaxed(grid[0], vfe->base + 0xbc8);
@@ -1544,7 +1795,7 @@ static void vfe_bhist_config(struct vfe_device *vfe, u32 w, u32 h,
 	}
 	if (stock) {
 		/* Stock's left and right columns (38 + 26 on main) in one grid. */
-		vfe_stats_pack_grid(bg->left, bg->top, VFE_BG_COLS, VFE_BG_ROWS,
+		vfe_stats_pack_grid(first, bg->top, cols, VFE_BG_ROWS,
 				    bg->width, bg->height, grid);
 		high = stock->hdr_be_high * 0x10001;
 		writel_relaxed(grid[0], vfe->base + 0xab8);
@@ -1556,8 +1807,8 @@ static void vfe_bhist_config(struct vfe_device *vfe, u32 w, u32 h,
 		writel_relaxed(0, vfe->base + 0xad0);
 		writel_relaxed(0x03c96260, vfe->base + 0xc0c);
 		writel_relaxed(0xffff00, vfe->base + 0xc98);
-		writel_relaxed(0, vfe->base + 0xad4);
-		writel_relaxed((w / 2 - 1) | (h / 2 - 1) << 16, vfe->base + 0xad8);
+		writel_relaxed(hist.first, vfe->base + 0xad4);
+		writel_relaxed((hist.len / 2 - 1) | (h / 2 - 1) << 16, vfe->base + 0xad8);
 		vfe_pix_wm_config(vfe, VFE_HDR_BE_WM, 0, 0, VFE_BG_DMA_SIZE);
 		writel_relaxed(0xa, vfe->base + VFE_BUS_WM_PACKER_CFG(VFE_HDR_BE_WM));
 		writel_relaxed(VFE_BG_DMA_SIZE,
@@ -1569,7 +1820,11 @@ static void vfe_bhist_config(struct vfe_device *vfe, u32 w, u32 h,
 	}
 	if (stock && vfe170_tlbg) {
 		/* Stock splits 18/14 columns over two IFEs; one IFE takes all 32. */
-		vfe_stats_pack_grid(0, 0, VFE_TL_BG_COLS, VFE_TL_BG_ROWS,
+		first = 0;
+		cols = VFE_TL_BG_COLS;
+		vfe_half_grid(&vfe->half, w / VFE_TL_BG_COLS, VFE_SPLIT_MARGIN_BG,
+			      &first, &cols);
+		vfe_stats_pack_grid(first, 0, cols, VFE_TL_BG_ROWS,
 				    vfe_stats_cell(w, VFE_TL_BG_COLS),
 				    vfe_stats_cell(h, VFE_TL_BG_ROWS), grid);
 		writel_relaxed(grid[0], vfe->base + 0xbac);
@@ -1590,6 +1845,37 @@ static void vfe_bhist_config(struct vfe_device *vfe, u32 w, u32 h,
 		vfe_bf_config(vfe, w, h);
 	if (vfe_stats_has_rs(stock))
 		vfe_rs_config(vfe, w, h);
+}
+
+/* Enable the engines and their write masters, once both address slots are set */
+static void vfe_bhist_start(struct vfe_device *vfe, const struct vfe_stock_stats *stock)
+{
+	vfe_pix_group(vfe, VFE_STATS_COMP_GRP,
+		      BIT(VFE_STATS_WM) | (vfe_stats_has_bg() ? BIT(VFE_BG_WM) : 0) |
+		      (vfe170_3a ? BIT(VFE_HDR_BE_WM) | BIT(VFE_HDR_BHIST_WM) : 0) |
+		      (vfe170_tlbg ? BIT(VFE_TL_BG_WM) : 0) |
+		      (vfe_stats_has_bf(stock) ? BIT(VFE_BF_WM) : 0) |
+		      (vfe_stats_has_rs(stock) ? BIT(VFE_RS_WM) : 0));
+	wmb();
+	writel_relaxed(3, vfe->base + VFE_BUS_WM_CFG(VFE_STATS_WM));
+	if (vfe_stats_has_bg())
+		writel_relaxed(3, vfe->base + VFE_BUS_WM_CFG(VFE_BG_WM));
+	if (vfe170_3a) {
+		writel_relaxed(3, vfe->base + VFE_BUS_WM_CFG(VFE_HDR_BE_WM));
+		writel_relaxed(3, vfe->base + VFE_BUS_WM_CFG(VFE_HDR_BHIST_WM));
+	}
+	if (vfe170_tlbg)
+		writel_relaxed(3, vfe->base + VFE_BUS_WM_CFG(VFE_TL_BG_WM));
+	if (vfe_stats_has_bf(stock))
+		writel_relaxed(3, vfe->base + VFE_BUS_WM_CFG(VFE_BF_WM));
+	if (vfe_stats_has_rs(stock))
+		writel_relaxed(3, vfe->base + VFE_BUS_WM_CFG(VFE_RS_WM));
+	writel_relaxed(BIT(4) | (vfe_stats_has_bg() ? BIT(3) : 0) |
+		       (vfe170_3a ? BIT(0) | BIT(1) : 0) |
+		       (vfe170_tlbg ? BIT(8) : 0) |
+		       (vfe_stats_has_bf(stock) ? BIT(2) : 0) |
+		       (vfe_stats_has_rs(stock) ? BIT(5) : 0),
+		       vfe->base + VFE_MODULE_STATS_EN);
 }
 
 /*
@@ -1881,6 +2167,8 @@ static void vfe_pix_copy_work(struct work_struct *work)
 					    vfe->id, f->token.sequence);
 		}
 
+		if (stats)
+			vfe_stats_recycle(vfe, f);
 		/* vb2 syncs a direct ring's buffers */
 		if (!direct)
 			vfe_pix_frame_to_device(vfe, ring->size, f);
@@ -2044,7 +2332,7 @@ static void vfe_pix_start_companions(struct vfe_device *vfe)
  */
 static int vfe_pix_enable(struct vfe_line *line)
 {
-	struct vfe_device *vfe = to_vfe(line);
+	struct vfe_device *vfe = to_vfe(line), *hw;
 	struct vfe_output *output = &line->output;
 	struct vfe_pix_staging *st = &output->pix;
 	struct vfe_pix_ring *img = &st->ring[VFE_PIX_RING_IMAGE];
@@ -2062,7 +2350,10 @@ static int vfe_pix_enable(struct vfe_line *line)
 	u32 bpl = pix->plane_fmt[0].bytesperline;
 	struct vfe_bg_geometry bg = {};
 	const struct vfe_stock_stats *stock = NULL;
-	u32 sw, sh, x, y;
+	/* the right half's statistics follow the left one's */
+	size_t stats_size = vfe_stats_dma_size() * (vfe->twin ? 2 : 1);
+	struct vfe_half_out out;
+	u32 sw, sh, y;
 	unsigned long flags;
 	size_t size;
 	bool use_ds;
@@ -2081,7 +2372,7 @@ static int vfe_pix_enable(struct vfe_line *line)
 		bg = vfe_3a_geometry(w, h, VFE_BG_COLS, VFE_BG_ROWS);
 	}
 	/* The copy fills exactly this much of the vb2 plane */
-	if (vfe170_awbbg && (!vfe170_bhist || vfe_bg_geometry(w, h, &bg)))
+	if (vfe170_awbbg && (!vfe170_bhist || vfe->twin || vfe_bg_geometry(w, h, &bg)))
 		return -EINVAL;
 	/* Downscale only, at most 16:1, as vfe_pix_try_format() allows. */
 	if (!bayer || ow > w || oh > h || ow * 16 < w || oh * 16 < h ||
@@ -2105,7 +2396,7 @@ static int vfe_pix_enable(struct vfe_line *line)
 
 
 	if (vfe170_bhist) {
-		ret = vfe_pix_ring_alloc(vfe, stats_frame, vfe_stats_dma_size(), 0);
+		ret = vfe_pix_ring_alloc(vfe, stats_frame, stats_size, 0);
 		if (ret) {
 			vfe_pix_frames_free(vfe, frame, size);
 			return ret;
@@ -2123,7 +2414,7 @@ static int vfe_pix_enable(struct vfe_line *line)
 		dev_err(vfe->camss->dev, "VFE%u PIX: output busy\n", vfe->id);
 		/* never handed to the hardware */
 		vfe_pix_frames_free(vfe, frame, size);
-		vfe_pix_frames_free(vfe, stats_frame, vfe_stats_dma_size());
+		vfe_pix_frames_free(vfe, stats_frame, stats_size);
 		return -EBUSY;
 	}
 
@@ -2132,7 +2423,7 @@ static int vfe_pix_enable(struct vfe_line *line)
 	if (ret) {
 		spin_unlock_irqrestore(&vfe->output_lock, flags);
 		vfe_pix_frames_free(vfe, frame, size);
-		vfe_pix_frames_free(vfe, stats_frame, vfe_stats_dma_size());
+		vfe_pix_frames_free(vfe, stats_frame, stats_size);
 		return ret;
 	}
 
@@ -2141,6 +2432,7 @@ static int vfe_pix_enable(struct vfe_line *line)
 	st->faulted = false;
 	st->sof_sequence = 0;
 	st->late_end = false;
+	st->drift = 0;
 	st->pending_rings = 0;
 	memset(&st->tok, 0, sizeof(st->tok));
 	output->wm_num = 2;
@@ -2159,16 +2451,21 @@ static int vfe_pix_enable(struct vfe_line *line)
 	output->sequence = 0;
 	output->wait_reg_update = 0;
 
-	vfe_pix_config(vfe, bayer, w, h, ow, oh, params);
+	vfe_for_each_half(hw, vfe) {
+		vfe_pix_config(hw, bayer, w, h, ow, oh, params);
 
-	vfe_bus_common_init(vfe);
-	/* Powered, after reset/config/clock overrides, before arm/RUP/upstream. */
-	vfe_pix_diag_enable(vfe);
-	vfe_pix_wm_config(vfe, VFE_PIX_WM_Y, ow, oh, bpl);
-	vfe_pix_wm_config(vfe, VFE_PIX_WM_C, ow, oh / 2, bpl);
-	if (use_ds) {
-		vfe_pix_place(w, h, ow, oh, params->crop, &sw, &sh, &x, &y);
-		vfe_pix_ds_config(vfe, ow, oh, x, y, ds);
+		vfe_bus_common_init(hw);
+		/* Powered, after reset/config/clock overrides, before arm/RUP/upstream. */
+		vfe_pix_diag_enable(hw);
+		vfe_pix_place_half(hw, w, h, ow, oh, params->crop, &sw, &sh, &y, &out);
+		vfe_pix_wm_config(hw, VFE_PIX_WM_Y, out.full.len, oh, bpl);
+		vfe_pix_wm_config(hw, VFE_PIX_WM_C, out.full.len, oh / 2, bpl);
+		if (use_ds)
+			vfe_pix_ds_config(hw, oh, y, &out, ds);
+		/* NV12: a byte per column, PD10: 4 */
+		hw->half_offset[0] = out.at[0];
+		hw->half_offset[1] = out.at[1] * 4;
+		hw->half_offset[2] = out.at[2] * 4;
 	}
 
 	vfe_pix_ring_start(vfe, img, line->video_out.direct ?
@@ -2182,66 +2479,49 @@ static int vfe_pix_enable(struct vfe_line *line)
 		line->stats.width = w;
 		line->stats.height = h;
 		line->stats.stock = stock;
-		vfe_bhist_config(vfe, w, h, &bg, stock);
+		vfe_for_each_half(hw, vfe)
+			vfe_bhist_config(hw, w, h, &bg, stock);
 		vfe_pix_ring_start(vfe, &st->ring[VFE_PIX_RING_STATS], &vfe_bhist_ops,
-				   &line->stats.pending, stats_frame, vfe_stats_dma_size());
-		writel_relaxed(BIT(VFE_STATS_WM) | (vfe_stats_has_bg() ? BIT(VFE_BG_WM) : 0) |
-			       (vfe170_3a ? BIT(VFE_HDR_BE_WM) | BIT(VFE_HDR_BHIST_WM) : 0) |
-			       (vfe170_tlbg ? BIT(VFE_TL_BG_WM) : 0) |
-			       (vfe_stats_has_bf(stock) ? BIT(VFE_BF_WM) : 0) |
-			       (vfe_stats_has_rs(stock) ? BIT(VFE_RS_WM) : 0),
-			       vfe->base + VFE_BUS_COMP_MASK(VFE_STATS_COMP_GRP));
-		wmb();
-		writel_relaxed(3, vfe->base + VFE_BUS_WM_CFG(VFE_STATS_WM));
-		if (vfe_stats_has_bg())
-			writel_relaxed(3, vfe->base + VFE_BUS_WM_CFG(VFE_BG_WM));
-		if (vfe170_3a) {
-			writel_relaxed(3, vfe->base + VFE_BUS_WM_CFG(VFE_HDR_BE_WM));
-			writel_relaxed(3, vfe->base + VFE_BUS_WM_CFG(VFE_HDR_BHIST_WM));
+				   &line->stats.pending, stats_frame, stats_size);
+		vfe_for_each_half(hw, vfe)
+			vfe_bhist_start(hw, stock);
+	}
+
+	vfe_for_each_half(hw, vfe) {
+		/* Startup BF windows and filters replace the static profile. */
+		if (vfe170_bf && params->mask & VFE_PARAMS_BF) {
+			vfe_bf_lut(hw, params->bf_roi, w, 0);
+			vfe_bf_registers(hw, params, 0);
 		}
-		if (vfe170_tlbg)
-			writel_relaxed(3, vfe->base + VFE_BUS_WM_CFG(VFE_TL_BG_WM));
-		if (vfe_stats_has_bf(stock))
-			writel_relaxed(3, vfe->base + VFE_BUS_WM_CFG(VFE_BF_WM));
-		if (vfe_stats_has_rs(stock))
-			writel_relaxed(3, vfe->base + VFE_BUS_WM_CFG(VFE_RS_WM));
-		writel_relaxed(BIT(4) | (vfe_stats_has_bg() ? BIT(3) : 0) |
-			       (vfe170_3a ? BIT(0) | BIT(1) : 0) |
-			       (vfe170_tlbg ? BIT(8) : 0) |
-			       (vfe_stats_has_bf(stock) ? BIT(2) : 0) |
-			       (vfe_stats_has_rs(stock) ? BIT(5) : 0),
-			       vfe->base + VFE_MODULE_STATS_EN);
-	}
 
-	/* Startup BF windows and filters replace the static profile. */
-	if (vfe170_bf && params->mask & VFE_PARAMS_BF) {
-		vfe_bf_lut(vfe, params->bf_roi, 0);
-		vfe_bf_registers(vfe, params, 0);
+		/* The replay follows every driver default, including statistics. */
+		if (params->mask & VFE_PARAMS_IQ) {
+			vfe_pix_iq_upload(hw, &params->iq);
+			vfe_pix_iq_registers(hw, &params->iq);
+		}
+		if (vfe170_iq_readback)
+			vfe_pix_iq_readback(hw, &params->iq);
 	}
-
-	/* The replay follows every driver default, including statistics. */
-	if (params->mask & VFE_PARAMS_IQ) {
-		vfe_pix_iq_upload(vfe, &params->iq);
-		vfe_pix_iq_registers(vfe, &params->iq);
-	}
-	if (vfe170_iq_readback)
-		vfe_pix_iq_readback(vfe, &params->iq);
 
 	/* Arm only once both address slots of all planes are valid; one
 	 * composite done covers NV12 and the DS pyramid of a frame.
 	 */
-	writel_relaxed(BIT(VFE_PIX_WM_Y) | BIT(VFE_PIX_WM_C) |
-		       (use_ds ? BIT(VFE_PIX_WM_DS(0)) | BIT(VFE_PIX_WM_DS(1)) : 0),
-		       vfe->base + VFE_BUS_COMP_MASK(VFE_PIX_COMP_GRP));
-	wmb();
-	writel_relaxed(WM_CFG_LINE_MODE_EN, vfe->base + VFE_BUS_WM_CFG(VFE_PIX_WM_Y));
-	writel_relaxed(WM_CFG_LINE_MODE_EN, vfe->base + VFE_BUS_WM_CFG(VFE_PIX_WM_C));
-	if (use_ds) {
-		writel_relaxed(WM_CFG_LINE_MODE_EN, vfe->base + VFE_BUS_WM_CFG(VFE_PIX_WM_DS(0)));
-		writel_relaxed(WM_CFG_LINE_MODE_EN, vfe->base + VFE_BUS_WM_CFG(VFE_PIX_WM_DS(1)));
+	vfe_for_each_half(hw, vfe) {
+		vfe_pix_group(hw, VFE_PIX_COMP_GRP, BIT(VFE_PIX_WM_Y) | BIT(VFE_PIX_WM_C) |
+			      (use_ds ? BIT(VFE_PIX_WM_DS(0)) | BIT(VFE_PIX_WM_DS(1)) : 0));
+		wmb();
+		writel_relaxed(WM_CFG_LINE_MODE_EN, hw->base + VFE_BUS_WM_CFG(VFE_PIX_WM_Y));
+		writel_relaxed(WM_CFG_LINE_MODE_EN, hw->base + VFE_BUS_WM_CFG(VFE_PIX_WM_C));
+		if (use_ds) {
+			writel_relaxed(WM_CFG_LINE_MODE_EN,
+				       hw->base + VFE_BUS_WM_CFG(VFE_PIX_WM_DS(0)));
+			writel_relaxed(WM_CFG_LINE_MODE_EN,
+				       hw->base + VFE_BUS_WM_CFG(VFE_PIX_WM_DS(1)));
+		}
 	}
 
-	vfe_reg_update(vfe, line->id);
+	vfe_for_each_half(hw, vfe)
+		vfe_reg_update(hw, line->id);
 	vfe_pix_start_companions(vfe);
 
 	spin_unlock_irqrestore(&vfe->output_lock, flags);
@@ -2286,22 +2566,27 @@ void vfe170_params_fault(struct vfe_line *line, u64 generation)
 void vfe170_params_upload(struct vfe_line *line, const struct vfe_pix_params *config,
 			 u8 bank)
 {
+	struct vfe_device *vfe = to_vfe(line), *hw;
+
 	KUNIT_STATIC_STUB_REDIRECT(vfe170_params_upload, line, config, bank);
-	if (config->mask & BIT(CAMSS_IFE_PARAMS_GAMMA_64))
-		vfe_pix_rgb_lut(to_vfe(line), config->gamma, bank & 1);
-	if (config->mask & VFE_PARAMS_LINEARIZATION)
-		vfe_pix_linear_lut(to_vfe(line), config, (bank >> 1) & 1);
-	if (config->mask & VFE_PARAMS_LSC)
-		vfe_pix_lsc_lut(to_vfe(line), config, (bank >> 2) & 1);
-	if (config->mask & VFE_PARAMS_ABF)
-		vfe_pix_abf_lut(to_vfe(line), config, (bank >> VFE_BANK_ABF) & 1);
-	if (config->mask & VFE_PARAMS_GTM)
-		vfe_pix_gtm_lut(to_vfe(line), config, (bank >> VFE_BANK_GTM) & 1);
-	if (vfe170_bf && config->mask & VFE_PARAMS_BF)
-		vfe_bf_lut(to_vfe(line), config->bf_roi, (bank >> VFE_BANK_BF) & 1);
-	/* Its named banks were checked against ownership by the caller. */
-	if (config->mask & VFE_PARAMS_IQ)
-		vfe_pix_iq_upload(to_vfe(line), &config->iq);
+	vfe_for_each_half(hw, vfe) {
+		if (config->mask & BIT(CAMSS_IFE_PARAMS_GAMMA_64))
+			vfe_pix_rgb_lut(hw, config->gamma, bank & 1);
+		if (config->mask & VFE_PARAMS_LINEARIZATION)
+			vfe_pix_linear_lut(hw, config, (bank >> 1) & 1);
+		if (config->mask & VFE_PARAMS_LSC)
+			vfe_pix_lsc_lut(hw, config, (bank >> 2) & 1);
+		if (config->mask & VFE_PARAMS_ABF)
+			vfe_pix_abf_lut(hw, config, (bank >> VFE_BANK_ABF) & 1);
+		if (config->mask & VFE_PARAMS_GTM)
+			vfe_pix_gtm_lut(hw, config, (bank >> VFE_BANK_GTM) & 1);
+		if (vfe170_bf && config->mask & VFE_PARAMS_BF)
+			vfe_bf_lut(hw, config->bf_roi, line->fmt[MSM_VFE_PAD_SINK].width,
+				   (bank >> VFE_BANK_BF) & 1);
+		/* Its named banks were checked against ownership by the caller. */
+		if (config->mask & VFE_PARAMS_IQ)
+			vfe_pix_iq_upload(hw, &config->iq);
+	}
 }
 
 /* Standard frame start event on the PIX subdev, a KUnit static stub point */
@@ -2346,30 +2631,13 @@ static u32 vfe_pix_all_rings(const struct vfe_pix_staging *st)
 		BIT(VFE_PIX_RING_STATS) : 0);
 }
 
-/* output_lock held: both image and statistics for the old frame retired, or
- * the SOF of the late window was just processed.
- */
-int vfe170_params_commit(struct vfe_line *line, const struct vfe_pix_params *config,
-			u8 bank)
+/* The registers of one IFE for the next frame, for the PIX line @line */
+static void vfe_pix_params_registers(struct vfe_device *vfe, const struct vfe_line *line,
+				     const struct vfe_pix_params *config, u8 bank)
 {
-	struct vfe_device *vfe = to_vfe(line);
-	struct vfe_pix_staging *st = &line->output.pix;
-	u32 before, after, color, lens;
-	bool early;
-	int late = 0;
+	u32 color, lens;
 	unsigned int i;
 
-	KUNIT_STATIC_STUB_REDIRECT(vfe170_params_commit, line, config, bank);
-	/* Between frames, or (late window) just after a SOF, nothing retired. */
-	early = st->tok.valid && st->tok.sequence + 1 == st->sof_sequence &&
-		st->pending_rings == vfe_pix_all_rings(st);
-	if (!st->sof_sequence || (!early && (st->pending_rings || st->tok.valid)))
-		return -EIO;
-	before = vfe_pix_diag_frame_count(vfe);
-	if (!early && (u8)before == vfe_pix_expected_frame_count(st->sof_sequence))
-		late = 1;	/* the next frame already began, see below */
-	else if ((u8)before != vfe_pix_expected_frame_count(st->sof_sequence - 1))
-		return -EIO;
 	if (config->mask & VFE_PARAMS_GTM) {
 		writel_relaxed((bank >> VFE_BANK_GTM) & 1, vfe->base + VFE_GTM_CFG);
 		color = readl_relaxed(vfe->base + VFE_MODULE_COLOR_EN);
@@ -2401,7 +2669,7 @@ int vfe170_params_commit(struct vfe_line *line, const struct vfe_pix_params *con
 			       line->fmt[MSM_VFE_PAD_SINK].height,
 			       line->fmt[MSM_VFE_PAD_SRC].width,
 			       line->fmt[MSM_VFE_PAD_SRC].height,
-			       config->crop, st->ds_offset[0]);
+			       config->crop, line->output.pix.ds_offset[0]);
 	if (config->mask & VFE_PARAMS_ABF) {
 		vfe_pix_abf_registers(vfe, config, (bank >> VFE_BANK_ABF) & 1);
 		lens = readl_relaxed(vfe->base + VFE_MODULE_LENS_EN);
@@ -2448,7 +2716,36 @@ int vfe170_params_commit(struct vfe_line *line, const struct vfe_pix_params *con
 		writel_relaxed(bank & 1 ? 7 : 0, vfe->base + VFE_RGB_LUT_CFG);
 	if (config->mask & VFE_PARAMS_IQ)
 		vfe_pix_iq_registers(vfe, &config->iq);
-	vfe_reg_update(vfe, line->id);
+}
+
+/* output_lock held: both image and statistics for the old frame retired, or
+ * the SOF of the late window was just processed.
+ */
+int vfe170_params_commit(struct vfe_line *line, const struct vfe_pix_params *config,
+			u8 bank)
+{
+	struct vfe_device *vfe = to_vfe(line), *hw;
+	struct vfe_pix_staging *st = &line->output.pix;
+	u32 before, after;
+	bool early;
+	int late = 0;
+
+	KUNIT_STATIC_STUB_REDIRECT(vfe170_params_commit, line, config, bank);
+	/* Between frames, or (late window) just after a SOF, nothing retired. */
+	early = st->tok.valid && st->tok.sequence + 1 == st->sof_sequence &&
+		st->pending_rings == vfe_pix_all_rings(st);
+	if (!st->sof_sequence || (!early && (st->pending_rings || st->tok.valid)))
+		return -EIO;
+	before = vfe_pix_diag_frame_count(vfe);
+	if (!early && (u8)before == vfe_pix_expected_frame_count(st->sof_sequence))
+		late = 1;	/* the next frame already began, see below */
+	else if ((u8)before != vfe_pix_expected_frame_count(st->sof_sequence - 1))
+		return -EIO;
+	vfe_for_each_half(hw, vfe)
+		vfe_pix_params_registers(hw, line, config, bank);
+	/* The right half waits for the left one's, see vfe_pix_config(). */
+	vfe_for_each_half(hw, vfe)
+		vfe_reg_update(hw, line->id);
 	after = vfe_pix_diag_frame_count(vfe);
 	if (after == before)
 		return late;
@@ -2461,6 +2758,8 @@ int vfe170_params_commit(struct vfe_line *line, const struct vfe_pix_params *con
 	 */
 	return !late && (u8)after == vfe_pix_expected_frame_count(st->sof_sequence) ? 1 : -EIO;
 }
+
+#define VFE_PIX_MAX_DRIFT	10
 
 /*
  * vfe_pix_frame_start - A SOF: number the frame starting in hw[0]
@@ -2575,6 +2874,17 @@ static void vfe_pix_frame_irq(struct vfe_device *vfe, bool sof, bool done,
 	diag_frm_cnt = vfe_pix_diag_frame_count(vfe);
 	generation = st->generation;
 
+	/*
+	 * The bus reports a frame once both IFEs have written it. They may be
+	 * read a frame apart; stock gives up after more than 10 in a row.
+	 */
+	if (done && vfe->twin) {
+		if ((u8)vfe_pix_diag_frame_count(vfe->twin) == (u8)diag_frm_cnt)
+			st->drift = 0;
+		else if (++st->drift > VFE_PIX_MAX_DRIFT)
+			fault |= vfe_pix_fault_locked(output);
+	}
+
 	/* The frame after the token has already started counting. */
 	next = st->tok.valid &&
 	       (u8)diag_frm_cnt == vfe_pix_expected_frame_count(st->sof_sequence);
@@ -2684,10 +2994,12 @@ static void vfe_pix_frame_irq(struct vfe_device *vfe, bool sof, bool done,
  * association: stop all write masters and fail the queues. Suppress further
  * data/error interrupts, retaining RESET_ACK and all DMA mappings until the
  * normal stop confirms reset. An unconfirmed reset retains the allocations.
+ * An error in one half of a picture, reported by @from, takes both halves down.
  */
-static void vfe_pix_error(struct vfe_device *vfe, u32 status0, u32 status1,
-			  u32 bus_status0)
+static void vfe_pix_error(struct vfe_device *vfe, const struct vfe_device *from,
+			  u32 status0, u32 status1, u32 bus_status0)
 {
+	struct vfe_device *hw;
 	struct vfe_line *line = &vfe->line[VFE_LINE_PIX];
 	struct vfe_output *output = &line->output;
 	struct vfe_pix_staging *st = &output->pix;
@@ -2708,14 +3020,16 @@ static void vfe_pix_error(struct vfe_device *vfe, u32 status0, u32 status1,
 			 * unexpected one, and suppress a level-triggered error storm.
 			 * Keep every mapping until the normal confirmed-reset teardown.
 			 */
-			for (i = 0; i < VFE170_NUM_BUS_CLIENTS; i++)
-				writel_relaxed(0, vfe->base + VFE_BUS_WM_CFG(i));
-			writel_relaxed(MASK_0_RESET_ACK, vfe->base + VFE_IRQ_MASK_0);
-			writel_relaxed(0, vfe->base + VFE_IRQ_MASK_1);
-			for (i = 0; i < VFE_BUS_IRQ_BANKS; i++)
-				writel_relaxed(0, vfe->base + VFE_BUS_IRQ_MASK(i));
-			wmb();
-			readl(vfe->base + VFE_IRQ_MASK_1);
+			vfe_for_each_half(hw, vfe) {
+				for (i = 0; i < VFE170_NUM_BUS_CLIENTS; i++)
+					writel_relaxed(0, hw->base + VFE_BUS_WM_CFG(i));
+				writel_relaxed(MASK_0_RESET_ACK, hw->base + VFE_IRQ_MASK_0);
+				writel_relaxed(0, hw->base + VFE_IRQ_MASK_1);
+				for (i = 0; i < VFE_BUS_IRQ_BANKS; i++)
+					writel_relaxed(0, hw->base + VFE_BUS_IRQ_MASK(i));
+				wmb();
+				readl(hw->base + VFE_IRQ_MASK_1);
+			}
 		}
 	}
 	spin_unlock_irqrestore(&vfe->output_lock, flags);
@@ -2725,7 +3039,7 @@ static void vfe_pix_error(struct vfe_device *vfe, u32 status0, u32 status1,
 
 	dev_err_ratelimited(vfe->camss->dev,
 			    "VFE%u PIX: %s status0 0x%08x status1 0x%08x bus0 0x%08x\n",
-			    vfe->id, fault ? "fault, capture stopped:" : "error",
+			    from->id, fault ? "fault, capture stopped:" : "error",
 			    status0, status1, bus_status0);
 }
 
@@ -2806,12 +3120,14 @@ static irqreturn_t vfe_isr(int irq, void *dev)
 {
 	struct vfe_device *vfe = dev;
 	bool pix = vfe_line_is_pix(&vfe->line[VFE_LINE_PIX]);
-	bool pix_owner = pix && READ_ONCE(vfe->pix_active);
+	struct vfe_line *borrower = READ_ONCE(vfe->borrower);
+	bool pix_owner = pix && (borrower || READ_ONCE(vfe->pix_active));
 	u32 sticky_error1 = pix_owner ? VFE170_PIX_TOP_ERROR1 :
 				       STATUS_1_IMAGE_MASTER_BUS_OVERFLOW;
 	struct vfe_pix_ring *img = &vfe->line[VFE_LINE_PIX].output.pix.ring[VFE_PIX_RING_IMAGE];
 	u64 ts = ktime_get_ns();
 	u32 status0, status1, vfe_bus_status[VFE_BUS_IRQ_BANKS];
+	u32 dual;
 	int i, wm, rdi_num;
 
 	status0 = readl_relaxed(vfe->base + VFE_IRQ_STATUS_0);
@@ -2878,6 +3194,13 @@ static irqreturn_t vfe_isr(int irq, void *dev)
 				       ~(status1 & sticky_error1),
 				       vfe->base + VFE_IRQ_MASK_1);
 
+		/* Two IFEs share dual groups, which report in bank 2. */
+		dual = vfe->half.side != VFE_WHOLE ? vfe_bus_status[2] : 0;
+		if (dual & STATUS2_DUAL_COMP_ERROR)
+			vfe_bus_status[0] |= STATUS0_COMP_ERROR;
+		if (dual & STATUS2_DUAL_COMP_OVERWRITE)
+			vfe_bus_status[0] |= STATUS0_COMP_OVERWRITE;
+
 		if ((status0 & VFE170_PIX_TOP_ERROR0) ||
 		    (status1 & (VFE170_PIX_TOP_ERROR1 | STATUS_1_CAMIF_ERROR |
 				sticky_error1)) ||
@@ -2885,12 +3208,19 @@ static irqreturn_t vfe_isr(int irq, void *dev)
 					  STATUS0_COMP_OVERWRITE |
 					  STATUS0_OVERFLOW |
 					  STATUS0_VIOLATION)))
-			vfe_pix_error(vfe, status0, status1, vfe_bus_status[0]);
+			vfe_pix_error(borrower ? to_vfe(borrower) : vfe, vfe,
+				      status0, status1, vfe_bus_status[0]);
+
+		/* The frames of both are reported by the borrower's interrupt. */
+		if (borrower)
+			return IRQ_HANDLED;
 
 		if (!READ_ONCE(vfe->line[VFE_LINE_PIX].output.pix.faulted))
 			vfe_pix_frame_irq(vfe, status0 & STATUS_0_CAMIF_SOF,
-				  vfe_bus_status[0] & STATUS0_COMP_BUF_DONE(VFE_PIX_COMP_GRP),
-				  vfe_bus_status[0] & STATUS0_COMP_BUF_DONE(VFE_STATS_COMP_GRP),
+				  (vfe_bus_status[0] & STATUS0_COMP_BUF_DONE(VFE_PIX_COMP_GRP)) ||
+				  (dual & STATUS2_DUAL_COMP_BUF_DONE(VFE_PIX_COMP_GRP)),
+				  (vfe_bus_status[0] & STATUS0_COMP_BUF_DONE(VFE_STATS_COMP_GRP)) ||
+				  (dual & STATUS2_DUAL_COMP_BUF_DONE(VFE_STATS_COMP_GRP)),
 				  status0 & STATUS_0_PIX_REG_UPDATE, ts);
 	} else {
 		for (i = 0; i < MSM_VFE_COMPOSITE_IRQ_NUM; i++)
@@ -2977,7 +3307,14 @@ static int vfe_enable(struct vfe_line *line)
 	mutex_unlock(&vfe->stream_lock);
 
 	if (vfe_line_is_pix(line)) {
-		ret = vfe_pix_enable(line);
+		ret = vfe_twin_get(line);
+		if (!ret) {
+			if (vfe->twin)
+				vfe_enable_irq_borrowed(vfe->twin);
+			ret = vfe_pix_enable(line);
+			if (ret)
+				vfe_twin_put(vfe);
+		}
 		if (ret < 0) {
 			mutex_lock(&vfe->stream_lock);
 			vfe->pix_active = false;
@@ -3190,14 +3527,17 @@ static int vfe_pix_disable(struct vfe_line *line)
 	struct vfe_device *vfe = to_vfe(line);
 	struct vfe_output *output = &line->output;
 	struct vfe_pix_staging *st = &output->pix;
+	struct vfe_device *hw;
 	unsigned long flags;
 	unsigned int i;
-	int ret;
+	int ret = 0, err;
 
 	spin_lock_irqsave(&vfe->output_lock, flags);
 	output->state = VFE_OUTPUT_STOPPING;
-	writel_relaxed(0, vfe->base + VFE_BUS_COMP_MASK(VFE_PIX_COMP_GRP));
-	writel_relaxed(0, vfe->base + VFE_CAMIF_CFG);
+	vfe_for_each_half(hw, vfe) {
+		vfe_pix_group_stop(hw, VFE_PIX_COMP_GRP);
+		writel_relaxed(0, hw->base + VFE_CAMIF_CFG);
+	}
 	for (i = 0; i < VFE_PIX_RINGS; i++)
 		if (st->ring[i].ops)
 			st->ring[i].ops->stop(vfe, &st->ring[i]);
@@ -3212,7 +3552,11 @@ static int vfe_pix_disable(struct vfe_line *line)
 		if (st->ring[i].ops)
 			cancel_work_sync(&st->ring[i].copy_work);
 
-	ret = vfe_reset(vfe);
+	/* both, also if one fails: neither may write on */
+	vfe_for_each_half(hw, vfe) {
+		err = vfe_reset(hw);
+		ret = ret ?: err;
+	}
 
 	spin_lock_irqsave(&vfe->output_lock, flags);
 	output->state = VFE_OUTPUT_IDLE;
@@ -3220,11 +3564,12 @@ static int vfe_pix_disable(struct vfe_line *line)
 		st->ring[i].nready = st->ring[i].nheld = 0;
 	spin_unlock_irqrestore(&vfe->output_lock, flags);
 
-	/* one reset for the whole bus: no ring is freed unless it is confirmed */
+	/* the reset takes the whole bus: no ring is freed unless it is confirmed */
 	for (i = 0; i < VFE_PIX_RINGS; i++)
 		if (st->ring[i].ops)
 			vfe_pix_release_frames(vfe, &st->ring[i], ret);
 	vfe_put_output(line);
+	vfe_twin_put(vfe);
 
 	if (cpu_latency_qos_request_active(&vfe->pix_qos))
 		cpu_latency_qos_remove_request(&vfe->pix_qos);
@@ -3295,4 +3640,5 @@ const struct vfe_hw_ops vfe_ops_170 = {
 
 #if IS_ENABLED(CONFIG_VIDEO_QCOM_CAMSS_IFE_KUNIT_TEST)
 #include "camss-vfe-pix-direct-test.c"
+#include "camss-vfe-dual-test.c"
 #endif

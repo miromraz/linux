@@ -13,6 +13,8 @@
 #include <linux/kernel.h>
 #include <linux/of.h>
 
+#include <kunit/static_stub.h>
+
 #include "camss-csid.h"
 #include "camss-csid-gen2.h"
 #include "camss.h"
@@ -50,10 +52,14 @@
 #define CSID_IPP_FRM_DROP_PERIOD		0x210
 #define CSID_IPP_IRQ_SUBSAMPLE_PATTERN		0x214
 #define CSID_IPP_IRQ_SUBSAMPLE_PERIOD		0x218
+#define CSID_IPP_HCROP				0x21c
+#define CSID_IPP_VCROP				0x220
+#define		IPP_CROP_LAST				16
 #define CSID_IPP_PIX_DROP_PATTERN		0x224
 #define CSID_IPP_PIX_DROP_PERIOD		0x228
 #define CSID_IPP_LINE_DROP_PATTERN		0x22c
 #define CSID_IPP_LINE_DROP_PERIOD		0x230
+#define CSID_IPP_STATUS				0x254
 
 /* Source port feeding the VFE PIX line; it is not an RDI on the full CSID */
 #define CSID_IPP_PORT				3
@@ -123,6 +129,9 @@
 #define			HALT_CMD_RESUME_AT_FRAME_BOUNDARY	1
 #define			HALT_CMD_HALT_IMMEDIATELY		2
 #define		RDI_CTRL_HALT_MODE		2
+#define			HALT_MODE_MASTER			2
+#define			HALT_MODE_SLAVE				3
+#define		RDI_CTRL_HALT_MASTER_SEL	4
 
 #define CSID_RDI_FRM_DROP_PATTERN(rdi)			((csid_is_lite(csid) ? 0x20C : 0x30C)\
 							+ 0x100 * (rdi))
@@ -203,7 +212,7 @@
 static void __csid_configure_rx(struct csid_device *csid,
 				struct csid_phy_config *phy, int vc)
 {
-	u8 lane_cnt = csid->phy.lane_cnt;
+	u8 lane_cnt = phy->lane_cnt;
 	int val;
 
 	if (!lane_cnt)
@@ -212,7 +221,7 @@ static void __csid_configure_rx(struct csid_device *csid,
 	val = (lane_cnt - 1) << CSI2_RX_CFG0_NUM_ACTIVE_LANES;
 	val |= phy->lane_assign << CSI2_RX_CFG0_DL0_INPUT_SEL;
 	val |= phy->csiphy_id << CSI2_RX_CFG0_PHY_NUM_SEL;
-	val |= csid->phy.phy_sel << CSI2_RX_CFG0_PHY_TYPE_SEL;
+	val |= phy->phy_sel << CSI2_RX_CFG0_PHY_TYPE_SEL;
 	writel_relaxed(val, csid->base + CSID_CSI2_RX_CFG0);
 
 	val = 1 << CSI2_RX_CFG1_PACKET_ECC_CORRECTION_EN;
@@ -361,12 +370,16 @@ static void __csid_configure_rdi_stream(struct csid_device *csid, u8 enable, u8 
 /*
  * The IPP decodes the CSI-2 payload into pixels for the VFE PIX pipeline,
  * unlike the RDIs, which forward payload bytes. Sequence after the stock
- * Titan 170 driver (cam_ife_csid_init_config_pxl_path()): no crop, no drop.
+ * Titan 170 driver (cam_ife_csid_init_config_pxl_path()): no drop, and a crop
+ * only if @csid makes half of the picture. @src is the CSID the sensor is
+ * linked to.
  */
-static void __csid_configure_ipp_stream(struct csid_device *csid, u8 enable, u8 vc)
+static void __csid_configure_ipp_stream(struct csid_device *csid,
+					struct csid_device *src, u8 enable, u8 vc)
 {
 	struct v4l2_mbus_framefmt *input_format =
-		&csid->fmt[MSM_CSID_PAD_FIRST_SRC + CSID_IPP_PORT];
+		&src->fmt[MSM_CSID_PAD_FIRST_SRC + CSID_IPP_PORT];
+	const struct vfe_half *half = &csid->half;
 	const struct csid_format_info *format = csid_get_fmt_entry(csid->res->formats->formats,
 								   csid->res->formats->nformats,
 								   input_format->code);
@@ -382,10 +395,20 @@ static void __csid_configure_ipp_stream(struct csid_device *csid, u8 enable, u8 
 	val |= format->data_type << RDI_CFG0_DATA_TYPE;
 	val |= vc << RDI_CFG0_VIRTUAL_CHANNEL;
 	val |= (CSID_IPP_PORT & 0x03) << RDI_CFG0_DT_ID;
+	if (half->side != VFE_WHOLE)
+		val |= 1 << RDI_CFG0_CROP_H_EN | 1 << RDI_CFG0_CROP_V_EN;
 	writel_relaxed(val, csid->base + CSID_IPP_CFG0);
 
 	/* CSID_TIMESTAMP_STB_POST_IRQ */
 	writel_relaxed(2 << RDI_CFG1_TIMESTAMP_STB_SEL, csid->base + CSID_IPP_CFG1);
+
+	if (half->side != VFE_WHOLE) {
+		writel_relaxed(vfe_half_last(half, input_format->width) << IPP_CROP_LAST |
+			       vfe_half_first(half), csid->base + CSID_IPP_HCROP);
+		writel_relaxed((input_format->height - 1) << IPP_CROP_LAST,
+			       csid->base + CSID_IPP_VCROP);
+		val |= 1 << RDI_CFG0_EARLY_EOF_EN;
+	}
 
 	writel_relaxed(1, csid->base + CSID_IPP_FRM_DROP_PERIOD);
 	writel_relaxed(0, csid->base + CSID_IPP_FRM_DROP_PATTERN);
@@ -402,13 +425,39 @@ static void __csid_configure_ipp_stream(struct csid_device *csid, u8 enable, u8 
 
 static void __csid_ctrl_ipp(struct csid_device *csid, int enable)
 {
+	struct csid_device *twin = csid->twin;
 	u32 val;
+
+	KUNIT_STATIC_STUB_REDIRECT(__csid_ctrl_ipp, csid, enable);
 
 	if (enable)
 		val = HALT_CMD_RESUME_AT_FRAME_BOUNDARY << RDI_CTRL_HALT_CMD;
 	else
 		val = HALT_CMD_HALT_AT_FRAME_BOUNDARY << RDI_CTRL_HALT_CMD;
+	if (twin)
+		val |= HALT_MODE_MASTER << RDI_CTRL_HALT_MODE;
 	writel_relaxed(val, csid->base + CSID_IPP_CTRL);
+
+	/* The twin has halted with this one before it loses its clocks. */
+	if (twin && !enable &&
+	    readl_poll_timeout(twin->base + CSID_IPP_STATUS, val,
+			       val & RDI_STATUS_HALTED,
+			       RDI_HALT_POLL_US, RDI_HALT_TIMEOUT_US))
+		dev_warn(csid->camss->dev, "CSID%u IPP did not halt\n", twin->id);
+}
+
+/*
+ * The right half of @csid's picture. It starts and halts when @csid does, so
+ * it is set up first, as in the stock driver, and never gets a command.
+ */
+static void __csid_configure_ipp_twin(struct csid_device *twin,
+				      struct csid_device *csid)
+{
+	__csid_configure_ipp_stream(twin, csid, 1, 0);
+	__csid_configure_rx(twin, &csid->phy, 0);
+	writel_relaxed(HALT_MODE_SLAVE << RDI_CTRL_HALT_MODE |
+		       csid->id << RDI_CTRL_HALT_MASTER_SEL,
+		       twin->base + CSID_IPP_CTRL);
 }
 
 /*
@@ -475,7 +524,9 @@ static void csid_configure_stream(struct csid_device *csid, u8 enable)
 				__csid_configure_testgen(csid, enable, i, 0);
 
 			if (csid_port_is_ipp(csid, i)) {
-				__csid_configure_ipp_stream(csid, enable, 0);
+				if (csid->twin && enable)
+					__csid_configure_ipp_twin(csid->twin, csid);
+				__csid_configure_ipp_stream(csid, csid, enable, 0);
 				__csid_configure_rx(csid, &csid->phy, 0);
 				__csid_ctrl_ipp(csid, enable);
 				continue;
