@@ -140,6 +140,7 @@ struct camss {
 	int genpd_num;
 	struct device *genpd;
 	struct device_link *genpd_link;
+	struct notifier_block genpd_nb;
 	struct icc_path *icc_path[ICC_SC7180_COUNT];
 	const struct camss_resources *res;
 	bool legacy_phy;
