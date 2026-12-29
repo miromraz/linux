@@ -676,6 +676,10 @@
 	status = "okay";
 };
 
+&npu_dspcc { status = "okay"; };
+&npucc { status = "okay"; };
+&remoteproc_npu { status = "okay"; };
+
 &remoteproc_mpss {
 	firmware-name = "qcom/sm7125/a52q/modem.mbn";
 
