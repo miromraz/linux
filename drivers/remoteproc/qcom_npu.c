@@ -7,6 +7,7 @@
 
 #include <linux/clk.h>
 #include <linux/completion.h>
+#include <linux/delay.h>
 #include <linux/firmware/qcom/qcom_pas.h>
 #include <linux/interconnect.h>
 #include <linux/interrupt.h>
@@ -117,7 +118,25 @@ struct npu {
 	bool irqs_on;
 };
 
-static void npu_hfi_init(struct npu *npu)
+/*
+ * Trial only. Name each step before it runs and leave time to store the
+ * line. A start with stop_after=N refuses step N+1 and unwinds.
+ */
+static uint stop_after;
+module_param(stop_after, uint, 0600);
+
+static int npu_step(struct npu *npu, unsigned int step, const char *what)
+{
+	if (stop_after && step > stop_after) {
+		dev_info(npu->dev, "step %u not run\n", step);
+		return -ECANCELED;
+	}
+	dev_info(npu->dev, "step %u %s\n", step, what);
+	msleep(300);
+	return 0;
+}
+
+static int npu_hfi_init(struct npu *npu)
 {
 	struct hfi_table table = {
 		.version = 0x87654321,
@@ -128,7 +147,7 @@ static void npu_hfi_init(struct npu *npu)
 		.active = NUM_QUEUES,
 	};
 	u32 offset = sizeof(table);
-	int i;
+	int i, ret;
 
 	for (i = 0; i < NUM_QUEUES; i++) {
 		struct hfi_queue *q = &table.queue[i];
@@ -143,16 +162,26 @@ static void npu_hfi_init(struct npu *npu)
 		offset += q->size;
 	}
 
+	ret = npu_step(npu, 6, "auto ACK in the clock controller");
+	if (ret)
+		return ret;
 	regmap_write(npu->cc, CC_RSC_CTRL, 3);
+	ret = npu_step(npu, 7, "core registers");
+	if (ret)
+		return ret;
 	writel(0, npu->core + FW_STATUS);
 	writel(0, npu->core + HOST_ADDR);
 	writel(0, npu->core + FW_EVENT);
 	writel(HOST_CLK_GATE, npu->core + HOST_STATUS);
 	readl(npu->core + HOST_STATUS);
+	ret = npu_step(npu, 8, "HFI table in TCM");
+	if (ret)
+		return ret;
 	__iowrite32_copy(npu->hfi, &table, sizeof(table) / sizeof(u32));
 	writel(npu->hfi_addr, npu->core + HOST_ADDR);
 	writel(HOST_CLK_GATE | HOST_ADDR_READY, npu->core + HOST_STATUS);
 	readl(npu->core + HOST_STATUS);
+	return 0;
 }
 
 static int npu_ring(struct npu *npu)
@@ -353,20 +382,29 @@ static int npu_prepare(struct rproc *rproc)
 	if (npu->running)
 		return -EBUSY;
 
+	ret = npu_step(npu, 1, "bandwidth and CX TURBO, the level stock boots at");
+	if (ret)
+		return ret;
 	ret = npu_vote(npu, true);
 	if (ret)
 		goto unvote;
 
-	ret = dev_pm_genpd_set_performance_state(npu->cx, RPMH_REGULATOR_LEVEL_LOW_SVS);
+	ret = dev_pm_genpd_set_performance_state(npu->cx, RPMH_REGULATOR_LEVEL_TURBO);
 	if (ret)
 		goto unvote;
 	ret = pm_runtime_resume_and_get(npu->cx);
 	if (ret < 0)
 		goto drop_level;
+	ret = npu_step(npu, 2, "core power domain");
+	if (ret)
+		goto put_cx;
 	ret = pm_runtime_resume_and_get(npu->gdsc);
 	if (ret < 0)
 		goto put_cx;
 
+	ret = npu_step(npu, 3, "CAL clock at XO, CRC bypass");
+	if (ret)
+		goto put_core;
 	/* Program CRC bypass for 16 XO cycles before selecting PLL0. */
 	ret = clk_set_rate(clks[CLK_CAL].clk, 19200000);
 	if (ret)
@@ -376,6 +414,9 @@ static int npu_prepare(struct rproc *rproc)
 		goto put_core;
 	clk_disable_unprepare(clks[CLK_CAL].clk);
 
+	ret = npu_step(npu, 4, "clock rates and PLLs");
+	if (ret)
+		goto put_core;
 	ret = clk_set_rate(clks[CLK_CORE].clk, npu->rates[0]);
 	if (!ret)
 		ret = clk_set_rate(clks[CLK_CAL].clk, npu->rates[1]);
@@ -384,6 +425,9 @@ static int npu_prepare(struct rproc *rproc)
 	if (ret)
 		goto put_core;
 
+	ret = npu_step(npu, 5, "all clocks on");
+	if (ret)
+		goto put_core;
 	ret = clk_bulk_prepare_enable(NUM_CLOCKS, clks);
 	if (ret)
 		goto put_core;
@@ -399,8 +443,10 @@ static int npu_prepare(struct rproc *rproc)
 	dev_info(npu->dev, "clocks on core=%lu cal=%lu dsp=%lu\n",
 		 npu->rates[0], npu->rates[1], npu->rates[2]);
 	WRITE_ONCE(npu->fault, false);
-	npu_hfi_init(npu);
-	return 0;
+	ret = npu_hfi_init(npu);
+	if (!ret)
+		return 0;
+	clk_bulk_disable_unprepare(NUM_CLOCKS, clks);
 
 put_core:
 	pm_runtime_put_sync(npu->gdsc);
@@ -422,6 +468,8 @@ static int npu_unprepare(struct rproc *rproc)
 	if (npu->running)
 		return -EBUSY;
 
+	dev_info(npu->dev, "power off next\n");
+	msleep(300);
 	clk_bulk_disable_unprepare(NUM_CLOCKS, npu->clocks);
 	ret = pm_runtime_put_sync(npu->gdsc);
 	err = pm_runtime_put_sync(npu->cx);
@@ -443,7 +491,11 @@ static int npu_unprepare(struct rproc *rproc)
 static int npu_load(struct rproc *rproc, const struct firmware *fw)
 {
 	struct npu *npu = rproc->priv;
+	int ret;
 
+	ret = npu_step(npu, 9, "PAS init_image, mem_setup, copy the segments");
+	if (ret)
+		return ret;
 	if (qcom_mdt_get_size(fw) != npu->pas->mem_size)
 		return -EINVAL;
 
@@ -474,12 +526,16 @@ static int npu_stop(struct rproc *rproc)
 	struct npu *npu = rproc->priv;
 	int ret, graceful = -EIO;
 
+	dev_info(npu->dev, "stop begins\n");
+	msleep(300);
 	if (npu->irqs_on) {
 		if (!READ_ONCE(npu->fault))
 			graceful = npu_quiesce(npu);
 		npu_irqs(npu, false);
 	}
 
+	dev_info(npu->dev, "PAS shutdown next\n");
+	msleep(300);
 	ret = qcom_pas_shutdown(NPU_PAS_ID);
 	if (ret) {
 		dev_err(npu->dev, "PAS shutdown failed %d, retaining power\n", ret);
@@ -495,12 +551,35 @@ static int npu_stop(struct rproc *rproc)
 	return 0;
 }
 
+/* Report every change of the firmware status, for 60 s at most. */
+static int npu_watch(struct npu *npu)
+{
+	u32 old = ~0, status, cpc = 0;
+	int i;
+
+	for (i = 0; i < 6000; i++) {
+		status = readl(npu->core + FW_STATUS);
+		if (status != old)
+			dev_info(npu->dev, "firmware status %#x after %d ms\n", status, i * 10);
+		if (status & FW_READY)
+			return 0;
+		old = status;
+		msleep(10);
+	}
+	regmap_read(npu->tcsr, TCSR_CPC_POWER, &cpc);
+	dev_err(npu->dev, "firmware not ready, status %#x host %#x event %#x CPC %#x\n",
+		status, readl(npu->core + HOST_STATUS), readl(npu->core + FW_EVENT), cpc);
+	return -ETIMEDOUT;
+}
+
 static int npu_start(struct rproc *rproc)
 {
 	struct npu *npu = rproc->priv;
-	u32 status;
 	int ret;
 
+	ret = npu_step(npu, 10, "PAS auth_and_reset");
+	if (ret)
+		return ret;
 	if (!try_module_get(THIS_MODULE))
 		return -ENODEV;
 
@@ -512,14 +591,24 @@ static int npu_start(struct rproc *rproc)
 	}
 
 	npu->running = true;
-	ret = readl_poll_timeout(npu->core + FW_STATUS, status, status & FW_READY,
-				 1000, 60 * USEC_PER_SEC);
+	dev_info(npu->dev, "auth_and_reset returned 0\n");
+	ret = npu_step(npu, 11, "wait for the firmware");
+	if (ret)
+		goto stop;
+	ret = npu_watch(npu);
 	if (ret)
 		goto stop;
 
 	dev_info(npu->dev, "PAS 23 firmware ready\n");
+	ret = npu_step(npu, 12, "interrupts on");
+	if (ret)
+		goto stop;
 	npu_irqs(npu, true);
-	ret = npu_power_notify(npu, true);
+	ret = npu_step(npu, 13, "power message");
+	if (!ret)
+		ret = npu_power_notify(npu, true);
+	if (!ret)
+		ret = npu_step(npu, 14, "version message");
 	if (!ret)
 		ret = npu_version(npu);
 	if (!ret)
