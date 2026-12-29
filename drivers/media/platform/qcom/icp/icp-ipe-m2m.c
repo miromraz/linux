@@ -99,9 +99,9 @@ struct icp_ipe_m2m {
 	/*
 	 * Loaded by the first job that needs them; one job at a time runs per device.
 	 * The still node has one per size and that of a merged photo, and as many for
-	 * pictures of twice the size; the others one.
+	 * pictures of twice the size. The last group holds layouts without TF.
 	 */
-	void *tmpl[2 * (ICP_STILL_NUM_MODES + 1)];
+	void *tmpl[2 * (ICP_STILL_NUM_MODES + 1) + ICP_STILL_NUM_MODES];
 	/* Serializes the video node ioctls and both vb2 queues of every context. */
 	struct mutex lock;
 };
@@ -618,8 +618,12 @@ static const void *icp_m2m_template(struct icp_m2m_ctx *ctx)
 			i = ICP_STILL_NUM_MODES;
 			name = ctx->twice ? ICP_M2M_FINAL_TWICE_FW : ICP_M2M_FINAL_FW;
 		}
-		if (ctx->twice)
+		if (ctx->twice) {
 			i += ICP_STILL_NUM_MODES + 1;
+		} else if (ctx->mode->ipe_fw_no_tf && !ctx->job_iq.tf_enable) {
+			i += 2 * (ICP_STILL_NUM_MODES + 1);
+			name = ctx->mode->ipe_fw_no_tf;
+		}
 	}
 	if (!m2m->tmpl[i]) {
 		data = icp_m2m_load(m2m->provider, name, size);
@@ -1525,6 +1529,7 @@ MODULE_FIRMWARE("qcom/sm7125/a52q-ipe-still-3264x2448.bin");
 MODULE_FIRMWARE("qcom/sm7125/a52q-ipe-still-2576x1932.bin");
 MODULE_FIRMWARE("qcom/sm7125/a52q-ipe-still-9248x6936.bin");
 MODULE_FIRMWARE("qcom/sm7125/a52q-ipe-still-6528x4896.bin");
+MODULE_FIRMWARE("qcom/sm7125/a52q-ipe-still-6528x4896-notf.bin");
 MODULE_FIRMWARE("qcom/sm7125/a52q-ipe-still-4624x3468-9248x6936.bin");
 MODULE_FIRMWARE("qcom/sm7125/a52q-ipe-still-3264x2448-6528x4896.bin");
 MODULE_FIRMWARE(ICP_M2M_FINAL_TWICE_FW);
