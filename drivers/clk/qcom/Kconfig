@@ -1296,15 +1296,6 @@ config SC_LPASS_CORECC_7280
 	  Say Y if you want to use LPASS clocks and power domains of the LPASS
 	  core clock controller.
 
-config SM_NPUCC_7125
-	tristate "SM7125 Neural Processing Unit Clock Controllers"
-	depends on ARM64 || COMPILE_TEST
-	select SC_GCC_7180
-	select QCOM_GDSC
-	help
-	  Provide the clocks, resets and power domain for the neural
-	  processor and its Hexagon DSP on Qualcomm SM7125.
-
 config SC_VIDEOCC_7180
 	tristate "SC7180 Video Clock Controller"
 	depends on ARM64 || COMPILE_TEST
@@ -1977,6 +1968,17 @@ config SM_LPASSCC_6115
 	  Support for the LPASS clock controller on SM6115 devices.
 	  Say Y if you want to toggle LPASS-adjacent resets within
 	  this clock controller to reset the LPASS subsystem.
+
+config SM_NPUCC_7125
+	tristate "SM7125 Neural Processing Unit Clock Controllers"
+	depends on ARM64 || COMPILE_TEST
+	select SC_GCC_7180
+	select QCOM_GDSC
+	help
+	  Provide the clocks, resets and power domain for the neural
+	  processor and its Hexagon DSP on Qualcomm SM7125.
+	  Both the NPU clock controller and the local DSP clock bank
+	  are needed to load firmware and run the processor.
 
 config SM_TCSRCC_8550
 	tristate "SM8550 TCSR Clock Controller"
