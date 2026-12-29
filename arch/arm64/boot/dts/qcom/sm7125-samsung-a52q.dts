@@ -50,6 +50,13 @@
 	reg = <0x0 0xf4f00000 0x0 0x202000>;
 };
 
+&{/smp2p-lpass} {
+	sleepstate {
+		qcom,entry-name = "sleepstate";
+		#qcom,smem-state-cells = <1>;
+	};
+};
+
 &tlmm {
 	qup_uart3_sleep: qup-uart3-sleep-state {
 		cts-pins {
