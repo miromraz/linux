@@ -73,6 +73,18 @@ static void pix_fast_clock(struct kunit *test, struct vfe_device *vfe,
 	/* The 1440 case must fail before attempting to program the clock. */
 	KUNIT_EXPECT_EQ(test, vfe_set_clock_rates(vfe), -EINVAL);
 
+	/* Front F7 fits one VFE, F8 needs two at the same width. */
+	line->fmt[MSM_VFE_PAD_SINK].width = 3264;
+	line->fmt[MSM_VFE_PAD_SINK].height = 1836;
+	line->fmt[MSM_VFE_PAD_SRC].width = 1280;
+	KUNIT_ASSERT_EQ(test, v4l2_ctrl_modify_range(v4l2_ctrl_find(ctrls, V4L2_CID_HBLANK),
+						    504, 504, 1, 504), 0);
+	KUNIT_EXPECT_NULL(test, vfe_pix_split(line, 568800000));
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, vfe_pix_split(line, 859200000));
+	rate = vfe_pix_line_clock(line, 859200000);
+	camss_add_clock_margin(&rate);
+	KUNIT_EXPECT_LT(test, rate, 600000000);
+
 	/* 60 fps needs 273 MHz on average, but its lines come in bursts */
 	clock.freq = steps;
 	clock.nfreqs = ARRAY_SIZE(steps);
