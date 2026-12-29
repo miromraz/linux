@@ -380,6 +380,7 @@
 };
 
 &bluetooth {
+	qcom,slimbus = <&wcn_bus>;
 	firmware-name = "sm7125/a52q/apnv11.bin";
 };
 
@@ -1332,7 +1333,7 @@
 	compatible = "qcom,slim-ngd-v2.1.0";
 	status = "okay";
 
-	slim@1 {
+	wcn_bus: slim@1 {
 		reg = <1>;
 		#address-cells = <2>;
 		#size-cells = <0>;
