@@ -933,7 +933,7 @@ static void ipe_job_video(struct kunit *test, const struct icp_ipe_video_size *s
 	for (i = 0; i < 2; i++) {
 		iq->anr_dc[i].params[0] = 1;
 		iq->tf_dc[i].params[0] = 1;
-		refs[i].iova = ICP_IPE_IMAGE_IOVA + SZ_512M + i * SZ_8M;
+		refs[i].iova = ICP_IPE_IMAGE_IOVA + SZ_512M + i * SZ_32M;
 		refs[i].size = PAGE_ALIGN(icp_ipe_video_ref_size(size));
 	}
 	for (i = 0; i < ARRAY_SIZE(image); i++) {
@@ -1035,9 +1035,15 @@ static void icp_ipe_job_video_fhd(struct kunit *test)
 	ipe_job_video(test, icp_ipe_video_size(1920, 1088));
 }
 
+static void icp_ipe_job_video_uhd(struct kunit *test)
+{
+	ipe_job_video(test, icp_ipe_video_size(3840, 2176));
+}
+
 static struct kunit_case icp_ipe_job_test_cases[] = {
 	KUNIT_CASE(icp_ipe_job_video_chain),
 	KUNIT_CASE(icp_ipe_job_video_fhd),
+	KUNIT_CASE(icp_ipe_job_video_uhd),
 	KUNIT_CASE(icp_ipe_job_still_ownership),
 	KUNIT_CASE(icp_ipe_job_still_stripes),
 	KUNIT_CASE(icp_ipe_job_mf_ownership),

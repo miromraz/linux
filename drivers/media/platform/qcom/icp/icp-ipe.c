@@ -596,20 +596,28 @@ static u32 icp_ipe_reseed(u32 seed, u32 from, u32 to, unsigned int bits)
 }
 
 /*
- * Stock viewfinder and the unwarped FHD recording layout.
+ * Stock viewfinder and the unwarped FHD and UHD recording layouts.
  */
 static const struct icp_ipe_video_size icp_ipe_video_sizes[] = {
 	{
 		.width = ICP_IPE_VIDEO_WIDTH, .height = ICP_IPE_VIDEO_HEIGHT,
 		.out_stride = ICP_IPE_VIDEO_OUT_STRIDE, .out_lines = ICP_IPE_VIDEO_OUT_HEIGHT,
-		.ref_stride = 2048, .ref_lines = { 1088, 544 }, .ref_meta_lines = { 20, 12 },
+		.ref_stride = 2048, .ref_lines = { 1088, 544 },
+		.ref_meta_stride = 1024, .ref_meta_lines = { 20, 12 },
 		.ds = { { 360, 270, 1536, 136 }, { 90, 68, 384, 36 } },
 		.stripes = ICP_IPE_VIDEO_STRIPES,
 	}, {
 		.width = 1920, .height = 1088, .out_stride = 1920, .out_lines = 1088,
-		.ref_stride = 2560, .ref_lines = { 1088, 544 }, .ref_meta_lines = { 20, 12 },
+		.ref_stride = 2560, .ref_lines = { 1088, 544 },
+		.ref_meta_stride = 1024, .ref_meta_lines = { 20, 12 },
 		.ds = { { 480, 272, 1920, 136 }, { 120, 68, 576, 36 } },
 		.stripes = 11,
+	}, {
+		.width = 3840, .height = 2176, .out_stride = 3840, .out_lines = 2176,
+		.ref_stride = 5120, .ref_lines = { 2176, 1088 },
+		.ref_meta_stride = 2048, .ref_meta_lines = { 34, 18 },
+		.ds = { { 960, 544, 3840, 272 }, { 240, 136, 960, 68 } },
+		.stripes = 20,
 	},
 };
 
@@ -837,7 +845,7 @@ int icp_ipe_stripe_build(const struct icp_ipe_config *config, const struct icp_i
 		info->bytes = ICP_IPE_STILL_STRIPE_HEADER + 4 + 41 * 632;
 		info->used_bytes = icp_ipe_video_stripe_bytes(size);
 		info->cdm_bytes = 12608 + 41 * 12064;
-		info->work_pixels = 2 * config->width * config->height;
+		info->work_pixels = get_unaligned_le32(video->tables + ICP_IPE_STILL_HEADER_WORK);
 		if (!data || capacity < info->bytes)
 			return -ENOSPC;
 		memset(data, 0, info->bytes);
@@ -1395,7 +1403,7 @@ static void icp_ipe_video_config(struct icp_ipe_config_io *dst,
 		for (i = 0; i < ICP_IPE_NUM_PLANES; i++) {
 			image->plane[i].stride = cpu_to_le32(size->ref_stride);
 			image->plane[i].height = cpu_to_le32(size->ref_lines[i]);
-			image->metadata[i].stride = cpu_to_le32(ICP_IPE_VIDEO_REF_META_STRIDE);
+			image->metadata[i].stride = cpu_to_le32(size->ref_meta_stride);
 			image->metadata[i].height = cpu_to_le32(size->ref_meta_lines[i]);
 		}
 	}

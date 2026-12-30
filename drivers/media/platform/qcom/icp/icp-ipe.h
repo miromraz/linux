@@ -123,7 +123,6 @@ struct icp_ipe_still {
 #define ICP_IPE_VIDEO_DS4_SIZE		(1536 * 136)
 #define ICP_IPE_VIDEO_DS16_SIZE		(384 * 36)
 /* One reference pyramid: UBWC TP10 full (meta Y, Y, meta C, C), DS4, DS16. */
-#define ICP_IPE_VIDEO_REF_META_STRIDE	1024
 #define ICP_IPE_VIDEO_REF_META_Y	0
 #define ICP_IPE_VIDEO_REF_Y		0x5000
 #define ICP_IPE_VIDEO_REF_META_C	0x225000
@@ -148,7 +147,7 @@ struct icp_ipe_video_ds {
 struct icp_ipe_video_size {
 	u16 width, height;
 	u16 out_stride, out_lines;
-	u16 ref_stride;
+	u16 ref_stride, ref_meta_stride;
 	u16 ref_lines[2], ref_meta_lines[2];	/* luma, chroma */
 	struct icp_ipe_video_ds ds[2];
 	u8 stripes;
@@ -164,7 +163,7 @@ static inline u32 icp_ipe_video_ds_bytes(const struct icp_ipe_video_ds *ds)
 /* Offsets in the reference pyramid, as ICP_IPE_VIDEO_REF_*. */
 static inline u32 icp_ipe_video_ref_y(const struct icp_ipe_video_size *size)
 {
-	return ICP_IPE_VIDEO_REF_META_STRIDE * size->ref_meta_lines[0];
+	return size->ref_meta_stride * size->ref_meta_lines[0];
 }
 
 static inline u32 icp_ipe_video_ref_meta_c(const struct icp_ipe_video_size *size)
@@ -175,7 +174,7 @@ static inline u32 icp_ipe_video_ref_meta_c(const struct icp_ipe_video_size *size
 static inline u32 icp_ipe_video_ref_c(const struct icp_ipe_video_size *size)
 {
 	return icp_ipe_video_ref_meta_c(size) +
-	       ICP_IPE_VIDEO_REF_META_STRIDE * size->ref_meta_lines[1];
+	       size->ref_meta_stride * size->ref_meta_lines[1];
 }
 
 static inline u32 icp_ipe_video_ref_ds4(const struct icp_ipe_video_size *size)

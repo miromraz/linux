@@ -1150,6 +1150,7 @@ static void ipe_m2m_templates(struct kunit *test)
 
 #define IPE_T_VIDEO_GOLDEN	"qcom-icp-test/ipe-video-golden.bin"
 #define IPE_T_VIDEO_FHD_GOLDEN	"qcom-icp-test/ipe-video-fhd-golden.bin"
+#define IPE_T_VIDEO_UHD_GOLDEN	"qcom-icp-test/ipe-video-uhd-golden.bin"
 #define IPE_T_VIDEO_MAGIC	0x32565049
 
 /*
@@ -1327,6 +1328,11 @@ static void ipe_m2m_video_fhd(struct kunit *test)
 	ipe_t_video(test, icp_ipe_video_size(1920, 1088), IPE_T_VIDEO_FHD_GOLDEN);
 }
 
+static void ipe_m2m_video_uhd(struct kunit *test)
+{
+	ipe_t_video(test, icp_ipe_video_size(3840, 2176), IPE_T_VIDEO_UHD_GOLDEN);
+}
+
 #define IPE_T_LAYOUT_GOLDEN	"qcom-icp-test/ipe-video-layout-golden.bin"
 #define IPE_T_LAYOUT_MAGIC	0x4c565049	/* "IPVL" */
 
@@ -1445,6 +1451,7 @@ static void ipe_m2m_video_sizes(struct kunit *test)
 static struct kunit_case ipe_m2m_test_cases[] = {
 	KUNIT_CASE(ipe_m2m_video_stock),
 	KUNIT_CASE(ipe_m2m_video_fhd),
+	KUNIT_CASE(ipe_m2m_video_uhd),
 	KUNIT_CASE(ipe_m2m_video_layouts),
 	KUNIT_CASE(ipe_m2m_video_sizes),
 	KUNIT_CASE(ipe_m2m_stock),

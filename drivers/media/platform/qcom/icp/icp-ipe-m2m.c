@@ -47,6 +47,7 @@
 #define ICP_M2M_MFNR_NAME	"qcom-icp-ipe-mfnr"
 #define ICP_M2M_VIDEO_FW	"qcom/sm7125/a52q-ipe-video.bin"
 #define ICP_M2M_VIDEO_FHD_FW	"qcom/sm7125/a52q-ipe-video-fhd.bin"
+#define ICP_M2M_VIDEO_UHD_FW	"qcom/sm7125/a52q-ipe-video-uhd.bin"
 #define ICP_M2M_MFNR_FW		"qcom/sm7125/a52q-ipe-mfnr.bin"
 #define ICP_M2M_FINAL_TWICE_FW	"qcom/sm7125/a52q-ipe-mfnr-final-9248x6936.bin"
 #define ICP_M2M_FINAL_FW	"qcom/sm7125/a52q-ipe-mfnr-final.bin"
@@ -55,7 +56,11 @@
 
 /* The input sizes of the video node, the default one first. */
 static const struct v4l2_frmsize_discrete icp_m2m_video_sizes[] = {
-	{ ICP_IPE_VIDEO_WIDTH, ICP_IPE_VIDEO_HEIGHT }, { 1920, 1088 },
+	{ ICP_IPE_VIDEO_WIDTH, ICP_IPE_VIDEO_HEIGHT }, { 1920, 1088 }, { 3840, 2176 },
+};
+
+static const char * const icp_m2m_video_fw[] = {
+	ICP_M2M_VIDEO_FW, ICP_M2M_VIDEO_FHD_FW, ICP_M2M_VIDEO_UHD_FW,
 };
 
 /* The formats of the MFNR node: OUTPUT, then CAPTURE. */
@@ -660,7 +665,7 @@ static void *icp_m2m_load(struct device *dev, const char *name, size_t size)
 static const void *icp_m2m_template(struct icp_m2m_ctx *ctx)
 {
 	struct icp_ipe_m2m *m2m = ctx->m2m;
-	const char *name = m2m->video ? ICP_M2M_VIDEO_FW : ICP_M2M_MFNR_FW;
+	const char *name = ICP_M2M_MFNR_FW;
 	size_t size = sizeof(struct icp_ipe_mf);
 	unsigned int i = 0;
 	void *data;
@@ -686,10 +691,9 @@ static const void *icp_m2m_template(struct icp_m2m_ctx *ctx)
 	}
 	if (m2m->video) {
 		size = icp_ipe_video_bytes(icp_m2m_video_size(ctx));
-		if (ctx->fmt.width != ICP_IPE_VIDEO_WIDTH) {
-			i = 1;
-			name = ICP_M2M_VIDEO_FHD_FW;
-		}
+		while (icp_m2m_video_sizes[i].width != ctx->fmt.width)
+			i++;
+		name = icp_m2m_video_fw[i];
 	}
 	if (!m2m->tmpl[i]) {
 		data = icp_m2m_load(m2m->provider, name, size);
@@ -1597,6 +1601,7 @@ MODULE_FIRMWARE("qcom/sm7125/a52q-ipe-still-3264x2448-6528x4896.bin");
 MODULE_FIRMWARE(ICP_M2M_FINAL_TWICE_FW);
 MODULE_FIRMWARE(ICP_M2M_VIDEO_FW);
 MODULE_FIRMWARE(ICP_M2M_VIDEO_FHD_FW);
+MODULE_FIRMWARE(ICP_M2M_VIDEO_UHD_FW);
 MODULE_FIRMWARE(ICP_M2M_MFNR_FW);
 MODULE_FIRMWARE(ICP_M2M_FINAL_FW);
 
