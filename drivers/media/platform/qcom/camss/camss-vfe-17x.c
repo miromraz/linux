@@ -1200,7 +1200,7 @@ static void vfe_pix_wm_config(struct vfe_device *vfe, u8 wm, u32 width,
  * rows: width = pixels * 4 bytes, height = rows / 2, as cam_vfe_bus_ver2.c.
  * Strides and slice heights are stock IPE_RT's (1536x136, 384x36 at
  * 1440x1080; 1920x180, 576x48 at 1920x1440): bytes rounded up to a
- * multiple of 192, lines to 4.
+ * multiple of 192, lines to 4. The DS16 picture of 3264x2160 has 136 lines.
  */
 struct vfe_pix_ds {
 	u32 w, h, bytes, stride, lines;
@@ -1213,7 +1213,7 @@ static int vfe_pix_ds_geometry(u32 ow, u32 oh, struct vfe_pix_ds ds[2])
 	ds[0].w = ow / 4;
 	ds[0].h = oh / 4;
 	ds[1].w = DIV_ROUND_UP(ds[0].w, 4);
-	ds[1].h = DIV_ROUND_UP(ds[0].h, 4);
+	ds[1].h = round_up(DIV_ROUND_UP(ds[0].h, 4), 2);
 	for (i = 0; i < 2; i++) {
 		if (ds[i].w % 2 || ds[i].h % 2)
 			return -EINVAL;
