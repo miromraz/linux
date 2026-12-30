@@ -14,6 +14,7 @@
 #include <linux/module.h>
 #include <linux/nvmem-consumer.h>
 #include <linux/of_graph.h>
+#include <linux/pm_qos.h>
 #include <linux/pm_runtime.h>
 #include <linux/regulator/consumer.h>
 
@@ -245,6 +246,7 @@ static int imx616_s_stream(struct v4l2_subdev *sd, int enable)
 {
 	struct imx616 *s = to_imx616(sd);
 	struct i2c_client *c = v4l2_get_subdevdata(sd);
+	struct pm_qos_request qos = {};
 	int ret = 0;
 
 	mutex_lock(&s->lock);
@@ -255,7 +257,10 @@ static int imx616_s_stream(struct v4l2_subdev *sd, int enable)
 		ret = pm_runtime_resume_and_get(&c->dev);
 		if (ret < 0)
 			goto out;
+		/* a sleeping CPU takes longer to wake up than a transfer */
+		cpu_latency_qos_add_request(&qos, 0);
 		ret = imx616_start(s);
+		cpu_latency_qos_remove_request(&qos);
 		if (ret) {
 			pm_runtime_put(&c->dev);
 			goto out;
