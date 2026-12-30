@@ -57,10 +57,14 @@
  * pyramid per stream; TF_RESET drops it. It takes the controls above (ANR_DC
  * slots 0, 1 are DS4 and DS16) and these, all per frame.
  * TF over DS4, DS16: U32 [2][86] and [2][94]. ICA2 perspective LUT: U32 [72].
+ * TF over DS64, U32 [86] and [94], runs in the merges of a photo where the
+ * template of that size has it; all zero is off.
  */
 #define V4L2_CID_QCOM_ICP_IPE_TF_DC_PARAMS	(V4L2_CID_QCOM_ICP_IPE_BASE + 23)
 #define V4L2_CID_QCOM_ICP_IPE_TF_DC_REGS	(V4L2_CID_QCOM_ICP_IPE_BASE + 24)
 #define V4L2_CID_QCOM_ICP_IPE_ICA2_LUT		(V4L2_CID_QCOM_ICP_IPE_BASE + 25)
+#define V4L2_CID_QCOM_ICP_IPE_TF_DC64_PARAMS	(V4L2_CID_QCOM_ICP_IPE_BASE + 26)
+#define V4L2_CID_QCOM_ICP_IPE_TF_DC64_REGS	(V4L2_CID_QCOM_ICP_IPE_BASE + 27)
 
 /* Bits of V4L2_CID_QCOM_ICP_IPE_STAGES */
 #define QCOM_ICP_IPE_STAGE_CCM		(1U << 0)

@@ -52,51 +52,104 @@ enum icp_ipe_array_index {
 	ICP_IPE_ARRAY_ICA2,
 };
 
-/* As recorded from a stock photo of three frames. Chroma stays Cb first, unlike there. */
-static const struct icp_ipe_mf_layout icp_ipe_mf_nv12 = {
-	.format = ICP_IPE_FORMAT_LINEAR_NV12, .width = 4624, .height = 3468,
-	.stride = { 4624, 4624 }, .rows = { 3468, 1734 },
-	.offset = { 0, 4624 * 3468 }, .size = 4624 * 3468 * 3 / 2,
-}, icp_ipe_mf_average = {
-	.format = ICP_IPE_FORMAT_UBWC_TP10, .width = 4624, .height = 3468,
-	.stride = { 6400, 6400 }, .rows = { 3472, 1744 },
-	.meta_stride = { 2048, 2048 }, .meta_rows = { 56, 28 },
-	.offset = { 0x1c000, 0x155b000 }, .meta_offset = { 0, 0x154d000 }, .size = SZ_32M,
-}, icp_ipe_mf_ds4 = {
-	.format = ICP_IPE_FORMAT_PD10, .width = 1156, .height = 868,
-	.stride = { 4800 }, .rows = { 436 }, .size = 4800 * 436,
-}, icp_ipe_mf_ds16 = {
-	.format = ICP_IPE_FORMAT_PD10, .width = 290, .height = 218,
-	.stride = { 1344 }, .rows = { 112 }, .size = 1344 * 112,
-}, icp_ipe_mf_ds64 = {
-	.format = ICP_IPE_FORMAT_PD10, .width = 74, .height = 56,
-	.stride = { 384 }, .rows = { 28 }, .size = 384 * 28,
-}, icp_ipe_mf_merged = {
-	.format = ICP_IPE_FORMAT_PD10, .width = 4624, .height = 3468,
-	.stride = { 18624 }, .rows = { 1736 }, .size = 18624 * 1736,
+/* As recorded from stock photos of each camera. Chroma stays Cb first, unlike there. */
+#define ICP_IPE_MF_LINEAR(w, h) {						\
+	.format = ICP_IPE_FORMAT_LINEAR_NV12, .width = w, .height = h,		\
+	.stride = { w, w }, .rows = { h, (h) / 2 },				\
+	.offset = { 0, (w) * (h) }, .size = (w) * (h) * 3 / 2,			\
+}
+
+/* Metadata of the luma, luma, metadata of the chroma, chroma, each on a page of its own. */
+#define ICP_IPE_MF_PAGES(stride, rows)	ALIGN((stride) * (rows), SZ_4K)
+#define ICP_IPE_MF_TILED(w, h, s, y, c, m, my, mc) {				\
+	.format = ICP_IPE_FORMAT_UBWC_TP10, .width = w, .height = h,		\
+	.stride = { s, s }, .rows = { y, c },					\
+	.meta_stride = { m, m }, .meta_rows = { my, mc },			\
+	.offset = {								\
+		ICP_IPE_MF_PAGES(m, my),					\
+		ICP_IPE_MF_PAGES(m, my) + ICP_IPE_MF_PAGES(s, y) + ICP_IPE_MF_PAGES(m, mc), \
+	},									\
+	.meta_offset = { 0, ICP_IPE_MF_PAGES(m, my) + ICP_IPE_MF_PAGES(s, y) },	\
+	.size = ICP_IPE_MF_PAGES(m, my) + ICP_IPE_MF_PAGES(s, y) +		\
+		ICP_IPE_MF_PAGES(m, mc) + ICP_IPE_MF_PAGES(s, c),		\
+}
+
+#define ICP_IPE_MF_PLANE(w, h, s, r) {						\
+	.format = ICP_IPE_FORMAT_PD10, .width = w, .height = h,			\
+	.stride = { s }, .rows = { r }, .size = (s) * (r),			\
+}
+
+/* The sizes of icp_bps_modes_frame. */
+static const struct icp_ipe_mf_layout
+icp_ipe_mf_layouts[ICP_MF_NUM_MODES][ICP_IPE_MF_NUM_IMAGES] = {
+	{
+		[ICP_IPE_MF_NV12] = ICP_IPE_MF_LINEAR(4624, 3468),
+		[ICP_IPE_MF_AVERAGE] = ICP_IPE_MF_TILED(4624, 3468, 6400, 3472, 1744, 2048, 56, 28),
+		[ICP_IPE_MF_DS4] = ICP_IPE_MF_PLANE(1156, 868, 4800, 436),
+		[ICP_IPE_MF_DS16] = ICP_IPE_MF_PLANE(290, 218, 1344, 112),
+		[ICP_IPE_MF_DS64] = ICP_IPE_MF_PLANE(74, 56, 384, 28),
+		[ICP_IPE_MF_MERGED] = ICP_IPE_MF_PLANE(4624, 3468, 18624, 1736),
+	}, {
+		[ICP_IPE_MF_NV12] = ICP_IPE_MF_LINEAR(4000, 3000),
+		[ICP_IPE_MF_AVERAGE] = ICP_IPE_MF_TILED(4000, 3000, 5376, 3008, 1504, 2048, 48, 24),
+		[ICP_IPE_MF_DS4] = ICP_IPE_MF_PLANE(1000, 750, 4032, 376),
+		[ICP_IPE_MF_DS16] = ICP_IPE_MF_PLANE(250, 188, 1152, 96),
+		[ICP_IPE_MF_DS64] = ICP_IPE_MF_PLANE(64, 48, 384, 24),
+		[ICP_IPE_MF_MERGED] = ICP_IPE_MF_PLANE(4000, 3000, 16128, 1500),
+	}, {
+		[ICP_IPE_MF_NV12] = ICP_IPE_MF_LINEAR(3264, 2448),
+		[ICP_IPE_MF_AVERAGE] = ICP_IPE_MF_TILED(3264, 2448, 4352, 2448, 1232, 2048, 40, 20),
+		[ICP_IPE_MF_DS4] = ICP_IPE_MF_PLANE(816, 612, 3264, 308),
+		[ICP_IPE_MF_DS16] = ICP_IPE_MF_PLANE(204, 154, 960, 80),
+		[ICP_IPE_MF_DS64] = ICP_IPE_MF_PLANE(52, 40, 384, 20),
+		[ICP_IPE_MF_MERGED] = ICP_IPE_MF_PLANE(3264, 2448, 13056, 1224),
+	}, {
+		[ICP_IPE_MF_NV12] = ICP_IPE_MF_LINEAR(2576, 1932),
+		[ICP_IPE_MF_AVERAGE] = ICP_IPE_MF_TILED(2576, 1932, 3584, 1936, 976, 1024, 32, 16),
+		[ICP_IPE_MF_DS4] = ICP_IPE_MF_PLANE(644, 484, 2688, 244),
+		[ICP_IPE_MF_DS16] = ICP_IPE_MF_PLANE(162, 122, 768, 64),
+		[ICP_IPE_MF_DS64] = ICP_IPE_MF_PLANE(42, 32, 192, 16),
+		[ICP_IPE_MF_MERGED] = ICP_IPE_MF_PLANE(2576, 1932, 10368, 968),
+	},
 };
 
 /* The average is the picture, the next frame the reference that ICA2 warps. */
 #define ICP_IPE_MF_PAIR							\
-	{ 0, &icp_ipe_mf_average }, { 1, &icp_ipe_mf_ds4 },		\
-	{ 2, &icp_ipe_mf_ds16 }, { 3, &icp_ipe_mf_ds64 },		\
-	{ 4, &icp_ipe_mf_nv12 }, { 5, &icp_ipe_mf_ds4 },		\
-	{ 6, &icp_ipe_mf_ds16 }, { 7, &icp_ipe_mf_ds64 }
+	{ 0, ICP_IPE_MF_AVERAGE }, { 1, ICP_IPE_MF_DS4 },		\
+	{ 2, ICP_IPE_MF_DS16 }, { 3, ICP_IPE_MF_DS64 },			\
+	{ 4, ICP_IPE_MF_NV12 }, { 5, ICP_IPE_MF_DS4 },			\
+	{ 6, ICP_IPE_MF_DS16 }, { 7, ICP_IPE_MF_DS64 }
 
 const struct icp_ipe_mf_ports icp_ipe_mf_ports[ICP_IPE_MF_NUM_JOBS] = {
 	[ICP_IPE_MF_PREFILTER] = { 4, 6, {
-		{ 0, &icp_ipe_mf_nv12 }, { 1, &icp_ipe_mf_ds4 },
-		{ 2, &icp_ipe_mf_ds16 }, { 3, &icp_ipe_mf_ds64 },
-		{ 10, &icp_ipe_mf_average }, { 11, &icp_ipe_mf_ds4 },
+		{ 0, ICP_IPE_MF_NV12 }, { 1, ICP_IPE_MF_DS4 },
+		{ 2, ICP_IPE_MF_DS16 }, { 3, ICP_IPE_MF_DS64 },
+		{ 10, ICP_IPE_MF_AVERAGE }, { 11, ICP_IPE_MF_DS4 },
 	} },
 	[ICP_IPE_MF_SCALE] = { 1, 3, {
-		{ 0, &icp_ipe_mf_ds4 }, { 11, &icp_ipe_mf_ds16 }, { 12, &icp_ipe_mf_ds64 },
+		{ 0, ICP_IPE_MF_DS4 }, { 11, ICP_IPE_MF_DS16 }, { 12, ICP_IPE_MF_DS64 },
 	} },
 	[ICP_IPE_MF_MERGE] = { 8, 10, {
-		ICP_IPE_MF_PAIR, { 10, &icp_ipe_mf_average }, { 11, &icp_ipe_mf_ds4 },
+		ICP_IPE_MF_PAIR, { 10, ICP_IPE_MF_AVERAGE }, { 11, ICP_IPE_MF_DS4 },
 	} },
-	[ICP_IPE_MF_LAST] = { 8, 9, { ICP_IPE_MF_PAIR, { 11, &icp_ipe_mf_merged } } },
+	[ICP_IPE_MF_LAST] = { 8, 9, { ICP_IPE_MF_PAIR, { 11, ICP_IPE_MF_MERGED } } },
 };
+
+const struct icp_ipe_mf_layout *icp_ipe_mf_layout(u32 width, u32 height,
+						  enum icp_ipe_mf_job job, unsigned int i)
+{
+	const struct icp_still_mode *mode = icp_still_mode_find(width, height);
+
+	if (!mode || mode >= icp_still_modes + ICP_MF_NUM_MODES)
+		return NULL;
+	return &icp_ipe_mf_layouts[mode - icp_still_modes][icp_ipe_mf_ports[job].image[i].image];
+}
+
+static const struct icp_ipe_mf_layout *
+icp_ipe_config_mf_layout(const struct icp_ipe_config *config, unsigned int i)
+{
+	return icp_ipe_mf_layout(config->width, config->height, config->mf_job, i);
+}
 
 static bool icp_ipe_mf_merges(const struct icp_ipe_config *config)
 {
@@ -451,8 +504,6 @@ static int icp_ipe_tf_validate(const struct icp_ipe_tf *tf, bool video, bool low
 	return icp_ipe_ica_validate(tf->ica);
 }
 
-static_assert(ARRAY_SIZE(((struct icp_ipe_iq *)0)->tf_dc) == 2);
-
 static int icp_ipe_asf_validate(const struct icp_ipe_asf *asf)
 {
 	unsigned int i, row;
@@ -707,7 +758,7 @@ static int icp_ipe_video_stripe_copy(u8 *data, const u8 *steady,
 	if (size->refinement && iq->tf.refinement[3] == size->refinement)
 		steady = first + bytes;
 	passes = get_unaligned_le32(steady + ICP_IPE_STILL_HEADER_PASSES);
-	if (passes != 1 + ARRAY_SIZE(iq->tf_dc) ||
+	if (passes != 1 + ARRAY_SIZE(size->ds) ||
 	    get_unaligned_le32(first + ICP_IPE_STILL_HEADER_PASSES) != passes)
 		return -EINVAL;
 	memcpy(data, tf_first || !iq->tf.refinement[0] ? first : steady, bytes);
@@ -791,16 +842,45 @@ static bool icp_ipe_mf_iq_known(const struct icp_ipe_config *config, const struc
 			    le32_to_cpu(stock[p * ICP_IPE_ANR_PARAMS + anr[i]]))
 				return false;
 	stock = words + offsetof(struct icp_ipe_iq_settings, tf) / 4;
-	for (p = 0; p <= (icp_ipe_mf_merges(config) ? ARRAY_SIZE(iq->tf_dc) : 0); p++)
+	for (p = 0; p <= (icp_ipe_mf_merges(config) ? ARRAY_SIZE(iq->tf_dc) : 0); p++) {
+		const u32 *params = p ? iq->tf_dc[p - 1].params : iq->tf.params;
+
+		/* Nothing reads the other words of a pass that is off, as DS64 for the main camera. */
+		if (!params[0] && !stock[p * ICP_IPE_TF_PARAMS])
+			continue;
 		for (i = 0; i < ARRAY_SIZE(tf); i++)
-			if ((p ? iq->tf_dc[p - 1] : iq->tf).params[tf[i]] !=
-			    le32_to_cpu(stock[p * ICP_IPE_TF_PARAMS + tf[i]]))
+			if (params[tf[i]] != le32_to_cpu(stock[p * ICP_IPE_TF_PARAMS + tf[i]]))
 				return false;
+	}
 	stock = words + offsetof(struct icp_ipe_iq_settings, refinement) / 4;
 	for (i = 0; i < ARRAY_SIZE(refinement); i++)
 		if (iq->tf.refinement[refinement[i]] != le32_to_cpu(stock[refinement[i]]))
 			return false;
 	return true;
+}
+
+/*
+ * The template has the stripes of a merge for each choice of strengths (params 35 and 36)
+ * in the full picture. Those over DS4 are never zero in the tuning. Over DS16 they change
+ * two flags, if that picture is a single stripe whose width is no multiple of four. Found
+ * from the stock layout code with every combination in all four sizes; DS64 plays no role.
+ */
+static int icp_ipe_mf_stripe_ds16(const struct icp_ipe_config *config,
+				  const struct icp_ipe_iq *iq, u8 *data)
+{
+	const struct icp_still_mode *mode = icp_still_mode_find(config->width, config->height);
+	const u32 *ds4 = &iq->tf_dc[0].params[35], *ds16 = &iq->tf_dc[1].params[35];
+	u8 *stripe = data + ICP_IPE_STILL_STRIPE_HEADER +
+		     get_unaligned_le16(data + 24 + 408) * ICP_IPE_STILL_STRIPE_SIZE;
+
+	if (!ds4[0] || !ds4[1] || (ds16[0] && !ds16[1]))
+		return -EINVAL;
+	if (get_unaligned_le16(data + 24 + 416 + 408) == 1 &&
+	    mode->image[ICP_STILL_DS16].width % 4) {
+		stripe[47] = !!ds16[1];
+		put_unaligned_le32(!!ds16[0], stripe + 468);
+	}
+	return 0;
 }
 
 static int icp_ipe_mf_stripe_build(const struct icp_ipe_config *config,
@@ -832,6 +912,8 @@ static int icp_ipe_mf_stripe_build(const struct icp_ipe_config *config,
 									     !params[36]];
 	}
 	ret = icp_ipe_stripe_copy(data, capacity, stock, ICP_IPE_STILL_STRIPES, info);
+	if (!ret && icp_ipe_mf_merges(config))
+		ret = icp_ipe_mf_stripe_ds16(config, iq, data);
 	if (ret)
 		return ret;
 	for (i = 0; i < info->stripes; i++) {
@@ -1320,7 +1402,7 @@ static void icp_ipe_iq_program_build(struct icp_ipe_iq_program *program, u64 iov
 		icp_ipe_tf_build(program->tf, &iq->tf);
 }
 
-/* Video and merge: TF over DS4 and DS16, the ICA2 tables (DMI_CFG 0x1608, select 1..3). */
+/* Video and merge: TF over the lower passes, the ICA2 tables (DMI_CFG 0x1608, select 1..3). */
 static void icp_ipe_video_program_build(struct icp_ipe_iq_program *program, u64 iova,
 					const struct icp_ipe_iq *iq,
 					const __le32 (*grid)[ICP_IPE_ICA2_GRID_WORDS])
@@ -1389,9 +1471,8 @@ static int icp_ipe_config_validate(const struct icp_ipe_config *config)
 		return -EINVAL;
 	if (config->mf && (config->still || config->video || config->tf_enable ||
 			   config->mf_job >= ICP_IPE_MF_NUM_JOBS ||
-			   config->width != ICP_IPE_MF_WIDTH ||
-			   config->height != ICP_IPE_MF_HEIGHT ||
-			   config->stride != ICP_IPE_MF_WIDTH))
+			   !icp_ipe_config_mf_layout(config, 0) ||
+			   config->stride != config->width))
 		return -EINVAL;
 
 	return 0;
@@ -1460,7 +1541,7 @@ static void icp_ipe_mf_config(struct icp_ipe_config_io *dst, const struct icp_ip
 	unsigned int i, p;
 
 	for (i = 0; i < ports->images; i++) {
-		const struct icp_ipe_mf_layout *layout = ports->image[i].layout;
+		const struct icp_ipe_mf_layout *layout = icp_ipe_config_mf_layout(config, i);
 		struct icp_ipe_image_descriptor *image =
 			&dst->data.image[ports->image[i].port];
 
@@ -1609,6 +1690,7 @@ static int icp_ipe_video_preflight(const struct icp_ipe_config *config,
 	/* The template's modules; grain is off in the stock preview. */
 	if (!iq->cst_enable || !iq->ccm_enable || !iq->anr_enable || !iq->ltm_enable ||
 	    !iq->tf_enable || !iq->tf_dc[0].params[0] || !iq->tf_dc[1].params[0] ||
+	    iq->tf_dc[2].params[0] ||
 	    !iq->anr_dc[0].params[0] || !iq->anr_dc[1].params[0] || iq->gra_enable)
 		return -EINVAL;
 	for (i = 0; i < ARRAY_SIZE(all); i++) {
@@ -1666,7 +1748,8 @@ static int icp_ipe_mf_preflight(const struct icp_ipe_config *config,
 			/* Tiled pictures and their metadata start on pages. */
 			all[i] = &b->mf[i - ARRAY_SIZE(work)];
 			ret = icp_ipe_buffer_validate(all[i],
-				ports->image[i - ARRAY_SIZE(work)].layout->size, SZ_4K, false);
+				icp_ipe_config_mf_layout(config, i - ARRAY_SIZE(work))->size,
+				SZ_4K, false);
 		}
 		if (ret)
 			return ret;
@@ -1902,11 +1985,13 @@ static void icp_ipe_iq_init(struct icp_ipe_iq_settings *iq,
 		for (i = 0; i < ICP_IPE_TF_REFINEMENT; i++)
 			iq->refinement[i] = cpu_to_le32(stages->tf.refinement[i]);
 		/* ICA2 fetches the reference: the previous unzoomed frame (CamX: previous crop). */
-		if (config->video || icp_ipe_mf_merges(config))
-			for (i = 0; i < ICP_IPE_TF_PARAMS; i++) {
-				iq->tf[1][i] = cpu_to_le32(stages->tf_dc[0].params[i]);
-				iq->tf[2][i] = cpu_to_le32(stages->tf_dc[1].params[i]);
-			}
+		if (config->video || icp_ipe_mf_merges(config)) {
+			unsigned int p;
+
+			for (p = 0; p < ARRAY_SIZE(stages->tf_dc); p++)
+				for (i = 0; stages->tf_dc[p].params[0] && i < ICP_IPE_TF_PARAMS; i++)
+					iq->tf[1 + p][i] = cpu_to_le32(stages->tf_dc[p].params[i]);
+		}
 		if (!config->still && !config->video && !config->mf) {
 			iq->ica[1].zoom = *zoom;
 			for (i = 0; i < ICP_IPE_ICA_WORDS; i++)
@@ -1964,7 +2049,7 @@ static void icp_ipe_arrays_fill(struct icp_ipe_program_array *arrays,
 	bool tf = icp_ipe_iq_active(iq) && iq->tf_enable;
 	bool tdl = icp_ipe_iq_active(iq) && iq->tdl_enable;
 	bool gra = icp_ipe_iq_active(iq) && iq->gra_enable;
-	/* TF over DS4 and DS16 as well, with the warp of the reference. */
+	/* TF over the lower passes as well, with the warp of the reference. */
 	const __le32 (*grid)[ICP_IPE_ICA2_GRID_WORDS] =
 		config->video ? (const void *)config->video->tables +
 			icp_ipe_video_grid(icp_ipe_video_size(config->width, config->height)) :
@@ -1983,7 +2068,8 @@ static void icp_ipe_arrays_fill(struct icp_ipe_program_array *arrays,
 		if (config->mf && (i == ICP_IPE_ARRAY_PRE_LTM || i == ICP_IPE_ARRAY_POST_LTM ||
 				   (!iq && i != ICP_IPE_ARRAY_ICA1)))
 			continue;
-		if (grid && (i == ICP_IPE_ARRAY_TF_DC4 || i == ICP_IPE_ARRAY_TF_DC16)) {
+		if (grid && i >= ICP_IPE_ARRAY_TF_DC4 && i <= ICP_IPE_ARRAY_TF_DC64 &&
+		    iq->tf_dc[i - ICP_IPE_ARRAY_TF_DC4].params[0]) {
 			icp_ipe_program_set(array, ICP_IPE_PROGRAM_TF,
 					    iova + offsetof(struct icp_ipe_iq_program, tf_dc) +
 					    (i - ICP_IPE_ARRAY_TF_DC4) *
@@ -2120,7 +2206,7 @@ static void icp_ipe_mf_addresses(struct icp_ipe_image_address *image,
 	unsigned int i, p;
 
 	for (i = 0; i < ports->images; i++) {
-		const struct icp_ipe_mf_layout *layout = ports->image[i].layout;
+		const struct icp_ipe_mf_layout *layout = icp_ipe_config_mf_layout(config, i);
 		struct icp_ipe_image_address *dst = &image[ports->image[i].port];
 		const u32 iova = buffers->mf[i].iova;
 

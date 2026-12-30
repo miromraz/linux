@@ -11,7 +11,7 @@
 
 #define BPS_T_GOLDEN	"qcom-icp-test/bps-golden.bin"
 #define BPS_T_NATIVE	"qcom-icp-test/bps-native-golden.bin"
-#define BPS_T_MFNR	"qcom-icp-test/bps-mfnr-golden.bin"
+#define BPS_T_MFNR	"qcom-icp-test/bps-mfnr-golden%s.bin"
 #define BPS_T_FULL	"qcom-icp-test/bps-full-golden.bin"
 #define BPS_T_PLAIN	"qcom-icp-test/bps-plain-golden.bin"
 #define BPS_T_MAGIC	0x47535042	/* "BPSG" */
@@ -472,48 +472,48 @@ static void icp_bps_merge_modes_test(struct kunit *test)
 	KUNIT_ASSERT_NOT_NULL(test, cfg);
 
 	/* A frame: port 7 is the registration image. */
-	t = icp_bps_t_template(test, &icp_bps_mode_frame, 0);
-	KUNIT_EXPECT_EQ(test, icp_bps_template_check(&icp_bps_mode_frame, t, sizeof(*t)), 0);
+	t = icp_bps_t_template(test, &icp_bps_modes_frame[0], 0);
+	KUNIT_EXPECT_EQ(test, icp_bps_template_check(&icp_bps_modes_frame[0], t, sizeof(*t)), 0);
 	KUNIT_EXPECT_EQ(test, icp_bps_template_check(still, t, sizeof(*t)), -EINVAL);
-	KUNIT_EXPECT_EQ(test, icp_bps_template_check(&icp_bps_mode_frame, photo, sizeof(*t)),
+	KUNIT_EXPECT_EQ(test, icp_bps_template_check(&icp_bps_modes_frame[0], photo, sizeof(*t)),
 			-EINVAL);
-	KUNIT_EXPECT_EQ(test, icp_still_num_images(&icp_bps_mode_frame), 6);
-	KUNIT_EXPECT_EQ(test, icp_still_size(&icp_bps_mode_frame, ICP_STILL_REG), 2918400);
-	icp_bps_config_io(&icp_bps_mode_frame, cfg);
+	KUNIT_EXPECT_EQ(test, icp_still_num_images(&icp_bps_modes_frame[0]), 6);
+	KUNIT_EXPECT_EQ(test, icp_still_size(&icp_bps_modes_frame[0], ICP_STILL_REG), 2918400);
+	icp_bps_config_io(&icp_bps_modes_frame[0], cfg);
 	KUNIT_EXPECT_EQ(test, le32_to_cpu(cfg[147]), 20);
 	KUNIT_EXPECT_EQ(test, le32_to_cpu(cfg[147 + 16]), 608);
 	p->off = ICP_BPS_SET_HNR;
-	KUNIT_ASSERT_EQ(test, icp_bps_build(&icp_bps_mode_frame, t, p, &a, &b), 0);
+	KUNIT_ASSERT_EQ(test, icp_bps_build(&icp_bps_modes_frame[0], t, p, &a, &b), 0);
 	KUNIT_EXPECT_EQ(test, le32_to_cpu(f[28]), a.reg);
 	KUNIT_EXPECT_EQ(test, le32_to_cpu(f[29]), a.reg + 1600 * 1216);
 	KUNIT_EXPECT_EQ(test, le32_to_cpu(f[49]), 7);
 	/* The control does not matter: noise reduction never runs. */
 	p->off = 0;
 	p->valid = ICP_BPS_SET_HNR;
-	KUNIT_ASSERT_EQ(test, icp_bps_build(&icp_bps_mode_frame, t, p, &a, &b), 0);
+	KUNIT_ASSERT_EQ(test, icp_bps_build(&icp_bps_modes_frame[0], t, p, &a, &b), 0);
 	KUNIT_EXPECT_EQ(test, le32_to_cpu(f[49]), 7);
 	KUNIT_EXPECT_EQ(test, get_unaligned_le32(b.fw + ICP_BPS_IQ_AT + BPS_IQ_HNR), 0);
 	a.reg = 0xffe00000;
-	KUNIT_EXPECT_EQ(test, icp_bps_build(&icp_bps_mode_frame, t, p, &a, &b), -ERANGE);
+	KUNIT_EXPECT_EQ(test, icp_bps_build(&icp_bps_modes_frame[0], t, p, &a, &b), -ERANGE);
 	/* Nobody else has that image. */
 	KUNIT_EXPECT_EQ(test, icp_bps_build(still, photo, p, &a, &b), 0);
 	KUNIT_EXPECT_EQ(test, le32_to_cpu(f[28]), 0);
 	a = icp_bps_t_addrs();
 
 	/* The merged picture: other blocks that the caller sets change nothing. */
-	t = icp_bps_t_template(test, &icp_bps_mode_merged, 0x1000);
-	KUNIT_EXPECT_EQ(test, icp_bps_template_check(&icp_bps_mode_merged, t, sizeof(*t)), 0);
-	KUNIT_EXPECT_EQ(test, icp_bps_template_check(&icp_bps_mode_merged, photo, sizeof(*t)),
+	t = icp_bps_t_template(test, &icp_bps_modes_merged[0], 0x1000);
+	KUNIT_EXPECT_EQ(test, icp_bps_template_check(&icp_bps_modes_merged[0], t, sizeof(*t)), 0);
+	KUNIT_EXPECT_EQ(test, icp_bps_template_check(&icp_bps_modes_merged[0], photo, sizeof(*t)),
 			-EINVAL);
-	KUNIT_EXPECT_EQ(test, icp_still_size(&icp_bps_mode_merged, ICP_STILL_RAW), 32331264);
-	icp_bps_config_io(&icp_bps_mode_merged, cfg);
+	KUNIT_EXPECT_EQ(test, icp_still_size(&icp_bps_modes_merged[0], ICP_STILL_RAW), 32331264);
+	icp_bps_config_io(&icp_bps_modes_merged[0], cfg);
 	KUNIT_EXPECT_EQ(test, le32_to_cpu(cfg[0]), 10);
 	KUNIT_EXPECT_EQ(test, le32_to_cpu(cfg[3]), 0);
 	KUNIT_EXPECT_EQ(test, le32_to_cpu(cfg[13]), 18624);
 	KUNIT_EXPECT_EQ(test, le32_to_cpu(cfg[147]), 0);
 	p->demosaic.dir_g = 1;
 	p->valid = ICP_BPS_SET_HNR | ICP_BPS_SET_LIN | ICP_BPS_SET_GTM | ICP_BPS_SET_DEMOSAIC;
-	KUNIT_ASSERT_EQ(test, icp_bps_build(&icp_bps_mode_merged, t, p, &a, &b), 0);
+	KUNIT_ASSERT_EQ(test, icp_bps_build(&icp_bps_modes_merged[0], t, p, &a, &b), 0);
 	KUNIT_EXPECT_MEMEQ(test, b.fw + ICP_BPS_IQ_AT, t->iq, ICP_BPS_IQ_BYTES);
 	KUNIT_EXPECT_EQ(test, le32_to_cpu(f[49]), 2);
 	KUNIT_EXPECT_EQ(test, le32_to_cpu(f[51]), 199 << 12);
@@ -521,7 +521,7 @@ static void icp_bps_merge_modes_test(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, le32_to_cpu(cdm[1]), 0x3c68);
 	KUNIT_EXPECT_EQ(test, le32_to_cpu(cdm[200 / 4]), 0);
 	p->off = ICP_BPS_SET_HNR;
-	KUNIT_EXPECT_EQ(test, icp_bps_build(&icp_bps_mode_merged, t, p, &a, &b), -EINVAL);
+	KUNIT_EXPECT_EQ(test, icp_bps_build(&icp_bps_modes_merged[0], t, p, &a, &b), -EINVAL);
 
 	/* A photo: off beats the caller's own settings; its tiles need noise reduction. */
 	KUNIT_EXPECT_EQ(test, icp_bps_build(still, photo, p, &a, &b), -EINVAL);
@@ -748,10 +748,10 @@ static void icp_bps_pnr_test(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, icp_bps_build(mode, t, p, &a, &b), -EINVAL);
 
 	/* A merged picture has no green balance: either is good. */
-	t = icp_bps_t_template(test, &icp_bps_mode_merged, 0x1000);
-	KUNIT_EXPECT_EQ(test, icp_bps_build(&icp_bps_mode_merged, t, p, &a, &b), 0);
+	t = icp_bps_t_template(test, &icp_bps_modes_merged[0], 0x1000);
+	KUNIT_EXPECT_EQ(test, icp_bps_build(&icp_bps_modes_merged[0], t, p, &a, &b), 0);
 	p->off = ICP_BPS_SET_GIC_SCALE;
-	KUNIT_EXPECT_EQ(test, icp_bps_build(&icp_bps_mode_merged, t, p, &a, &b), 0);
+	KUNIT_EXPECT_EQ(test, icp_bps_build(&icp_bps_modes_merged[0], t, p, &a, &b), 0);
 }
 
 /* What stock leaves out for front (no linearization) and macro (no GTM either). */
@@ -872,7 +872,7 @@ static void icp_bps_t_stock(struct kunit *test, const char *name,
 		if (modes) {
 			mode = modes[i];
 			addrs.reg = get_unaligned_le32(g->frame + 4 * 28);
-			p->off = mode == &icp_bps_mode_frame ? ICP_BPS_SET_HNR : 0;
+			p->off = mode->merged || mode->blocks ? 0 : ICP_BPS_SET_HNR;
 		}
 		if (!mode) {
 			KUNIT_FAIL(test, "job %u: unknown picture size", i);
@@ -896,7 +896,9 @@ static void icp_bps_t_stock(struct kunit *test, const char *name,
 					ICP_BPS_SET_PICTURE : ICP_BPS_SET_ALL &
 					~(ICP_BPS_SET_PICTURE | ICP_BPS_SET_GIC_RADIUS));
 		else
-			KUNIT_EXPECT_EQ(test, p->valid, mode->merged ? ICP_BPS_SET_HNR :
+			KUNIT_EXPECT_EQ(test, mode->merged ? p->valid :
+					p->valid | ICP_BPS_SET_LIN | ICP_BPS_SET_GTM,
+					mode->merged ? ICP_BPS_SET_HNR :
 					ICP_BPS_SET_ALL & ~ICP_BPS_SET_HNR);
 		icp_bps_t_poison(t, p->valid);
 		KUNIT_EXPECT_EQ(test, icp_bps_build(mode, t, p, &addrs, &b), 0);
@@ -940,15 +942,30 @@ static void icp_bps_stock_native_test(struct kunit *test)
 	icp_bps_t_stock(test, BPS_T_NATIVE, NULL, 0);
 }
 
-/* The four BPS jobs of the recorded 3-frame photo; one template serves all frames. */
+/* The merged photos in each size of icp_still_modes that has them. */
+static const char * const icp_bps_t_mf[ICP_MF_NUM_MODES] = {
+	"", "-4000x3000", "-3264x2448", "-2576x1932",
+};
+
+static void icp_bps_t_mf_desc(const char * const *size, char *desc)
+{
+	strscpy(desc, **size ? *size + 1 : "4624x3468", KUNIT_PARAM_DESC_SIZE);
+}
+
+KUNIT_ARRAY_PARAM(icp_bps_t_mf, icp_bps_t_mf, icp_bps_t_mf_desc);
+
+/* The BPS jobs of three frames and of the merged picture; one template serves all frames. */
 static void icp_bps_stock_mfnr_test(struct kunit *test)
 {
-	static const struct icp_still_mode * const modes[] = {
-		&icp_bps_mode_frame, &icp_bps_mode_frame, &icp_bps_mode_frame,
-		&icp_bps_mode_merged,
+	const char * const *size = test->param_value;
+	const struct icp_still_mode *frame = &icp_bps_modes_frame[size - icp_bps_t_mf];
+	const struct icp_still_mode * const modes[] = {
+		frame, frame, frame, &icp_bps_modes_merged[size - icp_bps_t_mf],
 	};
+	char name[64];
 
-	icp_bps_t_stock(test, BPS_T_MFNR, modes, ARRAY_SIZE(modes));
+	scnprintf(name, sizeof(name), BPS_T_MFNR, *size);
+	icp_bps_t_stock(test, name, modes, ARRAY_SIZE(modes));
 }
 
 /*
@@ -989,7 +1006,7 @@ static struct kunit_case icp_bps_job_cases[] = {
 	KUNIT_CASE(icp_bps_gic_radius_test),
 	KUNIT_CASE(icp_bps_stock_test),
 	KUNIT_CASE(icp_bps_stock_native_test),
-	KUNIT_CASE(icp_bps_stock_mfnr_test),
+	KUNIT_CASE_PARAM(icp_bps_stock_mfnr_test, icp_bps_t_mf_gen_params),
 	KUNIT_CASE(icp_bps_stock_full_test),
 	KUNIT_CASE(icp_bps_stock_plain_test),
 	{}

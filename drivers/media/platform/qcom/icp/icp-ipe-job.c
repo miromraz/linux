@@ -437,7 +437,8 @@ int icp_ipe_job_prepare_mf(struct device *dma_dev,
 	ret = icp_ipe_job_get_work(job, cache ? &cache->work : &job->own, &sizes);
 	for (i = 0; !ret && i < ports->images; i++) {
 		struct icp_ipe_job_import *image = &job->image[i];
-		const size_t size = ports->image[i].layout->size;
+		const size_t size = icp_ipe_mf_layout(config->width, config->height,
+						      config->mf_job, i)->size;
 
 		ret = icp_ipe_job_import_map(dma_dev, images[i],
 					     i < ports->inputs ? DMA_TO_DEVICE : DMA_FROM_DEVICE,

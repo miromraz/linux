@@ -803,8 +803,8 @@ static void icp_ipe_job_mf_ownership(struct kunit *test)
 	struct icp_ipe_job_test_export *image[ICP_IPE_MF_MAX_IMAGES];
 	struct dma_buf *images[ICP_IPE_MF_MAX_IMAGES] = {};
 	struct icp_ipe_config config = {
-		.width = ICP_IPE_MF_WIDTH, .height = ICP_IPE_MF_HEIGHT,
-		.stride = ICP_IPE_MF_WIDTH, .mf = mf, .mf_job = ICP_IPE_MF_SCALE,
+		.width = 4624, .height = 3468,
+		.stride = 4624, .mf = mf, .mf_job = ICP_IPE_MF_SCALE,
 	};
 	struct icp_ipe_job *job = NULL;
 	unsigned int i;
@@ -816,8 +816,10 @@ static void icp_ipe_job_mf_ownership(struct kunit *test)
 	put_unaligned_le16(5, mf->stripes[1] + ICP_IPE_STILL_HEADER_STRIPES);
 	put_unaligned_le32(1, mf->stripes[1] + ICP_IPE_STILL_HEADER_WORK);
 	for (i = 0; i < ports->images; i++) {
-		image[i] = icp_ipe_job_test_export_size(test,
-							PAGE_ALIGN(ports->image[i].layout->size));
+		const size_t size = icp_ipe_mf_layout(config.width, config.height,
+						      config.mf_job, i)->size;
+
+		image[i] = icp_ipe_job_test_export_size(test, PAGE_ALIGN(size));
 		KUNIT_ASSERT_NOT_NULL(test, image[i]);
 		image[i]->iova += i * SZ_32M;
 		images[i] = image[i]->caller;

@@ -136,13 +136,21 @@ static void bps_m2m_merge_formats(struct kunit *test)
 	struct v4l2_frmsizeenum size = {};
 	struct v4l2_fmtdesc desc = {};
 	const struct icp_still_mode *mode;
+	unsigned int i;
 
 	KUNIT_ASSERT_NOT_NULL(test, f);
 	f->type = V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE;
 	pix->pixelformat = V4L2_PIX_FMT_QCOM_MF_MERGED;
+	/* A full resolution is not merged, and a size between two is the nearer one. */
 	pix->width = 640;
-	mode = icp_bps_mode(pix);
-	KUNIT_EXPECT_PTR_EQ(test, mode, &icp_bps_mode_merged);
+	KUNIT_EXPECT_PTR_EQ(test, icp_bps_mode(pix), &icp_bps_modes_merged[3]);
+	for (i = ICP_STILL_NUM_MODES; i--; ) {
+		pix->width = icp_still_modes[i].image[ICP_STILL_NV12].width;
+		pix->height = icp_still_modes[i].image[ICP_STILL_NV12].height;
+		mode = icp_bps_mode(pix);
+		KUNIT_EXPECT_PTR_EQ(test, mode,
+				    &icp_bps_modes_merged[i < ICP_MF_NUM_MODES ? i : 0]);
+	}
 	icp_bps_fill_format(mode, &color, f);
 	KUNIT_EXPECT_EQ(test, pix->pixelformat, V4L2_PIX_FMT_QCOM_MF_MERGED);
 	KUNIT_EXPECT_EQ(test, pix->width, 4624);
@@ -156,7 +164,7 @@ static void bps_m2m_merge_formats(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, pix->num_planes, 4);
 
 	mode = icp_bps_cap_mode(&icp_still_modes[0], V4L2_PIX_FMT_QCOM_BPS_PYR_REG);
-	KUNIT_EXPECT_PTR_EQ(test, mode, &icp_bps_mode_frame);
+	KUNIT_EXPECT_PTR_EQ(test, mode, &icp_bps_modes_frame[0]);
 	icp_bps_fill_format(mode, &color, f);
 	KUNIT_EXPECT_EQ(test, pix->pixelformat, V4L2_PIX_FMT_QCOM_BPS_PYR_REG);
 	KUNIT_ASSERT_EQ(test, pix->num_planes, 5);
@@ -167,12 +175,14 @@ static void bps_m2m_merge_formats(struct kunit *test)
 	f->type = V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE;
 	icp_bps_fill_format(mode, &color, f);
 	KUNIT_EXPECT_EQ(test, pix->pixelformat, V4L2_PIX_FMT_SGRBG10P);
-	/* ... and back; the other cameras have no such job. */
-	KUNIT_EXPECT_PTR_EQ(test, icp_bps_cap_mode(mode, V4L2_PIX_FMT_QCOM_BPS_PYR),
-			    &icp_still_modes[0]);
-	KUNIT_EXPECT_PTR_EQ(test, icp_bps_cap_mode(&icp_still_modes[1],
-						   V4L2_PIX_FMT_QCOM_BPS_PYR_REG),
-			    &icp_still_modes[1]);
+	/* ... and back, on every camera; not in full resolution. */
+	for (i = 0; i < ICP_STILL_NUM_MODES; i++) {
+		mode = icp_bps_cap_mode(&icp_still_modes[i], V4L2_PIX_FMT_QCOM_BPS_PYR_REG);
+		KUNIT_EXPECT_PTR_EQ(test, mode, i < ICP_MF_NUM_MODES ? &icp_bps_modes_frame[i] :
+								       &icp_still_modes[i]);
+		KUNIT_EXPECT_PTR_EQ(test, icp_bps_cap_mode(mode, V4L2_PIX_FMT_QCOM_BPS_PYR),
+				    &icp_still_modes[i]);
+	}
 
 	/* libcamera looks for the format in this list. */
 	desc.type = V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE;
@@ -184,7 +194,10 @@ static void bps_m2m_merge_formats(struct kunit *test)
 	size.pixel_format = V4L2_PIX_FMT_QCOM_BPS_PYR_REG;
 	KUNIT_EXPECT_EQ(test, icp_bps_enum_framesizes(NULL, NULL, &size), 0);
 	KUNIT_EXPECT_EQ(test, size.discrete.width, 4624);
-	size.index = 1;
+	size.index = 3;
+	KUNIT_EXPECT_EQ(test, icp_bps_enum_framesizes(NULL, NULL, &size), 0);
+	KUNIT_EXPECT_EQ(test, size.discrete.width, 2576);
+	size.index = 4;
 	KUNIT_EXPECT_EQ(test, icp_bps_enum_framesizes(NULL, NULL, &size), -EINVAL);
 	size.pixel_format = V4L2_PIX_FMT_QCOM_BPS_PYR;
 	size.index = 3;
@@ -242,9 +255,11 @@ static void bps_m2m_plain_formats(struct kunit *test)
 	KUNIT_EXPECT_PTR_EQ(test, icp_bps_cap_mode(mode, V4L2_PIX_FMT_QCOM_BPS_PYR),
 			    &icp_still_modes[0]);
 	KUNIT_EXPECT_PTR_EQ(test, icp_bps_cap_mode(mode, V4L2_PIX_FMT_QCOM_BPS_PYR_REG),
-			    &icp_bps_mode_frame);
-	KUNIT_EXPECT_PTR_EQ(test, icp_bps_cap_mode(&icp_bps_mode_frame, V4L2_PIX_FMT_SGRBG10),
+			    &icp_bps_modes_frame[0]);
+	KUNIT_EXPECT_PTR_EQ(test, icp_bps_cap_mode(&icp_bps_modes_frame[0], V4L2_PIX_FMT_SGRBG10),
 			    mode);
+	KUNIT_EXPECT_PTR_EQ(test, icp_bps_cap_mode(&icp_bps_modes_frame[1], V4L2_PIX_FMT_SGRBG10),
+			    &icp_still_modes[1]);
 	KUNIT_EXPECT_PTR_EQ(test, icp_bps_cap_mode(&icp_still_modes[1], V4L2_PIX_FMT_SGRBG10),
 			    &icp_still_modes[1]);
 
@@ -390,7 +405,10 @@ static void bps_m2m_template(struct kunit *test)
 {
 	const struct icp_still_mode *mode[] = {
 		&icp_still_modes[0], &icp_still_modes[1], &icp_still_modes[2],
-		&icp_still_modes[3], &icp_bps_mode_frame, &icp_bps_mode_merged,
+		&icp_still_modes[3], &icp_bps_modes_frame[0], &icp_bps_modes_merged[0],
+		&icp_bps_modes_frame[1], &icp_bps_modes_merged[1],
+		&icp_bps_modes_frame[2], &icp_bps_modes_merged[2],
+		&icp_bps_modes_frame[3], &icp_bps_modes_merged[3],
 		&icp_still_modes[4], &icp_still_modes[5],
 		&icp_bps_mode_to_plain, &icp_bps_mode_from_plain,
 	};

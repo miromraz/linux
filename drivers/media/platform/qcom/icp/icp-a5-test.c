@@ -2224,7 +2224,7 @@ static void icp_bps_roundtrip(struct kunit *test)
 
 static void icp_bps_roundtrip_frame(struct kunit *test)
 {
-	icp_bps_roundtrip_mode(test, &icp_bps_mode_frame);
+	icp_bps_roundtrip_mode(test, &icp_bps_modes_frame[0]);
 }
 
 static void icp_bps_roundtrip_to_plain(struct kunit *test)
@@ -2360,8 +2360,8 @@ static void icp_mf_roundtrip(struct kunit *test, enum icp_ipe_mf_job mf_job,
 	struct icp_ipe_mf *mf = kunit_kzalloc(test, sizeof(*mf), GFP_KERNEL);
 	struct icp_ipe_iq *iq = kunit_kzalloc(test, sizeof(*iq), GFP_KERNEL);
 	const struct icp_ipe_config config = {
-		.width = ICP_IPE_MF_WIDTH, .height = ICP_IPE_MF_HEIGHT,
-		.stride = ICP_IPE_MF_WIDTH, .mf = mf, .mf_job = mf_job,
+		.width = 4624, .height = 3468,
+		.stride = 4624, .mf = mf, .mf_job = mf_job,
 	};
 	struct icp_session_test_context *ctx = icp_process_test_init(test);
 	struct icp_process_test_image *image;
@@ -2385,6 +2385,8 @@ static void icp_mf_roundtrip(struct kunit *test, enum icp_ipe_mf_job mf_job,
 	iq->anr.params[0] = 1;
 	iq->tf.params[0] = 1;
 	iq->tf.refinement[27] = 1;
+	iq->tf_dc[0].params[35] = 1;
+	iq->tf_dc[0].params[36] = 1;
 	mf->magic = cpu_to_le32(ICP_IPE_MF_MAGIC);
 	mf->cylpf_base = cpu_to_le32(1);
 	words = mf->iq[mf_job];
@@ -2399,7 +2401,8 @@ static void icp_mf_roundtrip(struct kunit *test, enum icp_ipe_mf_job mf_job,
 		DEFINE_DMA_BUF_EXPORT_INFO(export);
 
 		image[i].iova = ICP_IMAGE_IOVA + SZ_128M + i * SZ_64M;
-		image[i].size = PAGE_ALIGN(ports->image[i].layout->size);
+		image[i].size = PAGE_ALIGN(icp_ipe_mf_layout(config.width, config.height,
+							     mf_job, i)->size);
 		export.ops = &icp_process_test_image_ops;
 		export.size = image[i].size;
 		export.flags = O_RDWR;

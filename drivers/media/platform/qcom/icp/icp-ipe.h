@@ -65,8 +65,9 @@ struct icp_ipe_config {
 	 */
 	const struct icp_ipe_video *video;
 	/*
-	 * Non-NULL: one job of a photo merged from several frames, 4624x3468
-	 * only. The images are those of icp_ipe_mf_ports; tf_enable stays false.
+	 * Non-NULL: one job of a photo merged from several frames, in a size of
+	 * icp_ipe_mf_layout(). The images are those of icp_ipe_mf_ports;
+	 * tf_enable stays false.
 	 */
 	const struct icp_ipe_mf *mf;
 	enum icp_ipe_mf_job {
@@ -225,8 +226,6 @@ static inline size_t icp_ipe_video_bytes(const struct icp_ipe_video_size *size)
 }
 
 #define ICP_IPE_MF_MAGIC		0x314d5049	/* "IPM1" */
-#define ICP_IPE_MF_WIDTH		4624
-#define ICP_IPE_MF_HEIGHT		3468
 #define ICP_IPE_MF_STRIPE_CLASSES	3
 #define ICP_IPE_MF_MAX_IMAGES		10
 /*
@@ -253,16 +252,30 @@ struct icp_ipe_mf_layout {
 	u32 size;
 };
 
+enum icp_ipe_mf_image {
+	ICP_IPE_MF_NV12,
+	ICP_IPE_MF_AVERAGE,
+	ICP_IPE_MF_DS4,
+	ICP_IPE_MF_DS16,
+	ICP_IPE_MF_DS64,
+	ICP_IPE_MF_MERGED,
+	ICP_IPE_MF_NUM_IMAGES,
+};
+
 /* The images of each job, the inputs first. */
 struct icp_ipe_mf_ports {
 	u8 inputs, images;
 	struct {
 		u8 port;
-		const struct icp_ipe_mf_layout *layout;
+		u8 image;	/* enum icp_ipe_mf_image */
 	} image[ICP_IPE_MF_MAX_IMAGES];
 };
 
 extern const struct icp_ipe_mf_ports icp_ipe_mf_ports[ICP_IPE_MF_NUM_JOBS];
+
+/* Image @i of @job; NULL if photos of this size are not merged. */
+const struct icp_ipe_mf_layout *icp_ipe_mf_layout(u32 width, u32 height,
+						  enum icp_ipe_mf_job job, unsigned int i);
 
 /* Firmware returns these separately for each CONFIG_IO transaction. */
 struct icp_ipe_requirements {
@@ -504,15 +517,18 @@ struct icp_ipe_iq {
 	struct icp_ipe_glut glut;
 	struct icp_ipe_asf asf;
 	struct icp_ipe_anr anr;
-	/* ANR over DS4, DS16 and DS64; DS64 is off (all zero) once frames were merged. */
+	/* ANR over DS4, DS16 and DS64; the tuning can switch DS64 off (all zero). */
 	struct icp_ipe_anr anr_dc[ICP_IPE_NUM_DS];
 	struct icp_ipe_ltm ltm;
 	struct icp_ipe_tf tf;
-	/* Video and merge: TF over DS4 and DS16 (params and reg), ICA2 perspective LUT. */
+	/*
+	 * Video and merge: TF over DS4, DS16 and, in a merge only, DS64 (params and
+	 * reg), ICA2 perspective LUT.
+	 */
 	bool video;
 	/* Video only: no IQ word changed since the previous frame, see the stripes. */
 	bool repeat;
-	struct icp_ipe_tf tf_dc[2];
+	struct icp_ipe_tf tf_dc[ICP_IPE_NUM_DS];
 	u32 ica2_lut[ICP_IPE_ICA2_LUT_WORDS];
 	/*
 	 * Input ICA1 settings while any stage is on. Zero leaves 8-bit input
@@ -556,7 +572,7 @@ struct icp_ipe_iq_program {
 	__le32 tdl_lut[ICP_IPE_TDL_WORDS];
 	__le32 gra_lut[ICP_IPE_GRA_TABLES * ICP_IPE_GRA_ENTRIES];
 	__le32 anr_dc[ICP_IPE_NUM_DS][ICP_IPE_ANR_PROGRAM_WORDS];
-	__le32 tf_dc[2][ICP_IPE_TF_PROGRAM_WORDS];
+	__le32 tf_dc[ICP_IPE_NUM_DS][ICP_IPE_TF_PROGRAM_WORDS];
 	__le32 ica2_dmi[3 * 3];
 	__le32 padding_ica2[12];
 	__le32 ica2_lut[ICP_IPE_ICA2_LUT_WORDS + 2 * ICP_IPE_ICA2_GRID_WORDS];

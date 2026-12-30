@@ -353,24 +353,71 @@ const struct icp_still_mode icp_still_modes[ICP_STILL_NUM_MODES] = {
 	},
 };
 
-/* The recorded 3-frame photo of the Samsung app. */
-const struct icp_still_mode icp_bps_mode_frame = {
-	.image = {
-		{ 4624, 3468, 5792, 3468 }, { 4624, 3468, 4624, 3468 },
-		{ 1156, 868, 4800, 436 }, { 290, 218, 1344, 112 }, { 74, 56, 384, 28 },
-		{ 1600, 1216, 1600, 1216 },
+/* The recorded merged photos of the Samsung app, in the order of icp_still_modes. */
+const struct icp_still_mode icp_bps_modes_frame[ICP_MF_NUM_MODES] = {
+	{
+		.image = {
+			{ 4624, 3468, 5792, 3468 }, { 4624, 3468, 4624, 3468 },
+			{ 1156, 868, 4800, 436 }, { 290, 218, 1344, 112 }, { 74, 56, 384, 28 },
+			{ 1600, 1216, 1600, 1216 },
+		},
+		.bps_fw = "qcom/sm7125/a52q-bps-mfnr.bin",
+		.bps_fw_no_pnr = "qcom/sm7125/a52q-bps-mfnr-nopnr.bin",
+	}, {
+		.image = {
+			{ 4000, 3000, 5008, 3000 }, { 4000, 3000, 4000, 3000 },
+			{ 1000, 750, 4032, 376 }, { 250, 188, 1152, 96 }, { 64, 48, 384, 24 },
+			{ 1344, 1024, 1344, 1024 },
+		},
+		.bps_fw = "qcom/sm7125/a52q-bps-mfnr-4000x3000.bin",
+	}, {
+		.image = {
+			{ 3264, 2448, 4080, 2448 }, { 3264, 2448, 3264, 2448 },
+			{ 816, 612, 3264, 308 }, { 204, 154, 960, 80 }, { 52, 40, 384, 20 },
+			{ 1088, 832, 1088, 832 },
+		},
+		.rggb = true,
+		.bps_fw = "qcom/sm7125/a52q-bps-mfnr-3264x2448.bin",
+	}, {
+		.image = {
+			{ 2576, 1932, 3232, 1932 }, { 2576, 1932, 2576, 1932 },
+			{ 644, 484, 2688, 244 }, { 162, 122, 768, 64 }, { 42, 32, 192, 16 },
+			{ 896, 704, 896, 704 },
+		},
+		.bps_fw = "qcom/sm7125/a52q-bps-mfnr-2576x1932.bin",
 	},
-	.bps_fw = "qcom/sm7125/a52q-bps-mfnr.bin",
-	.bps_fw_no_pnr = "qcom/sm7125/a52q-bps-mfnr-nopnr.bin",
 };
 
-const struct icp_still_mode icp_bps_mode_merged = {
-	.image = {
-		{ 4624, 3468, 18624, 1736 }, { 4624, 3468, 4624, 3468 },
-		{ 1156, 868, 4800, 436 }, { 290, 218, 1344, 112 }, { 74, 56, 384, 28 },
+const struct icp_still_mode icp_bps_modes_merged[ICP_MF_NUM_MODES] = {
+	{
+		.image = {
+			{ 4624, 3468, 18624, 1736 }, { 4624, 3468, 4624, 3468 },
+			{ 1156, 868, 4800, 436 }, { 290, 218, 1344, 112 }, { 74, 56, 384, 28 },
+		},
+		.merged = true,
+		.bps_fw = "qcom/sm7125/a52q-bps-merged.bin",
+	}, {
+		.image = {
+			{ 4000, 3000, 16128, 1500 }, { 4000, 3000, 4000, 3000 },
+			{ 1000, 750, 4032, 376 }, { 250, 188, 1152, 96 }, { 64, 48, 384, 24 },
+		},
+		.merged = true,
+		.bps_fw = "qcom/sm7125/a52q-bps-merged-4000x3000.bin",
+	}, {
+		.image = {
+			{ 3264, 2448, 13056, 1224 }, { 3264, 2448, 3264, 2448 },
+			{ 816, 612, 3264, 308 }, { 204, 154, 960, 80 }, { 52, 40, 384, 20 },
+		},
+		.merged = true,
+		.bps_fw = "qcom/sm7125/a52q-bps-merged-3264x2448.bin",
+	}, {
+		.image = {
+			{ 2576, 1932, 10368, 968 }, { 2576, 1932, 2576, 1932 },
+			{ 644, 484, 2688, 244 }, { 162, 122, 768, 64 }, { 42, 32, 192, 16 },
+		},
+		.merged = true,
+		.bps_fw = "qcom/sm7125/a52q-bps-merged-2576x1932.bin",
 	},
-	.merged = true,
-	.bps_fw = "qcom/sm7125/a52q-bps-merged.bin",
 };
 
 /*
@@ -423,6 +470,13 @@ const struct icp_still_mode *icp_still_mode_nearest(u32 width, u32 height, bool 
 		}
 	}
 	return best;
+}
+
+unsigned int icp_mf_mode_nearest(u32 width, u32 height)
+{
+	const unsigned int i = icp_still_mode_nearest(width, height, true, true) - icp_still_modes;
+
+	return i < ICP_MF_NUM_MODES ? i : 0;
 }
 
 /* The tiles depend on it: every job but that of a frame to be merged needs the noise reduction. */

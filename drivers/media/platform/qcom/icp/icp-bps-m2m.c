@@ -148,21 +148,28 @@ static const struct icp_still_mode *icp_bps_mode(const struct v4l2_pix_format_mp
 	const bool rggb = pix->pixelformat == V4L2_PIX_FMT_SRGGB10P;
 
 	if (pix->pixelformat == V4L2_PIX_FMT_QCOM_MF_MERGED)
-		return &icp_bps_mode_merged;
+		return &icp_bps_modes_merged[icp_mf_mode_nearest(pix->width, pix->height)];
 	if (pix->pixelformat == V4L2_PIX_FMT_SGRBG10)
 		return &icp_bps_mode_from_plain;
 	return icp_still_mode_nearest(pix->width, pix->height, !rggb, rggb);
 }
 
-/* The capture format can then turn the main camera's photo into a frame to be merged. */
+/* The capture format can then turn the photo into a frame to be merged. */
 static const struct icp_still_mode *icp_bps_cap_mode(const struct icp_still_mode *mode, u32 format)
 {
-	if (mode != &icp_still_modes[0] && mode != &icp_bps_mode_frame &&
-	    mode != &icp_bps_mode_to_plain)
+	unsigned int i;
+
+	for (i = 0; i < ICP_MF_NUM_MODES; i++)
+		if (mode == &icp_still_modes[i] || mode == &icp_bps_modes_frame[i] ||
+		    (!i && mode == &icp_bps_mode_to_plain))
+			break;
+	if (i == ICP_MF_NUM_MODES)
 		return mode;
-	if (format == V4L2_PIX_FMT_SGRBG10)
+	/* Raws are merged as such for the main camera only. */
+	if (!i && format == V4L2_PIX_FMT_SGRBG10)
 		return &icp_bps_mode_to_plain;
-	return format == V4L2_PIX_FMT_QCOM_BPS_PYR_REG ? &icp_bps_mode_frame : &icp_still_modes[0];
+	return format == V4L2_PIX_FMT_QCOM_BPS_PYR_REG ? &icp_bps_modes_frame[i] :
+							 &icp_still_modes[i];
 }
 
 /* The first image and the number of images of a queue. */
@@ -234,15 +241,16 @@ static int icp_bps_enum_framesizes(struct file *file, void *priv,
 				   struct v4l2_frmsizeenum *fsize)
 {
 	const u32 format = fsize->pixel_format;
-	const bool main_only = format == V4L2_PIX_FMT_QCOM_BPS_PYR_REG ||
-			       format == V4L2_PIX_FMT_QCOM_MF_MERGED ||
-			       format == V4L2_PIX_FMT_SGRBG10;
+	const unsigned int num = format == V4L2_PIX_FMT_SGRBG10 ? 1 :
+				 format == V4L2_PIX_FMT_QCOM_BPS_PYR_REG ||
+				 format == V4L2_PIX_FMT_QCOM_MF_MERGED ? ICP_MF_NUM_MODES :
+									 ICP_STILL_NUM_MODES;
 	unsigned int i, index = fsize->index;
 
-	for (i = 0; i < (main_only ? 1 : ICP_STILL_NUM_MODES); i++) {
+	for (i = 0; i < num; i++) {
 		const struct icp_still_mode *mode = &icp_still_modes[i];
 
-		if ((!main_only && format != V4L2_PIX_FMT_QCOM_BPS_PYR &&
+		if ((num == ICP_STILL_NUM_MODES && format != V4L2_PIX_FMT_QCOM_BPS_PYR &&
 		     format != icp_bps_format(mode, V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE)) || index--)
 			continue;
 		fsize->type = V4L2_FRMSIZE_TYPE_DISCRETE;
@@ -841,7 +849,13 @@ MODULE_FIRMWARE("qcom/sm7125/a52q-bps-still-9248x6936-nopnr.bin");
 MODULE_FIRMWARE("qcom/sm7125/a52q-bps-still-6528x4896.bin");
 MODULE_FIRMWARE("qcom/sm7125/a52q-bps-still-6528x4896-nopnr.bin");
 MODULE_FIRMWARE("qcom/sm7125/a52q-bps-mfnr.bin");
+MODULE_FIRMWARE("qcom/sm7125/a52q-bps-mfnr-4000x3000.bin");
+MODULE_FIRMWARE("qcom/sm7125/a52q-bps-mfnr-3264x2448.bin");
+MODULE_FIRMWARE("qcom/sm7125/a52q-bps-mfnr-2576x1932.bin");
 MODULE_FIRMWARE("qcom/sm7125/a52q-bps-merged.bin");
+MODULE_FIRMWARE("qcom/sm7125/a52q-bps-merged-4000x3000.bin");
+MODULE_FIRMWARE("qcom/sm7125/a52q-bps-merged-3264x2448.bin");
+MODULE_FIRMWARE("qcom/sm7125/a52q-bps-merged-2576x1932.bin");
 MODULE_FIRMWARE("qcom/sm7125/a52q-bps-to-plain.bin");
 MODULE_FIRMWARE("qcom/sm7125/a52q-bps-to-plain-nopnr.bin");
 MODULE_FIRMWARE("qcom/sm7125/a52q-bps-from-plain.bin");

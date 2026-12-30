@@ -62,9 +62,13 @@ struct icp_still_mode {
 #define ICP_STILL_NUM_MODES	6
 extern const struct icp_still_mode icp_still_modes[ICP_STILL_NUM_MODES];
 
-/* The BPS jobs of a photo merged from several frames; icp_still_mode_*() skip them. */
-extern const struct icp_still_mode icp_bps_mode_frame;	/* noise reduction off, with REG */
-extern const struct icp_still_mode icp_bps_mode_merged;	/* noise reduction only */
+/*
+ * The BPS jobs of a photo merged from several frames, in the first sizes of
+ * icp_still_modes; icp_still_mode_*() skip them.
+ */
+#define ICP_MF_NUM_MODES	4
+extern const struct icp_still_mode icp_bps_modes_frame[ICP_MF_NUM_MODES];	/* noise reduction off, with REG */
+extern const struct icp_still_mode icp_bps_modes_merged[ICP_MF_NUM_MODES];	/* noise reduction only */
 extern const struct icp_still_mode icp_bps_mode_to_plain;	/* ICP_BPS_BLOCKS_RAW */
 extern const struct icp_still_mode icp_bps_mode_from_plain;	/* ICP_BPS_BLOCKS_PICTURE */
 
@@ -72,6 +76,8 @@ extern const struct icp_still_mode icp_bps_mode_from_plain;	/* ICP_BPS_BLOCKS_PI
 const struct icp_still_mode *icp_still_mode_find(u32 width, u32 height);
 /* The nearest size among those with the given colour orders. */
 const struct icp_still_mode *icp_still_mode_nearest(u32 width, u32 height, bool grbg, bool rggb);
+/* The index of the nearest size that photos are merged in, the first one for a full resolution. */
+unsigned int icp_mf_mode_nearest(u32 width, u32 height);
 
 /* Minimum buffer size in bytes, all planes included. */
 static inline u32 icp_still_size(const struct icp_still_mode *mode, enum icp_still_image i)
@@ -367,7 +373,7 @@ struct icp_bps_addrs {
 	u32 work_size;		/* cdmBufferSize of the CONFIG_IO ACK */
 	u32 request_id;
 	u32 user_arg;
-	u32 reg;		/* only in icp_bps_mode_frame */
+	u32 reg;		/* only in icp_bps_modes_frame */
 };
 
 /*
