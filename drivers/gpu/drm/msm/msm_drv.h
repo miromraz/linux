@@ -34,6 +34,8 @@
 #include <drm/msm_drm.h>
 #include <drm/drm_gem.h>
 
+extern struct workqueue_struct *msm_cleanup_wq;
+
 extern struct fault_attr fail_gem_alloc;
 extern struct fault_attr fail_gem_iova;
 

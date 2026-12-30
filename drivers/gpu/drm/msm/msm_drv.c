@@ -1201,10 +1201,16 @@ void msm_gpu_remove(struct platform_device *pdev,
 	msm_drm_uninit(&pdev->dev, ops);
 }
 
+struct workqueue_struct *msm_cleanup_wq;
+
 static int __init msm_drm_register(void)
 {
 	if (!modeset)
 		return -EINVAL;
+
+	msm_cleanup_wq = alloc_ordered_workqueue("msm-cleanup", 0);
+	if (!msm_cleanup_wq)
+		return -ENOMEM;
 
 	DBG("init");
 	msm_mdp_register();
@@ -1230,6 +1236,7 @@ static void __exit msm_drm_unregister(void)
 	msm_dsi_unregister();
 	msm_mdp_unregister();
 	msm_dpu_unregister();
+	destroy_workqueue(msm_cleanup_wq);
 }
 
 module_init(msm_drm_register);
