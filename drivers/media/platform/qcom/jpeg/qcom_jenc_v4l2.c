@@ -632,6 +632,7 @@ static int bop_jpeg_vb2_start_streaming(struct vb2_queue *q, unsigned int count)
 			dq->vf.width, dq->vf.height);
 	}
 
+	mutex_lock(&jenc->power_mutex);
 	mutex_lock(&jenc->dev_mutex);
 
 	/*
@@ -650,6 +651,7 @@ static int bop_jpeg_vb2_start_streaming(struct vb2_queue *q, unsigned int count)
 	}
 
 	mutex_unlock(&jenc->dev_mutex);
+	mutex_unlock(&jenc->power_mutex);
 
 	if (!rc)
 		v4l2_m2m_update_start_streaming_state(ectx->fh.m2m_ctx, q);
@@ -681,8 +683,11 @@ static void bop_jpeg_vb2_stop_streaming(struct vb2_queue *q)
 	 * dev_mutex to avoid a deadlock: the threaded IRQ handler acquires
 	 * dev_mutex before signalling the completion.
 	 */
-	if (do_release)
+	if (do_release) {
+		mutex_lock(&jenc->power_mutex);
 		hw->hw_release(ectx, q);
+		mutex_unlock(&jenc->power_mutex);
+	}
 }
 
 static const struct vb2_ops qcom_jpeg_v4l2_vb2_ops = {

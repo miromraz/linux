@@ -65,6 +65,8 @@ struct qcom_jenc_dev {
 	unsigned long			opt_freq;
 	/* device mutex lock */
 	struct mutex			dev_mutex;
+	/* keeps power up and power down apart, taken before dev_mutex */
+	struct mutex			power_mutex;
 	atomic_t			ref_count;
 	struct completion		reset_complete;
 	struct completion		stop_complete;

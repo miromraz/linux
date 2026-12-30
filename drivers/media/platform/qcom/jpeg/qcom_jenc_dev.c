@@ -195,6 +195,9 @@ static int qcom_jpeg_probe(struct platform_device *pdev)
 	rc = devm_mutex_init(&pdev->dev, &jenc->dev_mutex);
 	if (rc)
 		goto err_free_jenc;
+	rc = devm_mutex_init(&pdev->dev, &jenc->power_mutex);
+	if (rc)
+		goto err_free_jenc;
 	spin_lock_init(&jenc->hw_lock);
 	init_completion(&jenc->reset_complete);
 	init_completion(&jenc->stop_complete);
