@@ -1285,6 +1285,8 @@ static int vfe_get_for(struct vfe_device *vfe, struct vfe_line *borrower)
 		if (ret < 0)
 			goto error_domain_off;
 
+		camss_camnoc_qos_init(vfe->camss);
+
 		enable_irq(vfe->irq);
 
 		ret = vfe_reset(vfe);

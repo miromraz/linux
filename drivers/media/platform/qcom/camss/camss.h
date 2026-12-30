@@ -135,6 +135,7 @@ struct camss {
 	struct ispif_device *ispif;
 	struct vfe_device *vfe;
 	void __iomem *csid_wrapper_base;
+	void __iomem *camnoc_base;
 	void __iomem *top_base;
 	atomic_t ref_count;
 	int genpd_num;
@@ -176,6 +177,7 @@ void camss_add_clock_margin(u64 *rate);
 int camss_enable_clocks(int nclocks, struct camss_clock *clock,
 			struct device *dev);
 void camss_disable_clocks(int nclocks, struct camss_clock *clock);
+void camss_camnoc_qos_init(struct camss *camss);
 struct media_pad *camss_find_sensor_pad(struct media_entity *entity);
 unsigned int camss_get_num_lanes(struct media_entity *entity,
 				 unsigned int max_lanes);

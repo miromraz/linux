@@ -7,6 +7,7 @@
  * Copyright (c) 2015, The Linux Foundation. All rights reserved.
  * Copyright (C) 2015-2018 Linaro Ltd.
  */
+#include <linux/bitfield.h>
 #include <linux/clk.h>
 #include <linux/interconnect.h>
 #include <linux/media-bus-format.h>
@@ -31,6 +32,14 @@
 #include <media/v4l2-fwnode.h>
 
 #include "camss.h"
+
+/* Registers of one port of the camera bus */
+#define CAMNOC_PRIORITY_LUT_LOW		0x00
+#define CAMNOC_PRIORITY_LUT_HIGH	0x04
+#define CAMNOC_URGENCY			0x08
+#define		CAMNOC_URGENCY_WRITE	GENMASK(6, 4)
+#define CAMNOC_DANGER_LUT		0x10
+#define CAMNOC_SAFE_LUT			0x18
 
 bool camss_csid_halt_first;
 module_param_named(csid_halt_first, camss_csid_halt_first, bool, 0644);
@@ -5846,6 +5855,41 @@ static int camss_init_pm_clks(struct camss *camss)
 }
 
 /*
+ * camss_camnoc_qos_init - Give the VFE write ports their priority on the bus
+ * @camss: CAMSS device
+ *
+ * After power on all ports of the camera bus have the lowest priority,
+ * whatever the fill level of their buffers. A burst from another master then
+ * overflows the VFE, whose write master stops until the next start. These are
+ * the values of the downstream driver for Titan 150 v1.1.0 (SC7180, SM7125).
+ *
+ * The caller holds the power domain and the clocks of a VFE.
+ */
+void camss_camnoc_qos_init(struct camss *camss)
+{
+	/* VFE0 with VFE lite, and VFE1 */
+	static const u32 port[] = { 0x430, 0x830 };
+	void __iomem *base;
+	int i;
+
+	if (!camss->camnoc_base)
+		return;
+
+	for (i = 0; i < ARRAY_SIZE(port); i++) {
+		base = camss->camnoc_base + port[i];
+
+		/* By fill level: empty to full, four bits each */
+		writel(0x66665433, base + CAMNOC_PRIORITY_LUT_LOW);
+		writel(0x66666666, base + CAMNOC_PRIORITY_LUT_HIGH);
+		writel((readl(base + CAMNOC_URGENCY) & ~CAMNOC_URGENCY_WRITE) |
+		       FIELD_PREP(CAMNOC_URGENCY_WRITE, 3),
+		       base + CAMNOC_URGENCY);
+		writel(0xffffff00, base + CAMNOC_DANGER_LUT);
+		writel(0x1, base + CAMNOC_SAFE_LUT);
+	}
+}
+
+/*
  * camss_probe - Probe CAMSS platform device
  * @pdev: Pointer to CAMSS platform device
  *
@@ -5895,6 +5939,14 @@ static int camss_probe(struct platform_device *pdev)
 	camss->vfe = devm_kzalloc_objs(dev, *camss->vfe, camss->res->vfe_num);
 	if (!camss->vfe)
 		return -ENOMEM;
+
+	/* Optional, older device trees do not have it */
+	if (platform_get_resource_byname(pdev, IORESOURCE_MEM, "camnoc")) {
+		camss->camnoc_base =
+			devm_platform_ioremap_resource_byname(pdev, "camnoc");
+		if (IS_ERR(camss->camnoc_base))
+			return PTR_ERR(camss->camnoc_base);
+	}
 
 	ret = camss_icc_get(camss);
 	if (ret < 0)
