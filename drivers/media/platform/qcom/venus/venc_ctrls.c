@@ -425,12 +425,13 @@ static int venc_op_s_ctrl(struct v4l2_ctrl *ctrl)
  * A camera hands in the same few buffers in turn. vb2 keeps the mapping of a
  * dma-buf only while it returns to the same slot. With the firmware's 4 slots
  * none does, and mapping each picture anew costs more than the 4 ms between two
- * at 240 fps. 16 slots are a multiple of the usual ring sizes. 8 keep the memory
- * of allocated pictures in bounds above 1080p.
+ * at 240 fps. 16 slots are a multiple of the usual ring sizes. 12 keep the memory
+ * of allocated pictures in bounds above 1080p, and are what a camera needs whose
+ * pictures pass a second processor.
  */
 static u32 venc_input_slots(const struct venus_inst *inst)
 {
-	return inst->width * inst->height > 1920 * 1088 ? 8 : 16;
+	return inst->width * inst->height > 1920 * 1088 ? 12 : 16;
 }
 
 static int venc_op_g_volatile_ctrl(struct v4l2_ctrl *ctrl)
