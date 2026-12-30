@@ -5,8 +5,8 @@
  * quarantine handling it shares.
  */
 
-/* Stock vendor atoll-camera.dtsi cam_bps: the lowest level; 200 MHz is idle. */
-#define ICP_BPS_RATE_JOB	360000000UL
+/* Stock vendor atoll-camera.dtsi cam_bps; 200 MHz is idle. */
+static const unsigned long icp_bps_rates[] = { 360000000, 432000000, 480000000, 600000000 };
 #define ICP_BPS_RATE_IDLE	200000000UL
 /* One frame in and out (46.4 MB) 30 times a second, in kBps. */
 #define ICP_BPS_BW_JOB		1400000
@@ -33,16 +33,32 @@ static const size_t icp_bps_work_size[3] = {
 	ICP_BPS_FW_SIZE, ICP_BPS_CDM_SIZE, ICP_BPS_LUT_SIZE,
 };
 
-/* Core 1 is BPS; its core clock is the last of its four. */
-static void icp_bps_vote(struct icp_a5 *icp, bool job)
+/*
+ * Stock CamX needs a frame's pixels x 1.2 / 0.76 cycles within a frame time of
+ * 1/30 s (BPSNode::ExecuteProcessRequest), cam_icp votes the lowest level at or
+ * above that.
+ */
+static unsigned long icp_bps_rate(const struct icp_still_mode *mode)
+{
+	const struct icp_still_plane *raw = &mode->image[ICP_STILL_RAW];
+	u64 need = div_u64(30ULL * 120 * raw->width * raw->height, 76);
+	unsigned int i;
+
+	for (i = 0; i < ARRAY_SIZE(icp_bps_rates) - 1 && icp_bps_rates[i] < need; i++)
+		;
+	return icp_bps_rates[i];
+}
+
+/* Core 1 is BPS; its core clock is the last of its four. 0: no job */
+static void icp_bps_vote(struct icp_a5 *icp, unsigned long rate)
 {
 	unsigned int first;
-	u32 bw = job ? ICP_BPS_BW_JOB : ICP_BPS_BW_IDLE;
+	u32 bw = rate ? ICP_BPS_BW_JOB : ICP_BPS_BW_IDLE;
 	int ret;
 
 	icp_core_clocks(icp->soc, 1, &first);
 	ret = clk_set_rate(icp->clocks[first + ICP_CORE_CLOCKS - 1].clk,
-			   job ? ICP_BPS_RATE_JOB : ICP_BPS_RATE_IDLE);
+			   rate ?: ICP_BPS_RATE_IDLE);
 	/* A refused vote only slows the frame. */
 	ret = ret ?: icc_set_bw(icp->camnoc, bw, bw);
 	ret = ret ?: icc_set_bw(icp->memory, bw, bw);
@@ -328,8 +344,9 @@ int icp_bps_session_process(struct icp_ipe_session *session,
 		ret = bytes;
 		goto unlock;
 	}
+	/* The block does one frame after the other, all of a photo have one size. */
 	if (!icp->bps_frames++)
-		icp_bps_vote(icp, true);
+		icp_bps_vote(icp, icp_bps_rate(bps->mode));
 	dma_wmb();
 	icp_frame_begin(session);
 	ret = icp_transaction_reply(icp, packet, bytes, ICP_HFI_MSG_IPEBPS_ASYNC_INDIRECT_ACK,
@@ -341,7 +358,7 @@ int icp_bps_session_process(struct icp_ipe_session *session,
 		icp_fail(icp, ret);
 		dev_err(icp->dev, "BPS frame %u failed: %d\n", request_id, ret);
 	} else if (!icp->bps_frames) {
-		icp_bps_vote(icp, false);
+		icp_bps_vote(icp, 0);
 	}
 	if (!ret) {
 		dma_rmb();

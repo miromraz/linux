@@ -2071,6 +2071,28 @@ static void icp_boot_publishes_after_cpu_start(struct kunit *test)
 				    expected[i].value, "HFI register %#x", expected[i].offset);
 }
 
+/* Stock BPS clock rule: pixels x 1.2 x 30 / 0.76 rounded up to the next stock level. */
+static void icp_bps_rate_levels(struct kunit *test)
+{
+	static const struct {
+		u16 width, height;
+		unsigned long rate;
+	} sizes[] = {
+		{ 2576, 1932, 360000000 }, { 3264, 2448, 432000000 },
+		{ 4000, 3000, 600000000 }, { 4624, 3468, 600000000 },
+		{ 9248, 6936, 600000000 },
+	};
+	unsigned int i;
+
+	for (i = 0; i < ARRAY_SIZE(sizes); i++) {
+		struct icp_still_mode mode = {
+			.image = { { .width = sizes[i].width, .height = sizes[i].height } },
+		};
+
+		KUNIT_EXPECT_EQ(test, icp_bps_rate(&mode), sizes[i].rate);
+	}
+}
+
 /* Stock IPE clock rule: pixels x 30 / 0.73 rounded up to the next stock level. */
 static void icp_ipe_rate_levels(struct kunit *test)
 {
@@ -2773,6 +2795,7 @@ static void icp_recover_idle_at_next_open(struct kunit *test)
 }
 
 static struct kunit_case icp_dispatch_cases[] = {
+	KUNIT_CASE(icp_bps_rate_levels),
 	KUNIT_CASE(icp_ipe_rate_levels),
 	KUNIT_CASE(icp_halt_wfi_withdraws_after_disable),
 	KUNIT_CASE(icp_halt_without_wfi_disables_cpu),
