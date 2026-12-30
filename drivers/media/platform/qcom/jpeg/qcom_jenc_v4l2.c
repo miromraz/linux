@@ -407,64 +407,42 @@ static void jpeg_v4l2_get_format(struct jenc_context *ectx, struct v4l2_format *
 	f->fmt.pix_mp = q->vf;
 }
 
-static void jpeg_v4l2_work_stop(struct jenc_context *ctx, enum vb2_buffer_state buff_state);
-
-static void jpeg_finish_work(struct work_struct *work)
+static void jpeg_v4l2_work_done(struct jenc_context *ctx, size_t out_size)
 {
-	struct jenc_context *ctx = container_of(work, struct jenc_context, finish_work);
+	struct v4l2_m2m_ctx *m2m_ctx = ctx->fh.m2m_ctx;
+	struct vb2_v4l2_buffer *src, *dst;
+
+	src = v4l2_m2m_src_buf_remove(m2m_ctx);
+	dst = v4l2_m2m_dst_buf_remove(m2m_ctx);
+
+	if (src && dst && v4l2_m2m_is_last_draining_src_buf(m2m_ctx, src)) {
+		dst->flags |= V4L2_BUF_FLAG_LAST;
+		v4l2_m2m_mark_stopped(m2m_ctx);
+	}
+
+	if (src)
+		v4l2_m2m_buf_done(src, VB2_BUF_STATE_DONE);
+
+	if (dst) {
+		vb2_set_plane_payload(&dst->vb2_buf, 0, out_size);
+		v4l2_m2m_buf_done(dst, VB2_BUF_STATE_DONE);
+	}
 
 	v4l2_m2m_job_finish(ctx->jenc->m2m_dev, ctx->fh.m2m_ctx);
 }
 
-static void jpeg_stop_work(struct work_struct *work)
-{
-	struct jenc_context *ctx = container_of(work, struct jenc_context, stop_work);
-	struct qcom_jenc_dev *jenc = ctx->jenc;
-
-	mutex_lock(&jenc->dev_mutex);
-	jpeg_v4l2_work_stop(ctx, VB2_BUF_STATE_ERROR);
-	mutex_unlock(&jenc->dev_mutex);
-}
-
-static void jpeg_v4l2_work_done(struct jenc_context *ctx, size_t out_size)
-{
-	struct vb2_v4l2_buffer *vb;
-
-	vb = v4l2_m2m_src_buf_remove(ctx->fh.m2m_ctx);
-	if (vb)
-		v4l2_m2m_buf_done(vb, VB2_BUF_STATE_DONE);
-
-	vb = v4l2_m2m_dst_buf_remove(ctx->fh.m2m_ctx);
-	if (vb) {
-		vb2_set_plane_payload(&vb->vb2_buf, 0, out_size);
-		v4l2_m2m_buf_done(vb, VB2_BUF_STATE_DONE);
-	}
-
-	schedule_work(&ctx->finish_work);
-}
-
 static void jpeg_v4l2_work_stop(struct jenc_context *ctx, enum vb2_buffer_state buff_state)
 {
-	bool was_stopping = ctx->is_stopping;
 	struct vb2_v4l2_buffer *vb;
 
-	ctx->is_stopping = false;
-
-	/* Drain CAPTURE queue; signal EOS on last buffer if V4L2_ENC_CMD_STOP. */
-	while ((vb = v4l2_m2m_dst_buf_remove(ctx->fh.m2m_ctx))) {
-		if (was_stopping && !v4l2_m2m_last_dst_buf(ctx->fh.m2m_ctx)) {
-			vb2_set_plane_payload(&vb->vb2_buf, 0, 0);
-			v4l2_m2m_last_buffer_done(ctx->fh.m2m_ctx, vb);
-		} else {
-			v4l2_m2m_buf_done(vb, buff_state);
-		}
-	}
+	while ((vb = v4l2_m2m_dst_buf_remove(ctx->fh.m2m_ctx)))
+		v4l2_m2m_buf_done(vb, buff_state);
 
 	while ((vb = v4l2_m2m_src_buf_remove(ctx->fh.m2m_ctx)))
 		v4l2_m2m_buf_done(vb, buff_state);
 
 	/* Always call job_finish to let m2m schedule the next job. */
-	schedule_work(&ctx->finish_work);
+	v4l2_m2m_job_finish(ctx->jenc->m2m_dev, ctx->fh.m2m_ctx);
 }
 
 static void jpeg_v4l2_process_cb(void *priv, enum vb2_buffer_state ev, size_t out_size)
@@ -616,6 +594,14 @@ static void bop_jpeg_vb2_buf_queue(struct vb2_buffer *vb)
 	struct jenc_context *ectx = vb2_get_drv_priv(vb->vb2_queue);
 	struct vb2_v4l2_buffer *vbuf = to_vb2_v4l2_buffer(vb);
 
+	/* V4L2_ENC_CMD_STOP came when no picture was left to carry the mark. */
+	if (V4L2_TYPE_IS_CAPTURE(vb->type) && vb2_is_streaming(vb->vb2_queue) &&
+	    v4l2_m2m_dst_buf_is_last(ectx->fh.m2m_ctx)) {
+		vb2_set_plane_payload(vb, 0, 0);
+		v4l2_m2m_last_buffer_done(ectx->fh.m2m_ctx, vbuf);
+		return;
+	}
+
 	v4l2_m2m_buf_queue(ectx->fh.m2m_ctx, vbuf);
 }
 
@@ -665,6 +651,9 @@ static int bop_jpeg_vb2_start_streaming(struct vb2_queue *q, unsigned int count)
 
 	mutex_unlock(&jenc->dev_mutex);
 
+	if (!rc)
+		v4l2_m2m_update_start_streaming_state(ectx->fh.m2m_ctx, q);
+
 	return rc;
 }
 
@@ -674,6 +663,8 @@ static void bop_jpeg_vb2_stop_streaming(struct vb2_queue *q)
 	struct qcom_jenc_dev *jenc = ectx->jenc;
 	const struct qcom_jpeg_hw_ops *hw = jenc->res->hw_ops;
 	bool do_release;
+
+	v4l2_m2m_update_stop_streaming_state(ectx->fh.m2m_ctx, q);
 
 	mutex_lock(&jenc->dev_mutex);
 
@@ -876,34 +867,6 @@ static int iop_jpeg_set_fmt_vid_src(struct file *file, void *priv, struct v4l2_f
 	return jpeg_v4l2_set_format(ectx, f);
 }
 
-static int iop_jpeg_encoder_command(struct file *file, void *priv, struct v4l2_encoder_cmd *ec)
-{
-	struct jenc_context *ectx = jpeg_file2ctx(file);
-	struct vb2_queue *vq;
-	int rc;
-
-	if (ec->cmd == V4L2_ENC_CMD_STOP) {
-		vq = v4l2_m2m_get_src_vq(ectx->fh.m2m_ctx);
-		if (!vb2_is_streaming(vq))
-			return 0;
-
-		vq = v4l2_m2m_get_dst_vq(ectx->fh.m2m_ctx);
-		if (!vb2_is_streaming(vq))
-			return 0;
-
-		rc = v4l2_m2m_ioctl_encoder_cmd(file, priv, ec);
-		if (rc)
-			return rc;
-
-		ectx->is_stopping = true;
-		schedule_work(&ectx->stop_work);
-
-		return 0;
-	}
-
-	return v4l2_m2m_ioctl_encoder_cmd(file, priv, ec);
-}
-
 static const struct v4l2_ioctl_ops qcom_jpeg_v4l2_ioctl_ops = {
 	.vidioc_querycap		= iop_jpeg_querycap,
 	.vidioc_enum_fmt_vid_cap	= iop_jpeg_enum_fmt_vid_dst,
@@ -930,7 +893,7 @@ static const struct v4l2_ioctl_ops qcom_jpeg_v4l2_ioctl_ops = {
 	.vidioc_subscribe_event		= v4l2_ctrl_subscribe_event,
 	.vidioc_unsubscribe_event	= v4l2_event_unsubscribe,
 
-	.vidioc_encoder_cmd		= iop_jpeg_encoder_command,
+	.vidioc_encoder_cmd		= v4l2_m2m_ioctl_encoder_cmd,
 	.vidioc_try_encoder_cmd		= v4l2_m2m_ioctl_try_encoder_cmd,
 };
 
@@ -994,9 +957,6 @@ static int fop_jpeg_file_open(struct file *file)
 
 	mutex_init(&ectx->ctx_lock);
 	mutex_init(&ectx->quality_mutex);
-
-	INIT_WORK(&ectx->finish_work, jpeg_finish_work);
-	INIT_WORK(&ectx->stop_work, jpeg_stop_work);
 
 	rc = jpeg_v4l2_set_defaults(ectx);
 	if (rc)
@@ -1063,15 +1023,12 @@ static int fop_jpeg_file_release(struct file *file)
 	/*
 	 * Ensure the threaded IRQ handler cannot dereference this context
 	 * after it is freed.  Clear jenc->actx under hw_lock before
-	 * cancelling work and releasing the m2m context.
+	 * releasing the m2m context.
 	 */
 	spin_lock_irqsave(&jenc->hw_lock, flags);
 	if (jenc->actx == ectx)
 		jenc->actx = NULL;
 	spin_unlock_irqrestore(&jenc->hw_lock, flags);
-
-	cancel_work_sync(&ectx->stop_work);
-	cancel_work_sync(&ectx->finish_work);
 
 	v4l2_m2m_ctx_release(ectx->fh.m2m_ctx);
 	v4l2_m2m_put(m2m_dev);
@@ -1094,14 +1051,11 @@ static const struct v4l2_file_operations qcom_jpeg_v4l2_file_ops = {
 	.unlocked_ioctl = video_ioctl2,
 };
 
-/* Release callback: free jenc after last fd is closed. */
-static void jenc_v4l2_dev_release(struct v4l2_device *v4l2_dev)
+/* No file is open: they hold the module, and there is no unbind in sysfs. */
+void qcom_jpeg_v4l2_unregister(struct qcom_jenc_dev *jenc)
 {
-	struct qcom_jenc_dev *jenc = container_of(v4l2_dev, struct qcom_jenc_dev, v4l2_dev);
-
-	v4l2_device_unregister(&jenc->v4l2_dev);
+	video_unregister_device(jenc->vdev);
 	v4l2_m2m_put(jenc->m2m_dev);
-	kfree(jenc);
 }
 
 int qcom_jpeg_v4l2_register(struct qcom_jenc_dev *jenc)
@@ -1134,16 +1088,13 @@ int qcom_jpeg_v4l2_register(struct qcom_jenc_dev *jenc)
 	jenc->vdev->v4l2_dev	= &jenc->v4l2_dev;
 	jenc->vdev->vfl_dir	= VFL_DIR_M2M;
 	jenc->vdev->device_caps	= V4L2_CAP_STREAMING | V4L2_CAP_VIDEO_M2M_MPLANE;
+	video_set_drvdata(jenc->vdev, jenc);
 
 	rc = video_register_device(jenc->vdev, VFL_TYPE_VIDEO, -1);
 	if (rc) {
 		dev_err(jenc->dev, "failed to register video device\n");
 		goto err_video_device_release;
 	}
-
-	video_set_drvdata(jenc->vdev, jenc);
-
-	jenc->v4l2_dev.release = jenc_v4l2_dev_release;
 
 	mutex_unlock(&jenc->dev_mutex);
 

@@ -279,6 +279,11 @@ err_free_jenc:
 	return rc;
 }
 
+static void qcom_jpeg_remove(struct platform_device *pdev)
+{
+	qcom_jpeg_v4l2_unregister(platform_get_drvdata(pdev));
+}
+
 static const struct of_device_id qcom_jpeg_of_match[] = {
 	{
 		.compatible	= "qcom,sm7125-jpeg-enc",
@@ -294,7 +299,9 @@ MODULE_DEVICE_TABLE(of, qcom_jpeg_of_match);
 
 static struct platform_driver qcom_jpeg_platform_driver = {
 	.probe  = qcom_jpeg_probe,
+	.remove = qcom_jpeg_remove,
 	.driver = {
+		.suppress_bind_attrs = true,
 		.name = QCOM_JPEG_ENC_NAME,
 		.of_match_table = qcom_jpeg_of_match,
 		.pm             = pm_ptr(&qcom_jpeg_pm_ops),

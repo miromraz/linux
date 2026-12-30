@@ -19,5 +19,6 @@
 struct qcom_jenc_dev;
 
 int qcom_jpeg_v4l2_register(struct qcom_jenc_dev *jenc);
+void qcom_jpeg_v4l2_unregister(struct qcom_jenc_dev *jenc);
 
 #endif /* QCOM_JENC_V4L2_H */

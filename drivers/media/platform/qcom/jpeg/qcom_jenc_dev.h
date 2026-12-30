@@ -95,14 +95,10 @@ struct jenc_context {
 	/* session context lock */
 	struct mutex		 ctx_lock;
 
-	bool			 is_stopping;
 	bool			 hw_acquired;
 
 	struct qcom_jenc_queue	bufq[JENC_QUEUE_MAX];
 	struct qcom_jenc_header	hdr_cache;
-
-	struct work_struct finish_work;
-	struct work_struct stop_work;
 };
 
 #endif

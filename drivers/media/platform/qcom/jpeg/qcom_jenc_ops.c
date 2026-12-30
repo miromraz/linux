@@ -504,9 +504,9 @@ static void jpeg_upload_dmi_table(struct jenc_context *ectx)
 	jpeg_io_write(ectx->jenc, JPEG_V420_REG_DMI_ADDR, addr);
 	jpeg_io_write(ectx->jenc, JPEG_V420_REG_DMI_CFG, pcfg);
 
-	/* DMI Luma upload - values are stored in zigzag order in hdr_cache */
+	/* DMI Luma upload - row by row, the values in hdr_cache are in zigzag order */
 	for (i = 0; i < ARRAY_SIZE(t81k1_dct_luma_table); i++) {
-		reg_val = div_u64(U16_MAX + 1U, luma_qt[i]);
+		reg_val = div_u64(U16_MAX + 1U, luma_qt[t81a6_dct_zig_zag_table[i]]);
 		reg_val = clamp_t(u32, reg_val, 0, U16_MAX);
 		jpeg_io_write(ectx->jenc, JPEG_V420_REG_DMI_DATA, reg_val);
 	}
@@ -516,7 +516,8 @@ static void jpeg_upload_dmi_table(struct jenc_context *ectx)
 		const u8 *chroma_qt = &ectx->hdr_cache.data[ectx->hdr_cache.dqt_chroma_offs + 1];
 
 		for (i = 0; i < ARRAY_SIZE(t81k2_dct_chroma_table); i++) {
-			reg_val = div_u64(U16_MAX + 1U, chroma_qt[i]);
+			reg_val = div_u64(U16_MAX + 1U,
+					  chroma_qt[t81a6_dct_zig_zag_table[i]]);
 			reg_val = clamp_t(u32, reg_val, 0, U16_MAX);
 			jpeg_io_write(ectx->jenc, JPEG_V420_REG_DMI_DATA, reg_val);
 		}
@@ -714,6 +715,7 @@ static int jpeg_setup_fe_size(struct jenc_context *ectx, struct qcom_jenc_queue 
 {
 	struct v4l2_pix_format_mplane *sfmt = &q->vf;
 	struct qcom_jenc_dev *jenc = ectx->jenc;
+	u32 rows;
 	u8 pln;
 
 	for (pln = 0; pln < QCOM_JPEG_MAX_PLANES; pln++) {
@@ -727,8 +729,10 @@ static int jpeg_setup_fe_size(struct jenc_context *ectx, struct qcom_jenc_queue 
 	for (pln = 0; pln < sfmt->num_planes; pln++) {
 		jpeg_rw_bits(jenc, jpeg_v420_fe_bsize[pln], JPEG_V420_PLN_RD_BUFF_SIZE_WIDTH_MSK,
 			     sfmt->width  - 1);
+		/* The rows below are filled up with the last one, not read. */
+		rows = sfmt->plane_fmt[pln].sizeimage / sfmt->plane_fmt[pln].bytesperline;
 		jpeg_rw_bits(jenc, jpeg_v420_fe_bsize[pln], JPEG_V420_PLN_RD_BUFF_SIZE_HEIGHT_MSK,
-			     sfmt->height  - 1);
+			     rows - 1);
 		jpeg_rw_bits(jenc, jpeg_v420_fe_stride[pln], JPEG_V420_PLN_RD_STRIDE_STRIDE_MSK,
 			     sfmt->plane_fmt[pln].bytesperline);
 
@@ -1272,7 +1276,12 @@ static irqreturn_t op_jpeg_irq_bot(int irq, void *data)
 
 	irq_mask = JPEG_V420_IRQ_STATUS_SESSION_DONE_MSK;
 	if (jpeg_bits_get(irq_mask, irq_status)) {
+		size_t out_size = jpeg_rd_bits(jenc, JPEG_V420_REG_ENC_OUT_SIZE,
+					       JPEG_V420_STATUS_OUT_SIZE_BYTES_MSK);
 		struct jenc_context *ctx;
+
+		/* Before the callback: it lets the next job start. */
+		jpeg_stop(jenc);
 
 		spin_lock_irqsave(&jenc->hw_lock, flags);
 		ctx = jenc->actx;
@@ -1282,8 +1291,6 @@ static irqreturn_t op_jpeg_irq_bot(int irq, void *data)
 		if (ctx && ctx->bufq[JENC_DST_QUEUE].buff_id >= 0) {
 			struct qcom_jenc_queue *dq = &ctx->bufq[JENC_DST_QUEUE];
 			struct qcom_jpeg_buff *frame = &dq->buff[dq->buff_id];
-			size_t out_size = jpeg_rd_bits(jenc, JPEG_V420_REG_ENC_OUT_SIZE,
-						       JPEG_V420_STATUS_OUT_SIZE_BYTES_MSK);
 
 			dev_dbg(jenc->dev, "complete idx:%d addr=%pad size=%zu\n",
 				dq->buff_id, &frame->plns[0].dma, out_size);
@@ -1291,8 +1298,6 @@ static irqreturn_t op_jpeg_irq_bot(int irq, void *data)
 			jenc->enc_hw_irq_cb(ctx, VB2_BUF_STATE_DONE,
 					    out_size + ctx->hdr_cache.size);
 		}
-
-		jpeg_stop(jenc);
 	}
 
 	irq_mask = JPEG_V420_IRQ_STATUS_SESION_ERROR_MSK;
@@ -1306,10 +1311,9 @@ static irqreturn_t op_jpeg_irq_bot(int irq, void *data)
 
 		dev_err(jenc->dev, "encoder hardware failure=0x%x\n",
 			jpeg_bits_get(irq_mask, irq_status));
+		jpeg_stop(jenc);
 		if (ctx)
 			jenc->enc_hw_irq_cb(ctx, VB2_BUF_STATE_ERROR, 0);
-
-		jpeg_stop(jenc);
 	}
 
 	return IRQ_HANDLED;
@@ -1318,35 +1322,30 @@ static irqreturn_t op_jpeg_irq_bot(int irq, void *data)
 static irqreturn_t op_jpeg_irq_top(int irq, void *data)
 {
 	struct qcom_jenc_dev *jenc = data;
-	unsigned long flags;
-	u32 irq_status;
-	u32 irq_mask;
+	u32 irq_status = 0;
+	u32 bits;
 
-	spin_lock_irqsave(&jenc->hw_lock, flags);
+	spin_lock(&jenc->hw_lock);
 
-	irq_status = jpeg_io_read(jenc, JPEG_V420_REG_INT_STATUS);
-	jpeg_wo_bits(jenc, JPEG_V420_REG_INT_CLR, JPEG_V420_IRQ_STATUS_ALL_BITS, irq_status);
+	/* The interrupt is an edge: a bit left behind would never raise it again. */
+	while ((bits = jpeg_io_read(jenc, JPEG_V420_REG_INT_STATUS) & JPEG_V420_IRQ_STATUS_ALL_BITS)) {
+		jpeg_io_write(jenc, JPEG_V420_REG_INT_CLR, bits);
+		irq_status |= bits;
+	}
 
-	irq_mask = JPEG_V420_IRQ_STATUS_RESET_ACK_MSK;
-	if (jpeg_bits_get(irq_mask, irq_status)) {
+	/* A small picture can be done before the reset of its start is acknowledged. */
+	if (irq_status & JPEG_V420_IRQ_STATUS_RESET_ACK_MSK)
 		complete(&jenc->reset_complete);
-		spin_unlock_irqrestore(&jenc->hw_lock, flags);
-		return IRQ_HANDLED;
-	}
 
-	irq_mask = JPEG_V420_IRQ_STATUS_STOP_ACK_MSK;
-	if (jpeg_bits_get(irq_mask, irq_status)) {
+	if (irq_status & JPEG_V420_IRQ_STATUS_STOP_ACK_MSK)
 		complete(&jenc->stop_complete);
-		dev_dbg(jenc->dev, "hardware stop acknowledged\n");
-		spin_unlock_irqrestore(&jenc->hw_lock, flags);
-		return IRQ_HANDLED;
-	}
 
+	irq_status &= JPEG_V420_IRQ_STATUS_SESSION_DONE_MSK | JPEG_V420_IRQ_STATUS_SESION_ERROR_MSK;
 	WRITE_ONCE(jenc->pending_irq_status, irq_status);
 
-	spin_unlock_irqrestore(&jenc->hw_lock, flags);
+	spin_unlock(&jenc->hw_lock);
 
-	return IRQ_WAKE_THREAD;
+	return irq_status ? IRQ_WAKE_THREAD : IRQ_HANDLED;
 }
 
 static void op_jpeg_get_hw_caps(struct qcom_jenc_dev *jenc, u32 *caps)
