@@ -303,6 +303,10 @@
 	status = "okay";
 };
 
+&jpeg_encoder {
+	status = "okay";
+};
+
 &lrme {
 	status = "okay";
 };

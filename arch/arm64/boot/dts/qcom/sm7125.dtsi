@@ -254,6 +254,43 @@
 		status = "disabled";
 	};
 
+	jpeg_encoder: jpeg-encoder@ac4e000 {
+		compatible = "qcom,sm7125-jpeg-enc";
+		reg = <0x0 0x0ac4e000 0x0 0x4000>;
+		interrupts = <GIC_SPI 474 IRQ_TYPE_EDGE_RISING>;
+		clocks = <&gcc GCC_CAMERA_HF_AXI_CLK>,
+			 <&camcc CAM_CC_SOC_AHB_CLK>,
+			 <&camcc CAM_CC_CPAS_AHB_CLK>,
+			 <&camcc CAM_CC_CAMNOC_AXI_CLK>,
+			 <&camcc CAM_CC_JPEG_CLK>;
+		clock-names = "gcc_hf_axi", "soc_ahb", "cpas_ahb",
+			      "cnoc_axi", "jpeg";
+		power-domains = <&camcc TITAN_TOP_GDSC>, <&rpmhpd SC7180_CX>;
+		power-domain-names = "titan_top", "cx";
+		interconnects = <&gem_noc MASTER_APPSS_PROC 0
+				 &config_noc SLAVE_CAMERA_CFG 0>,
+				<&mmss_noc MASTER_CAMNOC_SF 0 &mc_virt SLAVE_EBI1 0>,
+				<&camnoc_virt MASTER_CAMNOC_SF_UNCOMP 0
+				 &camnoc_virt SLAVE_CAMNOC_UNCOMP 0>;
+		interconnect-names = "ahb", "memory", "camnoc";
+		iommus = <&apps_smmu 0x0d80 0x20>;
+		operating-points-v2 = <&jpeg_opp_table>;
+
+		status = "disabled";
+
+		jpeg_opp_table: opp-table {
+			compatible = "operating-points-v2";
+
+			/* The clock of the camera bus has no rate of its own. */
+			opp-600000000 {
+				opp-hz = /bits/ 64 <0>, /bits/ 64 <600000000>;
+				opp-peak-kBps = <250000 800000 800000>;
+				opp-avg-kBps = <125000 800000 800000>;
+				required-opps = <&rpmhpd_opp_turbo>;
+			};
+		};
+	};
+
 	slimbam: dma-controller@62e84000 {
 		compatible = "qcom,bam-v1.7.0";
 		reg = <0 0x62e84000 0 0x2a000>;
