@@ -4,6 +4,7 @@
  * Author: Rob Clark <robdclark@gmail.com>
  */
 
+#include "drm/drm_drv.h"
 #include "drm/drm_file.h"
 #include "drm/msm_drm.h"
 #include "linux/file.h"
@@ -110,6 +111,8 @@ struct msm_vm_bind_job {
 	struct drm_sched_job base;
 	/** @vm: The VM being operated on */
 	struct drm_gpuvm *vm;
+	/** @dev: The device */
+	struct drm_device *dev;
 	/** @fence: The fence that is signaled when job completes */
 	struct dma_fence *fence;
 	/** @queue: The queue that the job runs on */
@@ -118,6 +121,10 @@ struct msm_vm_bind_job {
 	struct msm_mmu_prealloc prealloc;
 	/** @vm_ops: a list of struct msm_vm_op */
 	struct list_head vm_ops;
+	/** @done_ops: the executed ones, which still hold their object */
+	struct list_head done_ops;
+	/** @free_work: drops the object references of a finished job */
+	struct work_struct free_work;
 	/** @bos_pinned: are the GEM objects being bound pinned? */
 	bool bos_pinned;
 	/** @nr_ops: the number of userspace requested ops */
@@ -732,9 +739,8 @@ msm_vma_job_run(struct drm_sched_job *_job)
 			vm_unmap_op(vm, &op->unmap);
 			break;
 		}
-		drm_gem_object_put(op->obj);
-		list_del(&op->node);
-		kfree(op);
+		/* The object is released later, see msm_vma_job_free() */
+		list_move_tail(&op->node, &job->done_ops);
 	}
 
 	vm->mmu->prealloc = NULL;
@@ -760,20 +766,37 @@ msm_vma_job_run(struct drm_sched_job *_job)
 }
 
 static void
+msm_vma_job_free_work(struct work_struct *work)
+{
+	struct msm_vm_bind_job *job =
+		container_of(work, struct msm_vm_bind_job, free_work);
+	struct drm_device *dev = job->dev;
+	struct msm_vm_op *op, *tmp;
+	struct drm_gem_object *obj;
+
+	list_for_each_entry_safe(op, tmp, &job->done_ops, node) {
+		drm_gem_object_put(op->obj);
+		kfree(op);
+	}
+
+	job_foreach_bo (obj, job)
+		drm_gem_object_put(obj);
+
+	kfree(job);
+	drm_dev_put(dev);
+}
+
+static void
 msm_vma_job_free(struct drm_sched_job *_job)
 {
 	struct msm_vm_bind_job *job = to_msm_vm_bind_job(_job);
 	struct msm_gem_vm *vm = to_msm_vm(job->vm);
-	struct drm_gem_object *obj;
 
 	vm->mmu->funcs->prealloc_cleanup(vm->mmu, &job->prealloc);
 
 	atomic_sub(job->prealloc.count, &vm->prealloc_throttle.in_flight);
 
 	drm_sched_job_cleanup(_job);
-
-	job_foreach_bo (obj, job)
-		drm_gem_object_put(obj);
 
 	msm_submitqueue_put(job->queue);
 	dma_fence_put(job->fence);
@@ -788,7 +811,14 @@ msm_vma_job_free(struct drm_sched_job *_job)
 
 	wake_up(&vm->prealloc_throttle.wait);
 
-	kfree(job);
+	/*
+	 * Releasing an imported object takes the reservation lock of its
+	 * dma-buf.  Another device can hold that while it waits for a VM_BIND
+	 * fence, in dma_buf_map_attachment(), so neither run_job() nor this
+	 * ordered workqueue, which runs the next job, may wait for the lock.
+	 */
+	drm_dev_get(job->dev);
+	queue_work(system_dfl_wq, &job->free_work);
 }
 
 static const struct drm_sched_backend_ops msm_vm_bind_ops = {
@@ -974,9 +1004,12 @@ vm_bind_job_create(struct drm_device *dev, struct drm_file *file, struct drm_gpu
 		return ERR_PTR(ret);
 	}
 
+	job->dev = dev;
 	job->vm = vm;
 	job->queue = queue;
 	INIT_LIST_HEAD(&job->vm_ops);
+	INIT_LIST_HEAD(&job->done_ops);
+	INIT_WORK(&job->free_work, msm_vma_job_free_work);
 
 	return job;
 }
