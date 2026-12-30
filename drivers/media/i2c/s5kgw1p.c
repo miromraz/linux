@@ -14,8 +14,11 @@
 #include <linux/i2c.h>
 #include <linux/module.h>
 #include <linux/of_graph.h>
+#include <linux/pm_qos.h>
 #include <linux/pm_runtime.h>
+#include <linux/regmap.h>
 #include <linux/regulator/consumer.h>
+#include <linux/unaligned.h>
 
 #include <media/v4l2-cci.h>
 #include <media/v4l2-ctrls.h>
@@ -26,6 +29,7 @@
 #define S5KGW1P_REG_CHIP_ID	CCI_REG16(0x0000)
 #define S5KGW1P_CHIP_ID		0xf971
 #define S5KGW1P_ID_RETRIES	4
+#define S5KGW1P_REG_DATA_PORT	CCI_REG16(0x6f12)
 #define S5KGW1P_REG_MODE_SELECT	CCI_REG8(0x0100)
 #define S5KGW1P_REG_ORIENTATION	CCI_REG8(0x0101)	/* bit0 hflip, bit1 vflip */
 #define S5KGW1P_REG_EXPOSURE	CCI_REG16(0x0202)	/* coarse integration time */
@@ -261,6 +265,36 @@ static const struct cci_reg_sequence s5kgw1p_master[] = {
 	{CCI_REG8(0x3040), 0x00}, {CCI_REG8(0x4b81), 0x00},
 };
 
+/*
+ * As cci_multi_reg_write(), with up to four 16-bit registers in one transfer
+ * when they follow each other or all are the data port, behind which the
+ * sensor increments the address: 1300 transfers for the 4000 registers of a
+ * start, on a 400 kHz bus.
+ */
+static void s5kgw1p_write_table(struct s5kgw1p *s, const struct cci_reg_sequence *regs,
+				unsigned int num, int *err)
+{
+	unsigned int i, n, step;
+	u8 buf[8];
+
+	for (i = 0; i < num && !*err; i += n) {
+		step = regs[i].reg == S5KGW1P_REG_DATA_PORT ? 0 : 2;
+		n = 0;
+		while (n < ARRAY_SIZE(buf) / 2 && i + n < num &&
+		       regs[i + n].reg == regs[i].reg + step * n &&
+		       CCI_REG_WIDTH_BYTES(regs[i].reg) == 2) {
+			put_unaligned_be16(regs[i + n].val, buf + 2 * n);
+			n++;
+		}
+		if (n > 1) {
+			*err = regmap_bulk_write(s->regmap, CCI_REG_ADDR(regs[i].reg), buf, 2 * n);
+		} else {
+			n = 1;
+			cci_write(s->regmap, regs[i].reg, regs[i].val, err);
+		}
+	}
+}
+
 static int s5kgw1p_start(struct s5kgw1p *s)
 {
 	int ret = 0;
@@ -270,11 +304,10 @@ static int s5kgw1p_start(struct s5kgw1p *s)
 	if (ret)
 		return ret;
 	usleep_range(35000, 36000);
-	cci_multi_reg_write(s->regmap, s5kgw1p_init + 2,
-			    ARRAY_SIZE(s5kgw1p_init) - 2, &ret);
+	s5kgw1p_write_table(s, s5kgw1p_init + 2, ARRAY_SIZE(s5kgw1p_init) - 2, &ret);
 	cci_multi_reg_write(s->regmap, s5kgw1p_master,
 			    ARRAY_SIZE(s5kgw1p_master), &ret);
-	cci_multi_reg_write(s->regmap, s->mode->regs, s->mode->num_regs, &ret);
+	s5kgw1p_write_table(s, s->mode->regs, s->mode->num_regs, &ret);
 	if (s->mode->fast_1g)
 		cci_multi_reg_write(s->regmap, s5kgw1p_fast_1g,
 				    ARRAY_SIZE(s5kgw1p_fast_1g), &ret);
@@ -295,6 +328,7 @@ static int s5kgw1p_s_stream(struct v4l2_subdev *sd, int enable)
 {
 	struct s5kgw1p *s = to_s5kgw1p(sd);
 	struct i2c_client *c = v4l2_get_subdevdata(sd);
+	struct pm_qos_request qos = {};
 	unsigned int i;
 	int ret = 0;
 
@@ -314,7 +348,10 @@ static int s5kgw1p_s_stream(struct v4l2_subdev *sd, int enable)
 		 * the PM status and usage count consistent on every path.
 		 */
 		for (i = 0; ; i++) {
+			/* a sleeping CPU takes longer to wake up than a transfer */
+			cpu_latency_qos_add_request(&qos, 0);
 			ret = s5kgw1p_start(s);
+			cpu_latency_qos_remove_request(&qos);
 			if (!ret)
 				break;
 			if (i >= S5KGW1P_ID_RETRIES) {

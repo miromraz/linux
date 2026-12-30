@@ -52,6 +52,19 @@ static int cci_test_write(void *context, const void *data, size_t count)
 	struct cci_test *t = context;
 	const u8 *p = data;
 
+	/* several 16-bit registers in one transfer; 0x6f12: Samsung's data port */
+	if (count > 4 && !(count % 2)) {
+		u16 reg = get_unaligned_be16(p);
+		u8 one[4];
+
+		for (size_t i = 2; i < count; i += 2) {
+			put_unaligned_be16(reg == 0x6f12 ? reg : reg + i - 2, one);
+			memcpy(one + 2, p + i, 2);
+			if (cci_test_write(context, one, sizeof(one)))
+				return -EINVAL;
+		}
+		return 0;
+	}
 	if (count < 3 || count > 4 || t->num == ARRAY_SIZE(t->log))
 		return -EINVAL;
 	t->log[t->num++] = (struct cci_test_write){
