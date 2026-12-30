@@ -596,28 +596,39 @@ static u32 icp_ipe_reseed(u32 seed, u32 from, u32 to, unsigned int bits)
 }
 
 /*
- * Stock viewfinder and the unwarped FHD and UHD recording layouts.
+ * Stock viewfinder and the unwarped FHD and UHD recording layouts. The UHD picture
+ * of the front camera is cut to the shape of the output and enlarged.
  */
 static const struct icp_ipe_video_size icp_ipe_video_sizes[] = {
 	{
 		.width = ICP_IPE_VIDEO_WIDTH, .height = ICP_IPE_VIDEO_HEIGHT,
+		.out_width = ICP_IPE_VIDEO_WIDTH, .out_height = ICP_IPE_VIDEO_HEIGHT,
 		.out_stride = ICP_IPE_VIDEO_OUT_STRIDE, .out_lines = ICP_IPE_VIDEO_OUT_HEIGHT,
 		.ref_stride = 2048, .ref_lines = { 1088, 544 },
 		.ref_meta_stride = 1024, .ref_meta_lines = { 20, 12 },
 		.ds = { { 360, 270, 1536, 136 }, { 90, 68, 384, 36 } },
 		.stripes = ICP_IPE_VIDEO_STRIPES,
 	}, {
-		.width = 1920, .height = 1088, .out_stride = 1920, .out_lines = 1088,
+		.width = 1920, .height = 1088,
+		.out_width = 1920, .out_height = 1088, .out_stride = 1920, .out_lines = 1088,
 		.ref_stride = 2560, .ref_lines = { 1088, 544 },
 		.ref_meta_stride = 1024, .ref_meta_lines = { 20, 12 },
 		.ds = { { 480, 272, 1920, 136 }, { 120, 68, 576, 36 } },
 		.stripes = 11,
 	}, {
-		.width = 3840, .height = 2176, .out_stride = 3840, .out_lines = 2176,
+		.width = 3840, .height = 2176,
+		.out_width = 3840, .out_height = 2176, .out_stride = 3840, .out_lines = 2176,
 		.ref_stride = 5120, .ref_lines = { 2176, 1088 },
 		.ref_meta_stride = 2048, .ref_meta_lines = { 34, 18 },
 		.ds = { { 960, 544, 3840, 272 }, { 240, 136, 960, 68 } },
-		.stripes = 20,
+		.stripes = 20, .refinement = 5,
+	}, {
+		.width = 3264, .height = 2160,
+		.out_width = 3840, .out_height = 2176, .out_stride = 3840, .out_lines = 2176,
+		.ref_stride = 4352, .ref_lines = { 2160, 1088 },
+		.ref_meta_stride = 2048, .ref_meta_lines = { 34, 18 },
+		.ds = { { 816, 540, 3264, 272 }, { 204, 136, 960, 68 } },
+		.crop = 152, .stripes = 18,
 	},
 };
 
@@ -643,9 +654,10 @@ static const struct icp_ipe_anr *icp_ipe_anr_pass(const struct icp_ipe_iq *iq, u
  * cleans the picture at the reference ports, whose columns come second. The
  * passes run from the smallest picture to the full one. Law found from the stock
  * layout code in all light conditions; it holds for every recorded striping.
+ * The full picture may start @crop lines down.
  */
 static int icp_ipe_stripe_radial(u8 *data, unsigned int stripes, const struct icp_ipe_iq *iq,
-				 bool merge)
+				 bool merge, unsigned int crop)
 {
 	const unsigned int passes = get_unaligned_le32(data + ICP_IPE_STILL_HEADER_PASSES);
 	u8 *stripe = data + ICP_IPE_STILL_STRIPE_HEADER;
@@ -655,20 +667,21 @@ static int icp_ipe_stripe_radial(u8 *data, unsigned int stripes, const struct ic
 		return -EINVAL;
 	for (k = 0; k < passes; k++) {
 		const u32 *params = icp_ipe_anr_pass(iq, passes - 1 - k)->params;
+		u32 line = params[7] + (k + 1 < passes ? 0 : crop / 2 * params[9]);
 		u8 *pass = data + 24 + 416 * k;
 
 		n = get_unaligned_le16(pass + 408);
 		total += n;
 		if (total > stripes)
 			return -EINVAL;
-		put_unaligned_le32(params[7], pass + 108);
+		put_unaligned_le32(line, pass + 108);
 		for (; n; n--, stripe += ICP_IPE_STILL_STRIPE_SIZE) {
 			u32 x = get_unaligned_le16(stripe + (merge ? 4 : 0));
 
 			x = params[5] + (x ? (x + 6) / 2 : 0) * params[6];
 			put_unaligned_le32(x, stripe + 156);
 			put_unaligned_le32(x, stripe + 380);
-			put_unaligned_le32(params[7], stripe + 396);
+			put_unaligned_le32(line, stripe + 396);
 		}
 	}
 	return total == stripes ? 0 : -EINVAL;
@@ -681,31 +694,44 @@ static int icp_ipe_stripe_radial(u8 *data, unsigned int stripes, const struct ic
  * small passes are those of a first frame, its full pass is that of the steady
  * state. The words of the full pass come last, in the header and in the stripes.
  */
-static int icp_ipe_video_stripe_copy(u8 *data, const u8 *steady, unsigned int stripes,
-				     const struct icp_ipe_iq *iq, bool tf_first)
+static int icp_ipe_video_stripe_copy(u8 *data, const u8 *steady,
+				     const struct icp_ipe_video_size *size,
+				     const struct icp_ipe_iq *iq, bool tf_first,
+				     struct icp_ipe_stripe_info *info)
 {
-	const size_t bytes = ICP_IPE_STILL_STRIPE_HEADER + stripes * ICP_IPE_STILL_STRIPE_SIZE;
+	const size_t bytes = icp_ipe_video_stripe_bytes(size);
 	const u8 *first = steady + bytes;
-	unsigned int passes, k, n, i, at;
+	unsigned int passes, stripes, k, n, i, at;
 	u8 *stripe = data + ICP_IPE_STILL_STRIPE_HEADER;
 
+	if (size->refinement && iq->tf.refinement[3] == size->refinement)
+		steady = first + bytes;
 	passes = get_unaligned_le32(steady + ICP_IPE_STILL_HEADER_PASSES);
 	if (passes != 1 + ARRAY_SIZE(iq->tf_dc) ||
 	    get_unaligned_le32(first + ICP_IPE_STILL_HEADER_PASSES) != passes)
 		return -EINVAL;
-	if (tf_first || iq->tf.refinement[0]) {
-		memcpy(data, tf_first ? first : steady, bytes);
-	} else {
-		memcpy(data, first, bytes);
+	memcpy(data, tf_first || !iq->tf.refinement[0] ? first : steady, bytes);
+	stripes = get_unaligned_le16(data + ICP_IPE_STILL_HEADER_STRIPES);
+	if (stripes > size->stripes)
+		return -EINVAL;
+	info->stripes = stripes;
+	info->used_bytes = ICP_IPE_STILL_STRIPE_HEADER + stripes * ICP_IPE_STILL_STRIPE_SIZE;
+	if (!tf_first && !iq->tf.refinement[0]) {
 		at = 24 + 416 * (passes - 1);
 		n = get_unaligned_le16(steady + at + 408);
-		if (n > stripes || get_unaligned_le16(first + at + 408) != n)
+		i = get_unaligned_le16(steady + ICP_IPE_STILL_HEADER_STRIPES);
+		if (n > stripes || get_unaligned_le16(first + at + 408) != n ||
+		    n > i || i > size->stripes)
 			return -EINVAL;
-		memcpy(data + at, steady + at, 416);
-		n *= ICP_IPE_STILL_STRIPE_SIZE;
-		memcpy(data + bytes - n, steady + bytes - n, n);
+		memcpy(data + at, steady + at, 408);
+		memcpy(stripe + (stripes - n) * ICP_IPE_STILL_STRIPE_SIZE,
+		       steady + ICP_IPE_STILL_STRIPE_HEADER + (i - n) * ICP_IPE_STILL_STRIPE_SIZE,
+		       n * ICP_IPE_STILL_STRIPE_SIZE);
 	}
-	/* The lens shading of the filter: TF words 38 (start), 40 (step) and 39 (line start). */
+	/*
+	 * The lens shading of the filter: TF words 38 (start), 40 (step), 39 (line start)
+	 * and 41 (step per line). The filter over DS4 follows the crop of the full picture.
+	 */
 	for (k = 0; k < passes; k++) {
 		const u32 *params = k + 1 < passes ? iq->tf_dc[passes - 2 - k].params :
 						     iq->tf.params;
@@ -717,7 +743,9 @@ static int icp_ipe_video_stripe_copy(u8 *data, const u8 *steady, unsigned int st
 		for (i = 0; i < n; i++, stripe += ICP_IPE_STILL_STRIPE_SIZE) {
 			put_unaligned_le32(params[38] + get_unaligned_le16(stripe + 4) * params[40],
 					   stripe + 444);
-			put_unaligned_le32(params[39], stripe + 448);
+			put_unaligned_le32(params[39] + (k + 2 == passes ?
+							 size->crop / 4 * params[41] : 0),
+					   stripe + 448);
 		}
 	}
 	return 0;
@@ -814,7 +842,7 @@ static int icp_ipe_mf_stripe_build(const struct icp_ipe_config *config,
 						  le32_to_cpu(mf->cylpf_base),
 						  iq->anr.params[13], 30), seed);
 	}
-	return icp_ipe_stripe_radial(data, info->stripes, iq, icp_ipe_mf_merges(config));
+	return icp_ipe_stripe_radial(data, info->stripes, iq, icp_ipe_mf_merges(config), 0);
 }
 
 int icp_ipe_stripe_build(const struct icp_ipe_config *config, const struct icp_ipe_iq *iq,
@@ -849,7 +877,7 @@ int icp_ipe_stripe_build(const struct icp_ipe_config *config, const struct icp_i
 		if (!data || capacity < info->bytes)
 			return -ENOSPC;
 		memset(data, 0, info->bytes);
-		ret = icp_ipe_video_stripe_copy(data, video->tables, size->stripes, iq, tf_first);
+		ret = icp_ipe_video_stripe_copy(data, video->tables, size, iq, tf_first, info);
 		if (ret)
 			return ret;
 		/*
@@ -858,7 +886,7 @@ int icp_ipe_stripe_build(const struct icp_ipe_config *config, const struct icp_i
 		 */
 		if (iq->repeat && !tf_first)
 			*(u8 *)data = 0;
-		for (i = 0; i < size->stripes; i++) {
+		for (i = 0; i < info->stripes; i++) {
 			u8 *stripe = (u8 *)data + ICP_IPE_STILL_STRIPE_HEADER +
 				     i * ICP_IPE_STILL_STRIPE_SIZE;
 
@@ -866,7 +894,7 @@ int icp_ipe_stripe_build(const struct icp_ipe_config *config, const struct icp_i
 							  le32_to_cpu(video->cylpf_base),
 							  iq->anr.params[13], 30), stripe + 400);
 		}
-		return icp_ipe_stripe_radial(data, size->stripes, iq, false);
+		return icp_ipe_stripe_radial(data, info->stripes, iq, false, size->crop);
 	}
 	if (!still)
 		return icp_ipe_stripe_generate_params(data, capacity, config->width,
@@ -926,7 +954,7 @@ int icp_ipe_stripe_build(const struct icp_ipe_config *config, const struct icp_i
 						  iq->gra_enable ? iq->gra.frame_seed : 0, 28),
 				   stripe + 564);
 	}
-	return icp_ipe_stripe_radial(data, info->stripes, iq, false);
+	return icp_ipe_stripe_radial(data, info->stripes, iq, false, 0);
 }
 
 int icp_ipe_iq_validate(const struct icp_ipe_iq *iq)
@@ -1393,8 +1421,8 @@ static void icp_ipe_video_config(struct icp_ipe_config_io *dst,
 	image->plane[1].stride = cpu_to_le32(size->out_stride);
 	image->plane[1].height = cpu_to_le32(size->out_lines / 2);
 	image->info.format = cpu_to_le32(ICP_IPE_FORMAT_LINEAR_NV12);
-	image->info.width = cpu_to_le32(size->width);
-	image->info.height = cpu_to_le32(size->height);
+	image->info.width = cpu_to_le32(size->out_width);
+	image->info.height = cpu_to_le32(size->out_height);
 	for (k = 0; k < ARRAY_SIZE(ref); k++) {
 		image = &dst->data.image[ref[k]];
 		image->info.format = cpu_to_le32(ICP_IPE_FORMAT_UBWC_TP10);
@@ -1938,9 +1966,8 @@ static void icp_ipe_arrays_fill(struct icp_ipe_program_array *arrays,
 	bool gra = icp_ipe_iq_active(iq) && iq->gra_enable;
 	/* TF over DS4 and DS16 as well, with the warp of the reference. */
 	const __le32 (*grid)[ICP_IPE_ICA2_GRID_WORDS] =
-		config->video ? (const void *)config->video->tables + 2 *
-			icp_ipe_video_stripe_bytes(icp_ipe_video_size(config->width,
-								      config->height)) :
+		config->video ? (const void *)config->video->tables +
+			icp_ipe_video_grid(icp_ipe_video_size(config->width, config->height)) :
 		icp_ipe_mf_merges(config) ? config->mf->ica2_grid : NULL;
 	unsigned int i;
 

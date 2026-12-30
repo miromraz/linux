@@ -1151,6 +1151,7 @@ static void ipe_m2m_templates(struct kunit *test)
 #define IPE_T_VIDEO_GOLDEN	"qcom-icp-test/ipe-video-golden.bin"
 #define IPE_T_VIDEO_FHD_GOLDEN	"qcom-icp-test/ipe-video-fhd-golden.bin"
 #define IPE_T_VIDEO_UHD_GOLDEN	"qcom-icp-test/ipe-video-uhd-golden.bin"
+#define IPE_T_VIDEO_FRONT_GOLDEN	"qcom-icp-test/ipe-video-uhd-front-golden.bin"
 #define IPE_T_VIDEO_MAGIC	0x32565049
 
 /*
@@ -1333,12 +1334,17 @@ static void ipe_m2m_video_uhd(struct kunit *test)
 	ipe_t_video(test, icp_ipe_video_size(3840, 2176), IPE_T_VIDEO_UHD_GOLDEN);
 }
 
+static void ipe_m2m_video_uhd_front(struct kunit *test)
+{
+	ipe_t_video(test, icp_ipe_video_size(3264, 2160), IPE_T_VIDEO_FRONT_GOLDEN);
+}
+
 #define IPE_T_LAYOUT_GOLDEN	"qcom-icp-test/ipe-video-layout-golden.bin"
 #define IPE_T_LAYOUT_MAGIC	0x4c565049	/* "IPVL" */
 
 /*
  * The striping alone, for the settings of all four cameras from bright to dim
- * light and at both sizes. Per size: width, height, frames, the template; then per
+ * light and at every size. Per size: width, height, frames, the template; then per
  * frame a first-frame flag, IpeIQSettings and the striping of stock's own code.
  */
 static void ipe_m2m_video_layouts(struct kunit *test)
@@ -1452,6 +1458,7 @@ static struct kunit_case ipe_m2m_test_cases[] = {
 	KUNIT_CASE(ipe_m2m_video_stock),
 	KUNIT_CASE(ipe_m2m_video_fhd),
 	KUNIT_CASE(ipe_m2m_video_uhd),
+	KUNIT_CASE(ipe_m2m_video_uhd_front),
 	KUNIT_CASE(ipe_m2m_video_layouts),
 	KUNIT_CASE(ipe_m2m_video_sizes),
 	KUNIT_CASE(ipe_m2m_stock),

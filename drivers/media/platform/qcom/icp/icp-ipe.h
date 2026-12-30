@@ -146,11 +146,13 @@ struct icp_ipe_video_ds {
  */
 struct icp_ipe_video_size {
 	u16 width, height;
-	u16 out_stride, out_lines;
+	u16 out_width, out_height, out_stride, out_lines;
 	u16 ref_stride, ref_meta_stride;
 	u16 ref_lines[2], ref_meta_lines[2];	/* luma, chroma */
 	struct icp_ipe_video_ds ds[2];
-	u8 stripes;
+	u8 crop;	/* input lines above the first stripe, for another output shape */
+	u8 stripes;	/* of the longest striping */
+	u8 refinement;	/* TF refinement word 3 of the second steady striping, if any */
 };
 
 const struct icp_ipe_video_size *icp_ipe_video_size(u32 width, u32 height);
@@ -195,8 +197,9 @@ static inline u32 icp_ipe_video_ref_size(const struct icp_ipe_video_size *size)
 /*
  * Private stock template file, as struct icp_ipe_still. The tables are the
  * striping in the steady state with the refinement of the temporal filter, that
- * of the first frame (no history, same seed base) and the two constant ICA2 grid
- * tables.
+ * of the first frame (no history, same seed base), where the size has one the
+ * steady striping of the second refinement setting, and the two constant ICA2
+ * grid tables. Every striping has the room of the longest.
  */
 struct icp_ipe_video {
 	__le32 magic;
@@ -210,9 +213,14 @@ static inline size_t icp_ipe_video_stripe_bytes(const struct icp_ipe_video_size 
 	return ICP_IPE_STILL_STRIPE_HEADER + size->stripes * ICP_IPE_STILL_STRIPE_SIZE;
 }
 
+static inline size_t icp_ipe_video_grid(const struct icp_ipe_video_size *size)
+{
+	return (size->refinement ? 3 : 2) * icp_ipe_video_stripe_bytes(size);
+}
+
 static inline size_t icp_ipe_video_bytes(const struct icp_ipe_video_size *size)
 {
-	return sizeof(struct icp_ipe_video) + 2 * icp_ipe_video_stripe_bytes(size) +
+	return sizeof(struct icp_ipe_video) + icp_ipe_video_grid(size) +
 	       2 * ICP_IPE_ICA2_GRID_WORDS * sizeof(__le32);
 }
 

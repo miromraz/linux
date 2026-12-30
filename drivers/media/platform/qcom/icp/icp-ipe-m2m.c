@@ -48,6 +48,7 @@
 #define ICP_M2M_VIDEO_FW	"qcom/sm7125/a52q-ipe-video.bin"
 #define ICP_M2M_VIDEO_FHD_FW	"qcom/sm7125/a52q-ipe-video-fhd.bin"
 #define ICP_M2M_VIDEO_UHD_FW	"qcom/sm7125/a52q-ipe-video-uhd.bin"
+#define ICP_M2M_VIDEO_UHD_FRONT_FW	"qcom/sm7125/a52q-ipe-video-uhd-front.bin"
 #define ICP_M2M_MFNR_FW		"qcom/sm7125/a52q-ipe-mfnr.bin"
 #define ICP_M2M_FINAL_TWICE_FW	"qcom/sm7125/a52q-ipe-mfnr-final-9248x6936.bin"
 #define ICP_M2M_FINAL_FW	"qcom/sm7125/a52q-ipe-mfnr-final.bin"
@@ -57,10 +58,12 @@
 /* The input sizes of the video node, the default one first. */
 static const struct v4l2_frmsize_discrete icp_m2m_video_sizes[] = {
 	{ ICP_IPE_VIDEO_WIDTH, ICP_IPE_VIDEO_HEIGHT }, { 1920, 1088 }, { 3840, 2176 },
+	{ 3264, 2160 },
 };
 
 static const char * const icp_m2m_video_fw[] = {
 	ICP_M2M_VIDEO_FW, ICP_M2M_VIDEO_FHD_FW, ICP_M2M_VIDEO_UHD_FW,
+	ICP_M2M_VIDEO_UHD_FRONT_FW,
 };
 
 /* The formats of the MFNR node: OUTPUT, then CAPTURE. */
@@ -326,7 +329,7 @@ static void icp_m2m_fill_video_fmt(struct icp_m2m_ctx *ctx, const struct icp_ipe
 	pix->num_planes = icp_m2m_planes(ctx, f->type);
 	if (!V4L2_TYPE_IS_OUTPUT(f->type)) {
 		pix->pixelformat = V4L2_PIX_FMT_NV12;
-		pix->width = size->width;
+		pix->width = size->out_width;
 		pix->height = size->out_lines;
 		pix->plane_fmt[0].bytesperline = size->out_stride;
 		pix->plane_fmt[0].sizeimage = icp_m2m_video_out_size(size);
@@ -1602,6 +1605,7 @@ MODULE_FIRMWARE(ICP_M2M_FINAL_TWICE_FW);
 MODULE_FIRMWARE(ICP_M2M_VIDEO_FW);
 MODULE_FIRMWARE(ICP_M2M_VIDEO_FHD_FW);
 MODULE_FIRMWARE(ICP_M2M_VIDEO_UHD_FW);
+MODULE_FIRMWARE(ICP_M2M_VIDEO_UHD_FRONT_FW);
 MODULE_FIRMWARE(ICP_M2M_MFNR_FW);
 MODULE_FIRMWARE(ICP_M2M_FINAL_FW);
 
