@@ -24,12 +24,12 @@
 #include "qcom_jenc_v4l2.h"
 
 /* JPEG hardware constraints */
-#define QCOM_JPEG_HW_MAX_WIDTH	8192
-#define QCOM_JPEG_HW_MAX_HEIGHT	8192
+#define QCOM_JPEG_HW_MAX_WIDTH	16368
+#define QCOM_JPEG_HW_MAX_HEIGHT	16368
 #define QCOM_JPEG_HW_MIN_WIDTH	256
 #define QCOM_JPEG_HW_MIN_HEIGHT	256
 #define QCOM_JPEG_HW_DEF_HSTEP	16
-#define QCOM_JPEG_HW_DEF_VSTEP	16
+#define QCOM_JPEG_HW_DEF_VSTEP	2	/* the fetch engine fills up the last MCU row */
 #define QCOM_JPEG_HW_DEF_WIDTH	1920
 #define QCOM_JPEG_HW_DEF_HEIGHT	1088
 static const struct v4l2_frmsizeenum jpeg_def_frmsize = {

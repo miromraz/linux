@@ -7,6 +7,7 @@
 #include <linux/interrupt.h>
 #include <linux/module.h>
 #include <linux/platform_device.h>
+#include <linux/pm_domain.h>
 #include <linux/pm_opp.h>
 #include <linux/pm_runtime.h>
 #include <linux/slab.h>
@@ -36,8 +37,30 @@ static struct dev_pm_opp_config opp_config = {
 
 static int qcom_jpeg_opp_init(struct qcom_jenc_dev *jenc)
 {
+	static const char * const top_pd = "titan_top";
+	const struct dev_pm_domain_attach_data top = {
+		.pd_names = &top_pd,
+		.num_pd_names = 1,
+	};
+	const struct dev_pm_domain_attach_data opp_pds = {
+		.pd_names = jenc->res->opp_pds,
+		.num_pd_names = jenc->res->num_opp_pds,
+		.pd_flags = PD_FLAG_REQUIRED_OPP,
+	};
+	struct dev_pm_domain_list *list;
 	struct dev_pm_opp *opp;
 	int rc;
+
+	/* The core attaches a device with one power domain by itself. */
+	if (jenc->res->num_opp_pds) {
+		rc = devm_pm_domain_attach_list(jenc->dev, &top, &list);
+		if (rc < 0)
+			return rc;
+
+		rc = devm_pm_domain_attach_list(jenc->dev, &opp_pds, &list);
+		if (rc < 0)
+			return rc;
+	}
 
 	rc = devm_pm_opp_set_config(jenc->dev, &opp_config);
 	if (rc)
@@ -75,34 +98,30 @@ static int qcom_jpeg_clk_on(struct qcom_jenc_dev *jenc)
 	struct dev_pm_opp *opp;
 	int rc;
 
-	rc = clk_bulk_prepare_enable(jenc->num_clks, jenc->clks);
-	if (rc)
-		return rc;
-
-	/* setup the OPP according to the calculated optimal frequency */
+	/*
+	 * Voltage and bandwidth of the calculated optimal frequency first, the
+	 * clocks tick at that frequency as soon as they are enabled.
+	 */
 	opp = dev_pm_opp_find_freq_ceil_indexed(jenc->dev, &jenc->opt_freq, JPEG_OPP_CORE_IDX);
-	if (IS_ERR(opp)) {
-		rc = PTR_ERR(opp);
-		goto err_clk_disable;
-	}
+	if (IS_ERR(opp))
+		return PTR_ERR(opp);
 
 	rc = dev_pm_opp_set_opp(jenc->dev, opp);
 	dev_pm_opp_put(opp);
 	if (rc)
-		goto err_clk_disable;
+		return rc;
 
-	return 0;
-
-err_clk_disable:
-	clk_bulk_disable_unprepare(jenc->num_clks, jenc->clks);
+	rc = clk_bulk_prepare_enable(jenc->num_clks, jenc->clks);
+	if (rc)
+		dev_pm_opp_set_opp(jenc->dev, NULL);
 
 	return rc;
 }
 
 static void qcom_jpeg_clk_off(struct qcom_jenc_dev *jenc)
 {
-	dev_pm_opp_set_opp(jenc->dev, NULL);
 	clk_bulk_disable_unprepare(jenc->num_clks, jenc->clks);
+	dev_pm_opp_set_opp(jenc->dev, NULL);
 	jenc->opt_freq = jenc->max_freq;
 }
 
@@ -261,6 +280,10 @@ err_free_jenc:
 }
 
 static const struct of_device_id qcom_jpeg_of_match[] = {
+	{
+		.compatible	= "qcom,sm7125-jpeg-enc",
+		.data		= &qcom_sm7125_jpeg_drvdata
+	},
 	{
 		.compatible	= "qcom,sm8250-jpeg-enc",
 		.data		= &qcom_t165_t480_jpeg_drvdata

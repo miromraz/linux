@@ -975,7 +975,9 @@ static int jpeg_apply_we_addr(struct jenc_context *ectx, struct qcom_jenc_queue 
 	 */
 	jpeg_sync_sg(jenc->dev, frame, DMA_BIDIRECTIONAL, true);
 
+	/* The hardware writes behind the header and stops at the end of the buffer. */
 	jpeg_io_write(jenc, jpeg_v420_we_pntr[pln], dma);
+	jpeg_io_write(jenc, JPEG_V420_REG_WE_BSIZE_0, q->vf.plane_fmt[0].sizeimage - header_size);
 
 	dev_dbg(jenc->dev, "WE pln=%d addr=%pad idx:%d\n",
 		pln, &dma, vb->index);
@@ -1014,16 +1016,11 @@ static int jpeg_store_we_next(struct jenc_context *ectx, struct vb2_buffer *vb2)
 
 static int jpeg_setup_we_size(struct jenc_context *ectx, struct qcom_jenc_queue *q)
 {
-	struct v4l2_pix_format_mplane *dfmt = &q->vf;
 	struct qcom_jenc_dev *jenc = ectx->jenc;
 	u8 pln;
 
 	for (pln = 0; pln < QCOM_JPEG_MAX_PLANES; pln++)
 		jpeg_rw_bits(jenc, jpeg_v420_we_stride[pln], JPEG_V420_PLN_WR_STRIDE_STRIDE_MSK, 0);
-
-	jpeg_io_write(jenc, JPEG_V420_REG_WE_BSIZE_0, dfmt->plane_fmt[0].sizeimage);
-
-	dev_dbg(ectx->dev, "WE size=%u\n", dfmt->plane_fmt[0].sizeimage);
 
 	return 0;
 }
