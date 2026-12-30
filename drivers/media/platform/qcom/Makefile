@@ -2,5 +2,6 @@
 obj-y += camss/
 obj-y += icp/
 obj-y += iris/
+obj-y += jpeg/
 obj-y += lrme/
 obj-y += venus/
