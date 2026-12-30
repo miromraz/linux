@@ -437,21 +437,10 @@ static u32 venc_input_slots(const struct venus_inst *inst)
 static int venc_op_g_volatile_ctrl(struct v4l2_ctrl *ctrl)
 {
 	struct venus_inst *inst = ctrl_to_inst(ctrl);
-	struct hfi_buffer_requirements bufreq;
-	enum hfi_version ver = inst->core->res->hfi_version;
-	int ret;
 
 	switch (ctrl->id) {
 	case V4L2_CID_MIN_BUFFERS_FOR_OUTPUT:
-		ret = venc_pm_get(inst);
-		if (ret)
-			return ret;
-
-		ret = venus_helper_get_bufreq(inst, HFI_BUFFER_INPUT, &bufreq);
-		venc_pm_put(inst, true);
-		if (!ret)
-			ctrl->val = max_t(u32, hfi_bufreq_get_count_min(&bufreq, ver),
-					  venc_input_slots(inst));
+		ctrl->val = venc_input_slots(inst);
 		break;
 	default:
 		return -EINVAL;
@@ -467,6 +456,7 @@ static const struct v4l2_ctrl_ops venc_ctrl_ops = {
 
 int venc_ctrl_init(struct venus_inst *inst)
 {
+	struct v4l2_ctrl *ctrl;
 	int ret;
 	struct v4l2_ctrl_hdr10_mastering_display p_hdr10_mastering = {
 		{ 34000, 13250, 7500 },
@@ -554,8 +544,10 @@ int venc_ctrl_init(struct venus_inst *inst)
 		V4L2_MPEG_VIDEO_VP8_PROFILE_3,
 		0, V4L2_MPEG_VIDEO_VP8_PROFILE_0);
 
-	v4l2_ctrl_new_std(&inst->ctrl_handler, &venc_ctrl_ops,
-			  V4L2_CID_MIN_BUFFERS_FOR_OUTPUT, 4, VB2_MAX_FRAME, 1, 4);
+	ctrl = v4l2_ctrl_new_std(&inst->ctrl_handler, &venc_ctrl_ops,
+				 V4L2_CID_MIN_BUFFERS_FOR_OUTPUT, 4, VB2_MAX_FRAME, 1, 4);
+	if (ctrl)
+		ctrl->flags |= V4L2_CTRL_FLAG_VOLATILE;
 
 	v4l2_ctrl_new_std(&inst->ctrl_handler, &venc_ctrl_ops,
 		V4L2_CID_MPEG_VIDEO_BITRATE, BITRATE_MIN, BITRATE_MAX,
