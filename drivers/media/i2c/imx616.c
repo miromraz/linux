@@ -31,6 +31,7 @@
 #define IMX616_REG_EXPOSURE	CCI_REG16(0x0202)	/* coarse integration time */
 #define IMX616_REG_ANALOG_GAIN	CCI_REG16(0x0204)
 #define IMX616_REG_DIGITAL_GAIN	CCI_REG16(0x020e)
+#define IMX616_REG_GROUP_HOLD	CCI_REG8(0x0104)
 #define IMX616_REG_FLL		CCI_REG16(0x0340)	/* frame length lines */
 #define IMX616_REG_LLP		CCI_REG16(0x0342)	/* line length pck */
 #define IMX616_REG_TEST_PATTERN	CCI_REG16(0x0600)
@@ -57,6 +58,7 @@
  */
 #define IMX616_AGAIN_MIN	112
 #define IMX616_AGAIN_MAX	1008
+#define IMX616_AGAIN_MAX_HDR	960	/* 16x */
 #define IMX616_DGAIN_MIN	256
 #define IMX616_DGAIN_MAX	3840
 #define IMX616_EXPOSURE_MIN	16
@@ -148,6 +150,45 @@ static const struct imx616_mode imx616_video_120 = {
 	.num_regs = ARRAY_SIZE(imx616_mode_3264x1836_120_regs),
 };
 
+/*
+ * As above, but not binned: long, middle and short exposures lie next to each
+ * other and the sensor merges them into one 10-bit picture. Selected with
+ * V4L2_CID_HDR_SENSOR_MODE.
+ */
+static const struct imx616_mode imx616_video_hdr = {
+	.width = 3264, .height = 1836, .llp = 7192, .fll = 4004,
+	.fll_def = 4004,
+	.pixel_rate = 864000000,
+	.link_freq_index = 1,
+	.regs = imx616_mode_3264x1836_hdr_regs,
+	.num_regs = ARRAY_SIZE(imx616_mode_3264x1836_hdr_regs),
+};
+
+static const char * const imx616_hdr_menu[] = {
+	"No HDR", "Long, middle and short exposure",
+};
+
+/*
+ * What the HDR mode needs for each picture besides the ordinary controls,
+ * which set the long exposure: an array control, in the order of these
+ * registers. The largest face is given by its middle half; the blend, 0 to 256,
+ * is how much of the steep tone curve is used.
+ */
+static const u32 imx616_hdr_regs[] = {
+	/* middle: lines, analogue and digital gain, then short */
+	CCI_REG16(0x3fe0), CCI_REG16(0x3fe2), CCI_REG16(0x3fe4),
+	CCI_REG16(0x0224), CCI_REG16(0x0216), CCI_REG16(0x0218),
+	/* red, blue and both green gains, 256 is 1x */
+	CCI_REG16(0x0b90), CCI_REG16(0x0b92), CCI_REG16(0x0b8e), CCI_REG16(0x0b94),
+	/* face: x, y, width, height */
+	CCI_REG16(0x3da0), CCI_REG16(0x3da2), CCI_REG16(0x3da4), CCI_REG16(0x3da6),
+	/* blend */
+	CCI_REG16(0x3c15), CCI_REG16(0x3c17), CCI_REG16(0x3c19), CCI_REG16(0x3c1b),
+	CCI_REG16(0x3c1d),
+};
+
+#define V4L2_CID_IMX616_HDR	(V4L2_CID_USER_BASE | 0x1270)
+
 /* Bayer order of the readout, indexed by (vflip << 1 | hflip) */
 static const u32 imx616_mbus_codes[] = {
 	MEDIA_BUS_FMT_SRGGB10_1X10, MEDIA_BUS_FMT_SGRBG10_1X10,
@@ -179,6 +220,8 @@ struct imx616 {
 	struct v4l2_ctrl *hblank;
 	struct v4l2_ctrl *hflip;
 	struct v4l2_ctrl *vflip;
+	struct v4l2_ctrl *hdr_mode;
+	struct v4l2_ctrl *again;
 
 	struct mutex lock;	/* serialise mode/power/stream state and controls */
 	const struct imx616_mode *mode;
@@ -274,6 +317,7 @@ static int imx616_s_stream(struct v4l2_subdev *sd, int enable)
 	__v4l2_ctrl_grab(s->link_freq, enable);
 	__v4l2_ctrl_grab(s->hflip, enable);
 	__v4l2_ctrl_grab(s->vflip, enable);
+	__v4l2_ctrl_grab(s->hdr_mode, enable);
 out:
 	mutex_unlock(&s->lock);
 	return ret;
@@ -300,6 +344,24 @@ static int imx616_apply_mode(struct imx616 *s, const struct imx616_mode *mode)
 		ret = __v4l2_ctrl_modify_range(s->exposure, IMX616_EXPOSURE_MIN,
 					       mode->fll_def - IMX616_EXPOSURE_MARGIN,
 					       1, mode->fll - IMX616_EXPOSURE_MARGIN);
+	if (!ret)
+		ret = __v4l2_ctrl_modify_range(s->again, IMX616_AGAIN_MIN,
+					       mode == &imx616_video_hdr ?
+					       IMX616_AGAIN_MAX_HDR : IMX616_AGAIN_MAX,
+					       1, IMX616_AGAIN_MIN);
+	return ret;
+}
+
+/* The merged picture mixes what is set here, so it has to change at once */
+static int imx616_set_hdr(struct imx616 *s, const u16 *val)
+{
+	unsigned int i;
+	int ret = 0;
+
+	cci_write(s->regmap, IMX616_REG_GROUP_HOLD, 1, &ret);
+	for (i = 0; i < ARRAY_SIZE(imx616_hdr_regs); i++)
+		cci_write(s->regmap, imx616_hdr_regs[i], val[i], &ret);
+	cci_write(s->regmap, IMX616_REG_GROUP_HOLD, 0, NULL);
 	return ret;
 }
 
@@ -321,6 +383,20 @@ static int imx616_set_ctrl(struct v4l2_ctrl *ctrl)
 		if (s->mode == &imx616_video_120 && ctrl->val == video->link_freq_index)
 			return imx616_apply_mode(s, video);
 		return -EINVAL;
+	}
+
+	if (ctrl->id == V4L2_CID_HDR_SENSOR_MODE) {
+		const struct imx616_mode *mode = ctrl->val ? &imx616_video_hdr :
+							     &imx616_modes[3];
+
+		if (s->mode == mode || (!ctrl->val && s->mode != &imx616_video_hdr))
+			return 0;
+		if (s->streaming)
+			return -EBUSY;
+		if (s->mode->width != mode->width || s->mode->height != mode->height)
+			return -EINVAL;
+		ret = imx616_apply_mode(s, mode);
+		return ret ? ret : __v4l2_ctrl_s_ctrl(s->link_freq, mode->link_freq_index);
 	}
 
 	if (ctrl->id == V4L2_CID_VBLANK) {
@@ -351,6 +427,9 @@ static int imx616_set_ctrl(struct v4l2_ctrl *ctrl)
 		ret = cci_write(s->regmap, IMX616_REG_LLP,
 				s->mode->width + ctrl->val, NULL);
 		break;
+	case V4L2_CID_IMX616_HDR:
+		ret = s->mode == &imx616_video_hdr ? imx616_set_hdr(s, ctrl->p_new.p_u16) : 0;
+		break;
 	case V4L2_CID_HFLIP:
 	case V4L2_CID_VFLIP:
 		ret = cci_write(s->regmap, IMX616_REG_ORIENTATION,
@@ -369,6 +448,17 @@ static int imx616_set_ctrl(struct v4l2_ctrl *ctrl)
 
 static const struct v4l2_ctrl_ops imx616_ctrl_ops = {
 	.s_ctrl = imx616_set_ctrl,
+};
+
+static const struct v4l2_ctrl_config imx616_hdr_ctrl = {
+	.ops = &imx616_ctrl_ops,
+	.id = V4L2_CID_IMX616_HDR,
+	.name = "HDR Exposures and Tone Curve",
+	.type = V4L2_CTRL_TYPE_U16,
+	.max = 0xffff,
+	.step = 1,
+	.def = 0x0100,
+	.dims = { ARRAY_SIZE(imx616_hdr_regs) },
 };
 
 static u32 imx616_code(struct imx616 *s)
@@ -430,6 +520,8 @@ static int imx616_set_fmt(struct v4l2_subdev *sd,
 			ret = imx616_apply_mode(s, mode);
 		if (!ret)
 			ret = __v4l2_ctrl_s_ctrl(s->link_freq, mode->link_freq_index);
+		if (!ret)
+			ret = __v4l2_ctrl_s_ctrl(s->hdr_mode, 0);
 	}
 	mutex_unlock(&s->lock);
 	return ret;
@@ -547,6 +639,16 @@ static int imx616_get_frame_desc(struct v4l2_subdev *sd, unsigned int pad,
 	fd->entry[0].bus.csi2.dt = MIPI_CSI2_DT_RAW10;
 	fd->entry[0].flags = V4L2_MBUS_FRAME_DESC_FL_LEN_MAX;
 	fd->entry[0].length = s->mode->width * s->mode->height * 10 / 8;
+	if (s->mode == &imx616_video_hdr) {
+		/* histograms of the exposures before they are merged */
+		fd->num_entries = 2;
+		fd->entry[1].stream = 1;
+		fd->entry[1].pixelcode = MEDIA_BUS_FMT_Y10_1X10;
+		fd->entry[1].bus.csi2.vc = 0;
+		fd->entry[1].bus.csi2.dt = 0x32;
+		fd->entry[1].flags = V4L2_MBUS_FRAME_DESC_FL_LEN_MAX;
+		fd->entry[1].length = s->mode->width * 3 * 10 / 8;
+	}
 	mutex_unlock(&s->lock);
 
 	return 0;
@@ -580,7 +682,7 @@ static int imx616_init_ctrls(struct imx616 *s)
 
 	const struct imx616_mode *mode = s->mode;
 
-	v4l2_ctrl_handler_init(h, 12);
+	v4l2_ctrl_handler_init(h, 16);
 	h->lock = &s->lock;
 
 	s->link_freq = v4l2_ctrl_new_int_menu(h, &imx616_ctrl_ops,
@@ -600,8 +702,9 @@ static int imx616_init_ctrls(struct imx616 *s)
 					IMX616_EXPOSURE_MIN,
 					mode->fll_def - IMX616_EXPOSURE_MARGIN,
 					1, mode->fll - IMX616_EXPOSURE_MARGIN);
-	v4l2_ctrl_new_std(h, &imx616_ctrl_ops, V4L2_CID_ANALOGUE_GAIN,
-			  IMX616_AGAIN_MIN, IMX616_AGAIN_MAX, 1, IMX616_AGAIN_MIN);
+	s->again = v4l2_ctrl_new_std(h, &imx616_ctrl_ops, V4L2_CID_ANALOGUE_GAIN,
+				     IMX616_AGAIN_MIN, IMX616_AGAIN_MAX, 1,
+				     IMX616_AGAIN_MIN);
 	v4l2_ctrl_new_std(h, &imx616_ctrl_ops, V4L2_CID_DIGITAL_GAIN,
 			  IMX616_DGAIN_MIN, IMX616_DGAIN_MAX, 1, IMX616_DGAIN_MIN);
 	s->vblank = v4l2_ctrl_new_std(h, &imx616_ctrl_ops, V4L2_CID_VBLANK,
@@ -625,6 +728,12 @@ static int imx616_init_ctrls(struct imx616 *s)
 	v4l2_ctrl_new_std_menu_items(h, &imx616_ctrl_ops, V4L2_CID_TEST_PATTERN,
 				     ARRAY_SIZE(imx616_test_pattern_menu) - 1,
 				     0, 0, imx616_test_pattern_menu);
+
+	s->hdr_mode = v4l2_ctrl_new_std_menu_items(h, &imx616_ctrl_ops,
+						   V4L2_CID_HDR_SENSOR_MODE,
+						   ARRAY_SIZE(imx616_hdr_menu) - 1,
+						   0, 0, imx616_hdr_menu);
+	v4l2_ctrl_new_custom(h, &imx616_hdr_ctrl, NULL);
 
 	ret = v4l2_fwnode_device_parse(&c->dev, &props);
 	if (!ret)
