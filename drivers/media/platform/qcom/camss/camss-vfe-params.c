@@ -17,7 +17,8 @@ bool vfe170_params_live;
 module_param_named(titan170_params_live, vfe170_params_live, bool, 0444);
 MODULE_PARM_DESC(titan170_params_live, "Enable experimental Titan170 live QCIP transactions");
 
-#define PARAMS_TIMEOUT msecs_to_jiffies(250)
+/* Two frames of a sensor that exposes for 10 s, and some time to spare. */
+#define PARAMS_TIMEOUT msecs_to_jiffies(25 * MSEC_PER_SEC)
 
 static void params_cancel(struct vfe_line *line, bool error);
 
