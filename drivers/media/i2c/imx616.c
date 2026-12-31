@@ -348,7 +348,9 @@ static int imx616_apply_mode(struct imx616 *s, const struct imx616_mode *mode)
 	if (!ret)
 		ret = __v4l2_ctrl_modify_range(s->hblank, hblank, hblank, 1, hblank);
 	if (!ret)
+		/* the switch of the HDR mode sets the length of the frame */
 		ret = __v4l2_ctrl_modify_range(s->vblank, vblank_min,
+					       mode == &imx616_video_hdr ? vblank :
 					       0xffff - mode->height, 1, vblank);
 	if (!ret)
 		ret = __v4l2_ctrl_s_ctrl(s->vblank, vblank);
