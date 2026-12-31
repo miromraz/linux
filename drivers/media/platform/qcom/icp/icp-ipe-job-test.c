@@ -1042,10 +1042,23 @@ static void icp_ipe_job_video_uhd(struct kunit *test)
 	ipe_job_video(test, icp_ipe_video_size(3840, 2176));
 }
 
+/* With a second steady striping, and the only size that differs from another in the height alone */
+static void icp_ipe_job_video_steady(struct kunit *test)
+{
+	ipe_job_video(test, icp_ipe_video_size(2400, 1352));
+}
+
+static void icp_ipe_job_video_super_steady(struct kunit *test)
+{
+	ipe_job_video(test, icp_ipe_video_size(3264, 1840));
+}
+
 static struct kunit_case icp_ipe_job_test_cases[] = {
 	KUNIT_CASE(icp_ipe_job_video_chain),
 	KUNIT_CASE(icp_ipe_job_video_fhd),
 	KUNIT_CASE(icp_ipe_job_video_uhd),
+	KUNIT_CASE(icp_ipe_job_video_steady),
+	KUNIT_CASE(icp_ipe_job_video_super_steady),
 	KUNIT_CASE(icp_ipe_job_still_ownership),
 	KUNIT_CASE(icp_ipe_job_still_stripes),
 	KUNIT_CASE(icp_ipe_job_mf_ownership),

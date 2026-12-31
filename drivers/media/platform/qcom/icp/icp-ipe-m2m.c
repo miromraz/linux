@@ -13,8 +13,8 @@
  * private stock template of that size.
  *
  * A third one, built the same way, runs the stock preview/video frame: NV12,
- * DS4, DS16 in, temporal filter with a per-stream reference pyramid. It has two
- * sizes: the viewfinder and the unwarped FHD recording.
+ * DS4, DS16 in, temporal filter with a per-stream reference pyramid. Its
+ * sizes are those of the viewfinder and of the recordings.
  *
  * A fourth one merges several frames into one picture for a photo, one frame per
  * job; <linux/qcom-icp-bps.h> lists its jobs, each a pair of pixel formats.
@@ -57,12 +57,19 @@
 /* The input sizes of the video node, the default one first. */
 static const struct v4l2_frmsize_discrete icp_m2m_video_sizes[] = {
 	{ ICP_IPE_VIDEO_WIDTH, ICP_IPE_VIDEO_HEIGHT }, { 1920, 1088 }, { 3840, 2176 },
-	{ 3264, 2160 },
+	{ 3264, 2160 }, { 2400, 1352 }, { 2304, 1296 }, { 1536, 864 }, { 2880, 1296 },
+	{ 1728, 1728 }, { 3264, 1840 },
 };
 
 static const char * const icp_m2m_video_fw[] = {
 	ICP_M2M_VIDEO_FW, ICP_M2M_VIDEO_FHD_FW, ICP_M2M_VIDEO_UHD_FW,
 	ICP_M2M_VIDEO_UHD_FRONT_FW,
+	"qcom/sm7125/a52q-ipe-video-2400x1352.bin",
+	"qcom/sm7125/a52q-ipe-video-2304x1296.bin",
+	"qcom/sm7125/a52q-ipe-video-1536x864.bin",
+	"qcom/sm7125/a52q-ipe-video-2880x1296.bin",
+	"qcom/sm7125/a52q-ipe-video-1728x1728.bin",
+	"qcom/sm7125/a52q-ipe-video-3264x1840.bin",
 };
 
 static const char * const icp_m2m_mf_fw[ICP_MF_NUM_MODES] = {
@@ -720,7 +727,8 @@ static const void *icp_m2m_template(struct icp_m2m_ctx *ctx)
 	}
 	if (m2m->video) {
 		size = icp_ipe_video_bytes(icp_m2m_video_size(ctx));
-		while (icp_m2m_video_sizes[i].width != ctx->fmt.width)
+		while (icp_m2m_video_sizes[i].width != ctx->fmt.width ||
+		       icp_m2m_video_sizes[i].height != ctx->fmt.height)
 			i++;
 		name = icp_m2m_video_fw[i];
 	}
@@ -1648,6 +1656,12 @@ MODULE_FIRMWARE(ICP_M2M_VIDEO_FW);
 MODULE_FIRMWARE(ICP_M2M_VIDEO_FHD_FW);
 MODULE_FIRMWARE(ICP_M2M_VIDEO_UHD_FW);
 MODULE_FIRMWARE(ICP_M2M_VIDEO_UHD_FRONT_FW);
+MODULE_FIRMWARE("qcom/sm7125/a52q-ipe-video-2400x1352.bin");
+MODULE_FIRMWARE("qcom/sm7125/a52q-ipe-video-2304x1296.bin");
+MODULE_FIRMWARE("qcom/sm7125/a52q-ipe-video-1536x864.bin");
+MODULE_FIRMWARE("qcom/sm7125/a52q-ipe-video-2880x1296.bin");
+MODULE_FIRMWARE("qcom/sm7125/a52q-ipe-video-1728x1728.bin");
+MODULE_FIRMWARE("qcom/sm7125/a52q-ipe-video-3264x1840.bin");
 MODULE_FIRMWARE("qcom/sm7125/a52q-ipe-mfnr.bin");
 MODULE_FIRMWARE("qcom/sm7125/a52q-ipe-mfnr-4000x3000.bin");
 MODULE_FIRMWARE("qcom/sm7125/a52q-ipe-mfnr-3264x2448.bin");

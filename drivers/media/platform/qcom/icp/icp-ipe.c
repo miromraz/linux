@@ -648,7 +648,8 @@ static u32 icp_ipe_reseed(u32 seed, u32 from, u32 to, unsigned int bits)
 
 /*
  * Stock viewfinder and the unwarped FHD and UHD recording layouts. The UHD picture
- * of the front camera is cut to the shape of the output and enlarged.
+ * of the front camera is cut to the shape of the output and enlarged. From 2400x1352
+ * on: pictures with a margin, of which a video stabiliser keeps the middle.
  */
 static const struct icp_ipe_video_size icp_ipe_video_sizes[] = {
 	{
@@ -680,6 +681,48 @@ static const struct icp_ipe_video_size icp_ipe_video_sizes[] = {
 		.ref_meta_stride = 2048, .ref_meta_lines = { 34, 18 },
 		.ds = { { 816, 540, 3264, 272 }, { 204, 136, 960, 68 } },
 		.crop = 152, .stripes = 18,
+	}, {
+		.width = 2400, .height = 1352,
+		.out_width = 2400, .out_height = 1352, .out_stride = 2432, .out_lines = 1376,
+		.ref_stride = 3328, .ref_lines = { 1360, 688 },
+		.ref_meta_stride = 1024, .ref_meta_lines = { 24, 12 },
+		.ds = { { 600, 338, 2496, 172 }, { 150, 86, 768, 44 } },
+		.stripes = 13, .refinement = 5,
+	}, {
+		.width = 2304, .height = 1296,
+		.out_width = 2304, .out_height = 1296, .out_stride = 2304, .out_lines = 1312,
+		.ref_stride = 3072, .ref_lines = { 1296, 656 },
+		.ref_meta_stride = 1024, .ref_meta_lines = { 24, 12 },
+		.ds = { { 576, 324, 2304, 164 }, { 144, 82, 576, 44 } },
+		.stripes = 12,
+	}, {
+		.width = 1536, .height = 864,
+		.out_width = 1536, .out_height = 864, .out_stride = 1536, .out_lines = 864,
+		.ref_stride = 2048, .ref_lines = { 864, 432 },
+		.ref_meta_stride = 1024, .ref_meta_lines = { 16, 8 },
+		.ds = { { 384, 216, 1536, 108 }, { 96, 54, 384, 28 } },
+		.stripes = 9,
+	}, {
+		.width = 2880, .height = 1296,
+		.out_width = 2880, .out_height = 1296, .out_stride = 2944, .out_lines = 1312,
+		.ref_stride = 3840, .ref_lines = { 1296, 656 },
+		.ref_meta_stride = 1024, .ref_meta_lines = { 24, 12 },
+		.ds = { { 720, 324, 2880, 164 }, { 180, 82, 768, 44 } },
+		.stripes = 15, .refinement = 5,
+	}, {
+		.width = 1728, .height = 1728,
+		.out_width = 1728, .out_height = 1728, .out_stride = 1792, .out_lines = 1728,
+		.ref_stride = 2304, .ref_lines = { 1728, 864 },
+		.ref_meta_stride = 1024, .ref_meta_lines = { 28, 16 },
+		.ds = { { 432, 432, 1728, 216 }, { 108, 108, 576, 56 } },
+		.stripes = 10,
+	}, {
+		.width = 3264, .height = 1840,
+		.out_width = 3264, .out_height = 1840, .out_stride = 3328, .out_lines = 1856,
+		.ref_stride = 4352, .ref_lines = { 1840, 928 },
+		.ref_meta_stride = 2048, .ref_meta_lines = { 30, 16 },
+		.ds = { { 816, 460, 3264, 232 }, { 204, 116, 960, 60 } },
+		.stripes = 16,
 	},
 };
 

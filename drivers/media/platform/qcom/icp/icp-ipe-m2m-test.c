@@ -1403,6 +1403,29 @@ static void ipe_m2m_video_uhd_front(struct kunit *test)
 	ipe_t_video(test, icp_ipe_video_size(3264, 2160), IPE_T_VIDEO_FRONT_GOLDEN);
 }
 
+/* What the stabiliser gets; made from a FHD recording, by the rules that give its layout. */
+static const struct v4l2_frmsize_discrete ipe_t_steady[] = {
+	{ 2400, 1352 }, { 2304, 1296 }, { 1536, 864 }, { 2880, 1296 }, { 1728, 1728 },
+	{ 3264, 1840 },
+};
+
+static void ipe_t_steady_desc(const struct v4l2_frmsize_discrete *size, char *desc)
+{
+	snprintf(desc, KUNIT_PARAM_DESC_SIZE, "%ux%u", size->width, size->height);
+}
+
+KUNIT_ARRAY_PARAM(ipe_t_steady, ipe_t_steady, ipe_t_steady_desc);
+
+static void ipe_m2m_video_steady(struct kunit *test)
+{
+	const struct v4l2_frmsize_discrete *size = test->param_value;
+	char name[64];
+
+	snprintf(name, sizeof(name), "qcom-icp-test/ipe-video-%ux%u-golden.bin", size->width,
+		 size->height);
+	ipe_t_video(test, icp_ipe_video_size(size->width, size->height), name);
+}
+
 #define IPE_T_LAYOUT_GOLDEN	"qcom-icp-test/ipe-video-layout-golden.bin"
 #define IPE_T_LAYOUT_MAGIC	0x4c565049	/* "IPVL" */
 
@@ -1523,6 +1546,7 @@ static struct kunit_case ipe_m2m_test_cases[] = {
 	KUNIT_CASE(ipe_m2m_video_fhd),
 	KUNIT_CASE(ipe_m2m_video_uhd),
 	KUNIT_CASE(ipe_m2m_video_uhd_front),
+	KUNIT_CASE_PARAM(ipe_m2m_video_steady, ipe_t_steady_gen_params),
 	KUNIT_CASE(ipe_m2m_video_layouts),
 	KUNIT_CASE(ipe_m2m_video_sizes),
 	KUNIT_CASE(ipe_m2m_stock),
