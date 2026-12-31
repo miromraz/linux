@@ -38,6 +38,9 @@
 #define S5KGW1P_REG_FLL		CCI_REG16(0x0340)	/* frame length lines */
 #define S5KGW1P_REG_LLP		CCI_REG16(0x0342)	/* line length pck */
 #define S5KGW1P_REG_TEST_PATTERN CCI_REG16(0x0600)
+/* Powers of two to multiply the frame length and the exposure by */
+#define S5KGW1P_REG_FLL_SHIFT	CCI_REG8(0x0702)
+#define S5KGW1P_REG_EXPOSURE_SHIFT CCI_REG16(0x0704)	/* the same in both bytes */
 
 #define S5KGW1P_EXPOSURE_DEF	3000
 /*
@@ -45,10 +48,12 @@
  * CalculateExposure/FillExposureSettings) and sensor module (minLineCount 4):
  * analogue gain code = gain * 32, capped at 0x400 (32x) in the binned modes;
  * digital gain code = gain * 256, capped at 0xfff; frame length is kept at
- * least 4 lines above the coarse integration time.
+ * least 4 lines above the coarse integration time. What does not fit in 16
+ * bits is divided by a power of two, up to 2^5 for the vendor's 10 s.
  */
 #define S5KGW1P_EXPOSURE_MIN	4
 #define S5KGW1P_EXPOSURE_MARGIN	4
+#define S5KGW1P_FLL_MAX		(0xffff << 5)
 #define S5KGW1P_AGAIN_MIN	0x20
 #define S5KGW1P_AGAIN_MAX	0x400
 #define S5KGW1P_DGAIN_MIN	0x100
@@ -199,6 +204,8 @@ struct s5kgw1p {
 	struct v4l2_ctrl *hflip;
 	struct v4l2_ctrl *vflip;
 
+	u8 fll_shift;		/* as in the sensor */
+	u8 exposure_shift;
 	struct mutex lock;	/* serialise power/stream state */
 	bool streaming;
 };
@@ -304,6 +311,8 @@ static int s5kgw1p_start(struct s5kgw1p *s)
 	if (ret)
 		return ret;
 	usleep_range(35000, 36000);
+	s->fll_shift = 0;
+	s->exposure_shift = 0;
 	s5kgw1p_write_table(s, s5kgw1p_init + 2, ARRAY_SIZE(s5kgw1p_init) - 2, &ret);
 	cci_multi_reg_write(s->regmap, s5kgw1p_master,
 			    ARRAY_SIZE(s5kgw1p_master), &ret);
@@ -392,7 +401,7 @@ static void s5kgw1p_set_mode(struct s5kgw1p *s, const struct s5kgw1p_mode *mode)
 				 mode->llp - mode->width, 1,
 				 mode->llp - mode->width);
 	__v4l2_ctrl_modify_range(s->vblank, mode->fll - mode->height,
-				 0xffff - mode->height, 1,
+				 S5KGW1P_FLL_MAX - mode->height, 1,
 				 mode->fll_def - mode->height);
 	__v4l2_ctrl_s_ctrl(s->vblank, mode->fll_def - mode->height);
 }
@@ -411,6 +420,28 @@ static int s5kgw1p_set_link_freq(struct s5kgw1p *s, s32 index)
 	return 0;
 }
 
+static unsigned int s5kgw1p_shift(u32 lines)
+{
+	return fls(lines >> 16);
+}
+
+static int s5kgw1p_write_lines(struct s5kgw1p *s, u32 reg, u32 shift_reg,
+			       u8 *current_shift, u32 lines)
+{
+	unsigned int shift = s5kgw1p_shift(lines);
+	int ret = 0;
+
+	if (shift != *current_shift)
+		cci_write(s->regmap, shift_reg,
+			  shift_reg == S5KGW1P_REG_EXPOSURE_SHIFT ?
+			  shift << 8 | shift : shift, &ret);
+	cci_write(s->regmap, reg, lines >> shift, &ret);
+	if (!ret)
+		*current_shift = shift;
+
+	return ret;
+}
+
 static int s5kgw1p_set_ctrl(struct v4l2_ctrl *ctrl)
 {
 	struct s5kgw1p *s = container_of(ctrl->handler, struct s5kgw1p, ctrls);
@@ -420,19 +451,22 @@ static int s5kgw1p_set_ctrl(struct v4l2_ctrl *ctrl)
 	if (ctrl->id == V4L2_CID_LINK_FREQ)
 		return s5kgw1p_set_link_freq(s, ctrl->val);
 
-	if (ctrl->id == V4L2_CID_VBLANK)
-		__v4l2_ctrl_modify_range(s->exposure, S5KGW1P_EXPOSURE_MIN,
-					 s->mode->height + ctrl->val -
-					 S5KGW1P_EXPOSURE_MARGIN, 1,
-					 min(S5KGW1P_EXPOSURE_DEF, s->mode->height +
-					     ctrl->val - S5KGW1P_EXPOSURE_MARGIN));
+	if (ctrl->id == V4L2_CID_VBLANK) {
+		u32 fll = s->mode->height + ctrl->val;
+		u32 max = fll - (S5KGW1P_EXPOSURE_MARGIN << s5kgw1p_shift(fll));
+
+		__v4l2_ctrl_modify_range(s->exposure, S5KGW1P_EXPOSURE_MIN, max,
+					 1, min(S5KGW1P_EXPOSURE_DEF, max));
+	}
 
 	if (!pm_runtime_get_if_in_use(&c->dev))
 		return 0;
 
 	switch (ctrl->id) {
 	case V4L2_CID_EXPOSURE:
-		ret = cci_write(s->regmap, S5KGW1P_REG_EXPOSURE, ctrl->val, NULL);
+		ret = s5kgw1p_write_lines(s, S5KGW1P_REG_EXPOSURE,
+					  S5KGW1P_REG_EXPOSURE_SHIFT,
+					  &s->exposure_shift, ctrl->val);
 		break;
 	case V4L2_CID_ANALOGUE_GAIN:
 		ret = cci_write(s->regmap, S5KGW1P_REG_ANALOG_GAIN, ctrl->val, NULL);
@@ -446,8 +480,9 @@ static int s5kgw1p_set_ctrl(struct v4l2_ctrl *ctrl)
 				s->hflip->val | s->vflip->val << 1, NULL);
 		break;
 	case V4L2_CID_VBLANK:
-		ret = cci_write(s->regmap, S5KGW1P_REG_FLL,
-				s->mode->height + ctrl->val, NULL);
+		ret = s5kgw1p_write_lines(s, S5KGW1P_REG_FLL,
+					  S5KGW1P_REG_FLL_SHIFT, &s->fll_shift,
+					  s->mode->height + ctrl->val);
 		break;
 	case V4L2_CID_HBLANK:
 		ret = cci_write(s->regmap, S5KGW1P_REG_LLP,
@@ -692,7 +727,7 @@ static int s5kgw1p_init_ctrls(struct s5kgw1p *s)
 		s->vflip->flags |= V4L2_CTRL_FLAG_MODIFY_LAYOUT;
 	s->vblank = v4l2_ctrl_new_std(h, &s5kgw1p_ctrl_ops, V4L2_CID_VBLANK,
 				      s->mode->fll - s->mode->height,
-				      0xffff - s->mode->height, 1,
+				      S5KGW1P_FLL_MAX - s->mode->height, 1,
 				      s->mode->fll_def - s->mode->height);
 	s->hblank = v4l2_ctrl_new_std(h, &s5kgw1p_ctrl_ops, V4L2_CID_HBLANK,
 				      s->mode->llp - s->mode->width,
