@@ -320,6 +320,8 @@ struct venc_controls {
 
 	u32 header_mode;
 	bool aud_enable;
+	bool hflip;
+	bool vflip;
 	u32 intra_refresh_type;
 	u32 intra_refresh_period;
 

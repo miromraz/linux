@@ -550,6 +550,7 @@
  * HFI_PROPERTY_PARAM_VPE_COMMON_START
  * HFI_DOMAIN_BASE_VPE + HFI_ARCH_COMMON_OFFSET + 0x7000
  */
+#define HFI_PROPERTY_PARAM_VPE_ROTATION				0x3007001
 
 /*
  * HFI_PROPERTY_CONFIG_VPE_COMMON_START
@@ -1069,6 +1070,7 @@ struct hfi_vpe_color_space_conversion {
 #define HFI_FLIP_NONE		0x1
 #define HFI_FLIP_HORIZONTAL	0x2
 #define HFI_FLIP_VERTICAL	0x3
+#define HFI_FLIP_VERTICAL_4XX	0x4	/* can be combined with horizontal */
 
 struct hfi_operations {
 	u32 rotate;

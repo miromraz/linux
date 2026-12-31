@@ -891,6 +891,22 @@ static int venc_set_properties(struct venus_inst *inst)
 	if (ret)
 		return ret;
 
+	/* Always, as the properties are set twice and a flip may be over */
+	if (IS_AR50(inst->core)) {
+		struct hfi_operations_type ops = { .rotation = HFI_ROTATE_NONE };
+
+		if (ctr->hflip)
+			ops.flip |= HFI_FLIP_HORIZONTAL;
+		if (ctr->vflip)
+			ops.flip |= HFI_FLIP_VERTICAL_4XX;
+		if (!ops.flip)
+			ops.flip = HFI_FLIP_NONE;
+
+		ret = hfi_session_set_property(inst, HFI_PROPERTY_PARAM_VPE_ROTATION, &ops);
+		if (ret)
+			return ret;
+	}
+
 	ptype = HFI_PROPERTY_CONFIG_FRAME_RATE;
 	frate.buffer_type = HFI_BUFFER_OUTPUT;
 	frate.framerate = inst->fps * (1 << 16);

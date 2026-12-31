@@ -329,6 +329,12 @@ static int venc_s_ctrl(struct v4l2_ctrl *ctrl)
 	case V4L2_CID_MPEG_VIDEO_INTRA_REFRESH_PERIOD:
 		ctr->intra_refresh_period = ctrl->val;
 		break;
+	case V4L2_CID_HFLIP:
+		ctr->hflip = ctrl->val;
+		break;
+	case V4L2_CID_VFLIP:
+		ctr->vflip = ctrl->val;
+		break;
 	case V4L2_CID_MPEG_VIDEO_H264_8X8_TRANSFORM:
 		if (ctr->profile.h264 != V4L2_MPEG_VIDEO_H264_PROFILE_HIGH &&
 		    ctr->profile.h264 != V4L2_MPEG_VIDEO_H264_PROFILE_CONSTRAINED_HIGH)
@@ -457,7 +463,7 @@ int venc_ctrl_init(struct venus_inst *inst)
 	};
 	struct v4l2_ctrl_hdr10_cll_info p_hdr10_cll = { 1000, 400 };
 
-	ret = v4l2_ctrl_handler_init(&inst->ctrl_handler, 59);
+	ret = v4l2_ctrl_handler_init(&inst->ctrl_handler, 61);
 	if (ret)
 		return ret;
 
@@ -704,6 +710,13 @@ int venc_ctrl_init(struct venus_inst *inst)
 	v4l2_ctrl_new_std(&inst->ctrl_handler, &venc_ctrl_ops,
 			  V4L2_CID_MPEG_VIDEO_INTRA_REFRESH_PERIOD, 0,
 			  ((4096 * 2304) >> 8), 1, 0);
+
+	if (IS_AR50(inst->core)) {
+		v4l2_ctrl_new_std(&inst->ctrl_handler, &venc_ctrl_ops,
+				  V4L2_CID_HFLIP, 0, 1, 1, 0);
+		v4l2_ctrl_new_std(&inst->ctrl_handler, &venc_ctrl_ops,
+				  V4L2_CID_VFLIP, 0, 1, 1, 0);
+	}
 
 	if (IS_V4(inst->core) || IS_V6(inst->core)) {
 		v4l2_ctrl_new_std_menu(&inst->ctrl_handler, &venc_ctrl_ops,
