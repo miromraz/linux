@@ -232,7 +232,7 @@ int msm_csid_register_entity(struct csid_device *csid,
 
 void msm_csid_unregister_entity(struct csid_device *csid);
 
-int msm_csid_port_vc(struct csid_device *csid, u8 port);
+int msm_csid_port_vc(struct csid_device *csid, u8 port, u8 *dt);
 
 bool msm_csid_pad_is_companion(const struct media_pad *pad);
 

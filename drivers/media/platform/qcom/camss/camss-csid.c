@@ -1504,13 +1504,13 @@ static const struct media_entity_operations csid_media_ops = {
 };
 
 /*
- * msm_csid_port_vc - CSI-2 virtual channel a source port has to capture
+ * msm_csid_port_vc - CSI-2 virtual channel and data type of a source port
  *
- * The sensor stream whose media bus code is the one set on the port's source
- * pad, or -ENOENT if the sensor describes no such stream or the pad format is
+ * Those of the sensor stream whose media bus code is the one set on the port's
+ * source pad, or -ENOENT if the sensor describes no such stream or the pad format is
  * too small for it (the write master would run past the buffer).
  */
-int msm_csid_port_vc(struct csid_device *csid, u8 port)
+int msm_csid_port_vc(struct csid_device *csid, u8 port, u8 *dt)
 {
 	const struct v4l2_mbus_framefmt *fmt =
 		&csid->fmt[MSM_CSID_PAD_FIRST_SRC + port];
@@ -1518,7 +1518,7 @@ int msm_csid_port_vc(struct csid_device *csid, u8 port)
 	struct media_pad *pad;
 	unsigned int i;
 
-	KUNIT_STATIC_STUB_REDIRECT(msm_csid_port_vc, csid, port);
+	KUNIT_STATIC_STUB_REDIRECT(msm_csid_port_vc, csid, port, dt);
 
 	pad = camss_find_sensor_pad(&csid->subdev.entity);
 	if (!pad ||
@@ -1532,6 +1532,7 @@ int msm_csid_port_vc(struct csid_device *csid, u8 port)
 			if (fd.entry[i].flags & V4L2_MBUS_FRAME_DESC_FL_LEN_MAX &&
 			    fd.entry[i].length > fmt->width * fmt->height * 10 / 8)
 				return -ENOENT;
+			*dt = fd.entry[i].bus.csi2.dt;
 			return fd.entry[i].bus.csi2.vc;
 		}
 

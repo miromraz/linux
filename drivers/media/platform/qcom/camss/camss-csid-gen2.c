@@ -298,13 +298,8 @@ static void __csid_configure_testgen(struct csid_device *csid, u8 enable, u8 por
 	writel_relaxed(val, csid->base + CSID_TPG_CTRL);
 }
 
-static void __csid_configure_rdi_stream(struct csid_device *csid, u8 enable, u8 port, u8 vc)
+static void __csid_configure_rdi_stream(struct csid_device *csid, u8 enable, u8 port, u8 vc, u8 dt)
 {
-	/* Source pads matching RDI channels on hardware. Pad 1 -> RDI0, Pad 2 -> RDI1, etc. */
-	struct v4l2_mbus_framefmt *input_format = &csid->fmt[MSM_CSID_PAD_FIRST_SRC + port];
-	const struct csid_format_info *format = csid_get_fmt_entry(csid->res->formats->formats,
-								   csid->res->formats->nformats,
-								   input_format->code);
 	u32 val;
 
 	/*
@@ -326,7 +321,7 @@ static void __csid_configure_rdi_stream(struct csid_device *csid, u8 enable, u8 
 	val |= 1 << RDI_CFG0_TIMESTAMP_EN;
 	/* note: for non-RDI path, this should be format->decode_format */
 	val |= DECODE_FORMAT_PAYLOAD_ONLY << RDI_CFG0_DECODE_FORMAT;
-	val |= format->data_type << RDI_CFG0_DATA_TYPE;
+	val |= dt << RDI_CFG0_DATA_TYPE;
 	val |= vc << RDI_CFG0_VIRTUAL_CHANNEL;
 	val |= dt_id << RDI_CFG0_DT_ID;
 	writel_relaxed(val, csid->base + CSID_RDI_CFG0(port));
@@ -472,12 +467,13 @@ static void csid_companion_stream(struct csid_device *csid, u8 port, bool on)
 	void __iomem *status = csid->base + CSID_RDI_STATUS(port);
 	u32 cfg, val;
 	int vc;
+	u8 dt;
 
 	if (on) {
-		vc = msm_csid_port_vc(csid, port);
+		vc = msm_csid_port_vc(csid, port, &dt);
 		if (vc < 0)
 			return;	/* see csid_configure_stream() */
-		__csid_configure_rdi_stream(csid, 1, port, vc);
+		__csid_configure_rdi_stream(csid, 1, port, vc, dt);
 		__csid_ctrl_rdi(csid, 1, port);
 		return;
 	}
@@ -502,7 +498,8 @@ static void csid_companion_stream(struct csid_device *csid, u8 port, bool on)
 static void csid_configure_stream(struct csid_device *csid, u8 enable)
 {
 	struct csid_testgen_config *tg = &csid->testgen;
-	u8 i;
+	u8 i, dt;
+	u32 code;
 	int vc;
 
 	/* Loop through all enabled ports and configure a stream for each */
@@ -535,7 +532,12 @@ static void csid_configure_stream(struct csid_device *csid, u8 enable)
 				continue;
 			}
 
-			vc = tg->enabled ? 0 : msm_csid_port_vc(csid, i);
+			/* Source pads matching RDI channels on hardware. Pad 1 -> RDI0, etc. */
+			code = csid->fmt[MSM_CSID_PAD_FIRST_SRC + i].code;
+			dt = csid_get_fmt_entry(csid->res->formats->formats,
+						csid->res->formats->nformats,
+						code)->data_type;
+			vc = tg->enabled ? 0 : msm_csid_port_vc(csid, i, &dt);
 			/*
 			 * Beside PIX, a port without a matching stream would
 			 * capture the image into a buffer sized for something
@@ -548,7 +550,7 @@ static void csid_configure_stream(struct csid_device *csid, u8 enable)
 			if (vc < 0)
 				vc = 0;
 
-			__csid_configure_rdi_stream(csid, enable, i, vc);
+			__csid_configure_rdi_stream(csid, enable, i, vc, dt);
 			__csid_configure_rx(csid, &csid->phy, 0);
 			__csid_ctrl_rdi(csid, enable, i);
 		}

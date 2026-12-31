@@ -3,8 +3,9 @@
 #include <kunit/static_stub.h>
 #include <kunit/test.h>
 
-static int csid_test_port_vc(struct csid_device *csid, u8 port)
+static int csid_test_port_vc(struct csid_device *csid, u8 port, u8 *dt)
 {
+	*dt = 0x32;
 	return port == 1 ? 1 : -ENOENT;
 }
 
@@ -56,6 +57,8 @@ static void csid_companion(struct kunit *test)
 	KUNIT_EXPECT_TRUE(test, readl(csid->base + CSID_RDI_CFG0(1)) & BIT(RDI_CFG0_ENABLE));
 	KUNIT_EXPECT_EQ(test, (readl(csid->base + CSID_RDI_CFG0(1)) >>
 			       RDI_CFG0_VIRTUAL_CHANNEL) & 0x1f, 1);
+	KUNIT_EXPECT_EQ(test, (readl(csid->base + CSID_RDI_CFG0(1)) >>
+			       RDI_CFG0_DATA_TYPE) & 0x3f, 0x32);
 	KUNIT_EXPECT_EQ(test, readl(csid->base + CSID_RDI_CTRL(1)),
 			HALT_CMD_RESUME_AT_FRAME_BOUNDARY);
 
