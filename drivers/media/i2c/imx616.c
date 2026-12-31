@@ -169,22 +169,32 @@ static const char * const imx616_hdr_menu[] = {
 };
 
 /*
- * What the HDR mode needs for each picture besides the ordinary controls,
- * which set the long exposure: an array control, in the order of these
- * registers. The largest face is given by its middle half; the blend, 0 to 256,
- * is how much of the steep tone curve is used.
+ * What the HDR mode needs for each picture, one array control:
+ *  0      whether the exposures are merged, else only the long one is used
+ *  1..9   lines, analogue and digital gain, first long, then middle and short
+ *  10..12 red, green and blue gain for the tone curve, 256 is 1x
+ *  13..16 x, y, width and height of the middle quarter of the largest face
+ *  17     how much of the steep tone curve is used, 0..256
+ *  18     share of the dark part, 0..31
+ *  19     darker in tenths of an EV, a negative number of five bits
  */
-static const u32 imx616_hdr_regs[] = {
-	/* middle: lines, analogue and digital gain, then short */
-	CCI_REG16(0x3fe0), CCI_REG16(0x3fe2), CCI_REG16(0x3fe4),
-	CCI_REG16(0x0224), CCI_REG16(0x0216), CCI_REG16(0x0218),
-	/* red, blue and both green gains, 256 is 1x */
-	CCI_REG16(0x0b90), CCI_REG16(0x0b92), CCI_REG16(0x0b8e), CCI_REG16(0x0b94),
-	/* face: x, y, width, height */
-	CCI_REG16(0x3da0), CCI_REG16(0x3da2), CCI_REG16(0x3da4), CCI_REG16(0x3da6),
-	/* blend */
-	CCI_REG16(0x3c15), CCI_REG16(0x3c17), CCI_REG16(0x3c19), CCI_REG16(0x3c1b),
-	CCI_REG16(0x3c1d),
+#define IMX616_HDR_VALUES	20
+static const struct {
+	u32 reg;
+	u8 val;
+} imx616_hdr_regs[] = {
+	{IMX616_REG_EXPOSURE, 1}, {IMX616_REG_ANALOG_GAIN, 2}, {IMX616_REG_DIGITAL_GAIN, 3},
+	{CCI_REG16(0x3fe0), 4}, {CCI_REG16(0x3fe2), 5}, {CCI_REG16(0x3fe4), 6},
+	{CCI_REG16(0x0224), 7}, {CCI_REG16(0x0216), 8}, {CCI_REG16(0x0218), 9},
+	{CCI_REG16(0x0b90), 10}, {CCI_REG16(0x0b8e), 11}, {CCI_REG16(0x0b94), 11},
+	{CCI_REG16(0x0b92), 12},
+	{CCI_REG16(0x3da0), 13}, {CCI_REG16(0x3da2), 14}, {CCI_REG16(0x3da4), 15},
+	{CCI_REG16(0x3da6), 16},
+	{CCI_REG16(0x3c15), 17}, {CCI_REG16(0x3c17), 17}, {CCI_REG16(0x3c19), 17},
+	{CCI_REG16(0x3c1b), 17}, {CCI_REG16(0x3c1d), 17},
+	{CCI_REG8(0x3c0c), 18}, {CCI_REG8(0x3c0d), 18}, {CCI_REG8(0x3c0e), 18},
+	{CCI_REG8(0x3c0f), 18}, {CCI_REG8(0x3c10), 18},
+	{CCI_REG8(0x3db3), 19},
 };
 
 #define V4L2_CID_IMX616_HDR	(V4L2_CID_USER_BASE | 0x1270)
@@ -226,6 +236,7 @@ struct imx616 {
 	struct mutex lock;	/* serialise mode/power/stream state and controls */
 	const struct imx616_mode *mode;
 	bool streaming;
+	bool merged;		/* HDR mode: three exposures, not one */
 };
 
 static inline struct imx616 *to_imx616(struct v4l2_subdev *sd)
@@ -279,6 +290,7 @@ static int imx616_start(struct imx616 *s)
 			cci_write(s->regmap, CCI_REG8(IMX616_REG_QSC + i), s->qsc[i], &ret);
 	if (ret)
 		return ret;
+	s->merged = true;	/* as the registers of the HDR mode have it */
 	ret = __v4l2_ctrl_handler_setup(&s->ctrls);
 	if (ret)
 		return ret;
@@ -355,13 +367,22 @@ static int imx616_apply_mode(struct imx616 *s, const struct imx616_mode *mode)
 /* The merged picture mixes what is set here, so it has to change at once */
 static int imx616_set_hdr(struct imx616 *s, const u16 *val)
 {
+	bool merged = val[0];
 	unsigned int i;
 	int ret = 0;
 
 	cci_write(s->regmap, IMX616_REG_GROUP_HOLD, 1, &ret);
+	for (i = 0; merged != s->merged && i < ARRAY_SIZE(imx616_merge_regs); i++)
+		cci_write(s->regmap, CCI_REG8(imx616_merge_regs[i].reg),
+			  imx616_merge_regs[i].val[merged], &ret);
 	for (i = 0; i < ARRAY_SIZE(imx616_hdr_regs); i++)
-		cci_write(s->regmap, imx616_hdr_regs[i], val[i], &ret);
+		cci_write(s->regmap, imx616_hdr_regs[i].reg, val[imx616_hdr_regs[i].val], &ret);
+	/* a line takes twice as long when nothing is merged */
+	if (!merged)
+		cci_write(s->regmap, IMX616_REG_EXPOSURE, val[1] / 2, &ret);
 	cci_write(s->regmap, IMX616_REG_GROUP_HOLD, 0, NULL);
+	if (!ret)
+		s->merged = merged;
 	return ret;
 }
 
@@ -458,7 +479,7 @@ static const struct v4l2_ctrl_config imx616_hdr_ctrl = {
 	.max = 0xffff,
 	.step = 1,
 	.def = 0x0100,
-	.dims = { ARRAY_SIZE(imx616_hdr_regs) },
+	.dims = { IMX616_HDR_VALUES },
 };
 
 static u32 imx616_code(struct imx616 *s)
@@ -640,14 +661,19 @@ static int imx616_get_frame_desc(struct v4l2_subdev *sd, unsigned int pad,
 	fd->entry[0].flags = V4L2_MBUS_FRAME_DESC_FL_LEN_MAX;
 	fd->entry[0].length = s->mode->width * s->mode->height * 10 / 8;
 	if (s->mode == &imx616_video_hdr) {
-		/* histograms of the exposures before they are merged */
-		fd->num_entries = 2;
+		/* histograms before the merge: with the face, whole picture */
+		fd->num_entries = 3;
 		fd->entry[1].stream = 1;
 		fd->entry[1].pixelcode = MEDIA_BUS_FMT_Y10_1X10;
 		fd->entry[1].bus.csi2.vc = 0;
 		fd->entry[1].bus.csi2.dt = 0x32;
 		fd->entry[1].flags = V4L2_MBUS_FRAME_DESC_FL_LEN_MAX;
 		fd->entry[1].length = s->mode->width * 3 * 10 / 8;
+		fd->entry[2] = fd->entry[1];
+		fd->entry[2].stream = 2;
+		fd->entry[2].pixelcode = MEDIA_BUS_FMT_Y8_1X8;
+		fd->entry[2].bus.csi2.dt = 0x31;
+		fd->entry[2].length = s->mode->width * 2 * 10 / 8;
 	}
 	mutex_unlock(&s->lock);
 
